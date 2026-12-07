@@ -1,0 +1,321 @@
+;;; Range-independent rays in piecewise-linear stratified fluids.
+(module sonar_ray
+  (import result :as r)
+  (import sonar_ssp :as ssp)
+  (import ml.math_pure :as m)
+  (import orbit_kepler :as trig)
+  (export SonarBottom sonar-bottom sonar-bottom-valid? sonar-ray-trace sonar-ray-fan sonar-eigenray sonar-ray-tl)
+
+  ;; The lower interface uses water density and fluid half-space speed and density.
+  (struct SonarBottom (rho f64) (c2 f64) (rho2 f64))
+  ;; A ray state stores sin(theta) and its angular derivative at fixed range.
+  (struct Point (x f64) (z f64) (c f64) (s f64) (time f64) (j f64) (ds f64) (re f64) (im f64))
+  ;; Any finite segment ends by a turn, layer crossing, boundary reflection or receiver hit.
+  (struct Event (kind sym) (h f64) (z f64) (c f64) (s f64))
+  ;; The ray parameter and its launch-angle derivative are invariant through all events.
+  (struct Medium (profile f64-vec) (bottom SonarBottom) (p f64) (dp f64))
+  ;; A single endpoint or reverse path uses the same marching kernel.
+  (struct Path (last Point) (points (list Point)) (count i64))
+  ;; Cache the validated fan inputs; root refinement changes only the trial angle.
+  (struct Shot (profile f64-vec) (bottom SonarBottom) (zs f64) (range f64) (steps i64))
+
+  ;; Non-strict ordered comparisons keep NaNs out of interval checks.
+  (defmacro le (a b) `(let ((a# ,a) (b# ,b)) (or (f64< a# b#) (f64= a# b#))))
+  ;; Compare a value once against both closed bounds.
+  (defmacro between (x lo hi) `(let ((x# ,x)) (and (le ,lo x#) (le x# ,hi))))
+  ;; Check IEEE finiteness, including the subnormal range.
+  (defmacro finite? (x) `(let ((x# ,x)) (f64= (f64- x# x#) 0.0)))
+  ;; Absolute value preserves NaN so subsequent ordered checks reject it.
+  (defmacro absf (x) `(let ((x# ,x)) (if (f64< x# 0.0) (f64- 0.0 x#) x#)))
+  ;; Square a single evaluated value.
+  (defmacro sq (x) `(let ((x# ,x)) (f64* x# x#)))
+
+  ;; Limit physical values so products and reciprocals are representable.
+  (def- bottom-fields? ((rho f64) (c2 f64) (rho2 f64)) -> bool
+    (and (between rho 1e-6 1e15) (between c2 1e-6 1e9) (between rho2 1e-6 1e15)))
+
+  ;; Create an opaque fluid half-space interface in SI units.
+  (def sonar-bottom ((rho f64) (c2 f64) (rho2 f64)) -> (r/Result SonarBottom str)
+    (if (bottom-fields? rho c2 rho2) (r/Ok (make-sonarbottom rho c2 rho2)) (r/Err "sonar: invalid bottom")))
+
+  ;; Check true raw storage before using getters, and then check all physical lanes.
+  (def (sonar-bottom-valid? a) ((b a)) -> bool
+    (and (sonarbottom-p b) (bottom-fields? (sonarbottom-rho b) (sonarbottom-c2 b) (sonarbottom-rho2 b))))
+
+  ;; Require increasing, distinctly representable knots and positive finite speeds.
+  (def- knots? ((pf f64-vec) (i i64) (prev f64)) -> bool
+    (or (fx= i (len pf))
+        (let ((z (at pf i)) (c (at pf (fx+ i 1))))
+          (and (between (f64- z prev) 1e-12 1e9) (le z 1e9) (between c 1e-6 1e9)
+               (knots? pf (fx+ i 2) z)))))
+
+  ;; Validate profile storage, surface origin and layer count before reading the lanes.
+  (def- (profile? a b) ((pf a) (limits b)) -> bool
+    (and (f64-vecp pf) (fx>= (len pf) 4) (fx= (fxmod (len pf) 2) 0)
+         (ssp/sonar-layer-count? limits (fx- (fx/ (len pf) 2) 1))
+         (f64= (at pf 0) 0.0) (between (at pf 1) 1e-6 1e9) (knots? pf 2 0.0)))
+
+  ;; Reject vertical, backward and nonfinite launch angles.
+  (def- angle? ((angle f64)) -> bool (f64< (absf angle) 1.5707963267948966))
+
+  ;; Select the layer below an interior knot, except when departing upwards.
+  (def- locate ((pf f64-vec) (z f64) (lo i64) (hi i64)) -> i64
+    (if (fx<= (fx- hi lo) 1) (fx* lo 2)
+      (let ((mid (fx/ (fx+ lo hi) 2)))
+        (if (f64< z (at pf (fx* mid 2))) (locate pf z lo mid) (locate pf z mid hi)))))
+
+  ;; Compute a layer's constant derivative dc/dz.
+  (def- gradient ((pf f64-vec) (i i64)) -> f64
+    (f64/ (f64- (at pf (fx+ i 3)) (at pf (fx+ i 1))) (f64- (at pf (fx+ i 2)) (at pf i))))
+
+  ;; Keep the exact tabulated value at either knot, avoiding interpolation drift.
+  (def- speed ((pf f64-vec) (i i64) (z f64)) -> f64
+    (if (f64= z (at pf (fx+ i 2))) (at pf (fx+ i 3))
+      (f64+ (at pf (fx+ i 1)) (f64* (gradient pf i) (f64- z (at pf i))))))
+
+  ;; Small atanh arguments use an even series for atanh(v)/v, including at v=0.
+  (def- atanhc ((v f64)) -> f64
+    (if (f64< (absf v) 0.008)
+      (let ((u (sq v))) (f64+ 1.0 (f64* u (f64+ 0.3333333333333333 (f64* u (f64+ 0.2 (f64* u 0.14285714285714285)))))))
+      (f64/ (f64* 0.5 (m/log (f64/ (f64+ 1.0 v) (f64- 1.0 v)))) v)))
+
+  ;; atanh(sin(theta)) expressed without subtracting a near-vertical sine from one.
+  (def- angle-time ((s f64) (q f64)) -> f64
+    (let ((x (m/log (f64/ (f64+ 1.0 (absf s)) q)))) (if (f64< s 0.0) (f64- 0.0 x) x)))
+
+  ;; Integrate ds/c on an exact arc, with a cancellation-free horizontal-range formula.
+  (def- elapsed ((p f64) (g f64) (h f64) (s0 f64) (q0 f64) (s1 f64) (q1 f64)) -> f64
+    (let* ((a (f64* p h)) (d (f64* g a)) (den (f64+ (sq q0) (f64* s0 d))) (u (f64/ d den)))
+      (if (f64< (absf u) 0.5) (f64* (f64/ a den) (atanhc u))
+        (f64/ (f64- (angle-time s0 q0) (angle-time s1 q1)) g))))
+
+  ;; Extrapolate z and sin(theta) by range, and differentiate the same exact map.
+  (def- advance ((env Medium) (a Point) (e Event) (g f64) (x f64)) -> Point
+    (let* ((p (medium-p env)) (dp (medium-dp env)) (h (event-h e))
+           (s0 (point-s a)) (s1 (event-s e)) (q0 (f64* p (point-c a))) (q1 (f64* p (event-c e)))
+           (ds0 (point-ds a)) (ds1 (f64- ds0 (f64* (f64* g dp) h)))
+           (dq0 (f64/ (f64* -1.0 (f64* s0 ds0)) q0)) (dq1 (f64/ (f64* -1.0 (f64* s1 ds1)) q1))
+           (qsum (f64+ q0 q1)) (slope (f64/ (f64+ s0 s1) qsum))
+           (dj (f64/ (f64- (f64+ ds0 ds1) (f64* slope (f64+ dq0 dq1))) qsum))
+           (dt (if (f64= h 0.0) 0.0 (elapsed p g h s0 q0 s1 q1))))
+      (make-point x (event-z e) (event-c e) s1 (f64+ (point-time a) dt) (f64+ (point-j a) (f64* h dj)) ds1
+        (point-re a) (point-im a))))
+
+  ;; Compute a free arc endpoint, rationalizing the difference of the two cosines.
+  (def- receiver ((env Medium) (a Point) (h f64) (g f64)) -> Event
+    (let* ((p (medium-p env)) (q0 (f64* p (point-c a))) (s0 (point-s a))
+           (d (f64* (f64* g p) h)) (s1 (f64- s0 d))
+           (q1 (f64sqrt (f64+ (sq q0) (f64* d (f64+ s0 s1)))))
+           (dz (f64* h (f64/ (f64+ s0 s1) (f64+ q0 q1)))))
+      (make-event 'receiver h (f64+ (point-z a) dz) (f64+ (point-c a) (f64* g dz)) s1)))
+
+  ;; Compare the next turning point, layer knot and receiver in range coordinates.
+  (def- next-event ((env Medium) (a Point) (i i64) (g f64) (h f64)) -> Event
+    (let* ((pf (medium-profile env)) (p (medium-p env)) (s0 (point-s a))
+           (down (or (f64> s0 0.0) (and (f64= s0 0.0) (f64< g 0.0))))
+           (k (if down (fx+ i 2) i)) (zb (at pf k)) (cb (at pf (fx+ k 1)))
+           (dz (f64- zb (point-z a))) (q0 (f64* p (point-c a))) (qb (f64* p cb))
+           (qsum (f64+ q0 qb)) (pg (f64* p g))
+           (s2 (f64- (sq s0) (f64* (f64* pg dz) qsum)))
+           (kind (cond ((fx= k 0) 'surface) ((fx= k (fx- (len pf) 2)) 'bottom) (down 'down) (t 'up))))
+      (cond ((and (f64= s0 0.0) (f64= g 0.0)) (receiver env a h g))
+            ((f64= dz 0.0) (make-event kind 0.0 zb cb s0))
+            ((f64= g 0.0)
+             (let ((hb (f64/ (f64* dz q0) s0)))
+               (if (f64< h hb) (receiver env a h g) (make-event kind hb zb cb s0))))
+            ((le s2 0.0)
+             (let ((ht (f64/ s0 pg)))
+               (if (f64< h ht) (receiver env a h g)
+                 (make-event 'turn ht (f64+ (point-z a) (f64* ht (f64/ s0 (f64+ q0 1.0)))) (f64/ 1.0 p) 0.0))))
+            (t (let* ((mag (f64sqrt s2)) (sb (if down mag (f64- 0.0 mag)))
+                      (hb (f64/ (f64* dz qsum) (f64+ s0 sb))))
+                 (if (f64< h hb) (receiver env a h g) (make-event kind hb zb cb sb)))))))
+
+  ;; Copy the state with its Jacobian and pressure amplitude transformed at an event.
+  (def- after ((a Point) (s f64) (j f64) (ds f64) (re f64) (im f64)) -> Point
+    (make-point (point-x a) (point-z a) (point-c a) s (point-time a) j ds re im))
+
+  ;; Differential shift of the boundary range relative to the nominal launch angle.
+  (def- event-shift ((env Medium) (a Point)) -> f64
+    (let ((s (point-s a)))
+      (if (f64= s 0.0) 0.0 (f64/ (f64* (f64* (f64* -1.0 (point-j a)) (medium-p env)) (point-c a)) s))))
+
+  ;; Fold a specular bounce and apply the saltation of the two ray derivatives.
+  (def- bounce ((env Medium) (a Point) (g f64) (re f64) (im f64)) -> Point
+    (let ((ar (point-re a)) (ai (point-im a)))
+      (after a (f64- 0.0 (point-s a)) (f64- 0.0 (point-j a))
+        (f64+ (f64- 0.0 (point-ds a)) (f64* (f64* (f64* 2.0 g) (medium-p env)) (event-shift env a)))
+        (f64- (f64* ar re) (f64* ai im)) (f64+ (f64* ar im) (f64* ai re)))))
+
+  ;; Check arithmetic before exposing any state, including degenerate grazing and caustic geometries.
+  (def- point? ((a Point)) -> bool
+    (and (finite? (point-z a)) (f64> (point-c a) 0.0) (finite? (point-c a)) (finite? (point-s a))
+         (finite? (point-time a)) (finite? (point-j a)) (finite? (point-ds a)) (finite? (point-re a)) (finite? (point-im a))))
+
+  ;; March one bounded event at a time, using fixed-range derivatives across layer changes.
+  (def- march ((env Medium) (a Point) (i i64) (range f64) (left i64) (save bool) (points (list Point)) (n i64)) -> (r/Result Path str)
+    (if (or (fx= left 0) (not (point? a))) (r/Err "sonar: ray step limit or ill-conditioned state")
+      (let* ((pf (medium-profile env)) (p (medium-p env)) (g (gradient pf i))
+             (rem (f64- range (point-x a))) (e (next-event env a i g rem)) (h (event-h e)) (kind (event-kind e))
+             (done (or (eq kind 'receiver) (le rem h))) (x (if done range (f64+ (point-x a) h)))
+             (b (advance env a e g x)) (xs (if save (cons b points) nil)))
+        (cond ((and (f64= h 0.0) (f64= (point-s a) 0.0) (or (eq kind 'surface) (eq kind 'bottom)))
+               (r/Err "sonar: boundary-incident grazing ray"))
+              ((or (not (le 0.0 h)) (not (point? b))) (r/Err "sonar: ill-conditioned arc"))
+              (done (r/Ok (make-path b xs (fx+ n 1))))
+              ((eq kind 'turn) (march env b i range (fx- left 1) save xs (fx+ n 1)))
+              ((eq kind 'surface) (march env (bounce env b g -1.0 0.0) i range (fx- left 1) save xs (fx+ n 1)))
+              ((eq kind 'bottom)
+               (let* ((bb (medium-bottom env)) (angle (trig/orbit-atan2 (absf (point-s b)) (f64* p (point-c b)))))
+                 (match (ssp/sonar-rayleigh-reflect (point-c b) (sonarbottom-rho bb) (sonarbottom-c2 bb) (sonarbottom-rho2 bb) angle)
+                   ((r/Err why) (r/Err why))
+                   ((r/Ok w) (march env (bounce env b g (at w 0) (at w 1)) i range (fx- left 1) save xs (fx+ n 1))))))
+              (t (let* ((j (if (eq kind 'down) (fx+ i 2) (fx- i 2)))
+                        (ds (f64+ (point-ds b) (f64* (f64* p (f64- (gradient pf j) g)) (event-shift env b)))))
+                   (march env (after b (point-s b) (point-j b) ds (point-re b) (point-im b)) j range (fx- left 1) save xs (fx+ n 1))))))))
+
+  ;; Launch a forward ray. At a low-speed cusp the horizontal path has no regular ray tube.
+  (def- shoot ((shot Shot) (angle f64) (save bool)) -> (r/Result Path str)
+    (let* ((pf (shot-profile shot)) (z (shot-zs shot)) (range (shot-range shot))
+           (q (m/cos angle)) (s (m/sin angle)) (k (locate pf z 0 (fx- (fx/ (len pf) 2) 1)))
+           (knot (and (fx> k 0) (f64= z (at pf k))))
+           (gu (if knot (gradient pf (fx- k 2)) 0.0)) (gd (if knot (gradient pf k) 0.0))
+           (i (if (and knot (or (f64< s 0.0) (and (f64= s 0.0) (f64> gu 0.0)))) (fx- k 2) k))
+           (c (speed pf i z)) (p (f64/ q c)) (a (make-point 0.0 z c s 0.0 0.0 q 1.0 0.0)))
+      (if (and knot (f64= s 0.0) (le 0.0 gd) (le gu 0.0) (or (f64> gd 0.0) (f64< gu 0.0)))
+        (let ((b (make-point range z c 0.0 (f64/ range c) 0.0 0.0 1.0 0.0)))
+          (r/Ok (make-path b (if save (list b a) nil) 2)))
+        (let ((env (make-medium pf (shot-bottom shot) p (f64/ (f64- 0.0 s) c))))
+          (march env a i range (shot-steps shot) save (if save (list a) nil) 1)))))
+
+  ;; Pack [x, z, c, sin theta, cos theta, time, dz/dtheta0, pressure Re, pressure Im].
+  (def- row ((a Point) (p f64) (out !f64-vec) (i i64)) -> !f64-vec
+    (put (put (put (put (put (put (put (put (put out i (point-x a)) (fx+ i 1) (point-z a))
+      (fx+ i 2) (point-c a)) (fx+ i 3) (point-s a)) (fx+ i 4) (f64* p (point-c a)))
+      (fx+ i 5) (point-time a)) (fx+ i 6) (point-j a)) (fx+ i 7) (point-re a)) (fx+ i 8) (point-im a)))
+
+  ;; Write the reversed point list straight into a forward-order packed path.
+  (def- rows ((xs (list Point)) (p f64) (out !f64-vec) (i i64)) -> !f64-vec
+    (if (null xs) out (rows (cdr xs) p (row (car xs) p out i) (fx- i 9))))
+
+  ;; Check independent resource and physical limits, including the profile's bottom depth.
+  (def- (inputs? a b c) ((pf a) (b b) (z f64) (range f64) (steps int) (limits c)) -> bool
+    (and (ssp/sonar-step-count? limits steps) (sonar-bottom-valid? b) (profile? pf limits)
+         (f64-vecp pf) (between z 0.0 (at pf (fx- (len pf) 2))) (between range 1e-12 1e12)))
+
+  ;; Recover the exact launch phase slowness for packing endpoints and intermediate events.
+  (def- launch-p ((shot Shot) (a f64)) -> f64
+    (let* ((pf (shot-profile shot)) (z (shot-zs shot)) (i (locate pf z 0 (fx- (fx/ (len pf) 2) 1))))
+      (f64/ (m/cos a) (speed pf i z))))
+
+  ;; Trace in increasing range, with incident values at each event and at an exact boundary receiver.
+  (def (sonar-ray-trace a b c) ((pf a) (bottom b) (zs f64) (angle f64) (range f64) (steps int) (limits c)) -> (r/Result f64-vec str)
+    (if (and (fixnump steps) (inputs? pf bottom zs range steps limits) (angle? angle) (f64-vecp pf) (sonarbottom-p bottom))
+      (let ((shot (make-shot pf bottom zs range steps)))
+        (match (shoot shot angle t)
+          ((r/Err why) (r/Err why))
+          ((r/Ok path)
+           (let ((size (fx* (path-count path) 9)))
+             (r/Ok (rows (path-points path) (launch-p shot angle) (f64-vec-make size 0.0) (fx- size 9)))))))
+      (r/Err "sonar: invalid ray inputs")))
+
+  ;; Trace independently in caller order; prefix each endpoint row with its launch angle.
+  (def- fan ((shot Shot) (angles f64-vec) (i i64) (out !f64-vec)) -> (r/Result f64-vec str)
+    (if (fx= i (len angles)) (r/Ok out)
+      (let* ((a (at angles i)) (j (fx* 10 i)))
+        (if (not (angle? a)) (r/Err "sonar: invalid fan angle")
+          (match (shoot shot a nil)
+            ((r/Err why) (r/Err why))
+            ((r/Ok path) (fan shot angles (fx+ i 1) (row (path-last path) (launch-p shot a) (put out j a) (fx+ j 1)))))))))
+
+  ;; Bound both output size and worst-case step budget before tracing a fan.
+  (def (sonar-ray-fan a b c d) ((pf a) (bottom b) (zs f64) (angles c) (range f64) (steps int) (limits d)) -> (r/Result f64-vec str)
+    (if (and (fixnump steps) (inputs? pf bottom zs range steps limits) (f64-vecp pf) (sonarbottom-p bottom)
+             (f64-vecp angles) (ssp/sonar-ray-count? limits (len angles)) (fx<= (fx* steps (len angles)) 33554432))
+      (fan (make-shot pf bottom zs range steps) angles 0 (f64-vec-make (fx* 10 (len angles)) 0.0))
+      (r/Err "sonar: invalid fan or work budget")))
+
+  ;; Store a certified angular root together with the endpoint used to certify it.
+  (struct Hit (angle f64) (point Point))
+
+  ;; Compute exact binary64 spacing in the magnitude's binade, including at zero.
+  (def- ulp ((angle f64)) -> f64
+    (let ((v (if (f64= angle 0.0) 0.0 (absf angle))))
+      (f64- (bits->f64 (+ (f64->bits v) 1)) v)))
+
+  ;; Bound the receiver-depth quantization from the launch-angle spacing and local derivative.
+  (def- endpoint-tolerance ((h Hit)) -> f64
+    (let ((tol (f64* (f64* 4.0 (ulp (hit-angle h))) (absf (point-j (hit-point h))))))
+      (if (f64> tol 1e-10) tol 1e-10)))
+
+  ;; Pick the nearest representable root at bracket exhaustion. A gap crossing without a hit is not an eigenray.
+  (def- settle ((lo Hit) (hi Hit) (z f64)) -> (r/Result (? Hit) str)
+    (let* ((el (absf (f64- (point-z (hit-point lo)) z))) (eh (absf (f64- (point-z (hit-point hi)) z)))
+           (lok (le el (endpoint-tolerance lo))) (hik (le eh (endpoint-tolerance hi))))
+      (cond ((and lok (or (not hik) (le el eh))) (r/Ok lo))
+            (hik (r/Ok hi)) (t (r/Ok nil)))))
+
+  ;; Safeguard Newton within traced sign endpoints. Keep failure to trace distinct from a collapsed depth gap.
+  (def- refine ((shot Shot) (z f64) (lo Hit) (hi Hit) (a f64) (left i64)) -> (r/Result (? Hit) str)
+    (let ((al (hit-angle lo)) (ah (hit-angle hi)))
+      (cond ((or (f64= a al) (f64= a ah)) (settle lo hi z))
+            (t (match (shoot shot a nil)
+                 ((r/Err why) (if (equal why "sonar: boundary-incident grazing ray") (r/Ok nil) (r/Err why)))
+                 ((r/Ok path)
+                  (let* ((p (path-last path)) (e (f64- (point-z p) z)) (j (point-j p)) (hit (make-hit a p)))
+                    (cond ((f64< (absf e) 1e-10) (r/Ok hit))
+                          (t (let* ((same (eq (f64< e 0.0) (f64< (point-z (hit-point lo)) z)))
+                                    (l (if same hit lo)) (h (if same hi hit))
+                                    (la (hit-angle l)) (ha (hit-angle h)) (mid (f64* 0.5 (f64+ la ha)))
+                                    (raw (f64- a (f64/ e j))) (guard (f64* 0.125 (f64- ha la)))
+                                    (next (if (and (f64< (f64+ la guard) raw) (f64< raw (f64- ha guard))) raw mid)))
+                               (cond ((or (f64= mid la) (f64= mid ha)) (settle l h z))
+                                     ((fx= left 0) (r/Err "sonar: unresolved eigenray bracket"))
+                                     (t (refine shot z l h next (fx- left 1))))))))))))))
+
+  ;; Process each neighboring pair in the fan, retaining real hits and ignoring shadow gaps.
+  (def- scan ((shot Shot) (lo f64) (hi f64) (z f64) (n i64) (i i64) (prev (? Hit)) (hits (list Hit)) (count i64)) -> (r/Result (pair (list Hit) i64) str)
+    (if (fx= i n) (r/Ok (cons hits count))
+      (let ((a (if (fx= i (fx- n 1)) hi (f64+ lo (f64* (f64- hi lo) (f64/ (f64 i) (f64 (fx- n 1))))))) (idx (fx+ i 1)))
+        (match (shoot shot a nil)
+          ((r/Err why) (if (equal why "sonar: boundary-incident grazing ray")
+                         (scan shot lo hi z n idx nil hits count) (r/Err why)))
+          ((r/Ok path)
+           (let* ((p (path-last path)) (e (f64- (point-z p) z)) (current (make-hit a p)))
+             (cond ((and (hit-p prev) (f64= a (hit-angle prev))) (scan shot lo hi z n idx prev hits count))
+                   ((f64< (absf e) 1e-10) (scan shot lo hi z n idx current (cons current hits) (fx+ count 1)))
+                   ((and (hit-p prev) (let ((depth (point-z (hit-point prev))))
+                          (and (le 1e-10 (absf (f64- depth z))) (not (eq (f64< e 0.0) (f64< depth z))))))
+                    (match (refine shot z prev current (f64* 0.5 (f64+ (hit-angle prev) a)) 63)
+                      ((r/Err why) (r/Err why))
+                      ((r/Ok hit) (if (hit-p hit) (scan shot lo hi z n idx current (cons hit hits) (fx+ count 1))
+                                    (scan shot lo hi z n idx current hits count)))))
+                   (t (scan shot lo hi z n idx current hits count)))))))))
+
+  ;; Pack verified eigenrays in sorted launch angle order, using the fan row layout.
+  (def- hit-rows ((shot Shot) (hits (list Hit)) (out !f64-vec) (i i64)) -> !f64-vec
+    (if (null hits) out
+      (let* ((h (car hits)) (a (hit-angle h)))
+        (hit-rows shot (cdr hits) (row (hit-point h) (launch-p shot a) (put out i a) (fx+ i 1)) (fx- i 10)))))
+
+  ;; Find receiver-depth crossings in a bounded angular fan. Tangencies need an exact fan sample.
+  (def (sonar-eigenray a b c) ((pf a) (bottom b) (zs f64) (zr f64) (range f64) (lo f64) (hi f64) (n int) (steps int) (limits c)) -> (r/Result f64-vec str)
+    (if (and (fixnump n) (fixnump steps) (fx>= n 2) (ssp/sonar-ray-count? limits n)
+             (inputs? pf bottom zs range steps limits) (f64-vecp pf) (sonarbottom-p bottom)
+             (between zr 0.0 (at pf (fx- (len pf) 2))) (angle? lo) (angle? hi) (f64< lo hi)
+             (fx<= (fx* n steps) 516222))
+      (let ((shot (make-shot pf bottom zs range steps)))
+        (match (scan shot lo hi zr n 0 nil nil 0)
+          ((r/Err why) (r/Err why))
+          ((r/Ok hs) (let ((size (fx* 10 (cdr hs)))) (r/Ok (hit-rows shot (car hs) (f64-vec-make size 0.0) (fx- size 10)))))))
+      (r/Err "sonar: invalid eigenray fan or refinement budget")))
+
+  ;; Convert the axisymmetric ray-tube Jacobian and boundary amplitude to flux-normalized TL in dB.
+  (def sonar-ray-tl ((range f64) (launch f64) (q f64) (jac f64) (re f64) (im f64)) -> (r/Result f64 str)
+    (let ((j (absf jac)) (amp (f64sqrt (f64+ (sq re) (sq im)))))
+      (if (and (between range 1e-12 1e12) (angle? launch) (f64> q 0.0) (le q 1.0)
+               (f64> j 0.0) (finite? j) (f64> amp 0.0) (finite? amp))
+        (let* ((a (f64+ (f64+ (m/log range) (m/log j)) (f64- (m/log q) (m/log (m/cos launch)))))
+               (tl (f64* 4.342944819032518 (f64- a (f64* 2.0 (m/log amp))))))
+          (if (finite? tl) (r/Ok tl) (r/Err "sonar: nonfinite ray-tube loss")))
+        (r/Err "sonar: undefined ray-tube loss")))))
