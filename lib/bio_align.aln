@@ -1,0 +1,539 @@
+;;; Exact byte alignment with affine gaps, replayable CIGARs, and word-parallel edit distance.
+(module bio_align
+  (export BioScoring make-bioscoring bioscoring-match bioscoring-mismatch bioscoring-gap-open bioscoring-gap-extend
+          BioAlignment make-bioalignment bioalignment-score bioalignment-query-start bioalignment-query-end
+          bioalignment-ref-start bioalignment-ref-end bioalignment-columns bioalignment-cigar
+          BioDistance biodistance-distance biodistance-end
+          align-sw align-nw align-semi-global align-banded bio-verify-cigar align-myers-distance align-myers-semi-global)
+  (import result :as r)
+  (import bio_seq :as b)
+
+  ;; Gaps subtract open + (run length - 1) * extend, including on the global boundaries.
+  (struct BioScoring (match int) (mismatch int) (gap-open int) (gap-extend int))
+
+  ;; Coordinates are zero-based and half-open, in the original query and reference.
+  (struct BioAlignment (score int) (query-start int) (query-end int) (ref-start int) (ref-end int)
+    (columns int) (cigar str))
+
+  ;; A semi-global tie prefers the first reference endpoint; an end is a prefix length.
+  (struct BioDistance (distance i64) (end i64))
+
+  ;; Internal kernels only see validated, machine-sized scoring components.
+  (struct Scoring (match i64) (mismatch i64) (gap-open i64) (gap-extend i64))
+
+  ;; Two score rows and one compact traceback grid share the same band geometry.
+  (struct Grid (query str) (ref str) (sc Scoring) (mode sym) (band i64) (width i64) (cells i64))
+
+  ;; Each row has a consecutive span of in-band columns and its own packed-score base.
+  (struct Row (i i64) (low i64) (high i64) (base i64) (prev-low i64) (prev-high i64) (prev-base i64))
+
+  ;; Read-only global parameters for the fast unbanded Smith-Waterman row driver.
+  (struct SwCtx (query str) (ref str) (m i64) (n i64) (width i64) (cfg-base i64) (nopen4 i64) (next4 i64))
+
+  ;; This sentinel remains far below every possible score on a legal pair of strings.
+  (def- unreachable () -> i64 -1000000000000000000)
+
+  ;; Body-only branchless signed fixnum maximum (valid when |a - b| < 2^60, zero branch misses!).
+  (defmacro fxmax (a b)
+    `(let* ((fm-a ,a) (fm-d (fx- fm-a ,b)))
+       (fx- fm-a (fxand fm-d (fxshr fm-d 60)))))
+
+  ;; Body-only inline 59-bit modular addition (fits signed 61-bit fixnum without overflow).
+  (defmacro add59-i (a b)
+    `(fxand (fx+ ,a ,b) 576460752303423487))
+
+  ;; Body-only inline 59-bit left shift injecting low bit without fixnum overflow.
+  (defmacro shl59-i (a bit)
+    `(fxand (fxor (fxshl ,a 1) ,bit) 576460752303423487))
+
+  ;; Body-only inline 60-bit modular addition for extreme patterns where 59-bit lanes exceed 33554432.
+  (defmacro add60-i (a b)
+    `(let ((a6-a ,a) (a6-b ,b))
+       (fxxor (fx+ (fxand a6-a 576460752303423487) (fxand a6-b 576460752303423487))
+         (fxand (fxxor a6-a a6-b) 576460752303423488))))
+
+  ;; Body-only inline 60-bit left shift injecting low bit without fixnum overflow.
+  (defmacro shl60-i (a bit)
+    `(fxor (fxshl (fxand ,a 576460752303423487) 1) ,bit))
+
+  ;; Reject boxed exact integers before applying machine-word score arithmetic.
+  (def- score-in? ((n int) (low i64) (high i64)) -> bool
+    (and (fixnump n) (fx>= n low) (fx<= n high)))
+
+  ;; Bound every score component so even two maximum-length strings cannot overflow a fixnum.
+  (def- scoring? ((s BioScoring)) -> bool
+    (and (score-in? (bioscoring-match s) 0 100000000)
+         (score-in? (bioscoring-mismatch s) -100000000 0)
+         (score-in? (bioscoring-gap-open s) 0 100000000)
+         (score-in? (bioscoring-gap-extend s) 0 100000000)))
+
+  ;; Convert the already-validated policy once, before entering the score or replay loops.
+  (def- fixed-score ((n int)) -> i64 (if (fixnump n) n 0))
+
+  ;; Keep the validated scoring policy in raw lanes for the hot kernel.
+  (def- fixed-scoring ((sc BioScoring)) -> Scoring
+    (make-scoring (fixed-score (bioscoring-match sc)) (fixed-score (bioscoring-mismatch sc))
+      (fixed-score (bioscoring-gap-open sc)) (fixed-score (bioscoring-gap-extend sc))))
+
+  ;; The reference verifier uses the same score policy but does not read any DP state.
+  (def- strings-fit? ((q str) (s str) (l b/BioLimits)) -> bool
+    (and (b/bio-valid-limits? l) (<= (len q) (b/biolimits-max-bytes l)) (<= (len s) (b/biolimits-max-bytes l))))
+
+  ;; These two helpers preserve fixnum types in the hot row loop.
+  (def- lo ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
+
+  ;; Clamp at a lower bound without generic integer arithmetic.
+  (def- hi ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
+
+  ;; Track the first maximum in row-major order and use its final state for traceback.
+  (struct Best (score i64) (i i64) (j i64) (state i64))
+
+  ;; Single-latch branchless 2-lane pre-shifted (<< 2) Gotoh Smith-Waterman inner column loop.
+  ;; scores[2j] stores nonnegative numd in [2, 2^30-1]; scores[2j+1] stores biased ins4 + 2^29 in [0, 2^30-1].
+  ;; 2^29 bias & 2^30-1 mask cover the full 125M score limit (4*125M < 2^29) while eliminating range guards
+  ;; so #505 BCE + writable versioning hoist all bounds/FBIP checks out of all n cells, with packed best-pack.
+  (def- sw-cols ((ctx SwCtx) (s str) (cfg i64) (n1 i64) (tbase i64) (j i64)
+                 (dpack i64) (lpack i64) (best-pack i64)
+                 (scores !i32-vec) (trace !u8-vec)) -> (values u8-vec Best)
+    (if (fx>= j n1)
+      (let* ((bslot (fxshl n1 1))
+             (cur-i (i32-vec-ref scores (fx+ bslot 2)))
+             (nb4 (fxshr best-pack 20))
+             (prev-best4 (i32-vec-ref scores (fx+ bslot 3)))
+             ((sc1 !i32-vec)
+              (if (fx> nb4 prev-best4)
+                (let ((bj (fx- 1048575 (fxand best-pack 1048575))))
+                  (i32-vec-set (i32-vec-set (i32-vec-set scores bslot cur-i) (fx+ bslot 1) bj) (fx+ bslot 3) nb4))
+                scores)))
+        (sw-rows ctx (fx+ cur-i 1) nb4 sc1 trace))
+      (let* ((p (fxshl j 1))
+             (umd (i32-vec-ref scores p))
+             (ui4 (fx- (i32-vec-ref scores (fx+ p 1)) 536870912))
+             (qb (fxand cfg 255))
+             (diff4 (fxand (fxshr cfg 8) 2047))
+             (mm4 (fxand (fxshr cfg 19) 1023))
+             (op4 (fxand (fxshr cfg 29) 1023))
+             (ex4 (fxshr cfg 39))
+             (eqm (fxshr (fx- (fxxor qb (byte s (fx- j 1))) 1) 60))
+             (mg4 (fx+ (fxand dpack -4) (fx- (fxand diff4 eqm) mm4)))
+             (m4 (fxand mg4 (fxxor (fxshr mg4 60) -1)))
+             (mcode (fxand (fx- 3 (fxand dpack 3)) (fxshr (fx- 0 mg4) 60)))
+             (ic (fxmax (fx- umd op4) (fxor (fx- ui4 ex4) 1)))
+             (ndpack (fxmax umd (fxor ui4 1)))
+             (ins4 (fxand ic -4))
+             (del4 (fxand lpack -4))
+             (code (fxand (fxor mcode (fx- 60 (fxor (fxshl (fxand ic 3) 2) (fxshl (fxand lpack 3) 4)))) 255))
+             ((tr1 !u8-vec) (u8-vec-set trace (fx+ tbase j) code))
+             (nlpack (fxmax (fx- (fxmax (fxor m4 2) (fxor ins4 1)) op4) (fx- del4 ex4)))
+             (numd (fxand (fxmax (fxor m4 2) del4) 1073741823))
+             (sins (fxand (fx+ ins4 536870912) 1073741823))
+             ((sc1 !i32-vec) (i32-vec-set (i32-vec-set scores p numd) (fx+ p 1) sins))
+             (nbp (fxmax (fxor (fxshl m4 20) (fx- 1048575 j)) best-pack)))
+        (sw-cols ctx s cfg n1 tbase (fx+ j 1) ndpack nlpack nbp sc1 tr1))))
+
+  ;; Advances row by row for 2-lane Gotoh Smith-Waterman, precomputing column 0 and lpack for j=1.
+  (def- sw-rows ((ctx SwCtx) (i i64) (best4 i64) (scores !i32-vec) (trace !u8-vec)) -> (values u8-vec Best)
+    (let ((bslot (fxshl (swctx-width ctx) 1)))
+      (if (fx> i (swctx-m ctx))
+        (values trace (make-best (fxshr best4 2) (i32-vec-ref scores bslot) (i32-vec-ref scores (fx+ bslot 1)) 1))
+        (let* ((tbase (fx* i (swctx-width ctx))) (nopen4 (swctx-nopen4 ctx)) (next4 (swctx-next4 ctx))
+               (umd (i32-vec-ref scores 0)) (ui4 (fx- (i32-vec-ref scores 1) 536870912))
+               (ii4 (if (fx= ui4 -536870912) ui4 (fx+ ui4 next4)))
+               (ic (fxmax (fx+ umd nopen4) (fxor ii4 1)))
+               (ins4 (fxand ic -4)) (ip (fx- 3 (fxand ic 3)))
+               (dpack (fxmax umd (fxor ui4 1)))
+               (lpack (fxmax (fxor nopen4 2) (fxor (fx+ ins4 nopen4) 1)))
+               (cfg (fxor (swctx-cfg-base ctx) (byte (swctx-query ctx) (fx- i 1))))
+               (bpack0 (fxor (fxshl best4 20) 1048575))
+               ((sc1 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set scores 0 2) 1 (fx+ ins4 536870912))
+                                 (fx+ bslot 2) i))
+               ((tr1 !u8-vec) (u8-vec-set trace tbase (fxor (fxshl ip 2) 16))))
+          (sw-cols ctx (swctx-ref ctx) cfg (swctx-width ctx) tbase 1 dpack lpack bpack0 sc1 tr1)))))
+
+  ;; Initializes row 0 columns 1..n in 2-lane (umd, biased ui4) i32-vec scores then enters the row driver.
+  (def- sw-init-loop ((ctx SwCtx) (n i64) (nopen4 i64) (next4 i64) (j i64) (ld4 i64)
+                      (scores !i32-vec) (trace !u8-vec)) -> (values u8-vec Best)
+    (if (fx> j n)
+      (sw-rows ctx 1 0 scores trace)
+      (let* ((p (fxshl j 1))
+             (dd4 (if (fx= j 1) -536870912 (fx+ ld4 next4)))
+             (dc (fxmax (fxor nopen4 2) dd4))
+             (d4 (fxand dc -4)) (dp (fx- 3 (fxand dc 3))))
+        (sw-init-loop ctx n nopen4 next4 (fx+ j 1) d4
+          (i32-vec-set (i32-vec-set scores p (fxmax 2 d4)) (fx+ p 1) 0)
+          (u8-vec-set trace j (fxor 4 (fxshl dp 4)))))))
+
+  ;; Checks whether all pre-shifted (<< 2) Smith-Waterman scores fit 2^29-biased 30-bit i32 and packed best-pack.
+  (def- sw-fits-i32? ((q str) (s str) (sc Scoring)) -> bool
+    (let* ((lim (fx+ (len q) (len s))) (m (scoring-match sc)) (mm (fx- 0 (scoring-mismatch sc)))
+           (op (scoring-gap-open sc)) (ex (scoring-gap-extend sc))
+           (mx (hi m (hi mm (hi op ex)))))
+      (and (fx<= mx 255) (fx<= lim 500000) (fx<= (fx* lim mx) 125000000))))
+
+  ;; Runs fast branchless 2-lane unbanded Smith-Waterman using one L1-resident i32 score row.
+  (def- sw-fast ((g Grid)) -> (values u8-vec Best)
+    (let* ((q (grid-query g)) (s (grid-ref g)) (m (len q)) (n (len s)) (w (fx+ n 1))
+           (sc (grid-sc g)) (match4 (fxshl (scoring-match sc) 2))
+           (mm-pos4 (fxshl (fx- 0 (scoring-mismatch sc)) 2))
+           (op-pos4 (fxshl (scoring-gap-open sc) 2)) (ex-pos4 (fxshl (scoring-gap-extend sc) 2))
+           (diff4 (fx+ match4 mm-pos4))
+           (cfg-base (fxor (fxshl diff4 8) (fxor (fxshl mm-pos4 19) (fxor (fxshl op-pos4 29) (fxshl ex-pos4 39)))))
+           (nopen4 (fx- 0 op-pos4)) (next4 (fx- 0 ex-pos4))
+           (ctx (make-swctx q s m n w cfg-base nopen4 next4))
+           (bslot (fxshl w 1))
+           ((sc0 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-make (fx+ bslot 4) 0) 0 2)
+                                                       bslot 0) (fx+ bslot 1) 0) (fx+ bslot 3) 0))
+           ((tr0 !u8-vec) (u8-vec-set (u8-vec-make (grid-cells g) 0) 0 20)))
+      (sw-init-loop ctx n nopen4 next4 1 -536870912 sc0 tr0)))
+
+  ;; Row zero has no predecessor. For all later rows, the score buffers alternate.
+  (def- row-at ((g Grid) (i i64)) -> Row
+    (let* ((b (grid-band g)) (n (len (grid-ref g))) (w (fx+ 3 (fx* 3 (grid-width g)))) (odd (fxand i 1)))
+      (make-row i (hi 0 (fx- i b)) (lo n (fx+ i b)) (if (fx= odd 0) 3 w)
+        (hi 0 (fx- (fx- i 1) b)) (if (fx= i 0) -1 (lo n (fx- (fx+ i b) 1))) (if (fx= odd 0) w 3))))
+
+  ;; Score state indices 1/2/3 mean diagonal, insertion in reference, and deletion in reference.
+  (def- slot ((base i64) (low i64) (j i64)) -> i64 (fx+ base (fx* 3 (fx- j low))))
+
+  ;; Slot zero contains three sentinel scores for cells outside the matrix or band.
+  (def- previous ((row Row) (j i64)) -> i64
+    (if (and (fx>= j (row-prev-low row)) (fx<= j (row-prev-high row)))
+      (slot (row-prev-base row) (row-prev-low row) j) 0))
+
+  ;; Do not perturb an unreachable score by adding a residue or a gap cost.
+  (def- plus ((v i64) (delta i64)) -> i64 (if (fx= v -1000000000000000000) v (fx+ v delta)))
+
+  ;; Prefer diagonal, then insertion, then deletion, whenever scores tie.
+  (def- state ((m i64) (i i64) (d i64)) -> i64
+    (cond
+      ((and (fx>= m i) (fx>= m d)) 1)
+      ((fx>= i d) 2)
+      (t 3)))
+
+  ;; The helper avoids boxing a tuple for the selected score and its state.
+  (def- pick ((st i64) (m i64) (i i64) (d i64)) -> i64
+    (cond
+      ((fx= st 1) m)
+      ((fx= st 2) i)
+      (t d)))
+
+  ;; Initialize a boundary match only at the origin or wherever the mode permits a free start.
+  (def- boundary ((mode sym) (i i64) (j i64)) -> i64
+    (if (or (and (fx= i 0) (fx= j 0)) (eq mode 'local) (and (eq mode 'semi-global) (fx= i 0))) 0 -1000000000000000000))
+
+  ;; Build a cell with all three exact final-operation scores and a two-bit parent per state.
+  (def- cell ((g Grid) (i i64) (j i64) (dm i64) (di i64) (dd i64) (um i64) (ui i64) (ud i64)
+              (lm i64) (li i64) (ld i64)) -> (values i64 i64 i64 i64)
+    (let* ((sc (grid-sc g)) (open (fx- 0 (scoring-gap-open sc)))
+           (ext (fx- 0 (scoring-gap-extend sc))) (md (state dm di dd))
+           (mg (if (or (fx= i 0) (fx= j 0)) (boundary (grid-mode g) i j)
+                 (plus (pick md dm di dd)
+                   (if (fx= (byte (grid-query g) (fx- i 1)) (byte (grid-ref g) (fx- j 1)))
+                     (scoring-match sc) (scoring-mismatch sc)))))
+           (reset (or (fx= i 0) (fx= j 0) (and (eq (grid-mode g) 'local) (fx<= mg 0))))
+           (m (if (and (eq (grid-mode g) 'local) (fx< mg 0)) 0 mg))
+           (im (plus um open)) (ii (plus ui ext)) (id (plus ud open))
+           (d-m (plus lm open)) (d-i (plus li open)) (d-d (plus ld ext))
+           (ip (state im ii id)) (dp (state d-m d-i d-d)))
+      (values m (pick ip im ii id) (pick dp d-m d-i d-d)
+        (fxor (if reset 0 md) (fxor (fxshl ip 2) (fxshl dp 4))))))
+
+  ;; Each mode defines a different set of admissible endpoints.
+  (def- endpoint? ((g Grid) (i i64) (j i64)) -> bool
+    (or (eq (grid-mode g) 'local)
+        (and (fx= i (len (grid-query g))) (or (eq (grid-mode g) 'semi-global) (fx= j (len (grid-ref g)))))))
+
+  ;; Keep the score and traceback buffers affine across every cell and row (general/banded path).
+  (def- fill-row ((g Grid) (row Row) (j i64) (scores !i64-vec) (trace !u8-vec) (best Best)) -> (values u8-vec Best)
+    (if (fx> j (row-high row))
+      (let ((i (fx+ (row-i row) 1)))
+        (if (or (fx> i (len (grid-query g))) (fx> (fx- i (grid-band g)) (len (grid-ref g))))
+          (values trace best)
+          (let ((next (row-at g i))) (fill-row g next (row-low next) scores trace best))))
+      (let* ((p (slot (row-base row) (row-low row) j)) (up (previous row j)) (diag (previous row (fx- j 1)))
+             (left (if (fx> j (row-low row)) (fx- p 3) 0)))
+        (bind ((m i64) (i i64) (d i64) (code i64))
+          (cell g (row-i row) j
+            (i64-vec-ref scores diag) (i64-vec-ref scores (fx+ diag 1)) (i64-vec-ref scores (fx+ diag 2))
+            (i64-vec-ref scores up) (i64-vec-ref scores (fx+ up 1)) (i64-vec-ref scores (fx+ up 2))
+            (i64-vec-ref scores left) (i64-vec-ref scores (fx+ left 1)) (i64-vec-ref scores (fx+ left 2)))
+          (let* ((st (state m i d)) (v (pick st m i d))
+                 (at (fx+ (fx* (row-i row) (grid-width g)) (fx- j (row-low row)))))
+            (fill-row g row (fx+ j 1)
+              (i64-vec-set (i64-vec-set (i64-vec-set scores p m) (fx+ p 1) i) (fx+ p 2) d)
+              (u8-vec-set trace at code)
+              (if (and (fx> v (best-score best)) (endpoint? g (row-i row) j)) (make-best v (row-i row) j st) best)))))))
+
+  ;; Emit run-length encoded operations in forward order, without reversing the string.
+  (def- cigar-emit ((runs (list (pair i64 i64))) (out !strbuf)) -> str
+    (if (null runs) (strbuf-to-str out)
+      (let ((run (car runs)))
+        (cigar-emit (cdr runs) (strbuf-push-byte! (strbuf-push-str! out (str (car run))) (cdr run))))))
+
+  ;; Account for the exact number of decimal digits before creating the CIGAR buffer.
+  (def- digits ((n i64) (count i64)) -> i64
+    (if (fx< n 10) count (digits (fx/ n 10) (fx+ count 1))))
+
+  ;; A run contributes a positive decimal count followed by one operation byte.
+  (def- cigar-size ((runs (list (pair i64 i64))) (acc i64)) -> i64
+    (if (null runs) acc (cigar-size (cdr runs) (fx+ acc (digits (car (car runs)) 2)))))
+
+  ;; Start or extend the first run as the traceback walks backward.
+  (def- prepend-op ((runs (list (pair i64 i64))) (op i64)) -> (list (pair i64 i64))
+    (if (and (not (null runs)) (fx= (cdr (car runs)) op))
+      (cons (cons (fx+ (car (car runs)) 1) op) (cdr runs)) (cons (cons 1 op) runs)))
+
+  ;; Decode only the selected parent lane; no numeric scoring happens during traceback.
+  (def- trace-path ((g Grid) (trace u8-vec) (i i64) (j i64) (st i64) (runs (list (pair i64 i64)))
+                    (cols i64)) -> (values i64 i64 i64 (list (pair i64 i64)))
+    (let* ((p (fx+ (fx* i (grid-width g)) (fx- j (hi 0 (fx- i (grid-band g))))))
+           (parent (fxand (fxshr (u8-vec-ref trace p) (fx* 2 (fx- st 1))) 3)))
+      (if (fx= parent 0) (values i j cols runs)
+        (let* ((qi (if (fx= st 3) i (fx- i 1))) (rj (if (fx= st 2) j (fx- j 1)))
+               (op (cond ((fx= st 2) 73) ((fx= st 3) 68)
+                         ((fx= (byte (grid-query g) qi) (byte (grid-ref g) rj)) 61) (t 88))))
+          (trace-path g trace qi rj parent (prepend-op runs op) (fx+ cols 1))))))
+
+  ;; Enforce the byte limit for the exact encoded traceback, not an overestimate per cell.
+  (def- finish ((g Grid) (trace u8-vec) (best Best) (l b/BioLimits)) -> (r/Result BioAlignment str)
+    (if (fx= (best-score best) (unreachable)) (r/Err "alignment endpoint is outside the band")
+      (bind ((q0 i64) (s0 i64) (cols i64) (runs (list (pair i64 i64))))
+        (trace-path g trace (best-i best) (best-j best) (best-state best) nil 0)
+        (let ((bytes (cigar-size runs 0)))
+          (if (> bytes (b/biolimits-max-bytes l)) (r/Err "CIGAR byte budget exceeded")
+            (r/Ok (make-bioalignment (best-score best) q0 (best-i best) s0 (best-j best) cols
+                    (cigar-emit runs (strbuf-new bytes)))))))))
+
+  ;; Check both allocation dimensions, padded band cells, and work before creating an array.
+  (def- checked-align ((q str) (s str) (sc BioScoring) (mode sym) (band int) (l b/BioLimits)) -> (r/Result BioAlignment str)
+    (if (not (and (strings-fit? q s l) (scoring? sc) (fixnump band) (fx>= band 0) (fx<= band 67108864)
+             (or (eq mode 'global) (eq mode 'local) (eq mode 'semi-global)))) (r/Err "invalid alignment policy or scoring")
+      (let* ((width (lo (fx+ (len s) 1) (fx+ (fx* band 2) 1)))
+             (height (fx+ 1 (lo (len q) (fx+ (len s) band)))) (cells (fx* width height)))
+        (if (or (> cells (b/biolimits-max-cells l)) (> cells (b/biolimits-max-items l))
+                (> cells (b/biolimits-max-work l)) (> (fx+ (fx* width 6) 3) (b/biolimits-max-items l)))
+          (r/Err "alignment budget exceeded")
+          (let ((g (make-grid q s (fixed-scoring sc) mode band width cells)))
+            (if (and (eq mode 'local) (fx>= band (hi (len q) (len s))) (sw-fits-i32? q s (grid-sc g)))
+              (bind ((trace u8-vec) (best Best)) (sw-fast g) (finish g trace best l))
+              (let ((first (row-at g 0)))
+                (bind ((trace u8-vec) (best Best))
+                  (fill-row g first 0 (i64-vec-make (fx+ (fx* width 6) 3) (unreachable)) (u8-vec-make cells 0)
+                    (make-best (if (eq mode 'local) 0 (unreachable)) 0 0 1))
+                  (finish g trace best l)))))))))
+
+  ;; Smith-Waterman: both ends are free, and an all-nonpositive alignment is empty at the origin.
+  (def align-sw ((q str) (s str) (sc BioScoring) (l b/BioLimits)) -> (r/Result BioAlignment str)
+    (checked-align q s sc 'local (hi (len q) (len s)) l))
+
+  ;; Needleman-Wunsch: both full strings must be consumed, including when one is empty.
+  (def align-nw ((q str) (s str) (sc BioScoring) (l b/BioLimits)) -> (r/Result BioAlignment str)
+    (checked-align q s sc 'global (hi (len q) (len s)) l))
+
+  ;; Semi-global: consume the entire query while allowing free reference prefixes and suffixes.
+  (def align-semi-global ((q str) (s str) (sc BioScoring) (l b/BioLimits)) -> (r/Result BioAlignment str)
+    (checked-align q s sc 'semi-global (hi (len q) (len s)) l))
+
+  ;; Restrict all visited coordinates to |query prefix - reference prefix| <= band.
+  (def align-banded ((q str) (s str) (sc BioScoring) (mode sym) (band int) (l b/BioLimits)) -> (r/Result BioAlignment str)
+    (checked-align q s sc mode band l))
+
+  ;; Reject run lengths beyond the remaining column count before any multiply or byte lookup.
+  (def- run-number ((s str) (i i64) (count i64) (cap i64)) -> (values i64 i64)
+    (if (fx= i (len s)) (values count i)
+      (let ((d (fx- (byte s i) 48)))
+        (if (or (fx< d 0) (fx> d 9)) (values count i)
+          (let ((next (fx+ (fx* count 10) d)))
+            (if (fx> next cap) (values -1 i) (run-number s (fx+ i 1) next cap)))))))
+
+  ;; Independently recalculate a diagonal run; '=' and 'X' are checked, not trusted.
+  (def- replay-diag ((q str) (s str) (i i64) (j i64) (left i64) (op i64) (sc Scoring) (total i64)) -> i64
+    (if (fx= left 0) total
+      (let ((same (fx= (byte q i) (byte s j))))
+        (if (or (and (fx= op 61) (not same)) (and (fx= op 88) same)) (unreachable)
+          (replay-diag q s (fx+ i 1) (fx+ j 1) (fx- left 1) op sc
+            (fx+ total (if same (scoring-match sc) (scoring-mismatch sc))))))))
+
+  ;; A gap split across consecutive CIGAR tokens pays only one opening penalty.
+  (def- replay-gap ((sc Scoring) (n i64) (op i64) (prev i64)) -> i64
+    (if (fx= op prev) (fx* n (scoring-gap-extend sc))
+      (fx+ (scoring-gap-open sc) (fx* (fx- n 1) (scoring-gap-extend sc)))))
+
+  ;; Parse and score each token, verifying all endpoint and consumption claims at EOF.
+  (def- replay ((q str) (s str) (sc Scoring) (a BioAlignment) (p i64) (i i64) (j i64)
+                (left i64) (total i64) (prev i64)) -> bool
+    (let ((c (bioalignment-cigar a)))
+      (if (fx= p (len c))
+        (and (= i (bioalignment-query-end a)) (= j (bioalignment-ref-end a)) (fx= left 0) (= total (bioalignment-score a)))
+        (and (fx>= (byte c p) 49) (fx<= (byte c p) 57)
+          (bind ((n i64) (end i64)) (run-number c p 0 left)
+            (and (fx> n 0) (fx< end (len c))
+              (let* ((op (byte c end)) (next (fx+ end 1)) (remain (fx- left n))
+                     (q-fit (<= n (- (bioalignment-query-end a) i)))
+                     (s-fit (<= n (- (bioalignment-ref-end a) j))))
+                (cond ((fx= op 73) (and q-fit (replay q s sc a next (fx+ i n) j remain (fx- total (replay-gap sc n op prev)) op)))
+                      ((fx= op 68) (and s-fit (replay q s sc a next i (fx+ j n) remain (fx- total (replay-gap sc n op prev)) op)))
+                      ((and q-fit s-fit (or (fx= op 77) (fx= op 61) (fx= op 88)))
+                       (let ((new (replay-diag q s i j n op sc total)))
+                         (and (not (fx= new (unreachable))) (replay q s sc a next (fx+ i n) (fx+ j n) remain new op))))
+                      (t nil)))))))))
+
+  ;; Verify any claimed alignment without consulting the algorithm that generated it.
+  (def bio-verify-cigar ((q str) (s str) (sc BioScoring) (a BioAlignment) (l b/BioLimits)) -> bool
+    (let ((q0 (bioalignment-query-start a)) (q1 (bioalignment-query-end a))
+          (r0 (bioalignment-ref-start a)) (r1 (bioalignment-ref-end a)) (cols (bioalignment-columns a)))
+      (and (strings-fit? q s l) (scoring? sc) (<= (len (bioalignment-cigar a)) (b/biolimits-max-bytes l))
+           (fixnump (bioalignment-score a)) (fixnump cols)
+           (fixnump q0) (fixnump q1) (fixnump r0) (fixnump r1)
+           (fx>= q0 0) (fx>= q1 q0) (fx<= q1 (len q))
+           (fx>= r0 0) (fx>= r1 r0) (fx<= r1 (len s))
+           (fx>= cols 0) (fx<= cols (fx+ (len q) (len s)))
+           (<= cols (b/biolimits-max-work l))
+           (replay q s (fixed-scoring sc) a 0 q0 r0 cols 0 0))))
+
+  ;; Build a flat byte-indexed Peq matrix with bits-per-word in {59, 60}, touching one lane per pattern byte.
+  (def- peq-build ((p str) (n i64) (top-bit i64) (i i64) (word i64) (bit i64) (v !i64-vec)) -> i64-vec
+    (if (fx= i (len p)) v
+      (let* ((at (fx+ (fx* (byte p i) n) word)) ((next !i64-vec) (i64-vec-set v at (fxor (i64-vec-ref v at) (fxshl 1 bit)))))
+        (if (fx= bit top-bit) (peq-build p n top-bit (fx+ i 1) (fx+ word 1) 0 next)
+          (peq-build p n top-bit (fx+ i 1) word (fx+ bit 1) next)))))
+
+  ;; Constant geometry and pattern tables for the split inner/outer Myers bit-parallel loop.
+  (struct MyersCtx (text str) (tlen i64) (eqs i64-vec) (words i64) (last i64) (last-bit i64) (top i64))
+
+  ;; Initializes interleaved [p0, m0, p1, m1, ...] Myers state with P=mask and M=0.
+  (def- myers-init-pm ((i i64) (end i64) (mask i64) (pm !i64-vec)) -> !i64-vec
+    (if (fx= i end) pm (myers-init-pm (fx+ i 2) end mask (i64-vec-set pm i mask))))
+
+  ;; Single-word fast path for 1..59 byte patterns: keeps P and M purely in registers with zero array traffic.
+  (def- myers-1word59 ((s str) (tlen i64) (eqs i64-vec) (lbit i64) (top i64)
+                       (j i64) (pv i64) (mv i64) (score i64) (best i64) (end i64)) -> BioDistance
+    (if (fx>= j tlen)
+      (if (fx= top 0) (make-biodistance best end) (make-biodistance score tlen))
+      (let* ((eq (i64-vec-ref eqs (byte s j)))
+             (xv (fxor eq mv))
+             (xh (fxor (fxxor (add59-i (fxand eq pv) pv) pv) eq))
+             (hp (fxor mv (fxxor 576460752303423487 (fxor xh pv))))
+             (hm (fxand pv xh))
+             (hout (fx- (fxand (fxshr hp lbit) 1) (fxand (fxshr hm lbit) 1)))
+             (hps (shl59-i hp top))
+             (hms (shl59-i hm 0))
+             (npv (fxor hms (fxxor 576460752303423487 (fxor xv hps))))
+             (nmv (fxand hps xv))
+             (next (fx+ j 1)) (v (fx+ score hout))
+             (low (if (fx< v best) v best)) (pos (if (fx< v best) next end)))
+        (myers-1word59 s tlen eqs lbit top next npv nmv v low pos))))
+
+  ;; Merged single-fn 59-bit Myers loop over w in [0, last) + peeled last word (zero cross-fn call & zero pm[pend+2] write!).
+  (def- myers-inner59 ((ctx MyersCtx) (j i64) (score i64) (best i64) (end i64)
+                       (eqs i64-vec) (off i64) (w i64) (last i64) (hpin i64) (hmin i64)
+                       (pm !i64-vec)) -> BioDistance
+    (if (fx>= w last)
+      (let* ((pend (fxshl last 1))
+             (eq (i64-vec-ref eqs (fx+ off last)))
+             (pv (i64-vec-ref pm pend)) (mv (i64-vec-ref pm (fx+ pend 1)))
+             (xv (fxor eq mv)) (eqh (fxor eq hmin))
+             (xh (fxor (fxxor (add59-i (fxand eqh pv) pv) pv) eqh))
+             (hp (fxor mv (fxxor 576460752303423487 (fxor xh pv))))
+             (hm (fxand pv xh))
+             (lbit (myersctx-last-bit ctx))
+             (hout (fx- (fxand (fxshr hp lbit) 1) (fxand (fxshr hm lbit) 1)))
+             (hps (shl59-i hp hpin))
+             (hms (shl59-i hm hmin))
+             ((pm1 !i64-vec) (i64-vec-set (i64-vec-set pm pend (fxor hms (fxxor 576460752303423487 (fxor xv hps))))
+                               (fx+ pend 1) (fxand hps xv)))
+             (next (fx+ j 1)) (v (fx+ score hout))
+             (low (if (fx< v best) v best)) (pos (if (fx< v best) next end)))
+        (if (fx>= next (myersctx-tlen ctx))
+          (if (fx= (myersctx-top ctx) 0) (make-biodistance low pos) (make-biodistance v next))
+          (myers-inner59 ctx next v low pos eqs (fx* (byte (myersctx-text ctx) next) (myersctx-words ctx))
+            0 last (myersctx-top ctx) 0 pm1)))
+      (let* ((eq (i64-vec-ref eqs (fx+ off w)))
+             (pidx (fxshl w 1)) (midx (fx+ pidx 1))
+             (pv (i64-vec-ref pm pidx)) (mv (i64-vec-ref pm midx))
+             (xv (fxor eq mv)) (eqh (fxor eq hmin))
+             (xh (fxor (fxxor (add59-i (fxand eqh pv) pv) pv) eqh))
+             (hp (fxor mv (fxxor 576460752303423487 (fxor xh pv))))
+             (hm (fxand pv xh))
+             (nhpin (fxshr hp 58)) (nhmin (fxshr hm 58))
+             (hps (shl59-i hp hpin))
+             (hms (shl59-i hm hmin)))
+        (myers-inner59 ctx j score best end eqs off (fx+ w 1) last nhpin nhmin
+          (i64-vec-set (i64-vec-set pm pidx (fxor hms (fxxor 576460752303423487 (fxor xv hps))))
+            midx (fxand hps xv))))))
+
+  ;; Fallback 60-bit inner loop for extreme patterns whose 59-bit table would exceed 33554432 lanes.
+  (def- myers-inner60 ((eqs i64-vec) (idx i64) (pidx i64) (pend i64) (hin2 i64) (pm !i64-vec)) -> !i64-vec
+    (if (fx= pidx pend)
+      (i64-vec-set pm (fx+ pend 2) hin2)
+      (let* ((eq (i64-vec-ref eqs idx))
+             (midx (fx+ pidx 1))
+             (pv (i64-vec-ref pm pidx)) (mv (i64-vec-ref pm midx))
+             (hpin (fxand hin2 1)) (hmin (fxshr hin2 1))
+             (xv (fxor eq mv)) (eqh (fxor eq hmin))
+             (xh (fxor (fxxor (add60-i (fxand eqh pv) pv) pv) eqh))
+             (hp (fxor mv (fxxor 1152921504606846975 (fxor xh pv))))
+             (hm (fxand pv xh))
+             (nhin2 (fxor (fxand (fxshr hp 59) 1) (fxshl (fxand (fxshr hm 59) 1) 1)))
+             (hps (shl60-i hp hpin))
+             (hms (shl60-i hm hmin)))
+        (myers-inner60 eqs (fx+ idx 1) (fx+ pidx 2) pend nhin2
+          (i64-vec-set (i64-vec-set pm pidx (fxor hms (fxxor 1152921504606846975 (fxor xv hps))))
+            midx (fxand hps xv))))))
+
+  ;; Fallback 60-bit outer loop when 59-bit table lanes exceed the packed vector limit.
+  (def- myers-outer60 ((ctx MyersCtx) (j i64) (score i64) (best i64) (end i64) (pm !i64-vec)) -> BioDistance
+    (let* ((words (myersctx-words ctx)) (last (myersctx-last ctx)) (pend (fxshl last 1))
+           (off (fx* (byte (myersctx-text ctx) j) words)) (eqs (myersctx-eqs ctx))
+           ((pm0 !i64-vec) (myers-inner60 eqs off 0 pend (myersctx-top ctx) pm))
+           (hin2 (i64-vec-ref pm0 (fx+ pend 2)))
+           (hpin (fxand hin2 1)) (hmin (fxshr hin2 1))
+           (eq (i64-vec-ref eqs (fx+ off last)))
+           (pv (i64-vec-ref pm0 pend)) (mv (i64-vec-ref pm0 (fx+ pend 1)))
+           (xv (fxor eq mv)) (eqh (fxor eq hmin))
+           (xh (fxor (fxxor (add60-i (fxand eqh pv) pv) pv) eqh))
+           (hp (fxor mv (fxxor 1152921504606846975 (fxor xh pv))))
+           (hm (fxand pv xh))
+           (lbit (myersctx-last-bit ctx))
+           (hout (fx- (fxand (fxshr hp lbit) 1) (fxand (fxshr hm lbit) 1)))
+           (hps (shl60-i hp hpin))
+           (hms (shl60-i hm hmin))
+           ((pm1 !i64-vec) (i64-vec-set (i64-vec-set pm0 pend (fxor hms (fxxor 1152921504606846975 (fxor xv hps))))
+                             (fx+ pend 1) (fxand hps xv)))
+           (next (fx+ j 1)) (v (fx+ score hout))
+           (low (if (fx< v best) v best)) (pos (if (fx< v best) next end)))
+      (if (fx= next (myersctx-tlen ctx))
+        (if (fx= (myersctx-top ctx) 0) (make-biodistance low pos) (make-biodistance v next))
+        (myers-outer60 ctx next v low pos pm1))))
+
+  ;; Charge both item and work budgets at exact 60-bit block granularity (ceil(n/60)), then run the
+  ;; fast branchless 59-bit kernel whenever its table fits the packed vector cap (else 60-bit).
+  (def- myers ((p str) (s str) (top i64) (l b/BioLimits)) -> (r/Result BioDistance str)
+    (if (not (strings-fit? p s l)) (r/Err "edit distance byte budget exceeded")
+      (let* ((n (len p)) (tlen (len s)) (words60 (fx/ (fx+ n 59) 60)) (lanes60 (fx* 256 words60)))
+        (cond ((fx= n 0) (r/Ok (if (fx= top 0) (make-biodistance 0 0) (make-biodistance tlen tlen))))
+              ((fx= tlen 0) (r/Ok (make-biodistance n 0)))
+              ((or (> lanes60 (b/biolimits-max-items l))
+                   (> (fx+ (fx+ (fx* words60 tlen) lanes60) n) (b/biolimits-max-work l))) (r/Err "edit distance budget exceeded"))
+              (t (let* ((words59 (fx/ (fx+ n 58) 59)) (lanes59 (fx* 256 words59)))
+                   (if (fx<= lanes59 33554432)
+                     (let ((eqs (peq-build p words59 58 0 0 0 (i64-vec-make lanes59 0))))
+                       (if (fx= words59 1)
+                         (r/Ok (myers-1word59 s tlen eqs (fx- n 1) top 0 576460752303423487 0 n n 0))
+                         (let* ((ctx (make-myersctx s tlen eqs words59 (fx- words59 1) (fxmod (fx- n 1) 59) top))
+                                ((pm !i64-vec) (myers-init-pm 0 (fxshl words59 1) 576460752303423487
+                                                 (i64-vec-make (fxshl words59 1) 0))))
+                           (r/Ok (myers-inner59 ctx 0 n n 0 eqs (fx* (byte s 0) words59) 0 (fx- words59 1) top 0 pm)))))
+                     (let* ((eqs (peq-build p words60 59 0 0 0 (i64-vec-make lanes60 0)))
+                            (ctx (make-myersctx s tlen eqs words60 (fx- words60 1) (fxmod (fx- n 1) 60) top))
+                            ((pm !i64-vec) (myers-init-pm 0 (fxshl words60 1) 1152921504606846975
+                                             (i64-vec-make (fx+ (fxshl words60 1) 1) 0))))
+                       (r/Ok (myers-outer60 ctx 0 n n 0 pm))))))))))
+
+  ;; Exact Levenshtein distance between two complete byte strings.
+  (def align-myers-distance ((p str) (s str) (l b/BioLimits)) -> (r/Result BioDistance str)
+    (myers p s 1 l))
+
+  ;; Exact edit distance from the full pattern to any substring of the reference.
+  (def align-myers-semi-global ((p str) (s str) (l b/BioLimits)) -> (r/Result BioDistance str)
+    (myers p s 0 l)))

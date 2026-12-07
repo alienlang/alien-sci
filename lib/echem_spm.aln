@@ -1,0 +1,678 @@
+;;; Isothermal solid diffusion with lumped cell temperature and reversible electrode OCVs.
+(module echem_spm
+  (import result :as r)
+  (import echem_kinetics :as ec)
+  (import quant_math :as m)
+  (import stats_num :as num)
+  (export EchemParticle EchemCell echem-spm-particle echem-spm-cell echem-spm-ocv
+    echem-spm-simulate echem-spm-cc echem-spm-cccv)
+
+  ;; Builds the small fixed-width public output and coefficient vectors.
+  (defmacro packed (&rest xs) `(f64-vec-from-list (list ,@xs)))
+
+  ;; Treats unordered values as outside closed domains.
+  (defmacro f64<= (a b) `(let ((x# ,a) (y# ,b)) (or (f64< x# y#) (f64= x# y#))))
+
+  ;; Uses the same ordered comparisons with swapped operands.
+  (defmacro f64>= (a b) `(f64<= ,b ,a))
+
+  ;; Packs f64 literals into a read-only little-endian byte table at expansion time for 1-insn loads.
+  (defmacro pack-f64 (&rest ws)
+    (let ((go (lambda (self xs acc)
+                (if (null xs) (bytes-concat (reverse acc))
+                  (self self (cdr xs) (cons (bytes-u64 (f64->bits (car xs))) acc))))))
+      (go go ws nil)))
+
+  ;; In-place Horner evaluation preserving exact left-to-right IEEE rounding order.
+  (defmacro horner-ip (x seed &rest cs)
+    (let ((go (lambda (self xs rev)
+                (if (null xs) (reverse rev)
+                  (self self (cdr xs) (cons `(hp# (f64+ (f64* hp# ,x) ,(car xs))) rev))))))
+      `(let* ,(go go cs (list `(hp# ,seed))) hp#)))
+
+  ;; Read-only fdlibm log coefficient table matching quant_math bit-for-bit.
+  (defmacro log-tab ()
+    `(pack-f64 6.666666666666735130e-01 2.857142874366239149e-01 1.818357216161805012e-01 1.479819860511658591e-01
+               3.999999999940941908e-01 2.222219843214978396e-01 1.531383769920937332e-01))
+
+  ;; Ordered finiteness check rejecting NaN and both infinities without cross-module calls.
+  (defmacro fin (x) `(let ((v# ,x)) (f64= (f64- v# v#) 0.0)))
+
+  ;; Strict open-interval stoichiometry check, expanded inline to avoid per-shell calls.
+  (defmacro frac? (s) `(let ((s# ,s)) (and (f64> s# 0.0) (f64< s# 1.0))))
+
+  ;; Magnitude keeping f64 parameters unboxed.
+  (defmacro abs-u (x) `(let ((v# ,x)) (if (f64< v# 0.0) (f64- 0.0 v#) (f64+ v# 0.0))))
+
+  ;; Physical particle parameters, including coulombs for a complete change in occupancy.
+  (struct EchemParticle (diffusivity f64) (radius f64) (capacity f64) (exchange f64) (initial f64))
+
+  ;; Cell uses a single temperature, surface film resistance and ambient heat conductance.
+  (struct EchemCell (positive EchemParticle) (negative EchemParticle) (film f64) (heat f64) (loss f64) (ambient f64) (initial f64))
+
+  ;; Pre-factored Crank-Nicolson operator, reversed upper factors, and response per ampere.
+  (struct Shells (matrix f64-vec) (up-rev f64-vec) (response f64-vec) (gradient f64) (n i64))
+
+  ;; Precomputed geometry and shell volume weights for the common radial shell grid.
+  (struct Grid (n i64) (cube f64) (surf-a f64) (surf-b f64) (vols f64-vec))
+
+  ;; Read-only part of the drive schedule; cycling status is separate from physical parameters.
+  (struct Drive (mode sym) (profile f64-vec) (current f64) (volts f64) (cut f64) (dt f64) (steps i64))
+
+  ;; Constant cell coefficients, thermal factors, and discrete operators shared by all time steps.
+  (struct Prep (cell EchemCell) (p Shells) (n Shells) (grid Grid) (dt f64) (tk f64) (two-tb f64) (one-p-tb f64) (sym-diff bool))
+
+  ;; Voltage computed at end-of-step surface fractions and beginning-of-step temperature.
+  (struct Sample (p f64) (n f64) (ocv f64) (v f64))
+
+  ;; Convenience form for packed arithmetic workspaces.
+  (defmacro lane (v i) `(f64-vec-ref ,v ,i))
+
+  ;; A square is used only for checked scales and polynomial geometry.
+  (defmacro sq (x) `(f64* ,x ,x))
+
+  ;; Inline fdlibm log(1+f) kernel bit-identical to quant_math/log.
+  (defmacro log-poly-m (m0 dk)
+    `(let* ((tab# (log-tab)) (f# (f64- ,m0 1.0)) (s# (f64/ f# (f64+ 2.0 f#)))
+            (s2# (f64* s# s#)) (s4# (f64* s2# s2#))
+            (t1# (f64* s2# (horner-ip s4# (bytes-f64-at tab# 24)
+                             (bytes-f64-at tab# 16) (bytes-f64-at tab# 8) (bytes-f64-at tab# 0))))
+            (t2# (f64* s4# (horner-ip s4# (bytes-f64-at tab# 48)
+                             (bytes-f64-at tab# 40) (bytes-f64-at tab# 32))))
+            (hfsq# (f64* (f64* 0.5 f#) f#)))
+       (f64- (f64* ,dk 6.93147180369123816490e-01)
+         (f64- (f64- hfsq# (f64+ (f64* s# (f64+ hfsq# (f64+ t1# t2#))) (f64* ,dk 1.90821492927058770002e-10))) f#))))
+
+  ;; Unboxed exponent extraction matching quant_math/log bit-for-bit on normal inputs.
+  (def- log-u ((x f64)) -> f64
+    (cond
+      ((and (f64> x 5.8774717541114375e-39) (f64< x 1.7014118346046923e+38))
+       (if (f64= x 1.0) 0.0
+         (let* ((b0 (f64->bits (f64* x 3.785766995733679e-270)))
+                (b (if (fixnump b0) (fx+ b0 0) 0))
+                (e (fx- (fxshr b 52) 128))
+                (m0 (f64* (bits->f64 (fxor (fxand b 4503599627370495) 576460752303423488)) 2.6414726556783262e+269)))
+           (if (not (f64< m0 1.4142135623730951))
+             (log-poly-m (f64* m0 0.5) (f64 (fx+ e 1)))
+             (log-poly-m m0 (f64 e))))))
+      (t (f64+ 0.0 (m/log (f64+ x 0.0))))))
+
+  ;; Six-field unboxed raw-f64-struct holding profile surface and exchange constants.
+  (struct ProfKin (sb f64) (sa f64) (gp f64) (gn f64) (exp-c f64) (exn-c f64))
+
+  ;; Six-field unboxed raw-f64-struct holding profile thermal and time-step constants.
+  (struct ProfTh (film f64) (amb f64) (dt f64) (tk f64) (two-tb f64) (one-p-tb f64))
+
+  ;; Flat read-only vector bundle for profile mode so inner loops carry 1 pointer and keep all 7 f64s unboxed.
+  (struct ProfVecs (prof f64-vec) (ap f64-vec) (an f64-vec) (urp f64-vec) (urn f64-vec)
+                   (bp f64-vec) (bn f64-vec) (vols f64-vec) (cube f64) (steps i64) (n i64) (sym-diff bool))
+
+  ;; Inline normal-range natural logarithm matching quant_math/log bit-for-bit without helper call overhead.
+  (defmacro log-inline-m (x)
+    `(if (and (f64> ,x 5.8774717541114375e-39) (f64< ,x 1.7014118346046923e+38))
+       (if (f64= ,x 1.0) 0.0
+         (let* ((b0# (f64->bits (f64* ,x 3.785766995733679e-270)))
+                (b# (if (fixnump b0#) (fx+ b0# 0) 0))
+                (e# (fx- (fxshr b# 52) 128))
+                (m0# (f64* (bits->f64 (fxor (fxand b# 4503599627370495) 576460752303423488)) 2.6414726556783262e+269)))
+           (if (not (f64< m0# 1.4142135623730951))
+             (log-poly-m (f64* m0# 0.5) (f64 (fx+ e# 1)))
+             (log-poly-m m0# (f64 e#)))))
+       (log-u ,x)))
+
+  ;; Unboxed symmetric (n=1, alpha=0.5) inverse Butler-Volmer overpotential bit-identical to echem_kinetics.
+  (def- sym-bv-eta ((vt f64) (i0 f64) (i f64)) -> f64
+    (cond
+      ((not (and (f64> vt 0.0) (fin vt) (f64> i0 0.0) (fin i0) (fin i)))
+       (f64/ 0.0 0.0))
+      ((f64= i 0.0) 0.0)
+      (t
+       (let* ((j (abs-u i)) (q (f64/ j i0))
+              (imag (cond
+                      ((f64= q 0.0) (f64+ 0.0 (m/exp (f64- (log-u j) (log-u i0)))))
+                      ((f64< q 1.0e-300) q)
+                      ((fin q)
+                       (let ((q2 (f64* 0.5 q)))
+                         (f64* 2.0
+                           (if (f64> q2 1.0e8) (f64+ (log-u q2) 0.6931471805599453)
+                             (let* ((sq0 (f64* q2 q2))
+                                    (lx (f64+ q2 (f64/ sq0 (f64+ 1.0 (f64sqrt (f64+ 1.0 sq0))))))
+                                    (ly (f64+ 1.0 lx)))
+                               (cond
+                                 ((not (fin lx)) (if (f64> lx 0.0) (f64+ lx 0.0) (f64/ 0.0 0.0)))
+                                 ((f64= ly 1.0) (f64+ lx 0.0))
+                                 ((not (f64> ly 0.0)) (log-u ly))
+                                 (t (f64* (log-inline-m ly) (f64/ lx (f64- ly 1.0))))))))))
+                      (t (f64* 2.0 (f64- (log-u j) (log-u i0))))))
+              (eta (if (f64< i 0.0) (f64* (f64- 0.0 vt) imag) (f64* vt imag))))
+         (if (and (fin eta) (not (f64= eta 0.0))) eta (f64/ 0.0 0.0))))))
+
+  ;; Checks strict open-interval stoichiometry including unordered doubles.
+  (def- fraction? ((s f64)) -> bool (frac? s))
+
+  ;; Bounds ratios and products used in the physical coefficients before assembly.
+  (def- physical? ((x f64)) -> bool (and (f64>= x 1.0e-50) (f64<= x 1.0e50)))
+
+  ;; Both no cooling and no film are valid ideal limits.
+  (def- nonnegative? ((x f64)) -> bool (and (f64>= x 0.0) (f64<= x 1.0e50)))
+
+  ;; Reuses the same numeric validation for raw record inputs and the public constructor.
+  (def- particle-fields? ((d f64) (rad f64) (cap f64) (exchange f64) (initial f64)) -> bool
+    (and (physical? d) (physical? rad) (physical? cap) (physical? exchange) (fraction? initial)))
+
+  ;; Creates one homogeneous insertion particle population with surface exchange scale in A.
+  (def echem-spm-particle ((d f64) (rad f64) (cap f64) (exchange f64) (initial f64)) -> (r/Result EchemParticle str)
+    (if (particle-fields? d rad cap exchange initial) (r/Ok (make-echemparticle d rad cap exchange initial))
+      (r/Err "spm: invalid particle parameters")))
+
+  ;; Converts guarded generic data without accepting a forged raw field layout.
+  (def- (narrow a b) ((x a)) -> b (let ((i 1)) (at (vec 0 x) i)))
+
+  ;; Generated predicate tests the raw f64 representation, exact count, and tag before any accessor.
+  (def- (check-particle a) ((input a)) -> (r/Result EchemParticle str)
+    (if (echemparticle-p input)
+      (let (((p EchemParticle) (narrow input)))
+        (if (particle-fields? (echemparticle-diffusivity p) (echemparticle-radius p) (echemparticle-capacity p)
+              (echemparticle-exchange p) (echemparticle-initial p)) (r/Ok p) (r/Err "spm: invalid particle fields")))
+      (r/Err "spm: malformed raw particle record")))
+
+  ;; Checks thermal and lumped electrical parameters independently of particles.
+  (def- cell-fields? ((film f64) (heat f64) (loss f64) (ambient f64) (initial f64)) -> bool
+    (and (nonnegative? film) (physical? heat) (nonnegative? loss) (physical? ambient) (physical? initial)))
+
+  ;; Models positive and negative particles coupled by the same applied current.
+  (def (echem-spm-cell a b) ((positive a) (negative b) (film f64) (heat f64) (loss f64) (ambient f64) (initial f64)) -> (r/Result EchemCell str)
+    (if (not (cell-fields? film heat loss ambient initial)) (r/Err "spm: invalid film or thermal properties")
+      (match (check-particle positive)
+        ((r/Err msg) (r/Err msg))
+        ((r/Ok p)
+         (match (check-particle negative)
+           ((r/Err msg) (r/Err msg))
+           ((r/Ok n) (r/Ok (make-echemcell p n film heat loss ambient initial))))))))
+
+  ;; Validates the boxed cell and nested raw particle representations without trusting generated accessors.
+  (def- (check-cell a) ((input a)) -> (r/Result EchemCell str)
+    (if (and (vecp input) (fx= (len input) 8) (echemcell-p input))
+      (let ((film (at input 3)) (heat (at input 4)) (loss (at input 5)) (ambient (at input 6)) (initial (at input 7)))
+        (if (and (f64p film) (f64p heat) (f64p loss) (f64p ambient) (f64p initial))
+          (echem-spm-cell (at input 1) (at input 2) (narrow film) (narrow heat) (narrow loss) (narrow ambient) (narrow initial))
+          (r/Err "spm: malformed thermal fields")))
+      (r/Err "spm: malformed cell record")))
+
+  ;; Smooth monotone synthetic positive-electrode equilibrium curve, not a chemistry calibration.
+  (def- ocp ((x f64)) -> f64
+    (f64- 4.35 (f64* x (f64+ 0.6 (f64* x 0.35)))))
+
+  ;; Smooth monotone synthetic negative-electrode equilibrium curve.
+  (def- ocn ((x f64)) -> f64
+    (let ((y (f64- 1.0 x))) (f64+ 0.06 (f64* y (f64+ 0.10 (f64* 0.20 y))))))
+
+  ;; Reports [positive OCV, negative OCV, equilibrium cell voltage] for end-surface occupancies.
+  (def echem-spm-ocv ((p f64) (n f64)) -> (r/Result f64-vec str)
+    (if (and (fraction? p) (fraction? n))
+      (let ((u (ocp p)) (v (ocn n))) (r/Ok (packed u v (f64- u v)))) (r/Err "spm: invalid electrode stoichiometry")))
+
+  ;; Difference of consecutive cubed face indices, avoiding cancellation of close radii.
+  (def- shell-volume ((i i64)) -> f64
+    (let ((x (f64 i))) (f64+ 1.0 (f64* 3.0 (f64* x (f64+ x 1.0))))))
+
+  ;; Populates the shell volume weight table once per simulation grid.
+  (def- fill-vols ((i i64) (n i64) (out !f64-vec)) -> f64-vec
+    (if (fx>= i n) out (fill-vols (fx+ i 1) n (f64-vec-set out i (shell-volume i)))))
+
+  ;; Computes <y^k> in the near-surface shell using the exact r^2-weighted monomial moments.
+  (def- moment ((h f64) (x f64) (y f64) (z f64) (d f64) (e f64)) -> f64
+    (f64/ (f64+ x (f64* h (f64+ (f64* -2.0 y) (f64* h z))))
+      (f64+ 1.0 (f64* h (f64+ (f64* -2.0 d) (f64* h e))))))
+
+  ;; Encodes a quadratic surface reconstruction from two shell averages and the prescribed derivative.
+  (def- grid ((n i64)) -> Grid
+    (let* ((x (f64 n)) (h (f64/ 1.0 x))
+           (m1 (moment h 0.5 0.3333333333333333 0.25 0.5 0.3333333333333333))
+           (m2 (moment h 1.5 2.3333333333333335 3.75 1.5 2.3333333333333335))
+           (n1 (moment h 0.3333333333333333 0.25 0.2 0.5 0.3333333333333333))
+           (n2 (moment h 2.3333333333333335 3.75 6.2 1.5 2.3333333333333335))
+           (b (f64/ n1 (f64- n2 n1))))
+      (make-grid n (f64* x (sq x)) (f64* h (f64- m1 (f64* b (f64- m2 m1)))) b (fill-vols 0 n (num/fresh-f64 n)))))
+
+  ;; Builds left/right coefficients and modified Thomas diagonal and upper factor.
+  (def- factor ((i i64) (n i64) (k f64) (up f64) (v !f64-vec)) -> f64-vec
+    (if (fx>= i n) v
+      (let* ((x (f64 i)) (norm (f64/ k (shell-volume i)))
+             (a (f64* norm (sq x))) (b (if (fx= i (fx- n 1)) 0.0 (f64* norm (sq (f64+ x 1.0)))))
+             (d (f64/ 1.0 (f64+ 1.0 (f64+ (f64* a (f64- 1.0 up)) b)))) (c (f64* b d)) (j (fx* 4 i)))
+        (factor (fx+ i 1) n k c (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set v j a) (fx+ j 1) b) (fx+ j 2) d) (fx+ j 3) c)))))
+
+  ;; Reverses the upper Thomas factors into a contiguous unit-stride array for upward back-substitution.
+  (def- rev-up ((t0 i64) (n i64) (nm1 i64) (matrix f64-vec) (out !f64-vec)) -> f64-vec
+    (if (fx>= t0 n) out
+      (rev-up (fx+ t0 1) n nm1 matrix (f64-vec-set out t0 (lane matrix (fx+ (fx* 4 (fx- nm1 t0)) 3))))))
+
+  ;; Upward-indexed back substitution consuming the forward workspace in place.
+  (def- back-up ((t0 i64) (n i64) (nm1 i64) (next f64) (up-rev f64-vec) (v !f64-vec)) -> !f64-vec
+    (if (fx>= t0 n) v
+      (let* ((i (fx- nm1 t0)) (x (f64+ (lane v i) (f64* next (lane up-rev t0)))))
+        (back-up (fx+ t0 1) n nm1 x up-rev (f64-vec-set v i x)))))
+
+  ;; Linear response to surface forcing has a single nonzero forward RHS entry.
+  (def- impulse ((n i64) (rhs f64) (matrix f64-vec) (up-rev f64-vec)) -> f64-vec
+    (let* ((i (fx- n 1)) (x (f64* rhs (lane matrix (fx+ (fx* 4 i) 2)))))
+      (back-up 1 n i x up-rev (f64-vec-set (num/fresh-f64 n) i x))))
+
+  ;; Avoids ill-conditioned CN matrices while permitting large practical diffusion Courant numbers.
+  (def- prepare-shells ((p EchemParticle) (g Grid) (dt f64) (sign f64)) -> (r/Result Shells str)
+    (let* ((n (grid-n g)) (rate (f64/ (echemparticle-diffusivity p) (sq (echemparticle-radius p))))
+           (k (f64* 1.5 (f64* (sq (f64 n)) (f64* rate dt))))
+           (amp (f64/ sign (echemparticle-capacity p))) (grad (f64/ amp (f64* 3.0 rate)))
+           (rhs (f64* (f64* amp dt) (f64/ (grid-cube g) (shell-volume (fx- n 1))))))
+      (if (and (f64> k 0.0) (f64<= k 1.0e9) (fin rhs) (fin grad))
+        (let* ((a (factor 0 n k 0.0 (num/fresh-f64 (fx* 4 n))))
+               (ur (rev-up 0 n (fx- n 1) a (num/fresh-f64 n)))
+               (b (impulse n rhs a ur)))
+          (if (num/finite-vector? b) (r/Ok (make-shells a ur b grad n)) (r/Err "spm: singular flux response")))
+        (r/Err "spm: unrepresentable diffusion Courant number or flux response"))))
+
+  ;; Symmetric exchange current vanishes at saturation and depletion, as in mass-action BV.
+  (def- exchange ((p EchemParticle) (s f64)) -> f64
+    (f64* (echemparticle-exchange p) (f64* 2.0 (f64sqrt (f64* s (f64- 1.0 s))))))
+
+  ;; Computes loaded voltage from the interleaved buffer; nonphysical surfaces yield NaN.
+  (def- sample ((pm Prep) (buf &f64-vec) (temp f64) (i f64)) -> Sample
+    (let* ((g (prep-grid pm)) (c (prep-cell pm))
+           (x (surface-pair (prep-p pm) g buf 0 i)) (y (surface-pair (prep-n pm) g buf 1 i)))
+      (if (not (and (frac? x) (frac? y))) (make-sample x y 0.0 (m/nan))
+        (let ((u (f64- (ocp x) (ocn y))))
+          (if (f64= i 0.0) (make-sample x y u u)
+            (let* ((vt (f64* 8.617333262145179e-5 temp))
+                   (eta-p (sym-bv-eta vt (exchange (echemcell-positive c) x) i))
+                   (eta-n (sym-bv-eta vt (exchange (echemcell-negative c) y) i)))
+              (make-sample x y u (f64- u (f64+ (f64+ eta-p eta-n) (f64* i (echemcell-film c)))))))))))
+
+  ;; Positive current discharges; the voltage floor/ceiling follows the sign of the command.
+  (def- crosses? ((i f64) (v f64) (cut f64)) -> bool
+    (if (f64> i 0.0) (f64<= v cut) (f64>= v cut)))
+
+  ;; Finds the first feasible voltage crossing between zero current and the commanded magnitude.
+  (def- cv-current ((pm Prep) (buf &f64-vec) (temp f64) (sign f64) (target f64)
+                     (lo f64) (hi f64) (left i64)) -> f64
+    (let* ((mid (f64+ lo (f64* 0.5 (f64- hi lo)))) (i (f64* sign mid)) (v (sample-v (sample pm buf temp i))))
+      (cond ((or (fx= left 0) (f64= lo mid) (f64= hi mid)) (f64* sign lo))
+            ((f64= v target) i)
+            ((and (fin v) (not (crosses? i v target))) (cv-current pm buf temp sign target mid hi (fx- left 1)))
+            (t (cv-current pm buf temp sign target lo mid (fx- left 1))))))
+
+  ;; Brackets a positive admissible current on a geometric grid before refining linearly.
+  ;; A 2^-8 stride spans the supported binary64 current range in fewer than 160 evaluations.
+  (def- cv-bracket ((pm Prep) (buf &f64-vec) (temp f64) (sign f64) (target f64) (hi f64) (left i64)) -> f64
+    (let* ((lo (m/max-f (bits->f64 1) (f64* hi 0.00390625))) (i (f64* sign lo)))
+      (if (or (fx= left 0) (f64>= lo hi)) 0.0
+        (let ((v (sample-v (sample pm buf temp i))))
+          (cond ((f64= v target) i)
+                ((and (fin v) (not (crosses? i v target)))
+                 (cv-current pm buf temp sign target lo hi 64))
+                (t (cv-bracket pm buf temp sign target lo (fx- left 1))))))))
+
+  ;; Populates interleaved initial state [p0, n0, p1, n1, ...] in a 2*n+2 affine buffer.
+  (def- init-pair ((i i64) (n i64) (pi f64) (ni f64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= i n) out
+      (let ((k (fx* 2 i))) (init-pair (fx+ i 1) n pi ni (f64-vec-set (f64-vec-set out k pi) (fx+ k 1) ni)))))
+
+  ;; Interleaves reversed upper Thomas factors [up_p, up_n, ...] for single-buffer lockstep back-sub.
+  (def- interleave-2 ((i i64) (n i64) (a f64-vec) (b f64-vec) (out !f64-vec)) -> f64-vec
+    (if (fx>= i n) out
+      (let ((k (fx* 2 i))) (interleave-2 (fx+ i 1) n a b (f64-vec-set (f64-vec-set out k (lane a i)) (fx+ k 1) (lane b i))))))
+
+  ;; Lockstep forward CN sweep for both electrodes in one interleaved 2*(n+1) buffer.
+  (def- forward-both-mid ((i i64) (nm1 i64) (up f64) (xp f64) (lp f64) (un f64) (xn f64) (ln f64)
+                          (src &f64-vec) (ap f64-vec) (an f64-vec) (dst !f64-vec)) -> !f64-vec
+    (if (fx>= i nm1)
+      (let* ((k (fx* 4 nm1)) (o (fx* 2 nm1))
+             (pl (lane ap k)) (pr (lane ap (fx+ k 1)))
+             (prhs (f64+ xp (f64+ (f64* pl (f64- up xp)) (f64* pr (f64- xp xp)))))
+             (py (f64* (lane ap (fx+ k 2)) (f64+ prhs (f64* pl lp))))
+             (nl (lane an k)) (nr (lane an (fx+ k 1)))
+             (nrhs (f64+ xn (f64+ (f64* nl (f64- un xn)) (f64* nr (f64- xn xn)))))
+             (ny (f64* (lane an (fx+ k 2)) (f64+ nrhs (f64* nl ln)))))
+        (f64-vec-set (f64-vec-set dst o py) (fx+ o 1) ny))
+      (let* ((k (fx* 4 i)) (o (fx* 2 i)) (o2 (fx+ o 2))
+             (pl (lane ap k)) (pr (lane ap (fx+ k 1))) (pr0 (lane src o2))
+             (prhs (f64+ xp (f64+ (f64* pl (f64- up xp)) (f64* pr (f64- pr0 xp)))))
+             (py (f64* (lane ap (fx+ k 2)) (f64+ prhs (f64* pl lp))))
+             (nl (lane an k)) (nr (lane an (fx+ k 1))) (nr0 (lane src (fx+ o2 1)))
+             (nrhs (f64+ xn (f64+ (f64* nl (f64- un xn)) (f64* nr (f64- nr0 xn)))))
+             (ny (f64* (lane an (fx+ k 2)) (f64+ nrhs (f64* nl ln)))))
+        (forward-both-mid (fx+ i 1) nm1 xp pr0 py xn nr0 ny src ap an
+          (f64-vec-set (f64-vec-set dst o py) (fx+ o 1) ny)))))
+
+  ;; Lockstep upward-indexed back substitution on one interleaved 2*(n+1) buffer.
+  (def- back-both-up ((t0 i64) (n i64) (nm1 i64) (np f64) (nn f64) (ur2 f64-vec) (buf !f64-vec)) -> !f64-vec
+    (if (fx>= t0 n) buf
+      (let* ((o (fx* 2 (fx- nm1 t0))) (u (fx* 2 t0))
+             (px (f64+ (lane buf o) (f64* np (lane ur2 u))))
+             (nx (f64+ (lane buf (fx+ o 1)) (f64* nn (lane ur2 (fx+ u 1))))))
+        (back-both-up (fx+ t0 1) n nm1 px nx ur2 (f64-vec-set (f64-vec-set buf o px) (fx+ o 1) nx)))))
+
+  ;; Lockstep forward CN sweep when both electrodes share identical diffusion coefficients (halves matrix loads).
+  (def- forward-both-sym ((i i64) (nm1 i64) (up f64) (xp f64) (lp f64) (un f64) (xn f64) (ln f64)
+                          (src &f64-vec) (a f64-vec) (dst !f64-vec)) -> !f64-vec
+    (if (fx>= i nm1)
+      (let* ((k (fx* 4 nm1)) (o (fx* 2 nm1))
+             (l (lane a k)) (r (lane a (fx+ k 1))) (d (lane a (fx+ k 2)))
+             (py (f64* d (f64+ (f64+ xp (f64+ (f64* l (f64- up xp)) (f64* r (f64- xp xp)))) (f64* l lp))))
+             (ny (f64* d (f64+ (f64+ xn (f64+ (f64* l (f64- un xn)) (f64* r (f64- xn xn)))) (f64* l ln)))))
+        (f64-vec-set (f64-vec-set dst o py) (fx+ o 1) ny))
+      (let* ((k (fx* 4 i)) (o (fx* 2 i)) (o2 (fx+ o 2))
+             (l (lane a k)) (r (lane a (fx+ k 1))) (d (lane a (fx+ k 2)))
+             (pr0 (lane src o2)) (nr0 (lane src (fx+ o2 1)))
+             (py (f64* d (f64+ (f64+ xp (f64+ (f64* l (f64- up xp)) (f64* r (f64- pr0 xp)))) (f64* l lp))))
+             (ny (f64* d (f64+ (f64+ xn (f64+ (f64* l (f64- un xn)) (f64* r (f64- nr0 xn)))) (f64* l ln)))))
+        (forward-both-sym (fx+ i 1) nm1 xp pr0 py xn nr0 ny src a
+          (f64-vec-set (f64-vec-set dst o py) (fx+ o 1) ny)))))
+
+  ;; Lockstep upward-indexed back substitution when both electrodes share identical upper factors.
+  (def- back-both-sym ((t0 i64) (n i64) (nm1 i64) (np f64) (nn f64) (ur f64-vec) (buf !f64-vec)) -> !f64-vec
+    (if (fx>= t0 n) buf
+      (let* ((o (fx* 2 (fx- nm1 t0))) (u (lane ur t0))
+             (px (f64+ (lane buf o) (f64* np u)))
+             (nx (f64+ (lane buf (fx+ o 1)) (f64* nn u))))
+        (back-both-sym (fx+ t0 1) n nm1 px nx ur (f64-vec-set (f64-vec-set buf o px) (fx+ o 1) nx)))))
+
+  ;; Advances both insulating electrode CN systems in lockstep into one interleaved buffer.
+  (def- equilibrate-both ((pm Prep) (ur2 f64-vec) (src &f64-vec) (dst !f64-vec)) -> !f64-vec
+    (let* ((ps (prep-p pm)) (ns (prep-n pm)) (ap (shells-matrix ps)) (an (shells-matrix ns))
+           (n (shells-n ps)) (nm1 (fx- n 1))
+           (px0 (lane src 0)) (nx0 (lane src 1)) (px1 (lane src 2)) (nx1 (lane src 3))
+           (pl0 (lane ap 0)) (pr0 (lane ap 1))
+           (prhs0 (f64+ px0 (f64+ (f64* pl0 (f64- px0 px0)) (f64* pr0 (f64- px1 px0)))))
+           (py0 (f64* (lane ap 2) (f64+ prhs0 (f64* pl0 0.0))))
+           (nl0 (lane an 0)) (nr0 (lane an 1))
+           (nrhs0 (f64+ nx0 (f64+ (f64* nl0 (f64- nx0 nx0)) (f64* nr0 (f64- nx1 nx0)))))
+           (ny0 (f64* (lane an 2) (f64+ nrhs0 (f64* nl0 0.0)))))
+      (if (prep-sym-diff pm)
+        (let (((fwd !f64-vec) (forward-both-sym 1 nm1 px0 px1 py0 nx0 nx1 ny0 src ap
+                                (f64-vec-set (f64-vec-set dst 0 py0) 1 ny0))))
+          (back-both-sym 0 n nm1 0.0 0.0 (shells-up-rev ps) fwd))
+        (let (((fwd !f64-vec) (forward-both-mid 1 nm1 px0 px1 py0 nx0 nx1 ny0 src ap an
+                                (f64-vec-set (f64-vec-set dst 0 py0) 1 ny0))))
+          (back-both-up 0 n nm1 0.0 0.0 ur2 fwd)))))
+
+  ;; Estimates both electrode surfaces from the interleaved zero-flux buffer and applied current.
+  (def- surface-pair ((s Shells) (g Grid) (buf &f64-vec) (slot i64) (current f64)) -> f64
+    (let* ((i (fx- (shells-n s) 1)) (w (shells-response s)) (o (fx+ (fx* 2 i) slot))
+           (x (f64+ (lane buf o) (f64* current (lane w i))))
+           (y (f64+ (lane buf (fx- o 2)) (f64* current (lane w (fx- i 1))))))
+      (f64+ x (f64+ (f64* (grid-surf-b g) (f64- x y)) (f64* (grid-surf-a g) (f64* current (shells-gradient s)))))))
+
+  ;; Lockstep surface forcing update and volume accumulation (single exit for full loop-BCE).
+  (def- load-both ((buf !f64-vec) (resp2 f64-vec) (vols f64-vec) (current f64)
+                   (i i64) (n i64) (sp f64) (sn f64)) -> !f64-vec
+    (if (fx>= i n) (f64-vec-set (f64-vec-set buf (fx* 2 n) sp) (fx+ (fx* 2 n) 1) sn)
+      (let* ((o (fx* 2 i)) (o1 (fx+ o 1))
+             (px (f64+ (lane buf o) (f64* current (lane resp2 o))))
+             (nx (f64+ (lane buf o1) (f64* current (lane resp2 o1))))
+             (vol (lane vols i))
+             (ok (and (frac? px) (frac? nx)))
+             (nsp (if ok (f64+ sp (f64* px vol)) (f64/ 0.0 0.0)))
+             (nsn (if ok (f64+ sn (f64* nx vol)) (f64/ 0.0 0.0))))
+        (load-both (f64-vec-set (f64-vec-set buf o px) o1 nx) resp2 vols current (fx+ i 1) n nsp nsn))))
+
+  ;; Materializes a prefix only when a cutoff fired before the end of the allocated trace.
+  (def- trim ((v f64-vec) (i i64) (n i64) (out !f64-vec)) -> f64-vec
+    (if (fx>= i n) out (trim v (fx+ i 1) n (f64-vec-set out i (lane v i)))))
+
+  ;; Reports why a schedule ended; no never-executed zero rows are returned.
+  (def- finish ((v f64-vec) (rows i64) (reason sym)) -> (r/Result (pair sym f64-vec) str)
+    (let ((n (fx* 9 rows))) (r/Ok (cons reason (if (fx= (len v) n) v (trim v 0 n (num/fresh-f64 n)))))))
+
+  ;; Inline 9-lane trace row writer avoiding the 8-XMM ABI spill on the 9th f64 lane.
+  (defmacro write-row (out j time i v ocv temp sp sn avg-p avg-n)
+    `(let* ((k# (fx* 9 ,j))
+            ((v0# !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set ,out k# ,time) (fx+ k# 1) ,i) (fx+ k# 2) ,v))
+            ((v1# !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set v0# (fx+ k# 3) ,ocv) (fx+ k# 4) ,temp) (fx+ k# 5) ,sp)))
+       (f64-vec-set (f64-vec-set (f64-vec-set v1# (fx+ k# 6) ,sn) (fx+ k# 7) ,avg-p) (fx+ k# 8) ,avg-n)))
+
+  ;; Commits a physically admissible interval and solves heat balance after irreversible electrical loss.
+  (def- accept-step ((pm Prep) (d Drive) (k i64) (i f64) (cur !f64-vec) (nxt !f64-vec)
+                     (ur2 f64-vec) (resp2 f64-vec) (s Sample) (temp f64) (cv bool) (end sym)
+                     (out !f64-vec)) -> (r/Result (pair sym f64-vec) str)
+    (let* ((g (prep-grid pm)) (n (grid-n g)) (vols (grid-vols g)) (dt (drive-dt d)) (time (f64* (f64 (fx+ k 1)) dt))
+           (sv (sample-v s)) (socv (sample-ocv s))
+           (delta (f64- temp (echemcell-ambient (prep-cell pm))))
+           (t1 (f64+ temp (f64/ (f64- (f64* (prep-tk pm) (f64* i (f64- socv sv))) (f64* (prep-two-tb pm) delta)) (prep-one-p-tb pm)))))
+      (if (not (and (fin sv) (fin time) (f64> t1 0.0) (fin t1))) (r/Err "spm: invalid surface or thermal state")
+        (let* (((b1 !f64-vec) (load-both nxt resp2 vols i 0 n 0.0 0.0))
+               (sp (lane b1 (fx* 2 n))) (sn (lane b1 (fx+ (fx* 2 n) 1))))
+          (if (not (and (fin sp) (fin sn))) (r/Err "spm: interior electrode stoichiometry left (0,1)")
+            (let (((v !f64-vec) (write-row out k time i sv socv t1 (sample-p s) (sample-n s)
+                                  (f64/ sp (grid-cube g)) (f64/ sn (grid-cube g)))))
+              (if (eq end 'continue) (run-step pm d (fx+ k 1) b1 cur ur2 resp2 t1 cv v)
+                (finish v (fx+ k 1) end))))))))
+
+  ;; Uses the exact affine-in-current diffusion response to enforce voltage at the end of a CV step.
+  (def- end-voltage ((pm Prep) (d Drive) (j i64) (cur !f64-vec) (nxt !f64-vec)
+                     (ur2 f64-vec) (resp2 f64-vec) (temp f64) (out !f64-vec)) -> (r/Result (pair sym f64-vec) str)
+    (let* ((i0 (drive-current d)) (v0 (drive-volts d)) (s0 (sample pm nxt temp 0.0))
+           (sign (if (f64> i0 0.0) 1.0 -1.0)))
+      (if (not (fin (sample-v s0))) (r/Err "spm: inaccessible zero-current state")
+        (let* ((already (crosses? sign (sample-v s0) v0))
+               (i (if already 0.0 (let ((v (cv-bracket pm nxt temp sign v0 (m/abs-f i0) 160))) v)))
+               (s (sample pm nxt temp i))
+               (reason (cond ((eq (drive-mode d) 'cc) 'voltage-cutoff) ((f64<= (m/abs-f i) (drive-cut d)) 'current-cutoff)
+                         (t 'continue))))
+          (if (and (not already) (not (f64<= (m/abs-f (f64- (sample-v s) v0)) 1.0e-9)))
+            (r/Err "spm: requested voltage not bracketed in the admissible interval")
+            (accept-step pm d j i cur nxt ur2 resp2 s temp t reason out))))))
+
+  ;; Read-only lockstep volume-weighted average sum in exact forward order (0 writes inside loop -> full BCE, 0 spills).
+  (def- prof-vol-sum ((p1 &f64-vec) (n1 &f64-vec) (vols f64-vec) (i i64) (n i64)
+                      (sp f64) (sn f64) (cube f64) (k7 i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= i n) (f64-vec-set (f64-vec-set out k7 (f64/ sp cube)) (fx+ k7 1) (f64/ sn cube))
+      (let ((vol (lane vols i)))
+        (prof-vol-sum p1 n1 vols (fx+ i 1) n (f64+ sp (f64* (lane p1 i) vol)) (f64+ sn (f64* (lane n1 i) vol))
+          cube k7 out))))
+
+  ;; Computes surface voltage, thermal step, and exact forward volume averages after fused back+load, then next step.
+  (def- prof-after-back ((pv ProfVecs) (pk ProfKin) (pt ProfTh) (j i64) (temp f64) (cur-i f64) (ok f64)
+                         (p0 !f64-vec) (n0 !f64-vec) (p1 !f64-vec) (n1 !f64-vec)
+                         (out !f64-vec)) -> (r/Result (pair sym f64-vec) str)
+    (let* ((t0 (f64- temp 0.0)) (ci (f64- cur-i 0.0))
+           (n (profvecs-n pv)) (nm1 (fx- n 1)) (nm2 (fx- nm1 1))
+           (sb (profkin-sb pk)) (sa (profkin-sa pk))
+           (px1 (lane p1 nm1)) (px0 (lane p1 nm2))
+           (sx (f64+ px1 (f64+ (f64* sb (f64- px1 px0)) (f64* sa (f64* ci (profkin-gp pk))))))
+           (nx1 (lane n1 nm1)) (nx0 (lane n1 nm2))
+           (sy (f64+ nx1 (f64+ (f64* sb (f64- nx1 nx0)) (f64* sa (f64* ci (profkin-gn pk)))))))
+      (if (not (and (frac? sx) (frac? sy))) (r/Err "spm: invalid surface or thermal state")
+        (let* ((ny (f64- 1.0 sy))
+               (ocv (f64- (f64- 4.35 (f64* sx (f64+ 0.6 (f64* sx 0.35))))
+                      (f64+ 0.06 (f64* ny (f64+ 0.10 (f64* 0.20 ny))))))
+               (v (if (f64= ci 0.0) ocv
+                    (let* ((vt (f64* 8.617333262145179e-5 t0))
+                           (i0p (f64* (profkin-exp-c pk) (f64* 2.0 (f64sqrt (f64* sx (f64- 1.0 sx))))))
+                           (i0n (f64* (profkin-exn-c pk) (f64* 2.0 (f64sqrt (f64* sy ny)))))
+                           (ep (sym-bv-eta vt i0p ci)) (en (sym-bv-eta vt i0n ci)))
+                      (f64- ocv (f64+ (f64+ ep en) (f64* ci (profth-film pt)))))))
+               (time (f64* (f64 (fx+ j 1)) (profth-dt pt)))
+               (t1 (f64+ t0 (f64/ (f64- (f64* (profth-tk pt) (f64* ci (f64- ocv v)))
+                                    (f64* (profth-two-tb pt) (f64- t0 (profth-amb pt))))
+                              (profth-one-p-tb pt)))))
+          (cond
+            ((not (and (fin v) (fin time) (f64> t1 0.0) (fin t1))) (r/Err "spm: invalid surface or thermal state"))
+            ((not (fin ok)) (r/Err "spm: interior electrode stoichiometry left (0,1)"))
+            (t (let* ((k (fx* 9 j))
+                      ((o0 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set out k time) (fx+ k 1) ci) (fx+ k 2) v))
+                      ((o1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set o0 (fx+ k 3) ocv) (fx+ k 4) t1) (fx+ k 5) sx) (fx+ k 6) sy))
+                      ((o2 !f64-vec) (prof-vol-sum p1 n1 (profvecs-vols pv) 0 n 0.0 0.0 (profvecs-cube pv) (fx+ k 7) o1)))
+                 (run-profile pv pk pt (fx+ j 1) t1 p1 n1 p0 n0 o2))))))))
+
+  ;; Fused upward back-substitution + current forcing + interior bounds check (shared upper factor, dual lv-wfh).
+  (def- prof-back-sym ((pv ProfVecs) (pk ProfKin) (pt ProfTh) (j i64) (t0 i64) (n i64) (nm1 i64)
+                       (np f64) (nn f64) (temp f64) (cur-i f64) (ok f64) (ur f64-vec) (bp f64-vec) (bn f64-vec)
+                       (p0 !f64-vec) (n0 !f64-vec) (p1 !f64-vec) (n1 !f64-vec)
+                       (out !f64-vec)) -> (r/Result (pair sym f64-vec) str)
+    (if (fx>= t0 n) (prof-after-back pv pk pt j temp cur-i ok p0 n0 p1 n1 out)
+      (let* ((i (fx- nm1 t0)) (u (lane ur t0))
+             (pb (f64+ (lane p1 i) (f64* np u))) (nb (f64+ (lane n1 i) (f64* nn u)))
+             (px (f64+ pb (f64* cur-i (lane bp i)))) (nx (f64+ nb (f64* cur-i (lane bn i))))
+             (nok (if (and (f64> px 0.0) (f64< px 1.0) (f64> nx 0.0) (f64< nx 1.0)) (f64+ ok 0.0) (f64/ 0.0 0.0))))
+        (prof-back-sym pv pk pt j (fx+ t0 1) n nm1 pb nb temp cur-i nok ur bp bn p0 n0
+          (f64-vec-set p1 i px) (f64-vec-set n1 i nx) out))))
+
+  ;; Fused upward back-substitution + current forcing + interior bounds check (distinct upper factors, dual lv-wfh).
+  (def- prof-back-gen ((pv ProfVecs) (pk ProfKin) (pt ProfTh) (j i64) (t0 i64) (n i64) (nm1 i64)
+                       (np f64) (nn f64) (temp f64) (cur-i f64) (ok f64) (urp f64-vec) (urn f64-vec)
+                       (bp f64-vec) (bn f64-vec) (p0 !f64-vec) (n0 !f64-vec) (p1 !f64-vec) (n1 !f64-vec)
+                       (out !f64-vec)) -> (r/Result (pair sym f64-vec) str)
+    (if (fx>= t0 n) (prof-after-back pv pk pt j temp cur-i ok p0 n0 p1 n1 out)
+      (let* ((i (fx- nm1 t0))
+             (pb (f64+ (lane p1 i) (f64* np (lane urp t0)))) (nb (f64+ (lane n1 i) (f64* nn (lane urn t0))))
+             (px (f64+ pb (f64* cur-i (lane bp i)))) (nx (f64+ nb (f64* cur-i (lane bn i))))
+             (nok (if (and (f64> px 0.0) (f64< px 1.0) (f64> nx 0.0) (f64< nx 1.0)) (f64+ ok 0.0) (f64/ 0.0 0.0))))
+        (prof-back-gen pv pk pt j (fx+ t0 1) n nm1 pb nb temp cur-i nok urp urn bp bn p0 n0
+          (f64-vec-set p1 i px) (f64-vec-set n1 i nx) out))))
+
+  ;; Lockstep forward CN sweep on separate p1/n1 buffers with shared matrix a (full BCE+lv-wfh, 7 unboxed f64s).
+  (def- prof-fwd-sym ((pv ProfVecs) (pk ProfKin) (pt ProfTh) (j i64) (i i64) (nm1 i64)
+                      (up f64) (xp f64) (lp f64) (un f64) (xn f64) (ln f64) (temp f64)
+                      (a f64-vec) (p0 !f64-vec) (n0 !f64-vec) (p1 !f64-vec) (n1 !f64-vec)
+                      (out !f64-vec)) -> (r/Result (pair sym f64-vec) str)
+    (if (fx>= i nm1)
+      (let* ((k (fx* 4 nm1)) (l (lane a k)) (r (lane a (fx+ k 1))) (d (lane a (fx+ k 2)))
+             (py (f64* d (f64+ (f64+ xp (f64+ (f64* l (f64- up xp)) (f64* r (f64- xp xp)))) (f64* l lp))))
+             (ny (f64* d (f64+ (f64+ xn (f64+ (f64* l (f64- un xn)) (f64* r (f64- xn xn)))) (f64* l ln))))
+             (cur-i (lane (profvecs-prof pv) j)))
+        (prof-back-sym pv pk pt j 0 (fx+ nm1 1) nm1 0.0 0.0 temp cur-i 0.0
+          (profvecs-urp pv) (profvecs-bp pv) (profvecs-bn pv) p0 n0
+          (f64-vec-set p1 nm1 py) (f64-vec-set n1 nm1 ny) out))
+      (let* ((k (fx* 4 i)) (i1 (fx+ i 1))
+             (l (lane a k)) (r (lane a (fx+ k 1))) (d (lane a (fx+ k 2)))
+             (pr0 (lane p0 i1)) (nr0 (lane n0 i1))
+             (py (f64* d (f64+ (f64+ xp (f64+ (f64* l (f64- up xp)) (f64* r (f64- pr0 xp)))) (f64* l lp))))
+             (ny (f64* d (f64+ (f64+ xn (f64+ (f64* l (f64- un xn)) (f64* r (f64- nr0 xn)))) (f64* l ln)))))
+        (prof-fwd-sym pv pk pt j i1 nm1 xp pr0 py xn nr0 ny temp a p0 n0
+          (f64-vec-set p1 i py) (f64-vec-set n1 i ny) out))))
+
+  ;; Lockstep forward CN sweep on separate p1/n1 buffers with distinct matrices ap/an (full BCE+lv-wfh, 7 unboxed f64s).
+  (def- prof-fwd-gen ((pv ProfVecs) (pk ProfKin) (pt ProfTh) (j i64) (i i64) (nm1 i64)
+                      (up f64) (xp f64) (lp f64) (un f64) (xn f64) (ln f64) (temp f64)
+                      (ap f64-vec) (an f64-vec) (p0 !f64-vec) (n0 !f64-vec) (p1 !f64-vec) (n1 !f64-vec)
+                      (out !f64-vec)) -> (r/Result (pair sym f64-vec) str)
+    (if (fx>= i nm1)
+      (let* ((k (fx* 4 nm1))
+             (pl (lane ap k)) (pr (lane ap (fx+ k 1)))
+             (py (f64* (lane ap (fx+ k 2)) (f64+ (f64+ xp (f64+ (f64* pl (f64- up xp)) (f64* pr (f64- xp xp)))) (f64* pl lp))))
+             (nl (lane an k)) (nr (lane an (fx+ k 1)))
+             (ny (f64* (lane an (fx+ k 2)) (f64+ (f64+ xn (f64+ (f64* nl (f64- un xn)) (f64* nr (f64- xn xn)))) (f64* nl ln))))
+             (cur-i (lane (profvecs-prof pv) j)))
+        (prof-back-gen pv pk pt j 0 (fx+ nm1 1) nm1 0.0 0.0 temp cur-i 0.0
+          (profvecs-urp pv) (profvecs-urn pv) (profvecs-bp pv) (profvecs-bn pv) p0 n0
+          (f64-vec-set p1 nm1 py) (f64-vec-set n1 nm1 ny) out))
+      (let* ((k (fx* 4 i)) (i1 (fx+ i 1))
+             (pl (lane ap k)) (pr (lane ap (fx+ k 1))) (pr0 (lane p0 i1))
+             (py (f64* (lane ap (fx+ k 2)) (f64+ (f64+ xp (f64+ (f64* pl (f64- up xp)) (f64* pr (f64- pr0 xp)))) (f64* pl lp))))
+             (nl (lane an k)) (nr (lane an (fx+ k 1))) (nr0 (lane n0 i1))
+             (ny (f64* (lane an (fx+ k 2)) (f64+ (f64+ xn (f64+ (f64* nl (f64- un xn)) (f64* nr (f64- nr0 xn)))) (f64* nl ln)))))
+        (prof-fwd-gen pv pk pt j i1 nm1 xp pr0 py xn nr0 ny temp ap an p0 n0
+          (f64-vec-set p1 i py) (f64-vec-set n1 i ny) out))))
+
+  ;; Zero-allocation tail-call state machine for drive-cycle profile simulation.
+  (def- run-profile ((pv ProfVecs) (pk ProfKin) (pt ProfTh) (j i64) (temp f64)
+                     (p0 !f64-vec) (n0 !f64-vec) (p1 !f64-vec) (n1 !f64-vec)
+                     (out !f64-vec)) -> (r/Result (pair sym f64-vec) str)
+    (if (fx>= j (profvecs-steps pv)) (r/Ok (cons 'schedule-ended out))
+      (let* ((ap (profvecs-ap pv)) (nm1 (fx- (profvecs-n pv) 1))
+             (px0 (lane p0 0)) (px1 (lane p0 1)) (pl0 (lane ap 0)) (pr0 (lane ap 1))
+             (py0 (f64* (lane ap 2) (f64+ (f64+ px0 (f64+ (f64* pl0 (f64- px0 px0)) (f64* pr0 (f64- px1 px0)))) (f64* pl0 0.0))))
+             (nx0 (lane n0 0)) (nx1 (lane n0 1)))
+        (if (profvecs-sym-diff pv)
+          (let ((ny0 (f64* (lane ap 2) (f64+ (f64+ nx0 (f64+ (f64* pl0 (f64- nx0 nx0)) (f64* pr0 (f64- nx1 nx0)))) (f64* pl0 0.0)))))
+            (prof-fwd-sym pv pk pt j 1 nm1 px0 px1 py0 nx0 nx1 ny0 temp ap p0 n0
+              (f64-vec-set p1 0 py0) (f64-vec-set n1 0 ny0) out))
+          (let* ((an (profvecs-an pv)) (nl0 (lane an 0)) (nr0 (lane an 1))
+                 (ny0 (f64* (lane an 2) (f64+ (f64+ nx0 (f64+ (f64* nl0 (f64- nx0 nx0)) (f64* nr0 (f64- nx1 nx0)))) (f64* nl0 0.0)))))
+            (prof-fwd-gen pv pk pt j 1 nm1 px0 px1 py0 nx0 nx1 ny0 temp ap an p0 n0
+              (f64-vec-set p1 0 py0) (f64-vec-set n1 0 ny0) out))))))
+
+  ;; Applies a zero-order hold for each drive sample, with finite-step voltage cutoff support.
+  (def- run-step ((pm Prep) (d Drive) (j i64) (cur !f64-vec) (buf !f64-vec) (ur2 f64-vec) (resp2 f64-vec)
+                  (temp f64) (cv bool) (out !f64-vec)) -> (r/Result (pair sym f64-vec) str)
+    (if (fx>= j (drive-steps d)) (finish out j (if cv 'cv-ended 'schedule-ended))
+      (let* ((i (drive-current d))
+             ((b1 !f64-vec) (equilibrate-both pm ur2 cur buf))
+             (s (sample pm b1 temp i)))
+        (if (or (not (fin (sample-v s))) (crosses? i (sample-v s) (drive-volts d)))
+          (end-voltage pm d j cur b1 ur2 resp2 temp out)
+          (accept-step pm d j i cur b1 ur2 resp2 s temp cv 'continue out)))))
+
+  ;; Couples the validated cell to a bounded shared radial grid and fixed time step.
+  (def- simulate ((c EchemCell) (d Drive) (shell-count i64)) -> (r/Result (pair sym f64-vec) str)
+    (let* ((g (grid shell-count)) (p (echemcell-positive c)) (n (echemcell-negative c)) (dt (drive-dt d))
+           (tk (f64* dt (f64/ 1.0 (echemcell-heat c)))) (tb (f64* 0.5 (f64* tk (echemcell-loss c))))
+           (sym-diff (and (f64= (echemparticle-diffusivity p) (echemparticle-diffusivity n))
+                          (f64= (echemparticle-radius p) (echemparticle-radius n)))))
+      (match (prepare-shells p g dt 1.0)
+        ((r/Err msg) (r/Err msg))
+        ((r/Ok ps)
+         (match (prepare-shells n g dt -1.0)
+           ((r/Err msg) (r/Err msg))
+           ((r/Ok ns)
+            (if (eq (drive-mode d) 'profile)
+              (let ((pk (make-profkin (grid-surf-b g) (grid-surf-a g) (shells-gradient ps) (shells-gradient ns)
+                          (echemparticle-exchange p) (echemparticle-exchange n)))
+                    (pt (make-profth (echemcell-film c) (echemcell-ambient c) dt tk (f64* 2.0 tb) (f64+ 1.0 tb)))
+                    (pv (make-profvecs (drive-profile d) (shells-matrix ps) (shells-matrix ns)
+                          (shells-up-rev ps) (shells-up-rev ns) (shells-response ps) (shells-response ns)
+                          (grid-vols g) (grid-cube g) (drive-steps d) shell-count sym-diff)))
+                (run-profile pv pk pt 0 (echemcell-initial c)
+                  (f64-vec-make shell-count (echemparticle-initial p))
+                  (f64-vec-make shell-count (echemparticle-initial n))
+                  (num/fresh-f64 shell-count) (num/fresh-f64 shell-count)
+                  (num/fresh-f64 (fx* 9 (drive-steps d)))))
+              (let* ((pm (make-prep c ps ns g dt tk (f64* 2.0 tb) (f64+ 1.0 tb) sym-diff))
+                     (s2 (fx+ (fx* 2 shell-count) 2))
+                     (ur2 (interleave-2 0 shell-count (shells-up-rev ps) (shells-up-rev ns) (num/fresh-f64 (fx* 2 shell-count))))
+                     (resp2 (interleave-2 0 shell-count (shells-response ps) (shells-response ns) (num/fresh-f64 (fx* 2 shell-count))))
+                     ((cur !f64-vec) (init-pair 0 shell-count (echemparticle-initial p) (echemparticle-initial n) (num/fresh-f64 s2))))
+                (run-step pm d 0 cur (num/fresh-f64 s2) ur2 resp2 (echemcell-initial c) nil
+                  (num/fresh-f64 (fx* 9 (drive-steps d))))))))))))
+
+  ;; Resource policy accounts for both fields, all time steps, and bounded CV root evaluations.
+  (def- grid? ((shells int) (steps int) (cap (vec i64)) (mode sym)) -> bool
+    (and (fixnump shells) (fixnump steps) (ec/echem-size? shells) (ec/echem-size? steps) (fx>= shells 2)
+         (fx<= shells (at cap 1)) (fx<= steps (at cap 1)) (fx<= (fx* 4 shells) (at cap 0)) (fx<= (fx* 9 steps) (at cap 0))
+         (let* ((once (if (eq mode 'cc) 6144 0)) (per-step (if (eq mode 'cccv) 6144 0)))
+           (and (fx<= once (at cap 2))
+                (fx<= steps (fx/ (fx- (at cap 2) once) (fx+ (fx* 8 shells) per-step)))))))
+
+  ;; Rechecks the policy and the model before constructing a timestep operator or trace.
+  (def- (run-drive a b) ((cell a) (d Drive) (shells int) (limits b)) -> (r/Result (pair sym f64-vec) str)
+    (match (ec/echem-budget limits)
+      ((r/Err msg) (r/Err msg))
+      ((r/Ok cap)
+       (if (and (fixnump shells) (grid? shells (drive-steps d) cap (drive-mode d))
+                (physical? (drive-dt d)) (or (not (eq (drive-mode d) 'profile)) (num/finite-vector? (drive-profile d))))
+         (match (check-cell cell)
+           ((r/Err msg) (r/Err msg))
+           ((r/Ok c) (simulate c d shells)))
+         (r/Err "spm: invalid schedule, grid, or resource policy")))))
+
+  ;; Simulates a drive cycle (positive A is discharge) from the uniform initial occupancies.
+  (def (echem-spm-simulate a b) ((cell a) (current f64-vec) (dt f64) (shells int) (limits b)) -> (r/Result f64-vec str)
+    (match (run-drive cell (make-drive 'profile current 0.0 0.0 0.0 dt (len current)) shells limits)
+      ((r/Err msg) (r/Err msg))
+      ((r/Ok p) (r/Ok (cdr p)))))
+
+  ;; Supports signed constant-current voltage cutoffs without requiring a materialized drive vector.
+  (def (echem-spm-cc a b) ((cell a) (current f64) (cutoff f64) (dt f64) (shells int) (steps int)
+                           (limits b)) -> (r/Result (pair sym f64-vec) str)
+    (if (and (fixnump steps) (ec/echem-size? steps) (physical? (m/abs-f current)) (physical? cutoff))
+      (run-drive cell (make-drive 'cc (f64-vec-make 0 0.0) current cutoff 0.0 dt (fx+ steps 0)) shells limits)
+      (r/Err "spm: invalid CC current, cutoff, or step count")))
+
+  ;; Runs a CC/CV charge (negative A) or discharge (positive A), ending at the current magnitude cutoff.
+  (def (echem-spm-cccv a b) ((cell a) (current f64) (voltage f64) (icut f64) (dt f64) (shells int) (steps int)
+                             (limits b)) -> (r/Result (pair sym f64-vec) str)
+    (if (and (fixnump steps) (ec/echem-size? steps) (physical? (m/abs-f current)) (physical? voltage)
+             (physical? icut) (f64< icut (m/abs-f current)))
+      (run-drive cell (make-drive 'cccv (f64-vec-make 0 0.0) current voltage icut dt (fx+ steps 0)) shells limits)
+      (r/Err "spm: invalid CCCV current, voltage, or step count"))))

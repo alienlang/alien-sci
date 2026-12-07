@@ -1,0 +1,503 @@
+;;; Pure 3D Generalized Maxwell Prony-series linear viscoelasticity with exact Simo-Hughes integration and WLF shift.
+;;; Symmetric stresses use Voigt order [xx, yy, zz, xy, yz, xz]; strains use engineering shear [xx, yy, zz, gxy, gyz, gxz].
+(module mat_visco
+  (import result :as r)
+  (import ml.math_pure :as m)
+  (import mat_hyper :as h)
+  (export PronyModel mat-prony-model mat-prony-shift-temp
+          pronymodel-g0 pronymodel-k0 pronymodel-g-inf pronymodel-weights pronymodel-taus
+          PronyEval pronyeval-g pronyeval-j
+          ViscoDynamic viscodynamic-storage viscodynamic-loss viscodynamic-magnitude
+          viscodynamic-tan-delta viscodynamic-phase
+          ViscoState mat-visco-state-zero mat-visco-state viscostate-s0 viscostate-branches
+          ViscoStepResult viscostepresult-stress viscostepresult-state viscostepresult-tangent
+          viscostepresult-g-eff viscostepresult-dissipation
+          ViscoHistory viscohistory-steps viscohistory-stresses viscohistory-tangents
+          viscohistory-dissipations viscohistory-final-state
+          mat-prony-eval mat-visco-step mat-visco-history mat-visco-dynamic mat-wlf-shift)
+
+  ;; Validated Generalized Maxwell Prony model: G(t) = G0*(g_inf + sum g_m exp(-t/tau_m)), elastic bulk K0.
+  (struct PronyModel (g0 f64) (k0 f64) (g-inf f64) (weights f64-vec) (taus f64-vec))
+
+  ;; Relaxation modulus G(t) and exact Kelvin-Voigt creep compliance J(t) at time t >= 0.
+  (struct PronyEval (g f64) (j f64))
+
+  ;; Complex dynamic shear modulus components G'(w), G''(w), |G*(w)|, tan(delta), and phase delta.
+  (struct ViscoDynamic (storage f64) (loss f64) (magnitude f64) (tan-delta f64) (phase f64))
+
+  ;; Hereditary state at one material point: previous instantaneous deviatoric stress s0 (6) and branch stresses (6*M).
+  (struct ViscoState (s0 f64-vec) (branches f64-vec))
+
+  ;; Single-step Simo-Hughes exponential update output including exact consistent 6x6 tangent and dissipation.
+  (struct ViscoStepResult (stress f64-vec) (state ViscoState) (tangent f64-vec) (g-eff f64) (dissipation f64))
+
+  ;; Packed time-history response over T viscoelastic steps at one material point.
+  (struct ViscoHistory (steps int) (stresses f64-vec) (tangents f64-vec)
+    (dissipations f64-vec) (final-state ViscoState))
+
+  ;; Narrow a value only after verifying its runtime representation and field invariants.
+  (def- (narrow a b) ((x a)) -> b (let ((k 1)) (at (vec 0 x) k)))
+
+  ;; Keep packed lane reads compact inside hereditary convolution loops.
+  (defmacro vr (a i) `(f64-vec-ref ,a ,i))
+
+  ;; Keep packed lane writes compact inside affine !f64-vec loops.
+  (defmacro vw (a i x) `(f64-vec-set ,a ,i ,x))
+
+  ;; Reject NaN and infinities without boxing.
+  (defmacro fin? (x) `(let ((x# ,x)) (f64= (f64- x# x#) 0.0)))
+
+  ;; Private magnitude preserving NaN.
+  (defmacro absf (x) `(let ((x# ,x)) (if (f64< x# 0.0) (f64- 0.0 x#) x#)))
+
+  ;; Private ordered <= rejecting NaN.
+  (defmacro fle (x y) `(let ((a# ,x) (b# ,y)) (or (f64< a# b#) (f64= a# b#))))
+
+  ;; Check finite positive modulus or relaxation time within representable scale.
+  (def- pos-param? ((x f64)) -> bool (and (fin? x) (f64> x 0.0) (fle x 1e18)))
+
+  ;; Inline degree-11 Horner polynomial for exp(x) - 1 on |x| <= 0.15 (truncation error < 2.8e-19).
+  (defmacro expm1-poly (x)
+    `(let ((p# ,x))
+       (f64* p# (f64+ 1.0 (f64* p# (f64+ 0.5 (f64* p# (f64+ 0.16666666666666666
+         (f64* p# (f64+ 0.041666666666666664 (f64* p# (f64+ 0.008333333333333333
+           (f64* p# (f64+ 0.001388888888888889 (f64* p# (f64+ 0.0001984126984126984
+             (f64* p# (f64+ 2.48015873015873e-05 (f64* p# (f64+ 2.7557319223985893e-06
+               (f64* p# (f64+ 2.755731922398589e-07 (f64* p# 2.505210838544172e-08)))))))))))))))))))))))
+
+  ;; Cancellation-free exp(x) - 1 using exact argument-halving a -> a*(a+2) for |x| < 2.4.
+  (defmacro expm1-k (x)
+    `(let* ((ex# ,x) (ax# (absf ex#)))
+       (cond
+         ((f64< ax# 0.15) (expm1-poly ex#))
+         ((f64< ax# 0.6)
+          (let* ((a# (expm1-poly (f64* 0.25 ex#))) (b# (f64* a# (f64+ a# 2.0))))
+            (f64* b# (f64+ b# 2.0))))
+         ((f64< ax# 2.4)
+          (let* ((a# (expm1-poly (f64* 0.0625 ex#))) (b# (f64* a# (f64+ a# 2.0)))
+                 (c# (f64* b# (f64+ b# 2.0))) (d# (f64* c# (f64+ c# 2.0))))
+            (f64* d# (f64+ d# 2.0))))
+         (t (f64- (m/exp ex#) 1.0)))))
+
+  ;; Validate Prony weights g_m > 0 and times tau_m > 0 and return their sum of weights (-1.0 if invalid).
+  (def- scan-prony ((ws f64-vec) (ts f64-vec) (i i64) (n i64) (acc f64)) -> f64
+    (if (fx>= i n) acc
+      (let ((w (vr ws i)) (tau (vr ts i)))
+        (if (and (fin? w) (f64> w 0.0) (f64< w 1.0) (pos-param? tau) (fle 1e-18 tau))
+          (scan-prony ws ts (fx+ i 1) n (f64+ acc w))
+          -1.0))))
+
+  ;; Construct a validated Generalized Maxwell Prony model checking sum(g_m) < 1 and MatLimits pre-allocation.
+  (def (mat-prony-model a b c) ((g0 f64) (k0 f64) (weights a) (taus b) (limits c)) -> (r/Result PronyModel str)
+    (match (h/mat-limits-budget limits)
+      ((r/Err why) (r/Err why))
+      ((r/Ok lim)
+       (if (not (and (pos-param? g0) (pos-param? k0) (f64-vecp weights) (f64-vecp taus)))
+         (r/Err "mat: Prony model requires positive G0, K0 and f64-vec weights/taus")
+         (let* (((wv f64-vec) (narrow weights)) ((tv f64-vec) (narrow taus)) (n (f64-vec-len wv)))
+           (if (not (and (fx= n (f64-vec-len tv)) (fx<= n (at lim 1)) (fx<= (fx+ n 1) (fx/ (at lim 2) 6))))
+             (r/Err "mat: Prony term count mismatches or exceeds MatLimits")
+             (let ((s (scan-prony wv tv 0 n 0.0)))
+               (if (and (fin? s) (fle 0.0 s) (f64< s 1.0) (f64> (f64- 1.0 s) 1e-14))
+                 (r/Ok (make-pronymodel g0 k0 (f64- 1.0 s) (f64-vec-scale wv 1.0) (f64-vec-scale tv 1.0)))
+                 (r/Err "mat: Prony weights must be positive with sum(g_m) < 1 and taus in [1e-18, 1e18]")))))))))
+
+  ;; Validate an untrusted PronyModel record on every call.
+  (def- (check-prony a) ((raw a)) -> (r/Result PronyModel str)
+    (if (not (and (vecp raw) (pronymodel-p raw) (fx= (len raw) 6)))
+      (r/Err "mat: malformed PronyModel")
+      (let* (((v (vec a)) (narrow raw))
+             (g0 (at v 1))
+             (k0 (at v 2))
+             (gi (at v 3))
+             (ws (at v 4))
+             (ts (at v 5)))
+        (if (not (and (f64p g0) (f64p k0) (f64p gi) (f64-vecp ws) (f64-vecp ts)))
+          (r/Err "mat: corrupt PronyModel slots")
+          (let* (((pm PronyModel) (narrow raw))
+                 (wv (pronymodel-weights pm))
+                 (tv (pronymodel-taus pm))
+                 (n (f64-vec-len wv))
+                 (s (if (and (fx= n (f64-vec-len tv)) (fx<= n 100000)) (scan-prony wv tv 0 n 0.0) -1.0))
+                 (gi-exp (f64- 1.0 s))
+                 (gi-val (pronymodel-g-inf pm)))
+            (if (and (pos-param? (pronymodel-g0 pm)) (pos-param? (pronymodel-k0 pm))
+                     (fin? gi-val) (fle 0.0 s) (f64< s 1.0) (f64> gi-exp 1e-14)
+                     (f64> gi-val 1e-14) (fle (absf (f64- gi-val gi-exp)) (f64* 1e-12 gi-exp)))
+              (r/Ok pm)
+              (r/Err "mat: invalid PronyModel fields")))))))
+
+  ;; Compute exact Williams-Landel-Ferry shift factor a_T = 10^(-C1*(T - T_ref) / (C2 + T - T_ref)).
+  (def mat-wlf-shift ((temp f64) (t-ref f64) (c1 f64) (c2 f64)) -> (r/Result f64 str)
+    (if (not (and (fin? temp) (fin? t-ref) (pos-param? c1) (pos-param? c2)))
+      (r/Err "mat: WLF requires finite temperatures and positive C1, C2")
+      (let* ((dt (f64- temp t-ref)) (den (f64+ c2 dt)))
+        (if (not (and (fin? den) (f64> den 0.0)))
+          (r/Err "mat: WLF temperature must satisfy T > T_ref - C2")
+          (let* ((log10-at (f64/ (f64* (f64- 0.0 c1) dt) den))
+                 (arg (f64* 2.302585092994046 log10-at)))
+            (if (or (f64> arg 650.0) (f64< arg -650.0))
+              (r/Err "mat: WLF shift factor overflows or underflows binary64")
+              (let ((at0 (m/exp arg)))
+                (if (and (fin? at0) (f64> at0 0.0)) (r/Ok at0) (r/Err "mat: nonfinite WLF shift")))))))))
+
+  ;; Scale every relaxation time by a_T > 0 checking range bounds.
+  (def- scale-taus ((ts f64-vec) (at0 f64) (i i64) (n i64) (out !f64-vec)) -> (r/Result f64-vec str)
+    (if (fx>= i n) (r/Ok out)
+      (let ((nt (f64* (vr ts i) at0)))
+        (if (and (pos-param? nt) (fle 1e-18 nt))
+          (scale-taus ts at0 (fx+ i 1) n (vw out i nt))
+          (r/Err "mat: WLF-shifted relaxation time out of representable bounds")))))
+
+  ;; Shift a PronyModel to temperature temp using WLF time-temperature superposition (tau_m -> a_T * tau_m).
+  (def (mat-prony-shift-temp a) ((model a) (temp f64) (t-ref f64) (c1 f64) (c2 f64)) -> (r/Result PronyModel str)
+    (match (check-prony model)
+      ((r/Err why) (r/Err why))
+      ((r/Ok pm)
+       (match (mat-wlf-shift temp t-ref c1 c2)
+         ((r/Err why) (r/Err why))
+         ((r/Ok at0)
+          (let* ((ts (pronymodel-taus pm)) (n (f64-vec-len ts)))
+            (match (scale-taus ts at0 0 n (f64-vec-make n 0.0))
+              ((r/Err why) (r/Err why))
+              ((r/Ok nts)
+               (r/Ok (make-pronymodel (pronymodel-g0 pm) (pronymodel-k0 pm) (pronymodel-g-inf pm)
+                       (f64-vec-scale (pronymodel-weights pm) 1.0) nts))))))))))
+
+  ;; Sum Prony relaxation terms sum g_m exp(-t / tau_m).
+  (def- relax-sum ((ws f64-vec) (ts f64-vec) (t0 f64) (i i64) (n i64) (acc f64)) -> f64
+    (if (fx>= i n) acc
+      (let* ((x (f64/ t0 (vr ts i)))
+             (e (if (f64> x 710.0) 0.0 (m/exp (f64- 0.0 x)))))
+        (relax-sum ws ts t0 (fx+ i 1) n (f64+ acc (f64* (vr ws i) e))))))
+
+  ;; Insert one (beta, weight) pair into ascending packed pairs[0..2*j-1] in place.
+  (def- insert-pair ((ps !f64-vec) (j i64) (b f64) (g f64)) -> !f64-vec
+    (if (or (fx<= j 0) (fle (vr ps (fx* 2 (fx- j 1))) b))
+      (vw (vw ps (fx* 2 j) b) (fx+ (fx* 2 j) 1) g)
+      (let* ((p0 (fx* 2 (fx- j 1))) (bp (vr ps p0)) (gp (vr ps (fx+ p0 1)))
+             (p1 (fx* 2 j)))
+        (insert-pair (vw (vw ps p1 bp) (fx+ p1 1) gp) (fx- j 1) b g))))
+
+  ;; Build sorted interleaved [beta_0, g_0, beta_1, g_1, ...] array for exact Laplace creep inversion.
+  (def- sort-rates ((ws f64-vec) (ts f64-vec) (i i64) (n i64) (ps !f64-vec)) -> f64-vec
+    (if (fx>= i n) ps
+      (sort-rates ws ts (fx+ i 1) n (insert-pair ps i (f64/ 1.0 (vr ts i)) (vr ws i)))))
+
+  ;; Coalesce duplicate or near-duplicate sorted relaxation rates into r strictly increasing interleaved poles.
+  (def- merge-rates ((ps f64-vec) (i i64) (n i64) (r0 i64) (out !f64-vec)) -> (values f64-vec i64)
+    (cond
+      ((fx>= i n) (values out r0))
+      ((fx= r0 0)
+       (merge-rates ps (fx+ i 1) n 1 (vw (vw out 0 (vr ps 0)) 1 (vr ps 1))))
+      (t
+       (let* ((pi (fx* 2 i)) (bi (vr ps pi)) (gi (vr ps (fx+ pi 1)))
+              (prev (fx* 2 (fx- r0 1))) (bp (vr out prev)))
+         (if (fle (absf (f64- bi bp)) (f64* 1e-12 bi))
+           (let ((gp (vr out (fx+ prev 1))))
+             (merge-rates ps (fx+ i 1) n r0 (vw out (fx+ prev 1) (f64+ gp gi))))
+           (let ((po (fx* 2 r0)))
+             (merge-rates ps (fx+ i 1) n (fx+ r0 1) (vw (vw out po bi) (fx+ po 1) gi))))))))
+
+  ;; Evaluate secular function F(-rho) = g_inf - sum g_m rho / (beta_m - rho) and dF(-rho)/drho < 0.
+  (def- secular-eval ((mp f64-vec) (r0 i64) (rho f64) (i i64) (f f64) (df f64) (sc f64))
+    -> (values f64 f64 f64)
+    (if (fx>= i r0) (values f df sc)
+      (let* ((pi (fx* 2 i)) (bm (vr mp pi)) (gm (vr mp (fx+ pi 1))) (d (f64- bm rho))
+             (term (f64/ (f64* gm rho) d)))
+        (secular-eval mp r0 rho (fx+ i 1)
+          (f64- f term) (f64- df (f64/ (f64* gm bm) (f64* d d))) (f64+ sc (absf term))))))
+
+  ;; Find the unique interlacing retardation rate rho_k in (lo, hi) by safeguarded Newton-bisection.
+  (def- solve-rho ((mp f64-vec) (r0 i64) (gi f64) (lo f64) (hi f64) (rho f64) (iter i64)) -> f64
+    (bind ((f f64) (df f64) (sc f64)) (secular-eval mp r0 rho 0 gi 0.0 gi)
+      (if (or (fx<= iter 0) (fle (absf f) (f64* 1e-14 sc)) (fle (f64- hi lo) (f64* 1e-15 (f64+ hi lo))))
+        rho
+        (let* ((lo1 (if (f64> f 0.0) rho lo)) (hi1 (if (f64> f 0.0) hi rho))
+               (cand (if (f64< df -1e-300) (f64- rho (f64/ f df)) (f64* 0.5 (f64+ lo1 hi1))))
+               (nxt (if (and (f64> cand lo1) (f64< cand hi1)) cand (f64* 0.5 (f64+ lo1 hi1)))))
+          (solve-rho mp r0 gi lo1 hi1 nxt (fx- iter 1))))))
+
+  ;; Accumulate exact Kelvin-Voigt creep compliance J(t) = 1/G0 + sum j_k (1 - exp(-rho_k t)).
+  (def- creep-sum ((mp f64-vec) (r0 i64) (g0 f64) (gi f64) (t0 f64) (k i64) (acc f64)) -> f64
+    (if (fx>= k r0) acc
+      (let* ((lo (if (fx= k 0) 0.0 (vr mp (fx* 2 (fx- k 1))))) (hi (vr mp (fx* 2 k)))
+             (init (if (fx= k 0) (f64/ (f64* hi gi) (f64+ gi (vr mp 1))) (f64* 0.5 (f64+ lo hi))))
+             (rho (solve-rho mp r0 gi lo hi init 96)))
+        (bind ((_f f64) (df f64) (_sc f64)) (secular-eval mp r0 rho 0 gi 0.0 gi)
+          (let* ((jk (f64/ 1.0 (f64* g0 (f64* rho (f64- 0.0 df)))))
+                 (x (f64* rho t0))
+                 (om (if (f64> x 710.0) 1.0 (f64- 0.0 (expm1-k (f64- 0.0 x))))))
+            (creep-sum mp r0 g0 gi t0 (fx+ k 1) (f64+ acc (f64* jk om))))))))
+
+  ;; Evaluate exact relaxation modulus G(t) and exact creep compliance J(t) for t >= 0.
+  (def (mat-prony-eval a) ((model a) (t0 f64)) -> (r/Result PronyEval str)
+    (match (check-prony model)
+      ((r/Err why) (r/Err why))
+      ((r/Ok pm)
+       (if (not (and (fin? t0) (fle 0.0 t0)))
+         (r/Err "mat: evaluation time t must be finite and nonnegative")
+         (let* ((g0 (pronymodel-g0 pm)) (gi (pronymodel-g-inf pm))
+                (ws (pronymodel-weights pm)) (ts (pronymodel-taus pm)) (n (f64-vec-len ws)))
+           (if (fx> n 4096)
+             (r/Err "mat: Prony creep evaluation exceeds 4096-branch limit")
+             (let ((gt (f64* g0 (f64+ gi (relax-sum ws ts t0 0 n 0.0)))))
+               (if (fx= n 0)
+                 (r/Ok (make-pronyeval gt (f64/ 1.0 g0)))
+                 (let ((sp (sort-rates ws ts 0 n (f64-vec-make (fx* 2 n) 0.0))))
+                   (bind ((mp f64-vec) (r0 i64)) (merge-rates sp 0 n 0 (f64-vec-make (fx* 2 n) 0.0))
+                     (let ((jt (creep-sum mp r0 g0 gi t0 0 (f64/ 1.0 g0))))
+                       (if (and (fin? gt) (fin? jt))
+                         (r/Ok (make-pronyeval gt jt))
+                         (r/Err "mat: nonfinite Prony evaluation")))))))))))))
+
+  ;; Accumulate dynamic storage and loss sums avoiding overflow for large omega*tau.
+  (def- dynamic-loop ((ws f64-vec) (ts f64-vec) (w f64) (i i64) (n i64) (gp f64) (gpp f64)) -> (values f64 f64)
+    (if (fx>= i n) (values gp gpp)
+      (let* ((gm (vr ws i)) (x (f64* w (vr ts i))))
+        (if (f64> x 1.0)
+          (let* ((u (f64/ 1.0 x)) (den (f64+ 1.0 (f64* u u))))
+            (dynamic-loop ws ts w (fx+ i 1) n (f64+ gp (f64/ gm den)) (f64+ gpp (f64/ (f64* gm u) den))))
+          (let ((den (f64+ 1.0 (f64* x x))))
+            (dynamic-loop ws ts w (fx+ i 1) n
+              (f64+ gp (f64/ (f64* gm (f64* x x)) den))
+              (f64+ gpp (f64/ (f64* gm x) den))))))))
+
+  ;; Evaluate exact complex dynamic moduli G'(w), G''(w), |G*(w)|, tan(delta) and phase lag delta at omega >= 0.
+  (def (mat-visco-dynamic a) ((model a) (omega f64)) -> (r/Result ViscoDynamic str)
+    (match (check-prony model)
+      ((r/Err why) (r/Err why))
+      ((r/Ok pm)
+       (if (not (and (fin? omega) (fle 0.0 omega)))
+         (r/Err "mat: angular frequency omega must be finite and nonnegative")
+         (let ((g0 (pronymodel-g0 pm)) (gi (pronymodel-g-inf pm))
+               (ws (pronymodel-weights pm)) (ts (pronymodel-taus pm)))
+           (bind ((sp f64) (spp f64)) (dynamic-loop ws ts omega 0 (f64-vec-len ws) gi 0.0)
+             (let* ((gp (f64* g0 sp)) (gpp (f64* g0 spp))
+                    (mag (let ((m0 (if (f64> gp gpp) gp gpp)))
+                           (if (f64= m0 0.0) 0.0
+                             (let ((u (f64/ gp m0)) (v (f64/ gpp m0)))
+                               (f64* m0 (f64sqrt (f64+ (f64* u u) (f64* v v))))))))
+                    (td (f64/ gpp gp)) (ph (h/mat-atan2 gpp gp)))
+               (if (and (fin? gp) (fin? gpp) (fin? mag) (fin? td) (fin? ph))
+                 (r/Ok (make-viscodynamic gp gpp mag td ph))
+                 (r/Err "mat: nonfinite dynamic moduli")))))))))
+
+  ;; Construct a virgin zero hereditary viscoelastic state for a validated PronyModel.
+  (def (mat-visco-state-zero a) ((model a)) -> (r/Result ViscoState str)
+    (match (check-prony model)
+      ((r/Err why) (r/Err why))
+      ((r/Ok pm)
+       (let ((m0 (f64-vec-len (pronymodel-weights pm))))
+         (r/Ok (make-viscostate (f64-vec-make 6 0.0) (f64-vec-make (fx* 6 m0) 0.0)))))))
+
+  ;; Construct a checked hereditary state matching the branch count of model.
+  (def (mat-visco-state a b c) ((model a) (s0 b) (branches c)) -> (r/Result ViscoState str)
+    (match (check-prony model)
+      ((r/Err why) (r/Err why))
+      ((r/Ok pm)
+       (let ((m0 (f64-vec-len (pronymodel-weights pm))))
+         (if (and (h/mat-shaped-f64? s0 6) (h/mat-shaped-f64? branches (fx* 6 m0)))
+           (let (((sv f64-vec) (narrow s0)) ((bv f64-vec) (narrow branches)))
+             (r/Ok (make-viscostate (f64-vec-scale sv 1.0) (f64-vec-scale bv 1.0))))
+           (r/Err "mat: ViscoState requires finite length-6 s0 and length-6*M branches"))))))
+
+  ;; Validate an untrusted ViscoState record against the expected branch count m0.
+  (def- (check-visco-state a) ((raw a) (m0 i64)) -> (r/Result ViscoState str)
+    (if (not (and (vecp raw) (viscostate-p raw) (fx= (len raw) 3)))
+      (r/Err "mat: malformed ViscoState")
+      (let* (((v (vec a)) (narrow raw)) (s0 (at v 1)) (br (at v 2)))
+        (if (and (h/mat-shaped-f64? s0 6) (h/mat-shaped-f64? br (fx* 6 m0)))
+          (let (((st ViscoState) (narrow raw))) (r/Ok st))
+          (r/Err "mat: corrupt or mismatched ViscoState slots")))))
+
+  ;; Exact quadratic dissipation coefficient c_bb(x) = (x - e1 - 0.5*e1^2) / x^2 expanded inline.
+  (defmacro diss-cbb (x e1)
+    `(let ((x# ,x) (e1# ,e1))
+       (cond ((f64= x# 0.0) 0.0)
+             ((f64< x# 0.05)
+              (f64* x# (f64+ 0.3333333333333333
+                (f64* x# (f64+ -0.25 (f64* x# (f64+ 0.11666666666666667
+                  (f64* x# (f64+ -0.041666666666666664 (f64* x# (f64+ 0.012301587301587301
+                    (f64* x# (f64+ -0.003125 (f64* x# (f64+ 0.0006999559082892416
+                      (f64* x# -0.00014054232804232805))))))))))))))))
+             ((f64> x# 1e150) (f64/ 1.0 x#))
+             ((f64> x# 710.0) (f64/ (f64- x# 1.5) (f64* x# x#)))
+             (t (f64/ (f64- (f64- x# e1#) (f64* 0.5 (f64* e1# e1#))) (f64* x# x#))))))
+
+  ;; Update all M Maxwell branch stresses h_m in place at w[18..18+6*M-1] without writing w[6..11] per branch.
+  (def- update-branches ((ws f64-vec) (ts f64-vec) (g0 f64) (dt f64) (dsd f64) (i i64) (n i64)
+                         (w !f64-vec) (geff f64) (diss f64)) -> !f64-vec
+    (if (fx>= i n)
+      (let ((tail (fx+ 18 (fx* 6 n))))
+        (vw (vw w tail geff) (fx+ tail 1) diss))
+      (let* ((gm (vr ws i)) (tau (vr ts i)) (x (f64/ dt tau))
+             (e1 (cond ((f64= x 0.0) 0.0) ((f64> x 710.0) 1.0) (t (f64- 0.0 (expm1-k (f64- 0.0 x))))))
+             (al (f64- 1.0 e1))
+             (bt (if (f64= x 0.0) 1.0 (f64/ e1 x)))
+             (gb (f64* gm bt))
+             (off (fx+ 18 (fx* 6 i)))
+             (h0 (vr w off)) (h1 (vr w (fx+ off 1))) (h2 (vr w (fx+ off 2)))
+             (h3 (vr w (fx+ off 3))) (h4 (vr w (fx+ off 4))) (h5 (vr w (fx+ off 5)))
+             (d0 (vr w 12)) (d1 (vr w 13)) (d2 (vr w 14))
+             (d3 (vr w 15)) (d4 (vr w 16)) (d5 (vr w 17))
+             (nh0 (f64+ (f64* al h0) (f64* gb d0))) (nh1 (f64+ (f64* al h1) (f64* gb d1)))
+             (nh2 (f64- 0.0 (f64+ nh0 nh1)))
+             (nh3 (f64+ (f64* al h3) (f64* gb d3))) (nh4 (f64+ (f64* al h4) (f64* gb d4)))
+             (nh5 (f64+ (f64* al h5) (f64* gb d5)))
+             (dm (if (f64= x 0.0) 0.0
+                   (let* ((aa (f64+ (f64+ (f64* h0 h0) (f64+ (f64* h1 h1) (f64* h2 h2)))
+                                (f64* 2.0 (f64+ (f64* h3 h3) (f64+ (f64* h4 h4) (f64* h5 h5))))))
+                          (ab (f64* gm (f64+ (f64+ (f64* h0 d0) (f64+ (f64* h1 d1) (f64* h2 d2)))
+                                         (f64* 2.0 (f64+ (f64* h3 d3) (f64+ (f64* h4 d4) (f64* h5 d5)))))))
+                          (bb (f64* (f64* gm gm) dsd))
+                          (caa (f64* 0.5 (f64* e1 (f64- 2.0 e1))))
+                          (cab (f64/ (f64* e1 e1) (f64* 2.0 x)))
+                          (cbb (diss-cbb x e1))
+                          (raw (f64/ (f64+ (f64* caa aa) (f64+ (f64* (f64* 2.0 cab) ab) (f64* cbb bb)))
+                                     (f64* (f64* 2.0 g0) gm))))
+                     (if (f64< raw 0.0) 0.0 raw))))
+             ((w1 !f64-vec) (vw (vw (vw (vw (vw (vw w off nh0) (fx+ off 1) nh1) (fx+ off 2) nh2)
+                              (fx+ off 3) nh3) (fx+ off 4) nh4) (fx+ off 5) nh5)))
+        (update-branches ws ts g0 dt dsd (fx+ i 1) n w1 (f64+ geff (f64* g0 gb)) (f64+ diss dm)))))
+
+  ;; Sum one stress component c across all M updated Maxwell branches in w[18..18+6*M-1].
+  (def- sum-branch-c ((w &f64-vec) (i i64) (n i64) (c i64) (acc f64)) -> f64
+    (if (fx>= i n) acc
+      (sum-branch-c w (fx+ i 1) n c (f64+ acc (vr w (fx+ (fx+ 18 (fx* 6 i)) c))))))
+
+  ;; Write total stress (equilibrium + sum of M branches) directly into sigs[soff..soff+5].
+  (def- emit-visco-sig ((sigs !f64-vec) (soff i64) (w &f64-vec) (m0 i64)) -> !f64-vec
+    (vw (vw (vw (vw (vw (vw sigs
+          soff (sum-branch-c w 0 m0 0 (vr w 6)))
+          (fx+ soff 1) (sum-branch-c w 0 m0 1 (vr w 7)))
+          (fx+ soff 2) (sum-branch-c w 0 m0 2 (vr w 8)))
+          (fx+ soff 3) (sum-branch-c w 0 m0 3 (vr w 9)))
+          (fx+ soff 4) (sum-branch-c w 0 m0 4 (vr w 10)))
+          (fx+ soff 5) (sum-branch-c w 0 m0 5 (vr w 11))))
+
+  ;; Write the 12 nonzero entries of the isotropic viscoelastic 6x6 tangent into zero-initialized out[toff..toff+35].
+  (defmacro put-iso-tan (out toff k0 ge)
+    `(let* ((k0# ,k0) (ge# ,ge) (to# ,toff)
+            (dg# (f64+ k0# (f64* 1.3333333333333333 ge#)))
+            (of# (f64- k0# (f64* 0.6666666666666666 ge#))))
+       (vw (vw (vw (vw (vw (vw (vw (vw (vw (vw (vw (vw ,out
+             to# dg#) (fx+ to# 1) of#) (fx+ to# 2) of#)
+             (fx+ to# 6) of#) (fx+ to# 7) dg#) (fx+ to# 8) of#)
+             (fx+ to# 12) of#) (fx+ to# 13) of#) (fx+ to# 14) dg#)
+             (fx+ to# 21) ge#) (fx+ to# 28) ge#) (fx+ to# 35) ge#)))
+
+  ;; Helper wrapper for single-step tangent emission.
+  (def- write-iso-tan ((out !f64-vec) (toff i64) (k0 f64) (ge f64)) -> !f64-vec
+    (put-iso-tan out toff k0 ge))
+
+  ;; Copy count contiguous lanes from src[soff..] into dst[doff..] in place.
+  (def- copy-lanes ((dst !f64-vec) (doff i64) (src &f64-vec) (soff i64) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) dst
+      (copy-lanes (vw dst (fx+ doff i) (vr src (fx+ soff i))) doff src soff (fx+ i 1) n)))
+
+  ;; Load validated ViscoState into scratch buffer w of length 20 + 6*M.
+  (def- load-visco ((st ViscoState) (m0 i64)) -> !f64-vec
+    (let* (((w0 !f64-vec) (copy-lanes (f64-vec-make (fx+ 20 (fx* 6 m0)) 0.0) 0 (viscostate-s0 st) 0 0 6)))
+      (copy-lanes w0 18 (viscostate-branches st) 0 0 (fx* 6 m0))))
+
+  ;; Advance one Simo-Hughes step in place on scratch w using unpacked Prony constants.
+  (def- visco-step-core ((ws f64-vec) (ts f64-vec) (m0 i64) (g0 f64) (k0 f64) (gi f64)
+                         (w !f64-vec) (eps f64-vec) (eoff i64) (dt f64)) -> !f64-vec
+    (let* ((e0 (vr eps eoff)) (e1 (vr eps (fx+ eoff 1))) (e2 (vr eps (fx+ eoff 2)))
+           (e3 (vr eps (fx+ eoff 3))) (e4 (vr eps (fx+ eoff 4))) (e5 (vr eps (fx+ eoff 5)))
+           (ev (f64+ e0 (f64+ e1 e2))) (em (f64* 0.3333333333333333 ev)) (p (f64* k0 ev))
+           (d0 (f64- e0 em)) (d1 (f64- e1 em)) (d2 (f64- 0.0 (f64+ d0 d1)))
+           (ns0 (f64* (f64* 2.0 g0) d0)) (ns1 (f64* (f64* 2.0 g0) d1)) (ns2 (f64* (f64* 2.0 g0) d2))
+           (ns3 (f64* g0 e3)) (ns4 (f64* g0 e4)) (ns5 (f64* g0 e5))
+           (ds0 (f64- ns0 (vr w 0))) (ds1 (f64- ns1 (vr w 1))) (ds2 (f64- ns2 (vr w 2)))
+           (ds3 (f64- ns3 (vr w 3))) (ds4 (f64- ns4 (vr w 4))) (ds5 (f64- ns5 (vr w 5)))
+           (dsd (f64+ (f64+ (f64* ds0 ds0) (f64+ (f64* ds1 ds1) (f64* ds2 ds2)))
+                  (f64* 2.0 (f64+ (f64* ds3 ds3) (f64+ (f64* ds4 ds4) (f64* ds5 ds5))))))
+           ((w1 !f64-vec) (vw (vw (vw (vw (vw (vw (vw (vw (vw (vw (vw (vw (vw (vw (vw (vw (vw (vw w
+                            0 ns0) 1 ns1) 2 ns2) 3 ns3) 4 ns4) 5 ns5)
+                            6 (f64+ p (f64* gi ns0))) 7 (f64+ p (f64* gi ns1))) 8 (f64+ p (f64* gi ns2)))
+                            9 (f64* gi ns3)) 10 (f64* gi ns4)) 11 (f64* gi ns5))
+                            12 ds0) 13 ds1) 14 ds2) 15 ds3) 16 ds4) 17 ds5)))
+      (update-branches ws ts g0 dt dsd 0 m0 w1 (f64* g0 gi) 0.0)))
+
+  ;; Execute one exact Simo-Hughes 3D viscoelastic step from state to new engineering strain over dt >= 0.
+  (def (mat-visco-step a b c) ((model a) (state b) (strain c) (dt f64)) -> (r/Result ViscoStepResult str)
+    (match (check-prony model)
+      ((r/Err why) (r/Err why))
+      ((r/Ok pm)
+       (let ((ws (pronymodel-weights pm)) (ts (pronymodel-taus pm))
+             (g0 (pronymodel-g0 pm)) (k0 (pronymodel-k0 pm)) (gi (pronymodel-g-inf pm))
+             (m0 (f64-vec-len (pronymodel-weights pm))))
+         (match (check-visco-state state m0)
+           ((r/Err why) (r/Err why))
+           ((r/Ok st)
+            (if (not (and (h/mat-shaped-f64? strain 6) (fin? dt) (fle 0.0 dt)))
+              (r/Err "mat: visco step requires finite length-6 engineering strain and dt >= 0")
+              (let* (((ev f64-vec) (narrow strain))
+                     (w (visco-step-core ws ts m0 g0 k0 gi (load-visco st m0) ev 0 dt))
+                     (tail (fx+ 18 (fx* 6 m0))) (ge (vr w tail)) (ds (vr w (fx+ tail 1)))
+                     (sig (emit-visco-sig (f64-vec-make 6 0.0) 0 w m0))
+                     (ns0 (copy-lanes (f64-vec-make 6 0.0) 0 w 0 0 6))
+                     (nbr (copy-lanes (f64-vec-make (fx* 6 m0) 0.0) 0 w 18 0 (fx* 6 m0)))
+                     (tan (write-iso-tan (f64-vec-make 36 0.0) 0 k0 ge)))
+                (if (and (fin? ge) (fin? ds) (h/mat-finite-vec? sig) (h/mat-finite-vec? ns0)
+                         (h/mat-finite-vec? nbr) (h/mat-finite-vec? tan))
+                  (r/Ok (make-viscostepresult sig (make-viscostate ns0 nbr) tan ge ds))
+                  (r/Err "mat: nonfinite viscoelastic step response"))))))))))
+
+  ;; Verify every time step in dts is finite and nonnegative.
+  (def- nonneg-dts? ((dts f64-vec) (i i64) (n i64)) -> bool
+    (or (fx>= i n)
+        (let ((d (vr dts i))) (and (fin? d) (fle 0.0 d) (nonneg-dts? dts (fx+ i 1) n)))))
+
+  ;; Freeze completed viscoelastic history arrays and verify finiteness before returning ViscoHistory.
+  (def- finish-visco-hist ((n i64) (m0 i64) (w f64-vec) (sigs f64-vec) (tans f64-vec) (diss f64-vec))
+    -> (r/Result ViscoHistory str)
+    (let ((ns0 (copy-lanes (f64-vec-make 6 0.0) 0 w 0 0 6))
+          (nbr (copy-lanes (f64-vec-make (fx* 6 m0) 0.0) 0 w 18 0 (fx* 6 m0))))
+      (if (and (h/mat-finite-vec? ns0) (h/mat-finite-vec? nbr) (h/mat-finite-vec? sigs)
+               (h/mat-finite-vec? tans) (h/mat-finite-vec? diss))
+        (r/Ok (make-viscohistory n sigs tans diss (make-viscostate ns0 nbr)))
+        (r/Err "mat: nonfinite viscoelastic history response"))))
+
+  ;; Integrate T sequential viscoelastic steps in place with hoisted constants and inline output writes for PWF.
+  (def- visco-hist-loop ((ws f64-vec) (ts f64-vec) (g0 f64) (k0 f64) (gi f64) (eps f64-vec) (dts f64-vec)
+                         (i i64) (n i64) (m0 i64) (tail i64)
+                         (w !f64-vec) (sigs !f64-vec) (tans !f64-vec) (diss !f64-vec))
+    -> (r/Result ViscoHistory str)
+    (if (fx>= i n) (finish-visco-hist n m0 w sigs tans diss)
+      (let* ((soff (fx* i 6)) (toff (fx* i 36))
+             ((w1 !f64-vec) (visco-step-core ws ts m0 g0 k0 gi w eps soff (vr dts i)))
+             (ge (vr w1 tail)) (ds (vr w1 (fx+ tail 1)))
+             ((sigs1 !f64-vec) (emit-visco-sig sigs soff w1 m0))
+             ((tans1 !f64-vec) (put-iso-tan tans toff k0 ge))
+             ((diss1 !f64-vec) (vw diss i ds)))
+        (visco-hist-loop ws ts g0 k0 gi eps dts (fx+ i 1) n m0 tail w1 sigs1 tans1 diss1))))
+
+  ;; Integrate a packed sequence of T engineering strains (length 6*T) and T time steps under MatLimits.
+  (def (mat-visco-history a b c d e) ((model a) (init-state b) (strains c) (dts d) (limits e))
+    -> (r/Result ViscoHistory str)
+    (match (check-prony model)
+      ((r/Err why) (r/Err why))
+      ((r/Ok pm)
+       (let ((ws (pronymodel-weights pm)) (ts (pronymodel-taus pm))
+             (g0 (pronymodel-g0 pm)) (k0 (pronymodel-k0 pm)) (gi (pronymodel-g-inf pm))
+             (m0 (f64-vec-len (pronymodel-weights pm))))
+         (match (check-visco-state init-state m0)
+           ((r/Err why) (r/Err why))
+           ((r/Ok st)
+            (match (h/mat-limits-budget limits)
+              ((r/Err why) (r/Err why))
+              ((r/Ok lim)
+               (if (not (and (f64-vecp strains) (f64-vecp dts)))
+                 (r/Err "mat: visco history requires f64-vec strains and dts")
+                 (let* (((ev f64-vec) (narrow strains)) ((dv f64-vec) (narrow dts))
+                        (n (f64-vec-len dv)) (ne (f64-vec-len ev)))
+                   (if (not (and (fx>= n 1) (fx= ne (fx* 6 n)) (fx<= n (at lim 0))
+                                 (fx<= n (fx/ (at lim 2) 36)) (fx<= (fx+ 20 (fx* 6 m0)) (at lim 2))
+                                 (h/mat-finite-vec? ev) (nonneg-dts? dv 0 n)))
+                     (r/Err "mat: visco history dimensions exceed MatLimits or contain invalid strains/dts")
+                     (visco-hist-loop ws ts g0 k0 gi ev dv 0 n m0 (fx+ 18 (fx* 6 m0)) (load-visco st m0)
+                       (f64-vec-make (fx* 6 n) 0.0) (f64-vec-make (fx* 36 n) 0.0) (f64-vec-make n 0.0))))))))))))))
+

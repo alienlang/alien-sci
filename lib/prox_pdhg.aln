@@ -1,0 +1,307 @@
+;;; Certified total variation image denoising and active-set conditional gradients.
+(module prox_pdhg
+  (export RofFit roffit-u roffit-dual roffit-gap roffit-iterations prox-rof-tv2d prox-rof-tv2d-fixed
+          WolfeFit wolfefit-x wolfefit-gap wolfefit-iterations wolfefit-away-steps prox-frank-wolfe)
+  (import result :as r)
+  (import prox_ops :as p)
+  (import mesh_core :as mc)
+
+  ;; Scalar magnitude for bounded finite arithmetic.
+  (def- absf ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+
+  ;; Select the smaller finite scalar.
+  (def- minf ((a f64) (b f64)) -> f64 (if (f64< a b) a b))
+
+  ;; Select the larger finite scalar.
+  (def- maxf ((a f64) (b f64)) -> f64 (if (f64> a b) a b))
+
+  ;; Clip into the closed interval [-radius, radius].
+  (def- clip ((x f64) (radius f64)) -> f64
+    (minf radius (maxf (f64- 0.0 radius) x)))
+
+  ;; Stable two-lane norm, including for a vanishing component.
+  (def- hypot ((x f64) (y f64)) -> f64
+    (let* ((a (absf x)) (b (absf y)) (m (maxf a b)))
+      (if (f64= m 0.0) 0.0
+        (let ((q (f64/ (minf a b) m))) (f64* m (f64sqrt (f64+ 1.0 (f64* q q))))))))
+
+  ;; Leave headroom for differences, forward/adjoint reductions and squared objectives.
+  (def- data-bounded? ((x f64-vec) (i i64)) -> bool
+    (or (fx= i (f64-vec-len x))
+        (let ((a (absf (f64-vec-ref x i))))
+          (and (not (f64> a 1.0e120)) (f64= a a) (data-bounded? x (fx+ i 1))))))
+
+  ;; The dual is packed as horizontal and vertical planes with absent edges equal to zero.
+  (struct RofFit (u f64-vec) (dual f64-vec) (gap f64) (iterations int))
+
+  ;; The sweep state is [horizontal dual | vertical dual | primal | extrapolated primal].
+  (def- rof-seed ((y f64-vec) (n i64) (i i64) (buf !f64-vec)) -> !f64-vec
+    (if (fx= i n) buf
+      (let ((v (f64-vec-ref y i)))
+        (rof-seed y n (fx+ i 1) (f64-vec-set (f64-vec-set buf (fx+ (fx* 2 n) i) v) (fx+ (fx* 3 n) i) v)))))
+
+  ;; Update the two dual planes in place, using the untouched extrapolated primal plane.
+  (def- dual-step ((w i64) (n i64) (lam f64) (iso bool) (radius f64) (i i64) (col i64) (buf !f64-vec)) -> !f64-vec
+    (if (fx= i n) buf
+      (let* ((c1 (fx+ col 1)) (end (fx= c1 w)) (down (fx+ i w)) (bar (fx+ (fx* 3 n) i))
+             (x (f64-vec-ref buf bar)) (j (fx+ n i))
+             (a (if end 0.0 (f64+ (f64-vec-ref buf i) (f64* 0.35 (f64- (f64-vec-ref buf (fx+ bar 1)) x)))))
+             (b (if (fx>= down n) 0.0 (f64+ (f64-vec-ref buf j) (f64* 0.35 (f64- (f64-vec-ref buf (fx+ bar w)) x)))))
+             (k (cond
+                  ((not iso) 1.0)
+                  ((f64= lam 0.0) 0.0)
+                  ((f64> radius 1.0e-140)
+                   (let ((square (f64+ (f64* a a) (f64* b b))))
+                     (if (f64> square (f64* radius radius)) (f64/ radius (f64sqrt square)) 1.0)))
+                  (t (let ((r (hypot a b))) (if (f64> r radius) (f64/ radius r) 1.0))))))
+        (dual-step w n lam iso radius (fx+ i 1) (if end 0 c1)
+                   (f64-vec-set (f64-vec-set buf i (if iso (f64* k a) (clip a lam))) j
+                                (if iso (f64* k b) (clip b lam)))))))
+
+  ;; Horizontal dual candidate p_h[i] + tau (bar[i+1] - x) of an interior lane, where x = bar[i] (plane 3n).
+  (defmacro rof-h-cand (buf n i x)
+    `(f64+ (f64-vec-ref ,buf ,i) (f64* 0.35 (f64- (f64-vec-ref ,buf (fx+ (fx* 3 ,n) (fx+ ,i 1))) ,x))))
+
+  ;; Vertical dual candidate p_v[i] + tau (bar[i+w] - x), or the literal zero on the last row (`low`).
+  (defmacro rof-v-cand (buf n w low i x)
+    `(if ,low 0.0
+       (f64+ (f64-vec-ref ,buf (fx+ ,n ,i)) (f64* 0.35 (f64- (f64-vec-ref ,buf (fx+ (fx* 3 ,n) (fx+ ,i ,w))) ,x)))))
+
+  ;; Isotropic projection factor of `dual-step`'s normal-radius branch, the norm compared in squared form.
+  (defmacro rof-k (a b radius r2)
+    `(let ((rk-sq (f64+ (f64* ,a ,a) (f64* ,b ,b))))
+       (if (f64> rk-sq ,r2) (f64/ ,radius (f64sqrt rk-sq)) 1.0)))
+
+  ;; Primal update of lane i from the updated dual planes and the primal plane at 2n; `left` is the left dual
+  ;; edge expression and `top` marks the first row, which has no upper edge.
+  (defmacro rof-v (y buf n w c top i x left)
+    `(let ((rv-adj (f64- (f64+ ,left (if ,top 0.0 (f64-vec-ref ,buf (fx- (fx+ ,n ,i) ,w))))
+                         (f64+ (f64-vec-ref ,buf ,i) (f64-vec-ref ,buf (fx+ ,n ,i))))))
+       (f64+ ,x (f64* ,c (f64- (f64- (f64-vec-ref ,y ,i) ,x) rv-adj)))))
+
+  ;; Isotropic dual lanes [i, stop) of one row, one lane per step, each with a right neighbor.
+  (def- dual-iso-lanes ((w i64) (n i64) (radius f64) (r2 f64) (low bool) (i i64) (stop i64) (buf !f64-vec)) -> !f64-vec
+    (if (fx>= i stop) buf
+      (let* ((x (f64-vec-ref buf (fx+ (fx* 3 n) i))) (a (rof-h-cand buf n i x)) (b (rof-v-cand buf n w low i x))
+             (k (rof-k a b radius r2)))
+        (dual-iso-lanes w n radius r2 low (fx+ i 1) stop
+                        (f64-vec-set (f64-vec-set buf i (f64* k a)) (fx+ n i) (f64* k b))))))
+
+  ;; Isotropic dual lanes [i, stop) of one row two at a time. Both factors are formed before either lane is
+  ;; stored, so the two sqrt/div chains of a projected pair overlap; an odd tail lane goes to `dual-iso-lanes`.
+  (def- dual-iso-pairs ((w i64) (n i64) (radius f64) (r2 f64) (low bool) (i i64) (stop i64) (buf !f64-vec)) -> !f64-vec
+    (if (fx>= (fx+ i 1) stop) (dual-iso-lanes w n radius r2 low i stop buf)
+      (let* ((i1 (fx+ i 1)) (x0 (f64-vec-ref buf (fx+ (fx* 3 n) i))) (x1 (f64-vec-ref buf (fx+ (fx* 3 n) i1)))
+             (a0 (rof-h-cand buf n i x0)) (a1 (rof-h-cand buf n i1 x1))
+             (b0 (rof-v-cand buf n w low i x0)) (b1 (rof-v-cand buf n w low i1 x1))
+             (k0 (rof-k a0 b0 radius r2)) (k1 (rof-k a1 b1 radius r2))
+             ((d0 !f64-vec) (f64-vec-set (f64-vec-set buf i (f64* k0 a0)) (fx+ n i) (f64* k0 b0))))
+        (dual-iso-pairs w n radius r2 low (fx+ i 2) stop
+                        (f64-vec-set (f64-vec-set d0 i1 (f64* k1 a1)) (fx+ n i1) (f64* k1 b1))))))
+
+  ;; Row-major isotropic dual sweep for a normal radius: the lane updates of `dual-step` with the boundary
+  ;; tests hoisted to rows. The last lane of a row has no horizontal edge (difference literal zero).
+  (def- dual-iso-rows ((w i64) (n i64) (radius f64) (r2 f64) (row i64) (buf !f64-vec)) -> !f64-vec
+    (if (fx>= row n) buf
+      (let* ((e (fx+ row (fx- w 1))) (low (fx>= (fx+ row w) n))
+             ((d !f64-vec) (dual-iso-pairs w n radius r2 low row e buf))
+             (a 0.0) (b (rof-v-cand d n w low e (f64-vec-ref d (fx+ (fx* 3 n) e)))) (k (rof-k a b radius r2)))
+        (dual-iso-rows w n radius r2 (fx+ row w) (f64-vec-set (f64-vec-set d e (f64* k a)) (fx+ n e) (f64* k b))))))
+
+  ;; Uses the row-major isotropic kernel whenever `dual-step` would take its normal-radius branch.
+  (def- dual-sweep ((w i64) (n i64) (lam f64) (iso bool) (radius f64) (buf !f64-vec)) -> !f64-vec
+    (if (and iso (not (f64= lam 0.0)) (f64> radius 1.0e-140))
+      (dual-iso-rows w n radius (f64* radius radius) 0 buf)
+      (dual-step w n lam iso radius 0 0 buf)))
+
+  ;; Primal lanes [i, stop) of one row past its first column: update and extrapolate each lane once.
+  (def- primal-lanes ((y f64-vec) (w i64) (n i64) (c f64) (top bool) (i i64) (stop i64) (buf !f64-vec)) -> !f64-vec
+    (if (fx>= i stop) buf
+      (let* ((k (fx+ (fx* 2 n) i)) (x (f64-vec-ref buf k)) (v (rof-v y buf n w c top i x (f64-vec-ref buf (fx- i 1)))))
+        (primal-lanes y w n c top (fx+ i 1) stop (f64-vec-set (f64-vec-set buf k v) (fx+ k n) (f64+ v (f64- v x)))))))
+
+  ;; Update and extrapolate each primal lane once, row by row; the first lane of a row has no left dual edge.
+  ;; Only the updated dual planes are read.
+  (def- primal-step ((y f64-vec) (w i64) (n i64) (c f64) (row i64) (buf !f64-vec)) -> !f64-vec
+    (if (fx>= row n) buf
+      (let* ((top (fx< row w)) (k (fx+ (fx* 2 n) row)) (x (f64-vec-ref buf k)) (v (rof-v y buf n w c top row x 0.0)))
+        (primal-step y w n c (fx+ row w)
+                     (primal-lanes y w n c top (fx+ row 1) (fx+ row w)
+                                   (f64-vec-set (f64-vec-set buf k v) (fx+ k n) (f64+ v (f64- v x))))))))
+
+  ;; Copy one range out of the private workspace when producing the final witness.
+  (def- extract ((buf f64-vec) (start i64) (n i64) (i i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i n) out
+      (extract buf start n (fx+ i 1) (f64-vec-set out i (f64-vec-ref buf (fx+ start i))))))
+
+  ;; Guard and freeze both components of the final witness, not the extrapolation plane.
+  (def- rof-result ((buf f64-vec) (n i64) (gap f64) (iter i64)) -> (r/Result RofFit str)
+    (let* ((n2 (fx* 2 n)) (u (extract buf n2 n 0 (f64-vec-make n 0.0)))
+           (p (extract buf 0 n2 0 (f64-vec-make n2 0.0))))
+      (if (and (mc/f64-vec-all-finite? u) (mc/f64-vec-all-finite? p)) (r/Ok (make-roffit u p gap iter))
+        (r/Err "prox: nonfinite ROF iterate"))))
+
+  ;; Evaluate the gap without subtracting two close objectives or sharing the sweep buffer.
+  (def- rof-gap ((y f64-vec) (w i64) (n i64) (lam f64) (iso bool) (tol f64) (iter i64) (steps i64)
+                  (i i64) (col i64) (s f64) (c f64) (buf !f64-vec)) -> (r/Result RofFit str)
+    (if (fx= i n)
+      (cond
+        ((not (mc/f64-finite? s)) (r/Err "prox: ROF gap not representable"))
+        ((or (f64< s tol) (and (fx= iter steps) (f64= tol 0.0))) (rof-result buf n s iter))
+        ((fx= iter steps) (r/Err "prox: ROF tolerance not reached"))
+        (t (rof-sweep y w n lam iso tol iter steps buf)))
+      (let* ((c1 (fx+ col 1)) (end (fx= c1 w)) (j (fx+ n i)) (k (fx+ (fx* 2 n) i)) (x (f64-vec-ref buf k))
+             (a (if end 0.0 (f64- (f64-vec-ref buf (fx+ k 1)) x)))
+             (b (if (fx>= (fx+ i w) n) 0.0 (f64- (f64-vec-ref buf (fx+ k w)) x)))
+             (term (f64* lam (if iso (hypot a b) (f64+ (absf a) (absf b)))))
+             (pa (f64-vec-ref buf i)) (pb (f64-vec-ref buf j))
+             (left (if (fx= col 0) 0.0 (f64-vec-ref buf (fx- i 1))))
+             (up (if (fx< i w) 0.0 (f64-vec-ref buf (fx- j w))))
+             (delta (f64- x (f64-vec-ref y i)))
+             (e (f64+ delta (f64- (f64+ left up) (f64+ pa pb))))
+             (rounding (f64* 1.7763568394002505e-15
+                              (f64+ (absf delta) (f64+ (f64+ (absf left) (absf up)) (f64+ (absf pa) (absf pb))))))
+             (bound (f64+ (absf e) rounding)) (dot (f64+ (f64* a pa) (f64* b pb)))
+             (gap (f64+ (f64* 0.5 (f64* bound bound))
+                        (f64+ (maxf 0.0 (f64- term dot)) (f64* 3.552713678800501e-15 term))))
+             (q (f64- gap c)) (s1 (f64+ s q)))
+        (rof-gap y w n lam iso tol iter steps (fx+ i 1) (if end 0 c1) s1 (f64- (f64- s1 s) q) buf))))
+
+  ;; No allocations occur inside a sweep; the affine state survives between checks.
+  (def- rof-sweep ((y f64-vec) (w i64) (n i64) (lam f64) (iso bool) (tol f64) (iter i64) (steps i64)
+                    (buf !f64-vec)) -> (r/Result RofFit str)
+    (rof-loop y w n lam iso tol (fx+ iter 1) steps
+              (primal-step y w n (f64/ 0.35 1.35) 0 (dual-sweep w n lam iso (f64* 0.9999999999999991 lam) buf))))
+
+  ;; Check the initial point and every eighth sweep, including the final one.
+  (def- rof-loop ((y f64-vec) (w i64) (n i64) (lam f64) (iso bool) (tol f64) (i i64) (steps i64)
+                   (buf !f64-vec)) -> (r/Result RofFit str)
+    (if (or (fx= i steps) (and (f64> tol 0.0) (fx= (fxmod i 8) 0)))
+      (rof-gap y w n lam iso tol i steps 0 0 0.0 0.0 buf)
+      (rof-sweep y w n lam iso tol i steps buf)))
+
+  ;; Bound the flat four-plane workspace and leave headroom in the polar radius.
+  (def- (rof lim) ((y f64-vec) (rows i64) (cols i64) (lambda f64) (iso bool) (tol f64) (steps i64) (l lim))
+    -> (r/Result RofFit str)
+    (if (and (p/prox-shape-valid? rows cols l) (p/prox-shape-valid? (fx* 4 rows) cols l)
+             (p/prox-iterations-valid? steps l) (fx= (f64-vec-len y) (fx* rows cols))
+             (mc/f64-finite? lambda) (or (f64= lambda 0.0) (not (f64< lambda 1.0e-280))) (not (f64> lambda 1.0e120))
+             (mc/f64-finite? tol) (data-bounded? y 0))
+      (let ((n (f64-vec-len y)))
+        (rof-loop y cols n lambda iso tol 0 steps (rof-seed y n 0 (f64-vec-make (fx* 4 n) 0.0))))
+      (r/Err "prox: invalid ROF input")))
+
+  ;; Certify an absolute primal-dual gap for isotropic (t) or anisotropic (nil) ROF.
+  (def (prox-rof-tv2d lim) ((y f64-vec) (rows int) (cols int) (lambda f64) (iso bool) (tol f64) (steps int) (l lim))
+    -> (r/Result RofFit str)
+    (if (and (fixnump rows) (fixnump cols) (fixnump steps) (f64> tol 0.0)) (rof y rows cols lambda iso tol steps l)
+      (r/Err "prox: invalid ROF dimensions or tolerance")))
+
+  ;; Fixed-iteration PDHG, with the final gap returned even if not small.
+  (def (prox-rof-tv2d-fixed lim) ((y f64-vec) (rows int) (cols int) (lambda f64) (iso bool) (steps int) (l lim))
+    -> (r/Result RofFit str)
+    (if (and (fixnump rows) (fixnump cols) (fixnump steps)) (rof y rows cols lambda iso 0.0 steps l)
+      (r/Err "prox: invalid ROF dimensions")))
+
+  ;; Report the Frank-Wolfe gap and count how often the away direction won.
+  (struct WolfeFit (x f64-vec) (gap f64) (iterations int) (away-steps int))
+
+  ;; Evaluate one factor row, preserving the scalar reduction order.
+  (def- fw-dot ((a f64-vec) (x f64-vec) (base i64) (j i64) (n i64) (s f64)) -> f64
+    (if (fx= j n) s (fw-dot a x base (fx+ j 1) n (f64+ s (f64* (f64-vec-ref a (fx+ base j)) (f64-vec-ref x j))))))
+
+  ;; Apply the factor A (never build the Hessian A^T A).
+  (def- fw-mul ((a f64-vec) (x f64-vec) (r i64) (m i64) (n i64) (out !f64-vec)) -> f64-vec
+    (if (fx= r m) out
+      (fw-mul a x (fx+ r 1) m n (f64-vec-set out r (fw-dot a x (fx* r n) 0 n 0.0)))))
+
+  ;; Accumulate one coordinate of A^T v.
+  (def- fw-tcol ((a f64-vec) (v f64-vec) (r i64) (m i64) (n i64) (j i64) (s f64)) -> f64
+    (if (fx= r m) s
+      (fw-tcol a v (fx+ r 1) m n j (f64+ s (f64* (f64-vec-ref v r) (f64-vec-ref a (fx+ (fx* r n) j)))))))
+
+  ;; Full gradient of 0.5 ||Ax||^2 - c^T x.
+  (def- fw-gradient ((a f64-vec) (v f64-vec) (c f64-vec) (m i64) (n i64) (j i64) (out !f64-vec)) -> f64-vec
+    (if (fx= j n) out
+      (fw-gradient a v c m n (fx+ j 1)
+                   (f64-vec-set out j (f64- (fw-tcol a v 0 m n j 0.0) (f64-vec-ref c j))))))
+
+  ;; Map positive and negative vertices to the same coordinate basis.
+  (def- atom ((v f64-vec) (i i64) (n i64)) -> f64
+    (if (fx< i n) (f64-vec-ref v i) (f64- 0.0 (f64-vec-ref v (fx- i n)))))
+
+  ;; Sum active masses compensating rounding before the next exact direction choice.
+  (def- mass ((w f64-vec) (i i64) (s f64) (c f64)) -> f64
+    (if (fx= i (f64-vec-len w)) s
+      (let* ((v (f64- (f64-vec-ref w i) c)) (s1 (f64+ s v)))
+        (mass w (fx+ i 1) s1 (f64- (f64- s1 s) v)))))
+
+  ;; Reconstruct a feasible primal point from the normalized convex combination.
+  (def- fw-point ((w f64-vec) (sum f64) (n i64) (i i64) (l1 bool) (out !f64-vec)) -> f64-vec
+    (if (fx= i n) out
+      (let ((a (f64-vec-ref w i)) (b (if l1 (f64-vec-ref w (fx+ n i)) 0.0)))
+        (fw-point w sum n (fx+ i 1) l1 (f64-vec-set out i (f64/ (f64- a b) sum))))))
+
+  ;; Select the global minimum and active maximum with deterministic first-index ties.
+  (def- extremes ((g f64-vec) (w f64-vec) (i i64) (n i64) (lo i64) (hi i64)) -> (values i64 i64)
+    (if (fx= i (f64-vec-len w)) (values lo hi)
+      (let* ((a (atom g i n)) (l (if (f64< a (atom g lo n)) i lo))
+             (h (if (and (f64> (f64-vec-ref w i) 0.0) (or (fx< hi 0) (f64> a (atom g hi n)))) i hi)))
+        (extremes g w (fx+ i 1) n l h))))
+
+  ;; Accumulate both gaps as sums of nonnegative weighted vertex differences.
+  (def- gaps ((g f64-vec) (w f64-vec) (n i64) (i i64) (a f64) (b f64) (fw f64) (away f64)) -> (values f64 f64)
+    (if (fx= i (f64-vec-len w)) (values fw away)
+      (let ((v (atom g i n)) (s (f64-vec-ref w i)))
+        (if (f64= s 0.0) (gaps g w n (fx+ i 1) a b fw away)
+          (gaps g w n (fx+ i 1) a b (f64+ fw (f64* s (f64- v a))) (f64+ away (f64* s (f64- b v))))))))
+
+  ;; Compute ||Ad||² directly using the selected signed column and current Ax.
+  (def- curvature ((a f64-vec) (ax f64-vec) (m i64) (n i64) (idx i64) (r i64) (sum f64)) -> f64
+    (if (fx= r m) sum
+      (let* ((j (if (fx< idx n) idx (fx- idx n))) (v (f64-vec-ref a (fx+ (fx* r n) j)))
+             (d (f64- (if (fx< idx n) v (f64- 0.0 v)) (f64-vec-ref ax r))))
+        (curvature a ax m n idx (fx+ r 1) (f64+ sum (f64* d d))))))
+
+  ;; Update the weights with explicit drops at the away boundary.
+  (def- mix ((w f64-vec) (den f64) (idx i64) (step f64) (away bool) (drop bool) (i i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i (f64-vec-len w)) out
+      (let* ((a (f64/ (f64-vec-ref w i) den)) (own (fx= i idx))
+             (v (cond (away (if own (if drop 0.0 (maxf 0.0 (f64- a (f64* step (f64- 1.0 a)))))
+                                (f64+ a (f64* step a))))
+                      (t (f64+ (f64* (f64- 1.0 step) a) (if own step 0.0))))))
+        (mix w den idx step away drop (fx+ i 1) (f64-vec-set out i v)))))
+
+  ;; Away-step Frank-Wolfe with exact quadratic line search, not a preset step or pairwise swap.
+  (def- fw-loop ((a f64-vec) (c f64-vec) (m i64) (n i64) (w f64-vec) (l1 bool) (tol f64) (i i64) (steps i64) (away-n i64))
+    -> (r/Result WolfeFit str)
+    (let* ((sum (mass w 0 0.0 0.0)) (x (fw-point w sum n 0 l1 (f64-vec-make n 0.0)))
+           (ax (fw-mul a x 0 m n (f64-vec-make m 0.0))) (g (fw-gradient a ax c m n 0 (f64-vec-make n 0.0))))
+      (if (not (and (f64> sum 0.0) (mc/f64-vec-all-finite? g))) (r/Err "prox: nonfinite Frank-Wolfe gradient")
+        (bind (lo hi) (extremes g w 0 n 0 -1)
+          (if (fx< hi 0) (r/Err "prox: empty Frank-Wolfe active set")
+            (bind (fw ag) (gaps g w n 0 (atom g lo n) (atom g hi n) 0.0 0.0)
+              (let ((gap (f64/ fw sum)))
+                (cond
+                  ((not (mc/f64-finite? gap)) (r/Err "prox: Wolfe gap not representable"))
+                  ((f64< gap tol) (r/Ok (make-wolfefit x gap i away-n)))
+                  ((fx= i steps) (r/Err "prox: Wolfe tolerance not reached"))
+                  (t (let* ((weight (f64-vec-ref w hi)) (rest (f64- sum weight))
+                            (away (and (f64> ag fw) (f64> rest 0.0))) (idx (if away hi lo))
+                            (bound (if away (f64/ weight rest) 1.0))
+                            (num (if away (f64/ ag sum) gap)) (den (curvature a ax m n idx 0 0.0))
+                            (step (if (f64> den 0.0) (minf bound (f64/ num den)) bound))
+                            (v (mix w sum idx step away (f64= step bound) 0 (f64-vec-make (f64-vec-len w) 0.0))))
+                       (fw-loop a c m n v l1 tol (fx+ i 1) steps (if away (fx+ away-n 1) away-n))))))))))))
+
+  ;; Minimize a convex quadratic over a unit simplex or a centered unit l1 ball.
+  (def (prox-frank-wolfe lim) ((a f64-vec) (c f64-vec) (rows int) (cols int) (l1 bool) (tol f64) (steps int) (l lim))
+    -> (r/Result WolfeFit str)
+    (if (and (fixnump rows) (fixnump cols) (fixnump steps) (p/prox-shape-valid? rows cols l)
+             (p/prox-iterations-valid? steps l) (p/prox-shape-valid? (if l1 2 1) cols l)
+             (fx= (fx* rows cols) (f64-vec-len a)) (fx= cols (f64-vec-len c))
+             (mc/f64-finite? tol) (f64> tol 0.0) (data-bounded? a 0) (data-bounded? c 0))
+      (let ((w (if l1 (f64-vec-set (f64-vec-set (f64-vec-make (fx* 2 cols) 0.0) 0 0.5) cols 0.5)
+                 (f64-vec-set (f64-vec-make cols 0.0) 0 1.0))))
+        (fw-loop a c rows cols w l1 tol 0 steps 0))
+      (r/Err "prox: invalid Frank-Wolfe input"))))

@@ -1,4 +1,4 @@
-"""Typed reference port of exp.nlp_sqp, exp.nlp_qp, exp.nlp_ipm and exp.nlp_linalg for the six-language benchmark.
+"""Typed reference port of nlp_sqp, nlp_qp, nlp_ipm and nlp_linalg for the six-language benchmark.
 
 The Python arm runs this file with NumPy storage; emit_port.py translates the same functions to C, Rust, Go and
 JavaScript. Annotations: V is a float array, P an int array; arrays come only from zeros/izeros. Problem ids:

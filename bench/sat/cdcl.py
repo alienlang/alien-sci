@@ -2,7 +2,7 @@
 """bench/sat/cdcl.py -- MiniSat-class CDCL comparator for bench/sat (CPython).
 
 A line-for-line port of bench/sat/cdcl.c implementing the exact search of bench/sat/README.md, so conflict,
-decision and propagation counts match the C, Go, Node.js and Alien (lib/exp/sat_cdcl_kernel.aln) solvers. Plain lists
+decision and propagation counts match the C, Go, Node.js and Alien (lib/sat_cdcl_kernel.aln) solvers. Plain lists
 hold every array; each long watch list is a flat list of (cref, blocker) pairs.
 
 Usage: python3 cdcl.py FILE.cnf [PROOF.drat]

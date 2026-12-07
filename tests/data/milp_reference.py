@@ -115,10 +115,10 @@ def main():
     terms = [as_alien(case) for case in cases()]
     cuts = list(gmi_cases())
     print(''';;; Generated from independently solved SciPy/HiGHS cases.
-(import exp.milp :as m)
-(import exp.milp_simplex :as lp)
-(import exp.stats_num :as n)
-(import exp.milp_cut :as cut)
+(import milp :as m)
+(import milp_simplex :as lp)
+(import stats_num :as n)
+(import milp_cut :as cut)
 (import result :as r)
 
 ;; Each case checks the objective independently and checks the returned source-space certificate.

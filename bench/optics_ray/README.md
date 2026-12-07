@@ -40,5 +40,5 @@ Inputs use native binary64 and fixed-width index arithmetic, with JS `Number`
 and `Math.imul` rather than `BigInt`. Quantization is
 `floor(value * 100000 + 0.5)`, folded in order into a 32-bit checksum. This is a
 reproducibility check for the fixtures, not evidence of bitwise cross-language
-floating-point equality. See the [optics API and oracle guide](../../lib/exp/README.md#expoptics_ray-expoptics_gauss-and-expoptics_zernike)
+floating-point equality. See the [optics API and oracle guide](../../lib/README.md#optics_ray-optics_gauss-and-optics_zernike)
 for physical tolerances and sign conventions.

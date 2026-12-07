@@ -1,6 +1,6 @@
 # Aerodynamics comparison
 
-The [experimental package catalog](../../lib/exp/README.md#expaero_panel-expaero_vlm-and-expaero_gas) describes the solver APIs. Timings and raw samples live in [`results.json`](results.json).
+The [library package catalog](../../lib/README.md#aero_panel-aero_vlm-and-aero_gas) describes the solver APIs. Timings and raw samples live in [`results.json`](results.json).
 
 ## Workloads
 

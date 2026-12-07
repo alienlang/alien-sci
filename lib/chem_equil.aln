@@ -1,0 +1,849 @@
+;;; NASA-7 ideal-gas thermochemistry, constant-T/P equilibrium and aqueous acid speciation.
+(module chem_equil
+  (import result :as r)
+  (import macros)
+  (import chem_stoich :as c)
+  (import ml.math_pure :as m)
+  (import stiff_core :as lin)
+  (import rational :as q)
+  (import rational_mat :as rm)
+  (export chem-nasa7-eval chem-gibbs-equil chem-aqueous-ph chem-aqueous-log-gamma)
+
+  ;; Ordered finiteness test without a platform-specific NaN payload.
+  (defmacro fin? (x) `(let ((v# ,x)) (f64= (f64- v# v#) 0.0)))
+
+  ;; Inline packed reads in deterministic scalar reductions.
+  (defmacro lane (v i) `(f64-vec-ref ,v ,i))
+
+  ;; Keep an f64 parameter out of bare value positions so private callees retain the unboxed f64 ABI.
+  (defmacro fraw (x) `(f64- ,x 0.0))
+
+  ;; Inline magnitude for residuals and line searches without boxing or call overhead.
+  (defmacro absf (x)
+    (if (symbolp x) `(if (f64< ,x 0.0) (f64- 0.0 ,x) (f64- ,x 0.0))
+      `(let ((v# ,x)) (if (f64< v# 0.0) (f64- 0.0 v#) v#))))
+
+  ;; One in-place fused row-elimination update aug[u] -= m * aug[v], evaluating aug once.
+  (defmacro elim-at (aug u v m)
+    `(let* (((a# !f64-vec) ,aug) (u# ,u) (v# ,v) (x# (f64- (f64-vec-ref a# u#) (f64* ,m (f64-vec-ref a# v#)))))
+       (f64-vec-set a# u# x#)))
+
+  ;; In-place f64-vec accumulation out[idx] += delta, evaluating out once.
+  (defmacro add-at! (out idx delta)
+    `(let* (((o# !f64-vec) ,out) (i# ,idx) (v# (f64+ (f64-vec-ref o# i#) ,delta)))
+       (f64-vec-set o# i# v#)))
+
+  ;; Validate numeric payloads in [i, stop) before applying any polynomial or logarithm.
+  (def- finite-range? ((v &f64-vec) (i i64) (stop i64)) -> bool
+    (or (fx>= i stop) (and (fin? (lane v i)) (finite-range? v (fx+ i 1) stop))))
+
+  ;; Fast finiteness test for packed f64 vectors using one SIMD sum before scalar fallback.
+  (def- finite? ((v &f64-vec)) -> bool
+    (let ((n (f64-vec-len v)))
+      (if (fx<= n 4) (finite-range? v 0 n) (or (fin? (f64-vec-sum v)) (finite-range? v 0 n)))))
+
+  ;; NASA-7 returns (Cp, H, S, G, G/RT) in molar SI units for the supplied temperature range's coefficients.
+  (def chem-nasa7-eval ((a f64-vec) (temp f64)) -> (r/Result (tuple f64 f64 f64 f64 f64) str)
+    (if (not (and (fx= (f64-vec-len a) 7) (finite-range? a 0 7) (fin? temp) (f64> temp 0.0)))
+      (r/Err "chem: invalid NASA-7 state")
+      (let* ((r0 8.31446261815324) (rt (f64* r0 temp))
+             (a0 (lane a 0)) (a1 (lane a 1)) (a2 (lane a 2)) (a3 (lane a 3)) (a4 (lane a 4))
+             (cp (f64* r0 (f64+ a0 (f64* temp (f64+ a1 (f64* temp (f64+ a2 (f64* temp (f64+ a3 (f64* temp a4))))))))))
+             (h (f64* r0 (f64+ (lane a 5) (f64* temp (f64+ a0
+                   (f64* temp (f64+ (f64/ a1 2.0) (f64* temp (f64+ (f64/ a2 3.0)
+                     (f64* temp (f64+ (f64/ a3 4.0) (f64* temp (f64/ a4 5.0)))))))))))))
+             (s (f64* r0 (f64+ (f64+ (lane a 6) (f64* a0 (m/log temp)))
+                   (f64* temp (f64+ a1 (f64* temp (f64+ (f64/ a2 2.0)
+                     (f64* temp (f64+ (f64/ a3 3.0) (f64* temp (f64/ a4 4.0)))))))))))
+             (g (f64- h (f64* temp s))) (grt (f64/ g rt)))
+        (if (and (fin? cp) (fin? h) (fin? s) (fin? g) (fin? grt) (fin? rt))
+          (let (((values0 (tuple f64 f64 f64 f64 f64)) (vec cp h s g grt))) (r/Ok values0))
+          (r/Err "chem: NASA-7 result outside binary64")))))
+
+  ;; Internal scaled gas problem holding only CSC (species-column) sparse view of A plus scaled budgets.
+  (struct Gas (coff i32-vec) (cel i32-vec) (cval f64-vec)
+              (g f64-vec) (budget f64-vec) (logp f64) (n i64) (k i64))
+
+  ;; Net energy and mass constraints use local reductions with identical order on both targets.
+  (def- sum-n ((v &f64-vec) (i i64) (n i64) (acc f64)) -> f64
+    (if (fx>= i n) (fraw acc) (sum-n v (fx+ i 1) n (f64+ acc (lane v i)))))
+
+  ;; Infinity-norm residual over [i, n).
+  (def- maxabs-n ((v &f64-vec) (i i64) (n i64) (acc f64)) -> f64
+    (if (fx>= i n) (fraw acc)
+      (let ((x (absf (lane v i)))) (maxabs-n v (fx+ i 1) n (if (f64> x acc) x (fraw acc))))))
+
+  ;; Reject negative amounts and nonfinite values before scaling.
+  (def- feed? ((v &f64-vec) (i i64) (n i64)) -> bool
+    (or (fx>= i n) (let ((x (lane v i))) (and (fin? x) (not (f64< x 0.0)) (feed? v (fx+ i 1) n)))))
+
+  ;; Each included species must carry at least one element.
+  (def- column? ((a &i64-vec) (n i64) (j i64) (stop i64) (sum0 i64)) -> bool
+    (if (fx>= j stop) (fx> sum0 0)
+      (let ((v (i64-vec-ref a j)))
+        (and (fx>= v 0) (fx<= v 1000000) (column? a n (fx+ j n) stop (fx+ sum0 v))))))
+
+  ;; Check all species columns before calculating elemental budgets.
+  (def- columns? ((a &i64-vec) (n i64) (j i64) (stop i64)) -> bool
+    (or (fx>= j n) (and (column? a n j stop 0) (columns? a n (fx+ j 1) stop))))
+
+  ;; Native vector lanes can be full-width; check them before entering the fixnum kernel.
+  (def- atoms? ((a &i64-vec) (i i64) (stop i64)) -> bool
+    (or (fx>= i stop)
+      (let ((x (i64-vec-ref a i)))
+        (and (fixnump x) (fx>= x 0) (fx<= x 1000000) (atoms? a (fx+ i 1) stop)))))
+
+  ;; Count nonzero entries of the k x n element matrix A.
+  (def- count-atoms-nz ((a &i64-vec) (i i64) (stop i64) (acc i64)) -> i64
+    (if (fx>= i stop) acc (count-atoms-nz a (fx+ i 1) stop (if (fx= (i64-vec-ref a i) 0) acc (fx+ acc 1)))))
+
+  ;; Build CSC (species-column) sparse representation of A in one flat loop.
+  (def- build-csc ((a &i64-vec) (j i64) (r i64) (n i64) (k i64) (pos i64)
+                   (offs !i32-vec) (el !i32-vec) (val !f64-vec)) -> (tuple i32-vec i32-vec f64-vec)
+    (cond
+      ((fx>= j n) (vec (i32-vec-set offs n pos) el val))
+      ((fx>= r k) (build-csc a (fx+ j 1) 0 n k pos (i32-vec-set offs (fx+ j 1) pos) el val))
+      (t (let ((x (i64-vec-ref a (fx+ (fx* r n) j))))
+           (if (fx= x 0) (build-csc a j (fx+ r 1) n k pos offs el val)
+             (build-csc a j (fx+ r 1) n k (fx+ pos 1) offs
+               (i32-vec-set el pos r) (f64-vec-set val pos (f64 x))))))))
+
+  ;; Scatter one CSC species column into element sums out[off + el].
+  (def- csc-accum-col! ((cel &i32-vec) (cval &f64-vec) (p i64) (end i64) (off i64) (vj f64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= p end) out
+      (csc-accum-col! cel cval (fx+ p 1) end off (fraw vj)
+        (add-at! out (fx+ off (i32-vec-ref cel p)) (f64* (lane cval p) vj)))))
+
+  ;; Compute A * v into out[off .. off+k) via CSC A (species-major order matches row dot sums).
+  (def- csc-matvec! ((coff &i32-vec) (cel &i32-vec) (cval &f64-vec) (v &f64-vec)
+                     (j i64) (n i64) (off i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= j n) out
+      (let* ((c0 (i32-vec-ref coff j)) (c1 (i32-vec-ref coff (fx+ j 1))) (vj (lane v j)) (cnt (fx- c1 c0)))
+        (cond
+          ((fx= cnt 1)
+           (csc-matvec! coff cel cval v (fx+ j 1) n off
+             (add-at! out (fx+ off (i32-vec-ref cel c0)) (f64* (lane cval c0) vj))))
+          ((fx= cnt 2)
+           (let (((o1 !f64-vec) (add-at! out (fx+ off (i32-vec-ref cel c0)) (f64* (lane cval c0) vj))))
+             (csc-matvec! coff cel cval v (fx+ j 1) n off
+               (add-at! o1 (fx+ off (i32-vec-ref cel (fx+ c0 1))) (f64* (lane cval (fx+ c0 1)) vj)))))
+          (t (csc-matvec! coff cel cval v (fx+ j 1) n off
+               (csc-accum-col! cel cval c0 c1 off vj out)))))))
+
+  ;; A zero budget requires explicit face reduction; reject such input instead of adding artificial atoms.
+  (def- budgets? ((b &f64-vec) (i i64) (k i64)) -> bool
+    (or (fx>= i k) (and (f64> (lane b i) 1.0e-250) (budgets? b (fx+ i 1) k))))
+
+  ;; Normalize feed amounts into a fresh workspace without overflow on tiny mixtures.
+  (def- scale-by ((v &f64-vec) (s f64) (i i64) (n i64) (out !f64-vec)) -> f64-vec
+    (if (fx>= i n) out
+      (scale-by v (fraw s) (fx+ i 1) n (f64-vec-set out i (f64/ (lane v i) s)))))
+
+  ;; Restore final moles from the first n lanes of the internal workspace.
+  (def- scale-mul ((v &f64-vec) (s f64) (i i64) (n i64) (out !f64-vec)) -> f64-vec
+    (if (fx>= i n) out
+      (scale-mul v (fraw s) (fx+ i 1) n (f64-vec-set out i (f64* (lane v i) s)))))
+
+  ;; Initialize log mole numbers in the interior even when products are initially absent.
+  (def- guess ((feed &f64-vec) (floor f64) (i i64) (n i64) (z !f64-vec)) -> !f64-vec
+    (if (fx>= i n) z
+      (let ((x (lane feed i)))
+        (guess feed (fraw floor) (fx+ i 1) n (f64-vec-set z i (m/log (if (f64> x floor) x (fraw floor))))))))
+
+  ;; Exponentiate the first n log-space coordinates into v[0..n) and store their sum in v[n].
+  (def- moles-into ((z &f64-vec) (i i64) (n i64) (tot f64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= i n) (f64-vec-set out n (fraw tot))
+      (let ((e (m/exp (lane z i))))
+        (moles-into z (fx+ i 1) n (f64+ tot e) (f64-vec-set out i e)))))
+
+  ;; Lift an already validated integer element row without introducing any floating-point roundoff.
+  (def- gauge-row ((a i64-vec) (i i64) (stop i64) (acc (list q/Rat))) -> (list q/Rat)
+    (if (fx= i stop) (reverse acc)
+      (gauge-row a (fx+ i 1) stop (cons (q/rat-from-int (i64-vec-ref a i)) acc))))
+
+  ;; Form the bounded input for exact row-space reduction only when a large gauge needs removal.
+  (def- gauge-rows ((a i64-vec) (n i64) (o i64) (acc (list (list q/Rat)))) -> (list (list q/Rat))
+    (if (fx= o (len a)) (reverse acc)
+      (gauge-rows a n (fx+ o n) (cons (gauge-row a o (fx+ o n) nil) acc))))
+
+  ;; The pivot lanes of G/RT are exact dyadic coefficients of the row-space component.
+  (def- gauge-pivots ((g f64-vec) (p (list i64)) (acc (list q/Rat))) -> (r/Result (list q/Rat) str)
+    (if (null p) (r/Ok (reverse acc))
+      (let-result ((x (q/rat-from-f64 (lane g (car p))))) (gauge-pivots g (cdr p) (cons x acc)))))
+
+  ;; Subtract a column of the RREF row-space combination in exact rational arithmetic.
+  (def- gauge-sub ((a rm/RatMat) (p (list q/Rat)) (i i64) (j i64) (acc q/Rat)) -> q/Rat
+    (if (null p) acc (gauge-sub a (cdr p) (fx+ i 1) j (q/rat-sub acc (q/rat-mul (car p) (rm/rat-mat-ref a i j))))))
+
+  ;; Round only the final shifted lanes; 1024 is where the binary64 ULP first exceeds 2e-13.
+  (def- gauge-lanes ((a rm/RatMat) (p (list q/Rat)) (g f64-vec) (j i64) (out !f64-vec)) -> (r/Result f64-vec str)
+    (if (fx= j (len g)) (r/Ok out)
+      (let-result ((x (q/rat-from-f64 (lane g j))) (y (q/rat-to-f64 (gauge-sub a p 0 j x))))
+        (if (f64< (absf y) 1024.0) (gauge-lanes a p g (fx+ j 1) (f64-vec-set out j y))
+          (r/Err "chem: shifted gas potential exceeds binary64 stationarity precision")))))
+
+  ;; Remove A^T lambda0, which shifts G/RT by a constant fixed by the element budgets.
+  ;; Exact elimination avoids erasing reaction-scale differences while constructing the gauge.
+  (def- gas-gauge ((a i64-vec) (g f64-vec) (n i64) (k i64)) -> (r/Result f64-vec str)
+    (let ((policy (rm/mat-limits 128 (fx* n k) 4096)))
+      (let-result ((raw (rm/rat-mat-from-rows policy (gauge-rows a n 0 nil))) (rr (rm/rat-mat-rref policy raw)))
+        (if (not (fx= (len (cdr rr)) k)) (r/Err "chem: dependent gas element rows")
+          (let-result ((p (gauge-pivots g (cdr rr) nil)))
+            (gauge-lanes (car rr) p g 0 (f64-vec-make n 0.0)))))))
+
+  ;; General fallback for dual dot product on species with >= 3 elements.
+  (def- sparse-dual-gen ((cel &i32-vec) (cval &f64-vec) (z &f64-vec) (n i64) (i i64) (end i64) (acc f64)) -> f64
+    (if (fx>= i end) (fraw acc)
+      (sparse-dual-gen cel cval z n (fx+ i 1) end
+        (f64+ acc (f64* (lane z (fx+ n (i32-vec-ref cel i))) (lane cval i))))))
+
+  ;; Zero [i, stop) in place.
+  (def- zero-range! ((out !f64-vec) (i i64) (stop i64)) -> !f64-vec
+    (if (fx>= i stop) out (zero-range! (f64-vec-set out i 0.0) (fx+ i 1) stop)))
+
+  ;; Fused stationarity + CSC A*v scatter over species i = 0..n-1 in one loop (PWF proven once for out).
+  (def- eval-stat-cons! ((coff &i32-vec) (cel &i32-vec) (cval &f64-vec) (g &f64-vec) (z &f64-vec) (v &f64-vec)
+                         (i i64) (n i64) (w i64) (lp f64) (err f64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= i n) (f64-vec-set out w (fraw err))
+      (let* ((c0 (i32-vec-ref coff i)) (c1 (i32-vec-ref coff (fx+ i 1))) (cnt (fx- c1 c0)) (vi (lane v i)))
+        (cond
+          ((fx= cnt 1)
+           (let* ((r0 (i32-vec-ref cel c0)) (a0 (lane cval c0))
+                  (dual (f64* (lane z (fx+ n r0)) a0)))
+             (if (not (f64< (absf dual) 1024.0)) (f64-vec-set out w -1.0)
+               (let ((res0 (f64+ (f64+ (lane g i) dual) (f64+ (lane z i) lp))))
+                 (if (not (fin? res0)) (f64-vec-set out w -1.0)
+                   (let* ((a0m (absf res0))
+                          ((o1 !f64-vec) (f64-vec-set out i res0))
+                          ((o2 !f64-vec) (add-at! o1 (fx+ n r0) (f64* a0 vi))))
+                     (eval-stat-cons! coff cel cval g z v (fx+ i 1) n w (fraw lp)
+                       (if (f64> a0m err) a0m (fraw err)) o2)))))))
+          ((fx= cnt 2)
+           (let* ((r0 (i32-vec-ref cel c0)) (a0 (lane cval c0))
+                  (r1 (i32-vec-ref cel (fx+ c0 1))) (a1 (lane cval (fx+ c0 1)))
+                  (dual (f64+ (f64* (lane z (fx+ n r0)) a0) (f64* (lane z (fx+ n r1)) a1))))
+             (if (not (f64< (absf dual) 1024.0)) (f64-vec-set out w -1.0)
+               (let ((res0 (f64+ (f64+ (lane g i) dual) (f64+ (lane z i) lp))))
+                 (if (not (fin? res0)) (f64-vec-set out w -1.0)
+                   (let* ((a0m (absf res0))
+                          ((o1 !f64-vec) (f64-vec-set out i res0))
+                          ((o2 !f64-vec) (add-at! o1 (fx+ n r0) (f64* a0 vi)))
+                          ((o3 !f64-vec) (add-at! o2 (fx+ n r1) (f64* a1 vi))))
+                     (eval-stat-cons! coff cel cval g z v (fx+ i 1) n w (fraw lp)
+                       (if (f64> a0m err) a0m (fraw err)) o3)))))))
+          (t
+           (let ((dual (sparse-dual-gen cel cval z n c0 c1 0.0)))
+             (if (not (f64< (absf dual) 1024.0)) (f64-vec-set out w -1.0)
+               (let ((res0 (f64+ (f64+ (lane g i) dual) (f64+ (lane z i) lp))))
+                 (if (not (fin? res0)) (f64-vec-set out w -1.0)
+                   (let* ((a0m (absf res0))
+                          ((o1 !f64-vec) (f64-vec-set out i res0))
+                          ((o2 !f64-vec) (csc-accum-col! cel cval c0 c1 n vi o1)))
+                     (eval-stat-cons! coff cel cval g z v (fx+ i 1) n w (fraw lp)
+                       (if (f64> a0m err) a0m (fraw err)) o2)))))))))))
+
+  ;; Convert accumulated A*v in out[n..w) into relative residuals (dot - b_r)/b_r and update maxabs in out[w].
+  (def- finish-cons! ((b &f64-vec) (r i64) (n i64) (k i64) (err f64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= r k) (f64-vec-set out (fx+ n k) (fraw err))
+      (let* ((bk (lane b r)) (idx (fx+ n r)) (r0 (f64/ (f64- (lane out idx) bk) bk)))
+        (if (not (fin? r0)) (f64-vec-set out (fx+ n k) -1.0)
+          (let ((a0 (absf r0)))
+            (finish-cons! b (fx+ r 1) n k (if (f64> a0 err) a0 (fraw err)) (f64-vec-set out idx r0)))))))
+
+  ;; Compute KKT residual in place into res[0..w) with maxabs (or -1.0 on nonfinite) in res[w].
+  (def- eval-residual! ((p Gas) (z &f64-vec) (v &f64-vec) (lp f64) (out !f64-vec)) -> !f64-vec
+    (let* ((n (gas-n p)) (k (gas-k p)) (w (fx+ n k))
+           ((o0 !f64-vec) (zero-range! out n w))
+           ((o1 !f64-vec) (eval-stat-cons! (gas-coff p) (gas-cel p) (gas-cval p) (gas-g p) z v 0 n w (fraw lp) 0.0 o0))
+           (e0 (lane o1 w)))
+      (if (f64< e0 0.0) o1 (finish-cons! (gas-budget p) 0 n k e0 o1))))
+
+  ;; General fallback scatter of lower-triangle S[r, c] += av * cval[p2] for species with >= 3 elements.
+  (def- chol-scatter-low! ((cel &i32-vec) (cval &f64-vec) (p2 i64) (p1 i64) (roff i64) (av f64) (aug !f64-vec))
+    -> !f64-vec
+    (if (fx> p2 p1) aug
+      (chol-scatter-low! cel cval (fx+ p2 1) p1 roff (fraw av)
+        (add-at! aug (fx+ roff (i32-vec-ref cel p2)) (f64* av (lane cval p2))))))
+
+  ;; General fallback column scatter for species with >= 3 elements into lower-triangle S, +u, and -aq.
+  (def- chol-scatter-gen! ((cel &i32-vec) (cval &f64-vec) (c0 i64) (p1 i64) (c1 i64) (k i64) (stride i64)
+                           (vj f64) (qj f64) (aug !f64-vec)) -> !f64-vec
+    (if (fx>= p1 c1) aug
+      (let* ((r (i32-vec-ref cel p1)) (ar (lane cval p1)) (roff (fx* r stride)) (av (f64* ar vj))
+             ((a1 !f64-vec) (add-at! aug (fx+ roff k) av))
+             ((a2 !f64-vec) (add-at! a1 (fx+ roff (fx+ k 1)) (f64- 0.0 (f64* ar qj))))
+             ((a3 !f64-vec) (chol-scatter-low! cel cval c0 p1 roff av a2)))
+        (chol-scatter-gen! cel cval c0 (fx+ p1 1) c1 k stride (fraw vj) (fraw qj) a3))))
+
+  ;; Scatter all species j = 0..n-1 into lower-triangle S, +u (col k), -aq (col k+1), and sq = sum(v*r1).
+  ;; Inlines 1- and 2-element species so PWF proves aug writable once across all species.
+  (def- chol-scatter-all! ((coff &i32-vec) (cel &i32-vec) (cval &f64-vec) (v &f64-vec) (res &f64-vec)
+                           (j i64) (n i64) (k i64) (stride i64) (sq f64) (aug !f64-vec)) -> !f64-vec
+    (if (fx>= j n) (f64-vec-set aug (fx+ (fx* k stride) (fx+ k 1)) (fraw sq))
+      (let* ((vj (lane v j)) (qj (f64* vj (lane res j)))
+             (c0 (i32-vec-ref coff j)) (c1 (i32-vec-ref coff (fx+ j 1))) (cnt (fx- c1 c0)) (m (fx+ k 1)))
+        (cond
+          ((fx= cnt 1)
+           (let* ((r0 (i32-vec-ref cel c0)) (a0 (lane cval c0)) (o0 (fx* r0 stride)) (av0 (f64* a0 vj))
+                  ((a1 !f64-vec) (add-at! aug (fx+ o0 r0) (f64* av0 a0)))
+                  ((a2 !f64-vec) (add-at! a1 (fx+ o0 k) av0))
+                  ((a3 !f64-vec) (add-at! a2 (fx+ o0 m) (f64- 0.0 (f64* a0 qj)))))
+             (chol-scatter-all! coff cel cval v res (fx+ j 1) n k stride (f64+ sq qj) a3)))
+          ((fx= cnt 2)
+           (let* ((r0 (i32-vec-ref cel c0)) (a0 (lane cval c0)) (o0 (fx* r0 stride)) (av0 (f64* a0 vj))
+                  (r1 (i32-vec-ref cel (fx+ c0 1))) (a1 (lane cval (fx+ c0 1))) (o1 (fx* r1 stride)) (av1 (f64* a1 vj))
+                  ((b1 !f64-vec) (add-at! aug (fx+ o0 r0) (f64* av0 a0)))
+                  ((b2 !f64-vec) (add-at! b1 (fx+ o1 r0) (f64* av1 a0)))
+                  ((b3 !f64-vec) (add-at! b2 (fx+ o1 r1) (f64* av1 a1)))
+                  ((b4 !f64-vec) (add-at! b3 (fx+ o0 k) av0))
+                  ((b5 !f64-vec) (add-at! b4 (fx+ o1 k) av1))
+                  ((b6 !f64-vec) (add-at! b5 (fx+ o0 m) (f64- 0.0 (f64* a0 qj))))
+                  ((b7 !f64-vec) (add-at! b6 (fx+ o1 m) (f64- 0.0 (f64* a1 qj)))))
+             (chol-scatter-all! coff cel cval v res (fx+ j 1) n k stride (f64+ sq qj) b7)))
+          (t
+           (let (((a1 !f64-vec) (chol-scatter-gen! cel cval c0 c0 c1 k stride vj qj aug)))
+             (chol-scatter-all! coff cel cval v res (fx+ j 1) n k stride (f64+ sq qj) a1)))))))
+
+  ;; Add b_r * res[n+r] to RHS column k+1 for r = 0..k-1.
+  (def- chol-add-rhs! ((b &f64-vec) (res &f64-vec) (r i64) (n i64) (k i64) (stride i64) (aug !f64-vec)) -> !f64-vec
+    (if (fx>= r k) aug
+      (chol-add-rhs! b res (fx+ r 1) n k stride
+        (add-at! aug (fx+ (fx* r stride) (fx+ k 1)) (f64* (lane b r) (lane res (fx+ n r)))))))
+
+  ;; Dot product sum_{t=0..end-1} aug[u+t] * aug[v+t] for Cholesky factorization (5 GP + 1 FP regs).
+  (def- row-dot ((aug &f64-vec) (u i64) (v i64) (t0 i64) (end i64) (acc f64)) -> f64
+    (if (fx>= t0 end) (fraw acc)
+      (row-dot aug u v (fx+ t0 1) end (f64+ acc (f64* (lane aug (fx+ u t0)) (lane aug (fx+ v t0)))))))
+
+  ;; Compute column j entries L[i, j] for i = j+1..k-1 in place.
+  (def- chol-col! ((aug !f64-vec) (i i64) (j i64) (k i64) (stride i64) (joff i64) (ljj f64)) -> !f64-vec
+    (if (fx>= i k) aug
+      (let* ((ioff (fx* i stride))
+             (s (f64- (lane aug (fx+ ioff j)) (row-dot aug ioff joff 0 j 0.0))))
+        (chol-col! (f64-vec-set aug (fx+ ioff j) (f64/ s ljj)) (fx+ i 1) j k stride joff (fraw ljj)))))
+
+  ;; In-place lower-triangular Cholesky S = L * L^T on k x k block; sets aug[k] = NaN on non-SPD failure.
+  (def- chol-factor! ((aug !f64-vec) (j i64) (k i64) (stride i64)) -> !f64-vec
+    (if (fx>= j k) aug
+      (let* ((joff (fx* j stride))
+             (d (f64- (lane aug (fx+ joff j)) (row-dot aug joff joff 0 j 0.0))))
+        (if (not (and (fin? d) (f64> d 0.0))) (f64-vec-set aug k (f64/ 0.0 0.0))
+          (let* ((ljj (f64sqrt d))
+                 ((a1 !f64-vec) (f64-vec-set aug (fx+ joff j) ljj))
+                 ((a2 !f64-vec) (chol-col! a1 (fx+ j 1) j k stride joff ljj)))
+            (chol-factor! a2 (fx+ j 1) k stride))))))
+
+  ;; Forward-substitute L * y2 = u (col k) and L * y1 = rhs (col k+1) in place, accumulating y2.y2 and y2.y1.
+  (def- chol-fwd-inner ((aug &f64-vec) (ioff i64) (t0 i64) (i i64) (col i64) (stride i64) (acc f64)) -> f64
+    (if (fx>= t0 i) (fraw acc)
+      (chol-fwd-inner aug ioff (fx+ t0 1) i col stride
+        (f64- acc (f64* (lane aug (fx+ ioff t0)) (lane aug (fx+ (fx* t0 stride) col)))))))
+
+  ;; Solve both lower-triangular RHS columns and store dsigma at aug[k*stride + k] (NaN on failure).
+  (def- chol-fwd! ((aug !f64-vec) (i i64) (k i64) (stride i64) (yy f64) (yr f64)) -> !f64-vec
+    (if (fx>= i k)
+      (if (not (and (fin? yy) (f64> yy 0.0) (fin? yr)))
+        (f64-vec-set aug k (f64/ 0.0 0.0))
+        (let* ((sq (lane aug (fx+ (fx* k stride) (fx+ k 1))))
+               (dsigma (f64/ (f64- 0.0 (f64+ sq yr)) yy)))
+          (if (not (fin? dsigma)) (f64-vec-set aug k (f64/ 0.0 0.0))
+            (f64-vec-set aug (fx+ (fx* k stride) k) dsigma))))
+      (let* ((ioff (fx* i stride)) (m (fx+ k 1)) (lii (lane aug (fx+ ioff i)))
+             (u1 (f64/ (chol-fwd-inner aug ioff 0 i k stride (lane aug (fx+ ioff k))) lii))
+             (r1 (f64/ (chol-fwd-inner aug ioff 0 i m stride (lane aug (fx+ ioff m))) lii))
+             ((a1 !f64-vec) (f64-vec-set aug (fx+ ioff k) u1))
+             ((a2 !f64-vec) (f64-vec-set a1 (fx+ ioff m) r1)))
+        (chol-fwd! a2 (fx+ i 1) k stride (f64+ yy (f64* u1 u1)) (f64+ yr (f64* u1 r1))))))
+
+  ;; Back-substitute L^T * dlam = y1 + dsigma * y2 directly into dir[n..n+k).
+  (def- chol-back-dot ((aug &f64-vec) (dir &f64-vec) (i i64) (t0 i64) (n i64) (k i64) (stride i64) (acc f64)) -> f64
+    (if (fx>= t0 k) (fraw acc)
+      (chol-back-dot aug dir i (fx+ t0 1) n k stride
+        (f64- acc (f64* (lane aug (fx+ (fx* t0 stride) i)) (lane dir (fx+ n t0)))))))
+
+  ;; Store dlam[k-1..0] directly into dir[n..n+k) from Cholesky L^T solve.
+  (def- chol-back! ((aug &f64-vec) (i i64) (n i64) (k i64) (stride i64) (dsigma f64) (dir !f64-vec)) -> !f64-vec
+    (if (fx< i 0) dir
+      (let* ((ioff (fx* i stride))
+             (yi (f64+ (lane aug (fx+ ioff (fx+ k 1))) (f64* dsigma (lane aug (fx+ ioff k)))))
+             (acc (chol-back-dot aug dir i (fx+ i 1) n k stride yi))
+             (dl (f64/ acc (lane aug (fx+ ioff i)))))
+        (chol-back! aug (fx- i 1) n k stride (fraw dsigma) (f64-vec-set dir (fx+ n i) dl)))))
+
+  ;; Scan column k from row i..w-1 for the first strictly largest pivot magnitude (unboxed mag).
+  (def- find-pivot ((aug &f64-vec) (p i64) (stride i64) (i i64) (w i64) (best i64) (mag f64)) -> i64
+    (if (fx>= i w) best
+      (let ((x (absf (lane aug p))))
+        (if (f64> x mag)
+          (find-pivot aug (fx+ p stride) stride (fx+ i 1) w i x)
+          (find-pivot aug (fx+ p stride) stride (fx+ i 1) w best (fraw mag))))))
+
+  ;; Swap rem trailing columns at u0 and v0 in place.
+  (def- swap-row! ((aug !f64-vec) (u0 i64) (v0 i64) (j i64) (rem i64)) -> !f64-vec
+    (if (fx>= j rem) aug
+      (let* ((u (fx+ u0 j)) (v (fx+ v0 j)) (x (lane aug u)) (y (lane aug v)))
+        (swap-row! (f64-vec-set (f64-vec-set aug u y) v x) u0 v0 (fx+ j 1) rem))))
+
+  ;; Eliminate rows below pivot k in one 6-GP-param call-free loop (fallback for indefinite/singular matrices).
+  (def- elim-packed! ((aug !f64-vec) (u i64) (v i64) (stop i64) (koff i64) (meta i64) (br f64) (m f64)) -> !f64-vec
+    (if (fx< u stop)
+      (elim-packed! (elim-at aug u v m) (fx+ u 1) (fx+ v 1) stop koff meta (fraw br) (fraw m))
+      (let* ((stride (fxand meta 511))
+             (wend (fxand (fxshr meta 9) 131071))
+             (k (fxshr meta 26))
+             (ioff (if (fx= stop 0) (fx+ koff stride) stop)))
+        (if (fx>= ioff wend) aug
+          (let ((aik (lane aug (fx+ ioff k))))
+            (if (f64= aik 0.0)
+              (let ((nxt (fx+ ioff stride)))
+                (elim-packed! aug nxt 0 nxt koff meta (fraw br) 0.0))
+              (let* ((k1 (fx+ k 1)) (m1 (f64/ aik br)) (u0 (fx+ ioff k1)) (v0 (fx+ koff k1)))
+                (elim-packed! (elim-at aug u0 v0 m1) (fx+ u0 1) (fx+ v0 1) (fx+ ioff stride)
+                  koff meta (fraw br) m1))))))))
+
+  ;; Back-substitute rows i down to 0 in one 6-GP-param call-free loop, storing solution in column w.
+  (def- back-packed! ((aug !f64-vec) (p i64) (bp i64) (ioff i64) (i i64) (meta i64) (acc f64)) -> !f64-vec
+    (let ((w (fxand meta 511)) (stride (fxshr meta 9)))
+      (if (fx< p (fx+ ioff w))
+        (let ((d (f64- acc (f64* (lane aug p) (lane aug bp)))))
+          (back-packed! aug (fx+ p 1) (fx+ bp stride) ioff i meta d))
+        (let ((v (f64/ acc (lane aug (fx+ ioff i)))))
+          (if (not (fin? v)) (f64-vec-set aug w (f64/ 0.0 0.0))
+            (let* (((a1 !f64-vec) (f64-vec-set aug (fx+ ioff w) v)) (i1 (fx- i 1)))
+              (if (fx< i1 0) a1
+                (let* ((i1off (fx- ioff stride)) (v1 (lane a1 (fx+ i1off w))))
+                  (back-packed! a1 (fx+ i1off i) (fx+ ioff w) i1off i1 meta v1)))))))))
+
+  ;; Partial-pivoting Gaussian elimination fallback on augmented [M | rhs]; marks aug[w]=NaN on failure.
+  (def- gauss-fwd! ((aug !f64-vec) (k i64) (w i64) (stride i64)) -> !f64-vec
+    (if (fx>= k w)
+      (if (finite? aug)
+        (let* ((last (fx- w 1)) (loff (fx* last stride)) (v0 (lane aug (fx+ loff w)))
+               (meta (fxor w (fxshl stride 9))))
+          (back-packed! aug (fx+ loff w) 0 loff last meta v0))
+        (f64-vec-set aug w (f64/ 0.0 0.0)))
+      (let* ((koff (fx* k stride))
+             (p (find-pivot aug (fx+ koff k) stride k w k -1.0))
+             (poff (fx* p stride))
+             (br (lane aug (fx+ poff k))))
+        (if (or (f64= br 0.0) (not (fin? br))) (f64-vec-set aug w (f64/ 0.0 0.0))
+          (let* (((a1 !f64-vec) (if (fx= p k) aug
+                                  (swap-row! aug (fx+ koff k) (fx+ poff k) 0 (fx- stride k))))
+                 (meta (fxor stride (fxor (fxshl (fx* w stride) 9) (fxshl k 26)))))
+            (gauss-fwd! (elim-packed! a1 0 0 0 koff meta br 0.0) (fx+ k 1) w stride))))))
+
+  ;; Mirror lower-triangle S into upper triangle and negate +u into -u for the pivoted Gaussian fallback.
+  (def- mirror-piv! ((r i64) (c i64) (k i64) (stride i64) (aug !f64-vec)) -> !f64-vec
+    (cond
+      ((fx>= r k) aug)
+      ((fx>= c r)
+       (let* ((roff (fx* r stride)) (nu (f64- 0.0 (lane aug (fx+ roff k))))
+              ((a1 !f64-vec) (f64-vec-set aug (fx+ roff k) nu))
+              ((a2 !f64-vec) (f64-vec-set a1 (fx+ (fx* k stride) r) nu)))
+         (mirror-piv! (fx+ r 1) 0 k stride a2)))
+      (t (let ((v (lane aug (fx+ (fx* r stride) c))))
+           (mirror-piv! r (fx+ c 1) k stride (f64-vec-set aug (fx+ (fx* c stride) r) v))))))
+
+  ;; Copy dlam[0..k-1] from pivoted fallback augmented matrix into dir[n..n+k).
+  (def- copy-dlam! ((aug &f64-vec) (r i64) (n i64) (k i64) (stride i64) (dir !f64-vec)) -> !f64-vec
+    (if (fx>= r k) dir
+      (copy-dlam! aug (fx+ r 1) n k stride
+        (f64-vec-set dir (fx+ n r) (lane aug (fx+ (fx* r stride) (fx+ k 1)))))))
+
+  ;; Recover dz[0..n-1] = dsigma - (A^T dlam)_j - res[j] with inline 1- and 2-element CSC fast paths.
+  (def- recover-dz! ((coff &i32-vec) (cel &i32-vec) (cval &f64-vec) (res &f64-vec)
+                     (j i64) (n i64) (dsigma f64) (dir !f64-vec)) -> !f64-vec
+    (if (fx>= j n) dir
+      (let* ((c0 (i32-vec-ref coff j)) (c1 (i32-vec-ref coff (fx+ j 1))) (cnt (fx- c1 c0))
+             (atd (cond
+                    ((fx= cnt 1) (f64* (lane dir (fx+ n (i32-vec-ref cel c0))) (lane cval c0)))
+                    ((fx= cnt 2) (f64+ (f64* (lane dir (fx+ n (i32-vec-ref cel c0))) (lane cval c0))
+                                       (f64* (lane dir (fx+ n (i32-vec-ref cel (fx+ c0 1)))) (lane cval (fx+ c0 1)))))
+                    (t (sparse-dual-gen cel cval dir n c0 c1 0.0)))))
+        (recover-dz! coff cel cval res (fx+ j 1) n (fraw dsigma)
+          (f64-vec-set dir j (f64- (f64- dsigma atd) (lane res j)))))))
+
+  ;; Advance iterate z + h * dir into out in place.
+  (def- advance-vec! ((z &f64-vec) (d &f64-vec) (h f64) (i i64) (w i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= i w) out
+      (advance-vec! z d (fraw h) (fx+ i 1) w (f64-vec-set out i (f64+ (lane z i) (f64* h (lane d i)))))))
+
+  ;; Check interior log-mole bounds and exponentiate z2[0..n) into v2[0..n) with sum in v2[n] (-1.0 if outside).
+  (def- interior-moles! ((z &f64-vec) (i i64) (n i64) (tot f64) (v !f64-vec)) -> !f64-vec
+    (if (fx>= i n) (f64-vec-set v n (fraw tot))
+      (let ((x (lane z i)))
+        (if (and (f64> x -690.0) (f64< x 30.0))
+          (let ((e (m/exp x))) (interior-moles! z (fx+ i 1) n (f64+ tot e) (f64-vec-set v i e)))
+          (f64-vec-set v n -1.0)))))
+
+  ;; Backtracking line search reusing workspaces in place, then tail-calling gas-newton-fast on acceptance.
+  (def- line-search-fast ((p Gas) (z !f64-vec) (z2 !f64-vec) (v !f64-vec) (v2 !f64-vec) (res !f64-vec)
+                          (res2 !f64-vec) (aug !f64-vec) (dir !f64-vec) (old f64) (h f64) (ls-left i64) (left i64))
+    -> (r/Result (pair f64-vec f64-vec) str)
+    (if (fx= ls-left 0) (r/Err "chem: equilibrium line search stalled")
+      (let* ((n (gas-n p)) (k (gas-k p)) (w (fx+ n k))
+             ((x !f64-vec) (advance-vec! z dir (fraw h) 0 w z2))
+             ((vn !f64-vec) (interior-moles! x 0 n 0.0 v2))
+             (tot (lane vn n)))
+        (if (f64> tot 0.0)
+          (let* ((lp (f64- (gas-logp p) (m/log tot)))
+                 ((rn !f64-vec) (eval-residual! p x vn lp res2))
+                 (err2 (lane rn w)))
+            (if (and (not (f64< err2 0.0)) (f64< err2 old))
+              (gas-newton-fast p x z vn v rn res aug dir err2 (fx- left 1))
+              (line-search-fast p z x v vn res rn aug dir (fraw old) (f64* 0.5 h) (fx- ls-left 1) left)))
+          (line-search-fast p z x v vn res res2 aug dir (fraw old) (f64* 0.5 h) (fx- ls-left 1) left)))))
+
+  ;; Cold fallback to pivoted Gaussian elimination on the (k+1)x(k+1) RAND matrix if Cholesky fails.
+  (def- solve-rand-pivoted ((p Gas) (v &f64-vec) (res &f64-vec) (aug !f64-vec) (dir !f64-vec))
+    -> (r/Result (pair f64-vec f64-vec) str)
+    (let* ((n (gas-n p)) (k (gas-k p)) (m (fx+ k 1)) (stride (fx+ m 1))
+           (coff (gas-coff p)) (cel (gas-cel p)) (cval (gas-cval p))
+           ((a0 !f64-vec) (zero-range! aug 0 (fx* m stride)))
+           ((a1 !f64-vec) (chol-scatter-all! coff cel cval v res 0 n k stride 0.0 a0))
+           ((a2 !f64-vec) (chol-add-rhs! (gas-budget p) res 0 n k stride a1))
+           ((a3 !f64-vec) (mirror-piv! 0 0 k stride a2))
+           ((a4 !f64-vec) (gauss-fwd! a3 0 m stride)))
+      (if (not (fin? (lane a4 m))) (r/Err "stiff: singular or nonfinite Newton matrix")
+        (let* ((dsigma (lane a4 (fx+ (fx* k stride) m)))
+               ((d1 !f64-vec) (copy-dlam! a4 0 n k stride dir))
+               ((d2 !f64-vec) (recover-dz! coff cel cval res 0 n dsigma d1)))
+          (if (not (finite-range? d2 0 (fx+ n k))) (r/Err "stiff: singular or nonfinite Newton matrix")
+            (r/Ok (cons a4 d2)))))))
+
+  ;; Register-resident Cholesky + Schur solve for k = 4 (stride 6); writes dlam to dir[n..n+4) and dsigma (or NaN) to dir[n+4].
+  (def- chol-solve-k4! ((aug &f64-vec) (n i64) (dir !f64-vec)) -> !f64-vec
+    (let ((d0 (lane aug 0)) (w (fx+ n 4)))
+      (if (not (and (fin? d0) (f64> d0 0.0))) (f64-vec-set dir w (f64/ 0.0 0.0))
+        (let* ((l00 (f64sqrt d0)) (l10 (f64/ (lane aug 6) l00)) (l20 (f64/ (lane aug 12) l00)) (l30 (f64/ (lane aug 18) l00))
+               (d1 (f64- (lane aug 7) (f64* l10 l10))))
+          (if (not (and (fin? d1) (f64> d1 0.0))) (f64-vec-set dir w (f64/ 0.0 0.0))
+            (let* ((l11 (f64sqrt d1)) (l21 (f64/ (f64- (lane aug 13) (f64* l20 l10)) l11))
+                   (l31 (f64/ (f64- (lane aug 19) (f64* l30 l10)) l11))
+                   (d2 (f64- (f64- (lane aug 14) (f64* l20 l20)) (f64* l21 l21))))
+              (if (not (and (fin? d2) (f64> d2 0.0))) (f64-vec-set dir w (f64/ 0.0 0.0))
+                (let* ((l22 (f64sqrt d2))
+                       (l32 (f64/ (f64- (f64- (lane aug 20) (f64* l30 l20)) (f64* l31 l21)) l22))
+                       (d3 (f64- (f64- (f64- (lane aug 21) (f64* l30 l30)) (f64* l31 l31)) (f64* l32 l32))))
+                  (if (not (and (fin? d3) (f64> d3 0.0))) (f64-vec-set dir w (f64/ 0.0 0.0))
+                    (let* ((l33 (f64sqrt d3))
+                           (u0 (f64/ (lane aug 4) l00))
+                           (u1 (f64/ (f64- (lane aug 10) (f64* l10 u0)) l11))
+                           (u2 (f64/ (f64- (f64- (lane aug 16) (f64* l20 u0)) (f64* l21 u1)) l22))
+                           (u3 (f64/ (f64- (f64- (f64- (lane aug 22) (f64* l30 u0)) (f64* l31 u1)) (f64* l32 u2)) l33))
+                           (r0 (f64/ (lane aug 5) l00))
+                           (r1 (f64/ (f64- (lane aug 11) (f64* l10 r0)) l11))
+                           (r2 (f64/ (f64- (f64- (lane aug 17) (f64* l20 r0)) (f64* l21 r1)) l22))
+                           (r3 (f64/ (f64- (f64- (f64- (lane aug 23) (f64* l30 r0)) (f64* l31 r1)) (f64* l32 r2)) l33))
+                           (yy (f64+ (f64+ (f64+ (f64* u0 u0) (f64* u1 u1)) (f64* u2 u2)) (f64* u3 u3)))
+                           (yr (f64+ (f64+ (f64+ (f64* u0 r0) (f64* u1 r1)) (f64* u2 r2)) (f64* u3 r3))))
+                      (if (not (and (fin? yy) (f64> yy 0.0) (fin? yr))) (f64-vec-set dir w (f64/ 0.0 0.0))
+                        (let* ((ds (f64/ (f64- 0.0 (f64+ (lane aug 29) yr)) yy))
+                               (x3 (f64/ (f64+ r3 (f64* ds u3)) l33))
+                               (x2 (f64/ (f64- (f64+ r2 (f64* ds u2)) (f64* l32 x3)) l22))
+                               (x1 (f64/ (f64- (f64- (f64+ r1 (f64* ds u1)) (f64* l21 x2)) (f64* l31 x3)) l11))
+                               (x0 (f64/ (f64- (f64- (f64- (f64+ r0 (f64* ds u0)) (f64* l10 x1)) (f64* l20 x2)) (f64* l30 x3)) l00)))
+                          (if (and (fin? ds) (fin? x0) (fin? x1) (fin? x2) (fin? x3))
+                            (let* (((d1 !f64-vec) (f64-vec-set dir n x0))
+                                   ((d2 !f64-vec) (f64-vec-set d1 (fx+ n 1) x1))
+                                   ((d3 !f64-vec) (f64-vec-set d2 (fx+ n 2) x2))
+                                   ((d4 !f64-vec) (f64-vec-set d3 (fx+ n 3) x3)))
+                              (f64-vec-set d4 w ds))
+                            (f64-vec-set dir w (f64/ 0.0 0.0)))))))))))))))
+
+  ;; Zero-allocation damped primal/dual Newton method via SPD Cholesky + Schur scalar on the RAND system.
+  (def- gas-newton-fast ((p Gas) (z !f64-vec) (z2 !f64-vec) (v !f64-vec) (v2 !f64-vec) (res !f64-vec)
+                         (res2 !f64-vec) (aug !f64-vec) (dir !f64-vec) (err0 f64) (left i64))
+    -> (r/Result (pair f64-vec f64-vec) str)
+    (cond ((f64< err0 0.0) (r/Err "chem: nonfinite equilibrium residual"))
+      ((f64< err0 2.0e-13) (r/Ok (cons v z)))
+      ((fx= left 0) (r/Err "chem: equilibrium iteration limit"))
+      (t
+       (let* ((n (gas-n p)) (k (gas-k p)) (w (fx+ n k)) (m (fx+ k 1)) (stride (fx+ m 1))
+              (coff (gas-coff p)) (cel (gas-cel p)) (cval (gas-cval p))
+              ((a0 !f64-vec) (zero-range! aug 0 (fx* m stride)))
+              ((a1 !f64-vec) (chol-scatter-all! coff cel cval v res 0 n k stride 0.0 a0))
+              ((a2 !f64-vec) (chol-add-rhs! (gas-budget p) res 0 n k stride a1)))
+         (if (fx= k 4)
+           (let* (((d1 !f64-vec) (chol-solve-k4! a2 n dir)) (ds (lane d1 w)))
+             (if (fin? ds)
+               (let (((d2 !f64-vec) (recover-dz! coff cel cval res 0 n ds d1)))
+                 (if (finite-range? d2 0 n)
+                   (line-search-fast p z z2 v v2 res res2 a2 d2 (fraw err0) 1.0 48 left)
+                   (let-result ((fb (solve-rand-pivoted p v res a2 d2)))
+                     (let (((af !f64-vec) (f64-vec-scale (car fb) 1.0)) ((df !f64-vec) (f64-vec-scale (cdr fb) 1.0)))
+                       (line-search-fast p z z2 v v2 res res2 af df (fraw err0) 1.0 48 left)))))
+               (let-result ((fb (solve-rand-pivoted p v res a2 d1)))
+                 (let (((af !f64-vec) (f64-vec-scale (car fb) 1.0)) ((df !f64-vec) (f64-vec-scale (cdr fb) 1.0)))
+                   (line-search-fast p z z2 v v2 res res2 af df (fraw err0) 1.0 48 left)))))
+           (let* (((a3 !f64-vec) (chol-factor! a2 0 k stride))
+                  ((a4 !f64-vec) (if (fin? (lane a3 k)) (chol-fwd! a3 0 k stride 0.0 0.0) a3)))
+             (if (fin? (lane a4 k))
+               (let* ((dsigma (lane a4 (fx+ (fx* k stride) k)))
+                      ((d1 !f64-vec) (chol-back! a4 (fx- k 1) n k stride dsigma dir))
+                      ((d2 !f64-vec) (recover-dz! coff cel cval res 0 n dsigma d1)))
+                 (if (finite-range? d2 0 w)
+                   (line-search-fast p z z2 v v2 res res2 a4 d2 (fraw err0) 1.0 48 left)
+                   (let-result ((fb (solve-rand-pivoted p v res a4 d2)))
+                     (let (((af !f64-vec) (f64-vec-scale (car fb) 1.0)) ((df !f64-vec) (f64-vec-scale (cdr fb) 1.0)))
+                       (line-search-fast p z z2 v v2 res res2 af df (fraw err0) 1.0 48 left)))))
+               (let-result ((fb (solve-rand-pivoted p v res a4 dir)))
+                 (let (((af !f64-vec) (f64-vec-scale (car fb) 1.0)) ((df !f64-vec) (f64-vec-scale (cdr fb) 1.0)))
+                   (line-search-fast p z z2 v v2 res res2 af df (fraw err0) 1.0 48 left))))))))))
+
+  ;; Fill full (n+k)x(n+k) Jacobian for the tight-cap fallback when (k+1)*(k+2) > cap[0] (n=k=1 only).
+  (def- tight-jac ((a &i64-vec) (b &f64-vec) (v &f64-vec) (total f64) (n i64) (w i64) (k i64) (jmat !f64-vec)) -> f64-vec
+    (if (fx>= k (fx* w w)) jmat
+      (let* ((i (fx/ k w)) (j (fxmod k w))
+             (d (cond
+                  ((fx< i n) (if (fx< j n) (f64- (if (fx= i j) 1.0 0.0) (f64/ (lane v j) total))
+                               (f64 (i64-vec-ref a (fx+ (fx* (fx- j n) n) i)))))
+                  ((fx< j n) (let ((r0 (fx- i n)))
+                               (f64/ (f64* (f64 (i64-vec-ref a (fx+ (fx* r0 n) j))) (lane v j)) (lane b r0))))
+                  (t 0.0))))
+        (tight-jac a b v (fraw total) n w (fx+ k 1) (f64-vec-set jmat k d)))))
+
+  ;; Copy negated residual res[0..w) into a fresh w-lane vector for the tight-cap LU fallback.
+  (def- neg-res ((res &f64-vec) (i i64) (w i64) (out !f64-vec)) -> f64-vec
+    (if (fx>= i w) out (neg-res res (fx+ i 1) w (f64-vec-set out i (f64* (lane res i) -1.0)))))
+
+  ;; Tight-cap backtracking line search used only when caller's lane budget < (k+1)*(k+2).
+  (def- line-search-tight ((p Gas) (z &f64-vec) (dir &f64-vec) (old f64) (h f64) (left i64))
+    -> (r/Result f64-vec str)
+    (if (fx= left 0) (r/Err "chem: equilibrium line search stalled")
+      (let* ((n (gas-n p)) (k (gas-k p)) (w (fx+ n k))
+             (x (advance-vec! z dir (fraw h) 0 w (f64-vec-make w 0.0)))
+             (vn (interior-moles! x 0 n 0.0 (f64-vec-make (fx+ n 1) 0.0)))
+             (tot (lane vn n)))
+        (if (and (f64> tot 0.0)
+                 (let* ((rn (eval-residual! p x vn (f64- (gas-logp p) (m/log tot)) (f64-vec-make (fx+ w 1) 0.0)))
+                        (e2 (lane rn w)))
+                   (and (not (f64< e2 0.0)) (f64< e2 old))))
+          (r/Ok x)
+          (line-search-tight p z dir (fraw old) (f64* 0.5 h) (fx- left 1))))))
+
+  ;; Tight-cap Newton fallback allocating at most w*w lanes per buffer when cap[0] < (k+1)*(k+2).
+  (def- gas-newton-tight ((p Gas) (a &i64-vec) (z f64-vec) (left i64)) -> (r/Result (pair f64-vec f64-vec) str)
+    (let* ((n (gas-n p)) (k (gas-k p)) (w (fx+ n k))
+           (vn (moles-into z 0 n 0.0 (f64-vec-make (fx+ n 1) 0.0)))
+           (rn (eval-residual! p z vn (f64- (gas-logp p) (m/log (lane vn n))) (f64-vec-make (fx+ w 1) 0.0)))
+           (err0 (lane rn w)))
+      (cond ((f64< err0 0.0) (r/Err "chem: nonfinite equilibrium residual"))
+        ((f64< err0 2.0e-13) (r/Ok (cons vn z)))
+        ((fx= left 0) (r/Err "chem: equilibrium iteration limit"))
+        (t
+         (let ((jmat (tight-jac a (gas-budget p) vn (lane vn n) n w 0 (f64-vec-make (fx* w w) 0.0))))
+           (let-result ((fac (lin/lu-factor jmat w -1 -1 1 (fx* w w)))
+                        (dir (lin/lu-solve fac (neg-res rn 0 w (f64-vec-make w 0.0)) -1 -1 1))
+                        (next (line-search-tight p z dir err0 1.0 48)))
+             (gas-newton-tight p a next (fx- left 1))))))))
+
+  ;; Evaluate the convex ideal-gas objective, taking the exact limiting value at zero feed.
+  (def- gibbs ((g &f64-vec) (v &f64-vec) (lp f64) (i i64) (n i64) (acc f64)) -> f64
+    (if (fx>= i n) (fraw acc)
+      (let* ((x (lane v i)) (q (if (f64= x 0.0) 0.0 (f64* x (f64+ (lane g i) (f64+ (m/log x) lp))))))
+        (gibbs g v (fraw lp) (fx+ i 1) n (f64+ acc q)))))
+
+  ;; Returned mole amounts must remain strictly positive after restoring the feed scale.
+  (def- positive-moles? ((v &f64-vec) (i i64) (n i64)) -> bool
+    (or (fx>= i n) (let ((x (lane v i))) (and (f64> x 0.0) (fin? x) (positive-moles? v (fx+ i 1) n)))))
+
+  ;; Test the original feed against the solved element potentials when energies tie within rounding.
+  (def- stationary-feed? ((p Gas) (v &f64-vec) (z &f64-vec)) -> bool
+    (let ((n (gas-n p)) (w (fx+ (gas-n p) (gas-k p))))
+      (and (positive-moles? v 0 n)
+           (let* ((x (guess v 0.0 0 n (f64-vec-scale z 1.0)))
+                  (f (eval-residual! p x v (f64- (gas-logp p) (m/log (sum-n v 0 n 0.0))) (f64-vec-make (fx+ w 1) 0.0)))
+                  (e0 (lane f w)))
+             (and (not (f64< e0 0.0)) (f64< e0 2.0e-13))))))
+
+  ;; Bundle the measured objective before and after relaxation without clamping either value.
+  (def- gas-endpoint ((v f64-vec) (g0 f64) (g1 f64)) -> (r/Result (tuple f64-vec f64 f64) str)
+    (let (((out (tuple f64-vec f64 f64)) (vec v g0 g1))) (r/Ok out)))
+
+  ;; Permit only the roundoff-sized disagreement between two converged extensive objectives.
+  (def- nonincreasing? ((g0 f64) (g1 f64)) -> bool
+    (let* ((a (absf g0)) (b (absf g1)) (m (if (f64> a b) a b))
+           (scale (if (f64> m 1.0) m 1.0)))
+      (and (fin? g0) (fin? g1) (not (f64> (f64- g1 g0) (f64* 7.105427357601002e-15 scale))))))
+
+  ;; Run the zero-allocation Cholesky-RAND Newton solver when (k+1)*(k+2) fits the lane budget, else fallback.
+  (def- run-gas-newton ((p Gas) (a &i64-vec) (feed1 &f64-vec) (lanes i64) (iters i64))
+    -> (r/Result (pair f64-vec f64-vec) str)
+    (let* ((n (gas-n p)) (k (gas-k p)) (w (fx+ n k)) (m (fx+ k 1)) (aug-sz (fx* m (fx+ m 1)))
+           ((z0 !f64-vec) (guess feed1 (f64/ 0.125 (f64 n)) 0 n (f64-vec-make w 0.0))))
+      (if (fx<= aug-sz lanes)
+        (let* (((v0 !f64-vec) (moles-into z0 0 n 0.0 (f64-vec-make (fx+ n 1) 0.0)))
+               (lp0 (f64- (gas-logp p) (m/log (lane v0 n))))
+               ((r0 !f64-vec) (eval-residual! p z0 v0 lp0 (f64-vec-make (fx+ w 1) 0.0)))
+               (err0 (lane r0 w)))
+          (gas-newton-fast p z0 (f64-vec-make w 0.0) v0 (f64-vec-make (fx+ n 1) 0.0) r0
+            (f64-vec-make (fx+ w 1) 0.0) (f64-vec-make aug-sz 0.0) (f64-vec-make (fx+ w 1) 0.0) err0 iters))
+        (gas-newton-tight p a z0 iters))))
+
+  ;; Prepare CSC sparse element map and scaled budgets once, then solve and restore moles and G/RT.
+  (def- gas-solve ((a i64-vec) (orig f64-vec) (g f64-vec) (shifted bool) (feed0 f64-vec)
+                   (pressure f64) (k i64) (lanes i64) (steps i64)) -> (r/Result (tuple f64-vec f64 f64) str)
+    (let* ((n (f64-vec-len feed0)) (total (sum-n feed0 0 n 0.0)) (lp (f64- (m/log pressure) 11.512925464970229)))
+      (if (not (and (f64> total 1.0e-200) (fin? total))) (r/Err "chem: zero or unrepresentable feed")
+        (let* ((feed1 (scale-by feed0 total 0 n (f64-vec-make n 0.0)))
+               (nnz (count-atoms-nz a 0 (fx* k n) 0))
+               (csc (build-csc a 0 0 n k 0 (i32-vec-make (fx+ n 1) 0) (i32-vec-make nnz 0) (f64-vec-make nnz 0.0)))
+               (coff (at csc 0)) (cel (at csc 1)) (cval (at csc 2))
+               (b (csc-matvec! coff cel cval feed1 0 n 0 (f64-vec-make k 0.0)))
+               (p (make-gas coff cel cval g b lp n k)))
+          (if (not (budgets? b 0 k)) (r/Err "chem: zero or tiny elemental budget")
+            (let-result ((fit (run-gas-newton p a feed1 lanes (if (fx< steps 180) steps 180))))
+              (let* ((v (car fit)) (l0 (f64- lp (m/log (sum-n feed1 0 n 0.0))))
+                     (s0 (f64* total (gibbs g feed1 l0 0 n 0.0)))
+                     (s1 (f64* total (gibbs g v (f64- lp (m/log (lane v n))) 0 n 0.0)))
+                     (g0 (if shifted (f64* total (gibbs orig feed1 l0 0 n 0.0)) s0))
+                     (g1 (if shifted (f64+ g0 (f64- s1 s0)) s1))
+                     (out (scale-mul v total 0 n (f64-vec-make n 0.0))))
+                (cond ((and (fin? g0) (fin? g1) (positive-moles? out 0 n) (nonincreasing? s0 s1)) (gas-endpoint out g0 g1))
+                  ((and (fin? g0) (stationary-feed? p feed1 (cdr fit))) (gas-endpoint feed0 g0 g0))
+                  (t (r/Err "chem: invalid equilibrium objective"))))))))))
+
+  ;; Minimize G given row-major atoms, species standard G/RT, pressure in Pa and initial molar amounts.
+  ;; Returns (equilibrium moles, initial G/RT, final G/RT); standard pressure is 100 kPa.
+  (def (chem-gibbs-equil a) ((lim a) (n-elements int) (atoms i64-vec) (g-rt f64-vec) (pressure f64)
+                            (feed0 f64-vec)) -> (r/Result (tuple f64-vec f64 f64) str)
+    (let-result ((cap (c/chem-budget lim)))
+      (let ((n (f64-vec-len g-rt)) (lanes (at cap 0)))
+        (if (not (and (fixnump n-elements) (fx> n-elements 0) (fx<= n-elements n)
+                      (fx<= n (at cap 1)) (fx<= (fx* (fx+ n n-elements) (fx+ n n-elements)) lanes)
+                      (fx= (i64-vec-len atoms) (fx* n n-elements)) (fx= (f64-vec-len feed0) n)
+                      (f64> pressure 0.0) (fin? pressure) (finite? g-rt) (feed? feed0 0 n)
+                      (atoms? atoms 0 (fx* n n-elements)) (columns? atoms n 0 (fx* n n-elements))))
+          (r/Err "chem: invalid gas equilibrium data")
+          (if (f64< (maxabs-n g-rt 0 n 0.0) 256.0)
+            (gas-solve atoms g-rt g-rt nil feed0 pressure n-elements lanes (at cap 3))
+            (let-result ((shift (gas-gauge atoms g-rt n n-elements)))
+              (gas-solve atoms g-rt shift t feed0 pressure n-elements lanes (at cap 3))))))))
+
+  ;; Salt-independent, 25 C coefficients on the molar ionic-strength scale.
+  (def- activity-domain? ((model sym) (strength f64)) -> bool
+    (and (fin? strength) (not (f64< strength 0.0))
+         (or (eq model 'ideal) (and (eq model 'davies) (not (f64> strength 0.5)))
+             (and (eq model 'debye-huckel) (not (f64> strength 0.1))))))
+
+  ;; Extended Debye-Huckel uses A=0.509 and B=0.3281 per angstrom at 25 C.
+  (def- gamma-log ((model sym) (z i64) (diameter f64) (strength f64)) -> f64
+    (if (or (eq model 'ideal) (fx= z 0)) 0.0
+      (let* ((u (f64sqrt strength)) (zz (f64 (fx* z z)))
+             (term (if (eq model 'davies) (f64- (f64/ u (f64+ 1.0 u)) (f64* 0.3 strength))
+                     (f64/ u (f64+ 1.0 (f64* (f64* 0.3281 diameter) u))))))
+        (f64* (f64* -1.1720158123339693 zz) term))))
+
+  ;; Return ln(gamma) for one ion. Every nonideal activity model has an explicit range.
+  (def chem-aqueous-log-gamma ((model sym) (charge int) (diameter f64) (strength f64)) -> (r/Result f64 str)
+    (if (and (fixnump charge) (fx>= charge -16) (fx<= charge 16) (fin? diameter) (f64> diameter 0.0)
+             (activity-domain? model strength))
+      (r/Ok (gamma-log model charge diameter strength)) (r/Err "chem: invalid aqueous activity data")))
+
+  ;; Each acid family starts neutral, then loses one proton per listed thermodynamic Ka at 25 C.
+  (struct Water (model sym) (totals f64-vec) (kas (vec f64-vec)) (fixed f64) (salt f64))
+
+  ;; Relative log concentrations obey a_H*gamma_j*c_j/(gamma_prev*c_prev)=Ka_j.
+  (def- ratios ((kas f64-vec) (model sym) (ph f64) (is f64) (j i64) (prev f64) (out !f64-vec)) -> f64-vec
+    (if (fx= j (len out)) out
+      (let ((x (f64+ prev (f64+ (m/log (lane kas (fx- j 1))) (f64* ph 2.302585092994046)))))
+        (ratios kas model (fraw ph) (fraw is) (fx+ j 1) x (f64-vec-set out j (f64- x (gamma-log model j 4.0 is)))))))
+
+  ;; Find the dominant log weight before exponentiating, avoiding overflow at extreme Ka.
+  (def- maximum ((v f64-vec) (i i64) (s f64)) -> f64
+    (if (fx= i (len v)) (fraw s) (let ((x (lane v i))) (maximum v (fx+ i 1) (if (f64> x s) x (fraw s))))))
+
+  ;; The normalized weights describe all protonation states, including the neutral parent.
+  (def- weights ((v f64-vec) (offset f64) (i i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i (len out)) out
+      (weights v (fraw offset) (fx+ i 1) (f64-vec-set out i (m/exp (f64- (lane v i) offset))))))
+
+  ;; Generate a family of concentrations without exposing an intermediate unscaled activity.
+  (def- family ((kas f64-vec) (total f64) (model sym) (ph f64) (is f64)) -> f64-vec
+    (let* ((n (fx+ 1 (len kas))) (logs (ratios kas model (fraw ph) (fraw is) 1 0.0 (f64-vec-make n 0.0)))
+           (w (weights logs (maximum logs 0 0.0) 0 (f64-vec-make n 0.0))))
+      (f64-vec-scale w (f64/ total (sum-n w 0 n 0.0)))))
+
+  ;; A dissolved family contributes -j*c_j charge and j^2*c_j/2 ionic strength.
+  (def- moments ((v f64-vec) (i i64) (q f64) (is f64)) -> (pair f64 f64)
+    (if (fx= i (len v)) (cons (fraw q) (fraw is))
+      (let ((x (f64* (f64 i) (lane v i))))
+        (moments v (fx+ i 1) (f64- q x) (f64+ is (f64* (f64* 0.5 (f64 i)) x))))))
+
+  ;; Traverse acid families in input order and add both conserved moments.
+  (def- acids ((p Water) (ph f64) (is f64) (i i64) (q f64) (s0 f64) (out (list f64-vec)))
+    -> (tuple f64 f64 (vec f64-vec))
+    (if (fx= i (len (water-totals p))) (vec (fraw q) (fraw s0) (apply vec (reverse out)))
+      (let* ((v (family (at (water-kas p) i) (lane (water-totals p) i) (water-model p) (fraw ph) (fraw is)))
+             (b (moments v 1 (fraw q) (fraw s0))))
+        (acids p (fraw ph) (fraw is) (fx+ i 1) (car b) (cdr b) (cons v out)))))
+
+  ;; pH, [H+], [OH-], calculated I, family speciation, and electroneutrality residual.
+  (type Aqueous (tuple f64 f64 f64 f64 (vec f64-vec) f64))
+
+  ;; Compute [H+] and [OH-] from a_H, Kw=10^-14 and their own ionic diameters.
+  (def- water-state ((p Water) (ph f64) (is f64)) -> Aqueous
+    (let* ((h (m/exp (f64- (f64* ph -2.302585092994046) (gamma-log (water-model p) 1 9.0 is))))
+           (oh (m/exp (f64- (f64* (f64- ph 14.0) 2.302585092994046) (gamma-log (water-model p) 1 3.5 is))))
+           (a (acids p (fraw ph) (fraw is) 0 (f64+ (water-fixed p) (f64- h oh))
+                (f64+ (water-salt p) (f64* 0.5 (f64+ h oh))) nil)))
+      (vec (fraw ph) h oh (at a 1) (at a 2) (at a 0))))
+
+  ;; Electroneutrality is monotone for fixed activity coefficients; stop at adjacent float endpoints.
+  (def- ph-root ((p Water) (is f64) (lo f64) (hi f64) (steps i64)) -> Aqueous
+    (let* ((mid (f64* 0.5 (f64+ lo hi))) (s (water-state p mid (fraw is))) (q (at s 5)))
+      (cond ((or (f64= q 0.0) (f64= lo mid) (f64= hi mid) (fx= steps 0)) s)
+        ((f64> q 0.0) (ph-root p (fraw is) mid (fraw hi) (fx- steps 1)))
+        (t (ph-root p (fraw is) (fraw lo) mid (fx- steps 1))))))
+
+  ;; Solve Icalc(I)-I over the supported activity interval, using the inner fixed-I charge root.
+  (def- ionic-root ((p Water) (lo f64) (hi f64) (steps i64)) -> (pair f64 Aqueous)
+    (let* ((mid (f64* 0.5 (f64+ lo hi))) (s (ph-root p mid -8.0 22.0 56)) (d (f64- (at s 3) mid)))
+      (cond ((or (f64= d 0.0) (f64= mid lo) (f64= mid hi) (fx= steps 0)) (cons mid s))
+        ((f64> d 0.0) (ionic-root p mid (fraw hi) (fx- steps 1)))
+        (t (ionic-root p (fraw lo) mid (fx- steps 1))))))
+
+  ;; Validate each Ka entry as strictly positive, finite and small enough for the log-ratio formulation.
+  (def- ka? ((v f64-vec) (i i64)) -> bool
+    (or (fx= i (len v)) (and (fin? (lane v i)) (f64> (lane v i) 0.0) (ka? v (fx+ i 1)))))
+
+  ;; Check family shape and all lane budgets before constructing any speciation buffers.
+  (def- families? ((kas (vec f64-vec)) (totals f64-vec) (i i64) (left i64)) -> bool
+    (or (fx= i (len kas))
+        (let ((v (at kas i)))
+          (and (f64-vecp v) (fx>= left (fx+ (len v) 1)) (fx>= (len v) 1) (fx<= (len v) 8)
+               (fin? (lane totals i)) (not (f64< (lane totals i) 0.0)) (not (f64> (lane totals i) 1000.0))
+               (ka? v 0) (families? kas totals (fx+ i 1) (fx- left (fx+ (len v) 1)))))))
+
+  ;; Compare charge in its concentration scale, retaining the dilute absolute floor.
+  (def- charge-balanced? ((p Water) (s Aqueous)) -> bool
+    (let* ((tots (water-totals p))
+           (scale (f64+ (absf (water-fixed p)) (f64+ (at s 1) (f64+ (at s 2) (sum-n tots 0 (f64-vec-len tots) 0.0))))))
+      (f64< (absf (at s 5)) (f64* 1.0e-13 (if (f64> scale 1.0) scale 1.0)))))
+
+  ;; Nonideal roots must satisfy both equations and lie within the fitted activity range.
+  (def- aqueous-solve ((p Water) (steps i64)) -> (r/Result Aqueous str)
+    (let* ((model (water-model p))
+           (top (if (eq model 'davies) 0.5 0.1)))
+      (cond
+        ((eq model 'ideal)
+         (let ((s (ph-root p 0.0 -8.0 22.0 (if (fx< steps 56) steps 56))))
+           (if (charge-balanced? p s) (r/Ok s) (r/Err "chem: aqueous charge did not converge"))))
+        ((or (fx< steps 3249) (f64> (at (ph-root p top -8.0 22.0 56) 3) top))
+         (r/Err "chem: ionic strength or iteration budget exceeds supported range"))
+        (t
+         (let* ((root (ionic-root p 0.0 top 55)) (s (cdr root)))
+           (if (and (charge-balanced? p s) (f64< (absf (f64- (at s 3) (car root))) 1.0e-13))
+             (r/Ok s) (r/Err "chem: aqueous activity iteration did not converge")))))))
+
+  ;; Solve at 25 C for neutral polyprotic parent families and fixed spectator ions in mol/L.
+  ;; fixed is the spectator net charge, salt their ionic strength. DH uses 4 angstrom for acid anions.
+  (def (chem-aqueous-ph a) ((lim a) (model sym) (totals f64-vec) (kas (vec f64-vec)) (fixed f64) (salt f64))
+    -> (r/Result Aqueous str)
+    (let-result ((cap (c/chem-budget lim)))
+      (if (not (and (fx= (len totals) (len kas)) (fx<= (len kas) (at cap 1))
+                    (activity-domain? model salt) (not (f64> salt 1000.0)) (fin? fixed)
+                    (not (f64< salt (f64* 0.5 (absf fixed)))) (families? kas totals 0 (at cap 0))))
+        (r/Err "chem: invalid aqueous system")
+        (aqueous-solve (make-water model totals kas fixed salt) (at cap 3))))))

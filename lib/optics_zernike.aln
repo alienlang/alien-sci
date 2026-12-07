@@ -1,0 +1,204 @@
+;;; Unit-disk wavefront fitting and sampled monochromatic Fraunhofer diffraction.
+(module optics_zernike
+  (import result :as r)
+  (import stats_num :as num)
+  (import optics_ray :as ray)
+  (import sharm_basis :as basis)
+  (import orbit_kepler :as trig)
+  (import ml.math_pure :as math)
+  (import fft :as fft)
+  (import linalg :as la)
+  (export optics-zernike-index optics-zernike-eval optics-zernike-fit optics-zernike-synthesize optics-clear-pupil optics-seidel-fit
+    optics-psf-mtf optics-strehl Diffraction diffraction-side diffraction-psf diffraction-otf-re diffraction-otf-im diffraction-mtf)
+
+  ;; Every image is row-major in native FFT order; both DC coordinates are zero.
+  (struct Diffraction (side int) (psf f64-vec) (otf-re f64-vec) (otf-im f64-vec) (mtf f64-vec))
+  ;; Reduced pupil sums; the largest transmission has been scaled to one.
+  (struct PupilSums (amplitude f64) (energy f64) (re f64) (im f64))
+
+  ;; Rank 325 is the complete triangular disk basis through radial order 24.
+  (def- convention? ((c sym)) -> bool (or (eq c 'noll) (eq c 'osa) (eq c 'ansi)))
+
+  ;; Noll is one-based; OSA/ANSI is zero-based, with negative signed azimuths using sine.
+  (def optics-zernike-index ((j int) (c sym)) -> (r/Result (pair int int) str)
+    (if (and (fixnump j) (convention? c)
+          (if (eq c 'noll) (and (fx>= j 1) (fx<= j 325)) (and (fx>= j 0) (fx< j 325))))
+      (basis/sharm-zernike-index j (if (eq c 'ansi) 'osa c)) (r/Err "optics: invalid Zernike index or convention")))
+
+  ;; Evaluates the shared Jacobi recurrence instead of summing alternating radial coefficients.
+  (def optics-zernike-eval ((j int) (c sym) (rho f64) (theta f64)) -> (r/Result f64 str)
+    (match (optics-zernike-index j c)
+      ((r/Err msg) (r/Err msg))
+      ((r/Ok mode) (basis/sharm-zernike (car mode) (cdr mode) rho theta))))
+
+  ;; Fits displacements in the caller's units by unweighted Householder QR, never normal equations.
+  (def (optics-zernike-fit l) ((rho f64-vec) (theta f64-vec) (height f64-vec) (count int) (c sym) (lim l))
+    -> (r/Result f64-vec str)
+    (if (not (and (fixnump count) (fx>= count 1) (fx<= count 325) (convention? c)))
+      (r/Err "optics: invalid fit convention or mode count")
+      (match (ray/optics-budget lim)
+        ((r/Err msg) (r/Err msg))
+        ((r/Ok cap)
+         (match (basis/sharm-limits (car cap) 0)
+           ((r/Err msg) (r/Err msg))
+           ((r/Ok fit-lim)
+            (match (basis/sharm-zernike-fit rho theta height count (if (eq c 'ansi) 'osa c) fit-lim)
+              ((r/Err msg) (r/Err msg))
+              ((r/Ok a) (if (num/finite-vector? a) (r/Ok a) (r/Err "optics: non-finite fit"))))))))))
+
+  ;; Checks the geometry and appends one classical Seidel-wavefront row in the field's pupil frame.
+  (def- seidel-design ((x f64-vec) (y f64-vec) (f f64-vec) (i i64) (v !f64-vec)) -> (r/Result f64-vec str)
+    (if (fx= i (len x)) (r/Ok v)
+      (let* ((u (at x i)) (p (at y i)) (h (at f i)) (r2 (f64+ (f64* u u) (f64* p p)))
+             (h2 (f64* h h)) (hu (f64* h u)) (k (fx* 6 i)))
+        (if (and (num/finite? r2) (not (f64> r2 1.0)) (num/finite? h) (not (f64> (num/abs h) 1.0)))
+          (seidel-design x y f (fx+ i 1)
+            (put (put (put (put (put (put v k 1.0) (fx+ k 1) (f64* r2 r2))
+              (fx+ k 2) (f64* hu r2)) (fx+ k 3) (f64* hu hu)) (fx+ k 4) (f64* h2 r2)) (fx+ k 5) (f64* h2 hu)))
+          (r/Err "optics: invalid Seidel pupil or field coordinate")))))
+
+  ;; Fits piston, spherical, coma, astigmatism, field curvature and distortion in that order.
+  ;; The pupil x axis is aligned with the signed field coordinate. Rank-deficient sampling returns Err.
+  (def (optics-seidel-fit l) ((x f64-vec) (y f64-vec) (field f64-vec) (opd f64-vec) (lim l)) -> (r/Result f64-vec str)
+    (match (ray/optics-budget lim)
+      ((r/Err msg) (r/Err msg))
+      ((r/Ok cap)
+       (let ((n (len x)))
+         (if (and (fx>= n 6) (fx<= n (fx/ (car cap) 6)) (fx<= n 1000000)
+               (fx= n (len y)) (fx= n (len field)) (fx= n (len opd)) (num/finite-vector? opd))
+           (match (seidel-design x y field 0 (f64-vec-make (fx* 6 n) 0.0))
+             ((r/Err msg) (r/Err msg))
+             ((r/Ok v)
+              (match (la/qr-solve (la/make-matrix n 6 v) opd)
+                ((r/Err msg) (r/Err msg))
+                ((r/Ok a) (if (num/finite-vector? a) (r/Ok a) (r/Err "optics: non-finite Seidel fit"))))))
+           (r/Err "optics: invalid Seidel sample lengths or budget"))))))
+
+  ;; A side cannot overflow its area, even before a separate caller policy is applied.
+  (def- grid-side? ((n i64)) -> bool (and (fx>= n 1) (fx<= n 4096)))
+
+  ;; Pixel-centered coordinates in units of the pupil radius; even grids have no center sample.
+  (defmacro pupil-coord (i n) `(f64/ (f64 (fx- (fx+ (fx* 2 ,i) 1) ,n)) (f64 ,n)))
+
+  ;; Fills pupil-mask or wavefront samples. Values outside the circular aperture are zero.
+  (def- pupil-loop ((i i64) (n i64) (tot i64) (a f64-vec) (c sym) (mask bool) (out !f64-vec))
+    -> (r/Result f64-vec str)
+    (if (fx= i tot) (r/Ok out)
+      (let* ((x (pupil-coord (fxmod i n) n)) (y (pupil-coord (fx/ i n) n))
+             (rho2 (f64+ (f64* x x) (f64* y y))))
+        (cond ((f64> rho2 1.0) (pupil-loop (fx+ i 1) n tot a c mask out))
+              (mask (pupil-loop (fx+ i 1) n tot a c mask (f64-vec-set out i 1.0)))
+              (t (match (basis/sharm-zernike-eval a (f64sqrt rho2) (trig/orbit-atan2 y x) c)
+                   ((r/Err msg) (r/Err msg))
+                   ((r/Ok v) (pupil-loop (fx+ i 1) n tot a c mask (f64-vec-set out i v)))))))))
+
+  ;; Checks the actual packed allocation before filling a clear, unit-amplitude circular aperture.
+  (def (optics-clear-pupil l) ((side int) (lim l)) -> (r/Result f64-vec str)
+    (match (ray/optics-budget lim)
+      ((r/Err msg) (r/Err msg))
+      ((r/Ok cap)
+       (if (and (fixnump side) (grid-side? side) (fx<= (fx* side side) (car cap)))
+         (let ((tot (fx* side side))) (pupil-loop 0 side tot (f64-vec-make 0 0.0) 'noll t (f64-vec-make tot 0.0)))
+         (r/Err "optics: pupil exceeds limit or has invalid dimensions")))))
+
+  ;; Samples a Zernike series on a normalized circular pupil with an independent work ceiling.
+  (def (optics-zernike-synthesize l) ((coeffs f64-vec) (side int) (c sym) (lim l)) -> (r/Result f64-vec str)
+    (match (ray/optics-budget lim)
+      ((r/Err msg) (r/Err msg))
+      ((r/Ok cap)
+       (if (and (fixnump side) (grid-side? side) (fx<= (len coeffs) 325) (convention? c)
+                (fx<= (fx* side side) (car cap)) (fx<= (fx* (fx* side side) (len coeffs)) 100000000)
+                (num/finite-vector? coeffs))
+         (let ((tot (fx* side side)))
+           (pupil-loop 0 side tot coeffs (if (eq c 'ansi) 'osa c) nil (f64-vec-make tot 0.0)))
+         (r/Err "optics: invalid wavefront grid, coefficients or budget")))))
+
+  ;; Returns a scaling factor for validated nonnegative pupil transmission, or a negative sentinel on invalid input.
+  (def- max-amplitude ((a f64-vec) (w f64-vec) (i i64) (n i64) (m f64)) -> f64
+    (if (fx= i n) m
+      (let ((v (f64-vec-ref a i)) (p (f64-vec-ref w i)))
+        (if (and (num/finite? v) (not (f64< v 0.0)) (num/finite? p))
+          (max-amplitude a w (fx+ i 1) n (num/max-f m v)) -1.0))))
+
+  ;; Reduces in waves before radians. Beyond 2^52 every representable wave count is integral.
+  (def- phase ((wave f64)) -> f64
+    (if (f64< (num/abs wave) 4503599627370496.0)
+      (f64* 6.283185307179586 (f64- wave (f64 (f64->int wave)))) 0.0))
+
+  ;; Accumulates the two DC fields for Strehl and the exact sampled pupil energy for Parseval normalization.
+  (def- pupil-sums ((a f64-vec) (w f64-vec) (n i64) (m f64) (i i64) (amp f64) (e f64) (x f64) (y f64)) -> PupilSums
+    (if (fx= i n) (make-pupilsums amp e x y)
+      (let ((v (f64/ (f64-vec-ref a i) m)) (p (phase (f64-vec-ref w i))))
+        (if (f64= v 0.0) (pupil-sums a w n m (fx+ i 1) amp e x y)
+          (pupil-sums a w n m (fx+ i 1) (f64+ amp v) (f64+ e (f64* v v))
+            (f64+ x (f64* v (math/cos p))) (f64+ y (f64* v (math/sin p))))))))
+
+  ;; Computes on-axis Strehl relative to the same sampled amplitude without aberration.
+  (def (optics-strehl l) ((a f64-vec) (w f64-vec) (lim l)) -> (r/Result f64 str)
+    (match (ray/optics-budget lim)
+      ((r/Err msg) (r/Err msg))
+      ((r/Ok cap)
+       (let* ((n (len a)) (m (if (and (fx<= n (car cap)) (fx= n (len w))) (max-amplitude a w 0 n 0.0) -1.0)))
+         (if (not (f64> m 0.0)) (r/Err "optics: invalid or empty pupil")
+           (let* ((p (pupil-sums a w n m 0 0.0 0.0 0.0 0.0)) (s (pupilsums-amplitude p))
+                  (x (f64/ (pupilsums-re p) s)) (y (f64/ (pupilsums-im p) s)))
+             (r/Ok (num/min-f 1.0 (f64+ (f64* x x) (f64* y y))))))))))
+
+  ;; Copies the complex pupil into a zero-padded FFT grid. Translating the pupil only changes field phase.
+  (def- pack-pupil ((a f64-vec) (w f64-vec) (side i64) (grid i64) (m f64) (i i64) (n i64) (e f64)
+                    (x !f64-vec) (y !f64-vec)) -> (values f64 f64-vec f64-vec)
+    (if (fx= i n) (values e x y)
+      (let* ((v (f64/ (f64-vec-ref a i) m)) (p (phase (f64-vec-ref w i)))
+             (to (fx+ (fx* (fx/ i side) grid) (fxmod i side))))
+        (if (f64= v 0.0) (pack-pupil a w side grid m (fx+ i 1) n e x y)
+          (pack-pupil a w side grid m (fx+ i 1) n (f64+ e (f64* v v))
+            (f64-vec-set x to (f64* v (math/cos p))) (f64-vec-set y to (f64* v (math/sin p))))))))
+
+  ;; Converts complex Fourier amplitude to unit-energy intensity in the native FFT order.
+  (def- intensity ((x f64-vec) (y f64-vec) (scale f64) (i i64) (n i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i n) out
+      (let ((a (f64-vec-ref x i)) (b (f64-vec-ref y i)))
+        (intensity x y scale (fx+ i 1) n (f64-vec-set out i (f64/ (f64+ (f64* a a) (f64* b b)) scale))))))
+
+  ;; Forms magnitude after OTF normalization, keeping the DC magnitude exactly one.
+  (def- mtf ((x f64-vec) (y f64-vec) (i i64) (n i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i n) out
+      (let ((a (f64-vec-ref x i)) (b (f64-vec-ref y i)))
+        (mtf x y (fx+ i 1) n (f64-vec-set out i (f64sqrt (f64+ (f64* a a) (f64* b b))))))))
+
+  ;; Uses the inverse transform convention for the OTF (positive spatial-frequency exponent).
+  (def- transfer ((psf f64-vec) (side i64) (n i64)) -> (r/Result Diffraction str)
+    (match (fft/complex-matrix-new side side psf (f64-vec-make n 0.0))
+      ((r/Err msg) (r/Err msg))
+      ((r/Ok p)
+       (match (fft/ifft2 p)
+         ((r/Err msg) (r/Err msg))
+         ((r/Ok q)
+          (let* ((x (fft/complexmatrix-re q)) (y (fft/complexmatrix-im q)) (dc (f64-vec-ref x 0))
+                 (re (f64-vec-set (f64-vec-scale x (f64/ 1.0 dc)) 0 1.0))
+                 (im (f64-vec-set (f64-vec-scale y (f64/ 1.0 dc)) 0 0.0)))
+            (r/Ok (make-diffraction side psf re im (mtf re im 1 n (f64-vec-set (f64-vec-make n 0.0) 0 1.0))))))))))
+
+  ;; Runs the two transforms after validating all dimensions, lengths and optical field samples.
+  (def- diffract ((a f64-vec) (w f64-vec) (side i64) (grid i64) (m f64) (n i64)) -> (r/Result Diffraction str)
+    (bind (energy re im) (pack-pupil a w side grid m 0 (len a) 0.0 (f64-vec-make n 0.0) (f64-vec-make n 0.0))
+      (match (fft/complex-matrix-new grid grid re im)
+        ((r/Err msg) (r/Err msg))
+        ((r/Ok p)
+         (match (fft/fft2 p)
+           ((r/Err msg) (r/Err msg))
+           ((r/Ok q)
+            (transfer (intensity (fft/complexmatrix-re q) (fft/complexmatrix-im q) (f64* (f64 n) energy)
+                        0 n (f64-vec-make n 0.0)) grid n)))))))
+
+  ;; Returns a unit-energy PSF, DC-normalized complex OTF and MTF. To avoid wrapped OTF overlap, pad to >= 2*side.
+  (def (optics-psf-mtf l) ((a f64-vec) (w f64-vec) (side int) (grid int) (lim l)) -> (r/Result Diffraction str)
+    (match (ray/optics-budget lim)
+      ((r/Err msg) (r/Err msg))
+      ((r/Ok cap)
+       (if (and (fixnump side) (fixnump grid) (grid-side? side) (grid-side? grid)
+                (fx<= side grid) (fx= (fxand grid (fx- grid 1)) 0) (fx<= (fx* grid grid) (car cap))
+                (fx= (len a) (fx* side side)) (fx= (len a) (len w)))
+         (let ((m (max-amplitude a w 0 (len a) 0.0)))
+           (if (f64> m 0.0) (diffract a w side grid m (fx* grid grid)) (r/Err "optics: invalid or empty pupil")))
+         (r/Err "optics: invalid or oversized PSF dimensions"))))))

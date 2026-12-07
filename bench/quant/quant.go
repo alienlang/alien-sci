@@ -1,4 +1,4 @@
-// bench/quant/quant.go: Go arm of bench/quant, a line-by-line port of the exp.sobol, exp.pde_fd and exp.quant
+// bench/quant/quant.go: Go arm of bench/quant, a line-by-line port of the sobol, pde_fd and quant
 // algorithms with the same operation order as the Alien and C arms (build with GOAMD64=v1 so nothing is fused).
 // Usage: quant asian|psor|iv [threads].
 package main

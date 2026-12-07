@@ -1,0 +1,683 @@
+;;; Greengard-Rokhlin logarithmic FMM on a levelwise 2D quadtree.
+;;; Packed xy input, packed (Ex, Ey, phi) output: phi = -sum(q log r), E = -grad phi.
+;;; All centers and expansion coefficients are scaled in units of the current cell width.
+
+(module nbody_fmm
+  (export nbody-fmm nbody-fmm-direct)
+  (import result :as r)
+  (import nbody_tree :as t3)
+
+  ;; A single square encloses the sources and supplies dyadic cell widths at each level.
+  (struct Domain (x0 f64) (y0 f64) (width f64))
+
+  ;; Complex tiles are row-major matrices, with adjacent real and imaginary lanes.
+  (type Tiles (vec f64-vec))
+
+  ;; Compacted leaf storage in contiguous cell order: starts/ends store 3*slot offsets into packed pxyq [x, y, q].
+  (struct Compact (starts i32-vec) (ends i32-vec) (pxyq f64-vec) (pid i32-vec))
+
+  ;; Bundles per-cell row-strip metadata so p2p-strip keeps all hot loop state in GPRs with zero stack spills.
+  (struct StripCtx (starts i32-vec) (ends i32-vec) (side i64) (x0 i64) (x1m1 i64) (y0 i64) (y1 i64))
+
+  ;; Inline complex multiply real component without call overhead.
+  (defmacro cmr-m (a b c d) `(f64- (f64* ,a ,c) (f64* ,b ,d)))
+
+  ;; Inline complex multiply imaginary component without call overhead.
+  (defmacro cmi-m (a b c d) `(f64+ (f64* ,a ,d) (f64* ,b ,c)))
+
+  ;; Inline bit-exact 0.5*ln(u * 2^e) series: since 0.5 and 2.0 are exact powers of 2, halves ln2_hi/lo and drops 2 muls.
+  (defmacro half-log-core-m (u e)
+    `(let* ((_lu ,u) (_le (f64 ,e)) (_lz (f64/ (f64+ _lu -1.0) (f64+ _lu 1.0))) (_lz2 (f64* _lz _lz))
+            (_ls (f64+ (f64* _lz2 0.047619047619047616) 0.05263157894736842))
+            (_ls (f64+ (f64* _ls _lz2) 0.058823529411764705))
+            (_ls (f64+ (f64* _ls _lz2) 0.06666666666666667))
+            (_ls (f64+ (f64* _ls _lz2) 0.07692307692307693))
+            (_ls (f64+ (f64* _ls _lz2) 0.09090909090909091))
+            (_ls (f64+ (f64* _ls _lz2) 0.1111111111111111))
+            (_ls (f64+ (f64* _ls _lz2) 0.14285714285714285))
+            (_ls (f64+ (f64* _ls _lz2) 0.2))
+            (_ls (f64+ (f64* _ls _lz2) 0.3333333333333333))
+            (_ls (f64+ (f64* _ls _lz2) 1.0)))
+       (f64+ (f64+ (f64* _le 0.3465735901845619) (f64* _le 9.541074646352939e-11)) (f64* _ls _lz))))
+
+  ;; Inline bit-exact log-core series evaluating ln(u * 2^e) for u in [sqrt(1/2), sqrt(2)] with zero movsd false deps.
+  (defmacro log-core-m (u e) `(f64* 2.0 (half-log-core-m ,u ,e)))
+
+  ;; All reduction and grid comparisons are over finite inputs.
+  (def- f64-ge ((a f64) (b f64)) -> bool (not (f64< a b)))
+
+  ;; Short logarithm series after exact power-of-two reduction to [sqrt(1/2), sqrt(2)].
+  (def- log-core ((u f64) (e i64)) -> f64 (log-core-m u e))
+
+  ;; Chunked reduction on verified positive finite inputs avoids overflowing reciprocals.
+  (def- log-reduce-pos ((u f64) (e i64)) -> f64
+    (cond
+      ((not (f64< u 4294967296.0)) (log-reduce-pos (f64* u 2.3283064365386963e-10) (fx+ e 32)))
+      ((f64< u 2.3283064365386963e-10) (log-reduce-pos (f64* u 4294967296.0) (fx- e 32)))
+      ((f64< u 0.08838834764831845) (log-reduce-pos (f64* u 16.0) (fx- e 4)))
+      ((f64< u 0.3535533905932738) (log-reduce-pos (f64* u 4.0) (fx- e 2)))
+      ((f64< u 0.7071067811865476) (log-core (f64* u 2.0) (fx- e 1)))
+      ((not (f64< u 1.4142135623730951)) (log-reduce-pos (f64* u 0.5) (fx+ e 1)))
+      (t (log-core u e))))
+
+  ;; Reject non-positive or non-finite arguments up front so chunked reduction always terminates.
+  (def- log-reduce-slow ((u f64) (e i64)) -> f64
+    (if (and (f64> u 0.0) (t3/nbody-finite? u)) (log-reduce-pos u e) (f64/ 0.0 0.0)))
+
+  ;; Zero-alloc O(1) fixnum-window exponent reduction, bit-identical to log-reduce-slow for normal inputs.
+  (def- log-fast ((u f64)) -> f64
+    (if (and (f64> u 1.0e-35) (f64< u 1.0e35))
+      (let ((b (f64->bits (f64* u 3.785766995733679e-270))))
+        (if (fixnump b)
+          (let* ((mant (fxand b 4503599627370495))
+                 (hi (if (fx>= mant 1865452045155277) 1 0))
+                 (e (fx+ (fx- (fxshr b 52) 128) hi))
+                 (ur (f64* (bits->f64 (fxor (fxshl (fx- 128 hi) 52) mant)) 2.6414726556783262e+269)))
+            (log-core-m ur e))
+          (log-reduce-slow u 0)))
+      (log-reduce-slow u 0)))
+
+  ;; Select a representable square around all particles without centering large coordinates.
+  (def- domain ((xy f64-vec) (i i64) (n2 i64) (lx f64) (ly f64) (hx f64) (hy f64)) -> Domain
+    (if (fx>= i n2)
+      (let* ((dx (f64- hx lx)) (dy (f64- hy ly)) (w (if (f64> dx dy) dx dy)))
+        (make-domain lx ly (if (f64> w 1.0e-300) w 1.0e-300)))
+      (let ((x (f64-vec-ref xy i)) (y (f64-vec-ref xy (fx+ i 1))))
+        (domain xy (fx+ i 2) n2 (if (f64< x lx) x lx) (if (f64< y ly) y ly)
+                (if (f64> x hx) x hx) (if (f64> y hy) y hy)))))
+
+  ;; Bound the number of boxes by a constant times N, and honor the configured depth.
+  (def- leaf-side ((n i64) (b i64) (depth i64) (side i64)) -> i64
+    (if (or (fx= depth 0) (fx= side 256) (fx>= (fx* b (fx* side side)) n)) side
+      (leaf-side n b (fx- depth 1) (fx* side 2))))
+
+  ;; Convert a normalized coordinate to a cell index, clamping the closed upper boundary.
+  (def- cell ((a f64) (side i64)) -> i64
+    (if (f64-ge a (f64 side)) (fx- side 1) (f64->int a)))
+
+  ;; Count particles per leaf cell and record each particle's cell index in one pass.
+  (def- count-bins ((xy f64-vec) (x0 f64) (y0 f64) (s f64) (side i64) (i i64) (n i64)
+                    (counts !i32-vec) (cids !i32-vec)) -> (pair i32-vec i32-vec)
+    (if (fx>= i n) (cons counts cids)
+      (let* ((o (fx* 2 i))
+             (x (cell (f64* (f64- (f64-vec-ref xy o) x0) s) side))
+             (y (cell (f64* (f64- (f64-vec-ref xy (fx+ o 1)) y0) s) side))
+             (j (fx+ x (fx* y side))))
+        (count-bins xy x0 y0 s side (fx+ i 1) n
+                    (i32-vec-set counts j (fx+ (i32-vec-ref counts j) 1))
+                    (i32-vec-set cids i j)))))
+
+  ;; Prefix-sum cell counts into 3*slot offsets starts[c] and ends[c] while enforcing leaf occupancy < 256.
+  (def- prefix-bins ((counts i32-vec) (i i64) (cells i64) (off3 i64) (starts !i32-vec) (ends !i32-vec)) -> (pair i32-vec i32-vec)
+    (if (fx>= i cells) (cons starts ends)
+      (let ((cnt (i32-vec-ref counts i)))
+        (if (fx>= cnt 256) (cons (i32-vec-make 0 0) (i32-vec-make 0 0))
+          (let ((nxt (fx+ off3 (fx* 3 cnt))))
+            (prefix-bins counts (fx+ i 1) cells nxt
+                         (i32-vec-set starts i off3) (i32-vec-set ends i nxt)))))))
+
+  ;; Scatter particles in ascending input order into packed [x, y, q] contiguous cell buckets (exact order parity).
+  (def- scatter-bins ((xy f64-vec) (q f64-vec) (cids i32-vec) (i i64) (n i64) (starts i32-vec) (ends i32-vec)
+                      (cur !i32-vec) (pxyq !f64-vec) (pid !i32-vec)) -> Compact
+    (if (fx>= i n) (make-compact starts ends pxyq pid)
+      (let* ((c (i32-vec-ref cids i)) (off3 (i32-vec-ref cur c)) (so (fx* 2 i))
+             ((p1 !f64-vec) (f64-vec-set pxyq off3 (f64-vec-ref xy so)))
+             ((p2 !f64-vec) (f64-vec-set p1 (fx+ off3 1) (f64-vec-ref xy (fx+ so 1))))
+             ((p3 !f64-vec) (f64-vec-set p2 (fx+ off3 2) (f64-vec-ref q i))))
+        (scatter-bins xy q cids (fx+ i 1) n starts ends
+                      (i32-vec-set cur c (fx+ off3 3)) p3
+                      (i32-vec-set pid (fx/ off3 3) (fx* 3 i))))))
+
+  ;; Copy an i32-vec into a fresh unique buffer for mutable cursor tracking.
+  (def- copy-i32 ((src i32-vec) (i i64) (n i64) (out !i32-vec)) -> !i32-vec
+    (if (fx>= i n) out (copy-i32 src (fx+ i 1) n (i32-vec-set out i (i32-vec-ref src i)))))
+
+  ;; Add one particle's normalized powers q(z-c)^k, including its monopole.
+  (def- p2m ((out !f64-vec) (p i64) (k i64) (x f64) (y f64) (a f64) (b f64)) -> !f64-vec
+    (if (fx> k p) out
+      (let* ((j (fx* 2 k)) (ar (f64-vec-ref out j)) (ai (f64-vec-ref out (fx+ j 1))))
+        (p2m (f64-vec-set (f64-vec-set out j (f64+ ar a)) (fx+ j 1) (f64+ ai b))
+             p (fx+ k 1) x y (cmr-m a b x y) (cmi-m a b x y)))))
+
+  ;; Accumulate a leaf multipole over contiguous packed [x, y, q] range [k..hi) in original input order.
+  (def- leaf-multipole ((pxyq f64-vec) (x0 f64) (y0 f64) (s f64) (cx f64) (cy f64)
+                        (p i64) (k i64) (hi i64) (out !f64-vec)) -> f64-vec
+    (if (fx>= k hi) out
+      (let* ((x (f64- (f64* (f64- (f64-vec-ref pxyq k) x0) s) cx))
+             (y (f64- (f64* (f64- (f64-vec-ref pxyq (fx+ k 1)) y0) s) cy)))
+        (leaf-multipole pxyq x0 y0 s cx cy p (fx+ k 3) hi (p2m out p 0 x y (f64-vec-ref pxyq (fx+ k 2)) 0.0)))))
+
+  ;; Empty boxes use a zero-length sentinel; zero-net-charge occupied boxes are not empty.
+  (def- leaves ((cp Compact) (d Domain) (side i64) (cells i64) (p i64) (s f64) (empty f64-vec)
+                 (j i64) (out (!vec f64-vec))) -> Tiles
+    (if (fx>= j cells) out
+      (let* ((lo (i32-vec-ref (compact-starts cp) j)) (hi (i32-vec-ref (compact-ends cp) j))
+             (a (if (fx>= lo hi) empty
+                  (leaf-multipole (compact-pxyq cp) (domain-x0 d) (domain-y0 d) s
+                                  (f64+ 0.5 (f64 (fxmod j side))) (f64+ 0.5 (f64 (fx/ j side)))
+                                  p lo hi (f64-vec-make (fx* 2 (fx+ p 1)) 0.0)))))
+        (leaves cp d side cells p s empty (fx+ j 1) (put out j a)))))
+
+  ;; Pascal coefficients fit exactly in binary64 for the largest supported order.
+  (def- choose-step ((n i64) (k i64) (i i64) (a f64)) -> f64
+    (if (fx> i k) a
+      (choose-step n k (fx+ i 1) (f64/ (f64* a (f64 (fx+ (fx- n k) i))) (f64 i)))))
+
+  ;; Compute a small binomial used only when preparing translation matrices.
+  (def- choose ((n i64) (k i64)) -> f64 (choose-step n k 1 1.0))
+
+  ;; Build consecutive powers of a complex shift or inverse offset.
+  (def- powers ((x f64) (y f64) (a f64) (b f64) (i i64) (n i64) (out !f64-vec)) -> f64-vec
+    (if (fx>= i n) out
+      (let ((j (fx* 2 i)))
+        (powers x y (cmr-m a b x y) (cmi-m a b x y) (fx+ i 1) n
+                (f64-vec-set (f64-vec-set out j a) (fx+ j 1) b)))))
+
+  ;; A reusable complex translate matrix. Mode 0=M2M, 1=L2L, 2=M2L.
+  ;; M2L stores log(|d|) in the (0,0) cell; the level-dependent log(h) is added once per source.
+  (def- matrix ((mode i64) (w f64-vec) (p1 i64) (logd f64) (j i64) (stop i64) (out !f64-vec)) -> f64-vec
+    (if (fx>= j stop) out
+      (let* ((k (fx/ j p1)) (s (fxmod j p1)) (o (fx* 2 j)))
+        (cond
+          ((and (fx= mode 2) (fx= j 0)) (matrix mode w p1 logd 1 stop (f64-vec-set out 0 logd)))
+          ((or (and (fx= mode 0) (fx> s k)) (and (fx= mode 1) (fx< s k)))
+           (matrix mode w p1 logd (fx+ j 1) stop out))
+          (t
+           (let* ((u (cond ((fx= mode 0) (fx- k s)) ((fx= mode 1) (fx- s k)) (t (fx+ k s))))
+                  (a (cond
+                       ((fx= mode 0) (f64/ (choose k s) (f64 (fxshl 1 s))))
+                       ((fx= mode 1) (f64/ (choose s k) (f64 (fxshl 1 k))))
+                       (t (f64* (if (fx= (fxand k 1) 0) -1.0 1.0)
+                            (if (fx= s 0) (f64/ 1.0 (f64 k))
+                              (f64/ (choose (fx- (fx+ k s) 1) k) (f64 s)))))))
+                  (v (fx* 2 u)))
+             (matrix mode w p1 logd (fx+ j 1) stop
+               (f64-vec-set (f64-vec-set out o (f64* a (f64-vec-ref w v)))
+                            (fx+ o 1) (f64* a (f64-vec-ref w (fx+ v 1)))))))))))
+
+  ;; Precompute the four child shifts (+-.25, +-.25) for either up- or down-translation.
+  (def- shifts ((mode i64) (p1 i64) (i i64) (out (!vec f64-vec))) -> Tiles
+    (if (fx>= i 4) out
+      (let* ((x (if (fx= (fxand i 1) 0) -0.25 0.25)) (y (if (fx< i 2) -0.25 0.25))
+             (w (powers x y 1.0 0.0 0 p1 (f64-vec-make (fx* 2 p1) 0.0))) (n (fx* p1 p1)))
+        (shifts mode p1 (fx+ i 1) (put out i (matrix mode w p1 0.0 0 n (f64-vec-make (fx* 2 n) 0.0)))))))
+
+  ;; Stencil radius is four. Child offsets of neighboring parents are in [-9, 9].
+  (def- m2l-tiles ((p1 i64) (i i64) (out (!vec f64-vec))) -> Tiles
+    (if (fx>= i 361) out
+      (let* ((dx (fx- (fxmod i 19) 9)) (dy (fx- (fx/ i 19) 9)))
+        (if (and (fx>= dx -4) (fx<= dx 4) (fx>= dy -4) (fx<= dy 4))
+          (m2l-tiles p1 (fx+ i 1) out)
+          (let* ((x (f64 dx)) (y (f64 dy)) (s (f64+ (f64* x x) (f64* y y)))
+                 (sz (fx- (fx* 2 p1) 1)) (n (fx* p1 p1))
+                 (w (powers (f64/ x s) (f64/ (f64- 0.0 y) s) 1.0 0.0 0 sz (f64-vec-make (fx* 2 sz) 0.0)))
+                 (a (matrix 2 w p1 (f64* 0.5 (log-fast s)) 0 n (f64-vec-make (fx* 2 n) 0.0))))
+            (m2l-tiles p1 (fx+ i 1) (put out i a)))))))
+
+  ;; Single-latch BCE-passing complex row dot (hi = end-1 and off1 = off+1 so all 4 reads pass loop-BCE).
+  (def- translate-row ((tile f64-vec) (src f64-vec) (off i64) (off1 i64) (j i64) (hi i64)
+                       (re f64) (im f64) (row i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= j hi)
+      (let* ((a (f64-vec-ref out row)) (b (f64-vec-ref out (fx+ row 1)))
+             ((o1 !f64-vec) (f64-vec-set out row (f64+ a re))))
+        (f64-vec-set o1 (fx+ row 1) (f64+ b im)))
+      (let* ((x (f64-vec-ref tile (fx+ off j))) (y (f64-vec-ref tile (fx+ off1 j)))
+             (a (f64-vec-ref src j)) (b (f64-vec-ref src (fx+ j 1))))
+        (translate-row tile src off off1 (fx+ j 2) hi
+                       (f64+ re (f64- (f64* x a) (f64* y b)))
+                       (f64+ im (f64+ (f64* x b) (f64* y a))) row out))))
+
+  ;; Two-row BCE-passing M2L complex dot: loads src[j..j+1] once for 2 rows (6 reads <= 8 BCE cap, halves calls).
+  (def- translate-row2 ((tile f64-vec) (src f64-vec) (o0 i64) (o0p i64) (o1 i64) (o1p i64)
+                        (j i64) (hi i64) (row i64) (out !f64-vec)
+                        (re0 f64) (im0 f64) (re1 f64) (im1 f64)) -> !f64-vec
+    (if (fx>= j hi)
+      (let* ((a0 (f64-vec-ref out row)) (b0 (f64-vec-ref out (fx+ row 1)))
+             (a1 (f64-vec-ref out (fx+ row 2))) (b1 (f64-vec-ref out (fx+ row 3)))
+             ((w1 !f64-vec) (f64-vec-set out row (f64+ a0 re0)))
+             ((w2 !f64-vec) (f64-vec-set w1 (fx+ row 1) (f64+ b0 im0)))
+             ((w3 !f64-vec) (f64-vec-set w2 (fx+ row 2) (f64+ a1 re1))))
+        (f64-vec-set w3 (fx+ row 3) (f64+ b1 im1)))
+      (let* ((a (f64-vec-ref src j)) (b (f64-vec-ref src (fx+ j 1)))
+             (x0 (f64-vec-ref tile (fx+ o0 j))) (y0 (f64-vec-ref tile (fx+ o0p j)))
+             (x1 (f64-vec-ref tile (fx+ o1 j))) (y1 (f64-vec-ref tile (fx+ o1p j))))
+        (translate-row2 tile src o0 o0p o1 o1p (fx+ j 2) hi row out
+                        (f64+ re0 (f64- (f64* x0 a) (f64* y0 b)))
+                        (f64+ im0 (f64+ (f64* x0 b) (f64* y0 a)))
+                        (f64+ re1 (f64- (f64* x1 a) (f64* y1 b)))
+                        (f64+ im1 (f64+ (f64* x1 b) (f64* y1 a)))))))
+
+  ;; Three-row BCE-passing M2L complex dot: loads src[j..j+1] once for 3 rows (8 reads == BCE cap, cuts calls by 33%).
+  (def- translate-row3 ((tile f64-vec) (src f64-vec) (o0 i64) (o0p i64) (o1 i64) (o1p i64) (o2 i64) (o2p i64)
+                        (j i64) (hi i64) (row i64) (out !f64-vec)
+                        (re0 f64) (im0 f64) (re1 f64) (im1 f64) (re2 f64) (im2 f64)) -> !f64-vec
+    (if (fx>= j hi)
+      (let* ((a0 (f64-vec-ref out row)) (b0 (f64-vec-ref out (fx+ row 1)))
+             (a1 (f64-vec-ref out (fx+ row 2))) (b1 (f64-vec-ref out (fx+ row 3)))
+             (a2 (f64-vec-ref out (fx+ row 4))) (b2 (f64-vec-ref out (fx+ row 5)))
+             ((w1 !f64-vec) (f64-vec-set out row (f64+ a0 re0)))
+             ((w2 !f64-vec) (f64-vec-set w1 (fx+ row 1) (f64+ b0 im0)))
+             ((w3 !f64-vec) (f64-vec-set w2 (fx+ row 2) (f64+ a1 re1)))
+             ((w4 !f64-vec) (f64-vec-set w3 (fx+ row 3) (f64+ b1 im1)))
+             ((w5 !f64-vec) (f64-vec-set w4 (fx+ row 4) (f64+ a2 re2))))
+        (f64-vec-set w5 (fx+ row 5) (f64+ b2 im2)))
+      (let* ((a (f64-vec-ref src j)) (b (f64-vec-ref src (fx+ j 1)))
+             (x0 (f64-vec-ref tile (fx+ o0 j))) (y0 (f64-vec-ref tile (fx+ o0p j)))
+             (x1 (f64-vec-ref tile (fx+ o1 j))) (y1 (f64-vec-ref tile (fx+ o1p j)))
+             (x2 (f64-vec-ref tile (fx+ o2 j))) (y2 (f64-vec-ref tile (fx+ o2p j))))
+        (translate-row3 tile src o0 o0p o1 o1p o2 o2p (fx+ j 2) hi row out
+                        (f64+ re0 (f64- (f64* x0 a) (f64* y0 b)))
+                        (f64+ im0 (f64+ (f64* x0 b) (f64* y0 a)))
+                        (f64+ re1 (f64- (f64* x1 a) (f64* y1 b)))
+                        (f64+ im1 (f64+ (f64* x1 b) (f64* y1 a)))
+                        (f64+ re2 (f64- (f64* x2 a) (f64* y2 b)))
+                        (f64+ im2 (f64+ (f64* x2 b) (f64* y2 a)))))))
+
+  ;; Add a matrix-vector translation to a box expansion; mode 0=M2M (lower tri), 1=L2L (upper tri), 2=M2L (3/2-row batched).
+  (def- translate ((tile f64-vec) (src f64-vec) (mode i64) (row i64) (off i64) (lanes i64) (out !f64-vec)) -> !f64-vec
+    (cond
+      ((fx>= row lanes) out)
+      ((and (fx= mode 2) (fx<= (fx+ row 6) lanes))
+       (let* ((off2 (fx+ off lanes)) (off3 (fx+ off2 lanes)))
+         (translate tile src mode (fx+ row 6) (fx+ off3 lanes) lanes
+                    (translate-row3 tile src off (fx+ off 1) off2 (fx+ off2 1) off3 (fx+ off3 1)
+                                    0 (fx- lanes 1) row out 0.0 0.0 0.0 0.0 0.0 0.0))))
+      ((and (fx= mode 2) (fx<= (fx+ row 4) lanes))
+       (let ((off2 (fx+ off lanes)))
+         (translate tile src mode (fx+ row 4) (fx+ off2 lanes) lanes
+                    (translate-row2 tile src off (fx+ off 1) off2 (fx+ off2 1) 0 (fx- lanes 1) row out 0.0 0.0 0.0 0.0))))
+      (t
+       (let ((j0 (if (fx= mode 1) row 0))
+             (hi (if (fx= mode 0) (fx+ row 1) (fx- lanes 1))))
+         (translate tile src mode (fx+ row 2) (fx+ off lanes) lanes
+                    (translate-row tile src off (fx+ off 1) j0 hi 0.0 0.0 row out))))))
+
+  ;; M2M over a parent's four children, skipping only empty expansions.
+  (def- children ((low Tiles) (up Tiles) (j i64) (side i64) (k i64) (lanes i64) (out !f64-vec)) -> f64-vec
+    (if (fx>= k 4) out
+      (let ((a (at low (fx+ j (fx+ (fxand k 1) (if (fx< k 2) 0 side))))))
+        (if (fx= (len a) 0) (children low up j side (fx+ k 1) lanes out)
+          (children low up j side (fx+ k 1) lanes (translate (at up k) a 0 0 0 lanes out))))))
+
+  ;; Build one parent level from its four-child blocks.
+  (def- parents ((low Tiles) (up Tiles) (side i64) (lanes i64) (empty f64-vec) (j i64) (out (!vec f64-vec))) -> Tiles
+    (if (fx>= j (fx* side side)) out
+      (let* ((s (fx* 2 side)) (o (fx+ (fx* 2 (fxmod j side)) (fx* (fx* 2 (fx/ j side)) s)))
+             (a (if (and (fx= (len (at low o)) 0) (fx= (len (at low (fx+ o 1))) 0)
+                         (fx= (len (at low (fx+ o s))) 0) (fx= (len (at low (fx+ (fx+ o s) 1))) 0))
+                  empty (children low up o s 0 lanes (f64-vec-make lanes 0.0)))))
+        (parents low up side lanes empty (fx+ j 1) (put out j a)))))
+
+  ;; Upward pass starts at leaves and returns root-first level order.
+  (def- ascend ((low Tiles) (up Tiles) (side i64) (lanes i64) (empty f64-vec) (acc (list Tiles))) -> (list Tiles)
+    (if (fx= side 1) (cons low acc)
+      (let ((s (fx/ side 2)))
+        (ascend (parents low up s lanes empty 0 (vec-make (fx* s s) empty)) up s lanes empty (cons low acc)))))
+
+  ;; Clamp a signed cell range without changing the stencil ordering.
+  (def- clamp ((i i64) (hi i64)) -> i64 (cond ((fx< i 0) 0) ((fx> i hi) hi) (t i)))
+
+  ;; Visit children of neighboring parent boxes, but not the current box's near stencil.
+  (def- interact ((src Tiles) (kern Tiles) (side i64) (x i64) (y i64) (ix i64) (iy i64)
+                  (x0 i64) (x1 i64) (y1 i64) (logh f64) (lanes i64) (out !f64-vec)) -> f64-vec
+    (cond
+      ((fx>= iy y1) out)
+      ((fx>= ix x1) (interact src kern side x y x0 (fx+ iy 1) x0 x1 y1 logh lanes out))
+      (t
+       (let* ((dx (fx- x ix)) (dy (fx- y iy)) (a (at src (fx+ ix (fx* iy side)))))
+         (if (or (fx= (len a) 0) (and (fx>= dx -4) (fx<= dx 4) (fx>= dy -4) (fx<= dy 4)))
+           (interact src kern side x y (fx+ ix 1) iy x0 x1 y1 logh lanes out)
+           (let* ((tile (at kern (fx+ (fx+ dx 9) (fx* 19 (fx+ dy 9)))))
+                  ((translated !f64-vec) (translate tile a 2 0 0 lanes out))
+                  (c0 (f64-vec-ref translated 0)) (q0 (f64-vec-ref a 0)))
+             (interact src kern side x y (fx+ ix 1) iy x0 x1 y1 logh lanes
+                       (f64-vec-set translated 0 (f64+ c0 (f64* q0 logh))))))))))
+
+  ;; Shift the parent local series and add this level's disjoint far interactions.
+  (def- local-box ((src Tiles) (prev Tiles) (down Tiles) (kern Tiles) (side i64) (j i64)
+                   (lanes i64) (logh f64) (empty f64-vec)) -> f64-vec
+    (if (or (fx= (len (at src j)) 0) (fx<= side 4)) empty
+      (let* ((x (fxmod j side)) (y (fx/ j side)) (px (fx/ x 2)) (py (fx/ y 2))
+             (a (at prev (fx+ px (fx* py (fx/ side 2)))))
+             ((base !f64-vec) (f64-vec-make lanes 0.0))
+             ((b !f64-vec) (if (fx= (len a) 0) base
+                              (translate (at down (fx+ (fxand x 1) (fx* 2 (fxand y 1)))) a 1 0 0 lanes base)))
+             (x0 (clamp (fx* 2 (fx- px 4)) side)) (y0 (clamp (fx* 2 (fx- py 4)) side))
+             (x1 (clamp (fx* 2 (fx+ px 5)) side)) (y1 (clamp (fx* 2 (fx+ py 5)) side)))
+        (interact src kern side x y x0 y0 x0 x1 y1 logh lanes b))))
+
+  ;; Build the local expansions for all occupied targets at this level.
+  (def- locals ((src Tiles) (prev Tiles) (down Tiles) (kern Tiles) (side i64) (lanes i64)
+                (logh f64) (empty f64-vec) (j i64) (out (!vec f64-vec))) -> Tiles
+    (if (fx>= j (fx* side side)) out
+      (locals src prev down kern side lanes logh empty (fx+ j 1)
+              (put out j (local-box src prev down kern side j lanes logh empty)))))
+
+  ;; Downward pass returns the finest level; coarser levels can be collected once used.
+  (def- descend ((levels (list Tiles)) (prev Tiles) (down Tiles) (kern Tiles) (side i64)
+                 (lanes i64) (width f64) (empty f64-vec)) -> Tiles
+    (if (null levels) prev
+      (let ((v (locals (car levels) prev down kern side lanes (log-fast width) empty 0
+                       (vec-make (fx* side side) empty))))
+        (descend (cdr levels) v down kern (fx* side 2) lanes (f64* width 0.5) empty))))
+
+  ;; Cold fallback for extreme distances (s <= 1e-35 or s >= 1e35) tail-calling back into p2p-strip.
+  (def- p2p-cold ((pxyq f64-vec) (k i64) (hi i64) (ctx StripCtx) (self i64) (iy i64)
+                  (rem-lo i64) (rem-hi i64) (oj i64) (out !f64-vec)
+                  (x f64) (y f64) (ex f64) (ey f64) (pt f64)) -> !f64-vec
+    (let* ((dx (f64- x (f64-vec-ref pxyq k))) (dy (f64- y (f64-vec-ref pxyq (fx+ k 1))))
+           (q (f64-vec-ref pxyq (fx+ k 2))) (s (f64+ (f64* dx dx) (f64* dy dy))))
+      (if (not (f64< s 1.0e-200))
+        (let ((inv (f64/ q s)) (lp (f64* q (f64* 0.5 (log-reduce-slow s 0)))))
+          (p2p-strip pxyq (fx+ k 3) hi ctx self iy rem-lo rem-hi oj out
+                     x y (f64+ ex (f64* dx inv)) (f64+ ey (f64* dy inv)) (f64+ pt lp)))
+        (let* ((ax (if (f64< dx 0.0) (f64- 0.0 dx) dx)) (ay (if (f64< dy 0.0) (f64- 0.0 dy) dy))
+               (a (if (f64> ax ay) ax ay)))
+          (if (f64= a 0.0)
+            (p2p-strip pxyq (fx+ k 3) hi ctx self iy rem-lo rem-hi oj out x y ex ey (f64/ 0.0 0.0))
+            (let* ((u (f64/ dx a)) (v (f64/ dy a)) (dd (f64+ (f64* u u) (f64* v v)))
+                   (kk (f64/ (f64/ q dd) a))
+                   (lp (f64* q (f64+ (log-reduce-slow a 0) (f64* 0.5 (log-reduce-slow dd 0))))))
+              (p2p-strip pxyq (fx+ k 3) hi ctx self iy rem-lo rem-hi oj out
+                         x y (f64+ ex (f64* u kk)) (f64+ ey (f64* v kk)) (f64+ pt lp))))))))
+
+  ;; Single-latch BCE-eligible P2P loop over a contiguous row strip [k..hi) in packed pxyq (hi = end3 - 2, zero self check).
+  (def- p2p-strip ((pxyq f64-vec) (k i64) (hi i64) (ctx StripCtx) (self i64) (iy i64)
+                   (rem-lo i64) (rem-hi i64) (oj i64) (out !f64-vec)
+                   (x f64) (y f64) (ex f64) (ey f64) (pt f64)) -> !f64-vec
+    (if (fx>= k hi)
+      (p2p-next-strip pxyq ctx self iy rem-lo rem-hi oj out x y ex ey pt)
+      (let* ((dx (f64- (f64-vec-ref pxyq k) x)) (dy (f64- (f64-vec-ref pxyq (fx+ k 1)) y))
+             (s (f64+ (f64* dx dx) (f64* dy dy)))
+             (b (f64->bits (f64* s 3.785766995733679e-270))))
+        (if (and (fixnump b) (fx>= b 49539595901075456) (fx< b 1103381908705771520))
+          (let* ((q (f64-vec-ref pxyq (fx+ k 2))) (inv (f64/ q s))
+                 (mant (fxand b 4503599627370495))
+                 (hm (if (fx>= mant 1865452045155277) 1 0))
+                 (e0 (fx+ (fx- (fxshr b 52) 128) hm))
+                 (u0 (f64* (bits->f64 (fxor (fxshl (fx- 128 hm) 52) mant)) 2.6414726556783262e+269))
+                 (lp (f64* (half-log-core-m u0 e0) q)))
+            (p2p-strip pxyq (fx+ k 3) hi ctx self iy rem-lo rem-hi oj out
+                       x y (f64- ex (f64* dx inv)) (f64- ey (f64* dy inv)) (f64+ pt lp)))
+          (p2p-cold pxyq k hi ctx self iy rem-lo rem-hi oj out x y ex ey pt)))))
+
+  ;; Advance to the second half of the self-split row or to the next contiguous neighbor row [x0..x1m1] at iy.
+  (def- p2p-next-strip ((pxyq f64-vec) (ctx StripCtx) (self i64) (iy i64)
+                        (rem-lo i64) (rem-hi i64) (oj i64) (out !f64-vec)
+                        (x f64) (y f64) (ex f64) (ey f64) (pt f64)) -> !f64-vec
+    (cond
+      ((fx< rem-lo rem-hi)
+       (p2p-strip pxyq rem-lo (fx- rem-hi 2) ctx self iy 0 0 oj out x y ex ey pt))
+      ((fx>= iy (stripctx-y1 ctx))
+       (let* (((o1 !f64-vec) (f64-vec-set out oj ex))
+              ((o2 !f64-vec) (f64-vec-set o1 (fx+ oj 1) ey)))
+         (f64-vec-set o2 (fx+ oj 2) (f64- 0.0 pt))))
+      (t
+       (let* ((row-base (fx* iy (stripctx-side ctx)))
+              (lo (i32-vec-ref (stripctx-starts ctx) (fx+ (stripctx-x0 ctx) row-base)))
+              (hi (i32-vec-ref (stripctx-ends ctx) (fx+ (stripctx-x1m1 ctx) row-base)))
+              (ny (fx+ iy 1)))
+         (cond
+           ((fx>= lo hi)
+            (p2p-next-strip pxyq ctx self ny 0 0 oj out x y ex ey pt))
+           ((and (fx>= self lo) (fx< self hi))
+            (if (fx< lo self)
+              (p2p-strip pxyq lo (fx- self 2) ctx self ny (fx+ self 3) hi oj out x y ex ey pt)
+              (p2p-next-strip pxyq ctx self ny (fx+ self 3) hi oj out x y ex ey pt)))
+           (t
+            (p2p-strip pxyq lo (fx- hi 2) ctx self ny 0 0 oj out x y ex ey pt)))))))
+
+  ;; L2P Horner recurrence keeping all 6 f64s unboxed, tail-calling p2p-next-strip directly with zero boxing.
+  (def- l2p-to-near ((a f64-vec) (j i64) (lx f64) (ly f64) (vr f64) (vi f64) (dr f64) (di f64)
+                     (pxyq f64-vec) (ctx StripCtx) (self i64) (oj i64) (out !f64-vec)
+                     (x f64) (y f64) (s f64)) -> !f64-vec
+    (if (fx< j 0)
+      (p2p-next-strip pxyq ctx self (stripctx-y0 ctx) 0 0 oj out x y (f64* dr s) (f64* (f64- 0.0 di) s) vr)
+      (l2p-to-near a (fx- j 2) lx ly
+                   (f64+ (f64-vec-ref a j) (cmr-m lx ly vr vi))
+                   (f64+ (f64-vec-ref a (fx+ j 1)) (cmi-m lx ly vr vi))
+                   (f64+ vr (cmr-m lx ly dr di)) (f64+ vi (cmi-m lx ly dr di))
+                   pxyq ctx self oj out x y s)))
+
+  ;; Evaluate all targets inside leaf cell (ix, iy) sharing local expansion a and StripCtx.
+  (def- eval-cell-targets ((cp Compact) (a f64-vec) (j0 i64) (d Domain) (s f64) (ctx StripCtx)
+                           (cx f64) (cy f64) (t3 i64) (t3-hi i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= t3 t3-hi) out
+      (let* ((pxyq (compact-pxyq cp))
+             (x (f64-vec-ref pxyq t3)) (y (f64-vec-ref pxyq (fx+ t3 1)))
+             (lx (f64- (f64* (f64- x (domain-x0 d)) s) cx))
+             (ly (f64- (f64* (f64- y (domain-y0 d)) s) cy))
+             (oj (i32-vec-ref (compact-pid cp) (fx/ t3 3)))
+             ((next !f64-vec)
+              (l2p-to-near a j0 lx ly 0.0 0.0 0.0 0.0 pxyq ctx t3 oj out x y s)))
+        (eval-cell-targets cp a j0 d s ctx cx cy (fx+ t3 3) t3-hi next))))
+
+  ;; Walk occupied leaf cells in spatial order, scattering each target result to its original index in out.
+  (def- eval-cells ((cp Compact) (ls Tiles) (d Domain) (s f64) (side i64) (cells i64) (c i64) (out !f64-vec)) -> f64-vec
+    (if (fx>= c cells) out
+      (let ((t0 (i32-vec-ref (compact-starts cp) c)) (t1 (i32-vec-ref (compact-ends cp) c)))
+        (if (fx>= t0 t1)
+          (eval-cells cp ls d s side cells (fx+ c 1) out)
+          (let* ((ix (fxmod c side)) (iy (fx/ c side)) (a (at ls c))
+                 (ctx (make-stripctx (compact-starts cp) (compact-ends cp) side
+                                     (clamp (fx- ix 4) side) (fx- (clamp (fx+ ix 5) side) 1)
+                                     (clamp (fx- iy 4) side) (clamp (fx+ iy 5) side)))
+                 ((next !f64-vec)
+                  (eval-cell-targets cp a (fx- (len a) 2) d s ctx (f64+ 0.5 (f64 ix)) (f64+ 0.5 (f64 iy)) t0 t1 out)))
+            (eval-cells cp ls d s side cells (fx+ c 1) next))))))
+
+  ;; Exact O(N^2) direct 2D kernel for small N and differential oracles, zero values boxing.
+  (def- direct-loop ((xy f64-vec) (q f64-vec) (id i64) (n i64) (j i64) (oj i64) (out !f64-vec)
+                     (x f64) (y f64) (ex f64) (ey f64) (pt f64)) -> !f64-vec
+    (cond
+      ((fx>= j n)
+       (let* (((o1 !f64-vec) (f64-vec-set out oj ex))
+              ((o2 !f64-vec) (f64-vec-set o1 (fx+ oj 1) ey)))
+         (f64-vec-set o2 (fx+ oj 2) (f64- 0.0 pt))))
+      ((fx= j id) (direct-loop xy q id n (fx+ j 1) oj out x y ex ey pt))
+      (t
+       (let* ((o (fx* 2 j)) (dx (f64- x (f64-vec-ref xy o))) (dy (f64- y (f64-vec-ref xy (fx+ o 1))))
+              (qj (f64-vec-ref q j)) (s (f64+ (f64* dx dx) (f64* dy dy))))
+         (if (not (f64< s 1.0e-200))
+           (let ((inv (f64/ qj s)) (lp (f64* qj (f64* 0.5 (log-fast s)))))
+             (direct-loop xy q id n (fx+ j 1) oj out x y (f64+ ex (f64* dx inv)) (f64+ ey (f64* dy inv)) (f64+ pt lp)))
+           (let* ((ax (if (f64< dx 0.0) (f64- 0.0 dx) dx)) (ay (if (f64< dy 0.0) (f64- 0.0 dy) dy))
+                  (a (if (f64> ax ay) ax ay)))
+             (if (f64= a 0.0)
+               (direct-loop xy q id n (fx+ j 1) oj out x y ex ey (f64/ 0.0 0.0))
+               (let* ((u (f64/ dx a)) (v (f64/ dy a)) (dd (f64+ (f64* u u) (f64* v v)))
+                      (kk (f64/ (f64/ qj dd) a))
+                      (lp (f64* qj (f64+ (log-fast a) (f64* 0.5 (log-fast dd))))))
+                 (direct-loop xy q id n (fx+ j 1) oj out x y
+                              (f64+ ex (f64* u kk)) (f64+ ey (f64* v kk)) (f64+ pt lp))))))))))
+
+  ;; Run the direct O(N^2) kernel over all targets i in [0..n).
+  (def- direct-all ((xy f64-vec) (q f64-vec) (i i64) (n i64) (out !f64-vec)) -> f64-vec
+    (if (fx>= i n) out
+      (let* ((o (fx* 2 i)) (x (f64-vec-ref xy o)) (y (f64-vec-ref xy (fx+ o 1)))
+             ((next !f64-vec) (direct-loop xy q i n 0 (fx* 3 i) out x y 0.0 0.0 0.0)))
+        (direct-all xy q (fx+ i 1) n next))))
+
+  ;; Detect tiny nonzero charges that could underflow q / r^2 at large separations.
+  (def- has-tiny-charge? ((q f64-vec) (i i64) (n i64)) -> bool
+    (if (fx>= i n) nil
+      (let* ((v (f64-vec-ref q i)) (av (if (f64< v 0.0) (f64- 0.0 v) v)))
+        (if (and (f64> av 0.0) (f64< av 1.0e-195)) t (has-tiny-charge? q (fx+ i 1) n)))))
+
+  ;; Underflow-safe P2P loop over a contiguous row strip [k..hi) for tiny-charge inputs.
+  (def- p2p-strip-safe ((pxyq f64-vec) (k i64) (hi i64) (ctx StripCtx) (self i64) (iy i64)
+                        (rem-lo i64) (rem-hi i64) (oj i64) (out !f64-vec)
+                        (x f64) (y f64) (ex f64) (ey f64) (pt f64)) -> !f64-vec
+    (if (fx>= k hi)
+      (p2p-next-strip-safe pxyq ctx self iy rem-lo rem-hi oj out x y ex ey pt)
+      (let* ((dx (f64- x (f64-vec-ref pxyq k))) (dy (f64- y (f64-vec-ref pxyq (fx+ k 1))))
+             (q (f64-vec-ref pxyq (fx+ k 2))) (s (f64+ (f64* dx dx) (f64* dy dy)))
+             (inv (if (not (f64< s 1.0e-200)) (f64/ q s) 0.0))
+             (ainv (if (f64< inv 0.0) (f64- 0.0 inv) inv)))
+        (if (and (not (f64< s 1.0e-200)) (or (f64= q 0.0) (f64> ainv 1.0e-300)))
+          (let ((lp (f64* q (f64* 0.5 (log-fast s)))))
+            (p2p-strip-safe pxyq (fx+ k 3) hi ctx self iy rem-lo rem-hi oj out
+                            x y (f64+ ex (f64* dx inv)) (f64+ ey (f64* dy inv)) (f64+ pt lp)))
+          (let* ((ax (if (f64< dx 0.0) (f64- 0.0 dx) dx)) (ay (if (f64< dy 0.0) (f64- 0.0 dy) dy))
+                 (a (if (f64> ax ay) ax ay)))
+            (if (f64= a 0.0)
+              (p2p-strip-safe pxyq (fx+ k 3) hi ctx self iy rem-lo rem-hi oj out x y ex ey (f64/ 0.0 0.0))
+              (let* ((u (f64/ dx a)) (v (f64/ dy a)) (dd (f64+ (f64* u u) (f64* v v)))
+                     (kk (f64/ (f64/ q dd) a))
+                     (lp (f64* q (f64+ (log-fast a) (f64* 0.5 (log-fast dd))))))
+                (p2p-strip-safe pxyq (fx+ k 3) hi ctx self iy rem-lo rem-hi oj out
+                                x y (f64+ ex (f64* u kk)) (f64+ ey (f64* v kk)) (f64+ pt lp)))))))))
+
+  ;; Advance to the next contiguous neighbor strip in the underflow-safe P2P walk.
+  (def- p2p-next-strip-safe ((pxyq f64-vec) (ctx StripCtx) (self i64) (iy i64)
+                             (rem-lo i64) (rem-hi i64) (oj i64) (out !f64-vec)
+                             (x f64) (y f64) (ex f64) (ey f64) (pt f64)) -> !f64-vec
+    (cond
+      ((fx< rem-lo rem-hi)
+       (p2p-strip-safe pxyq rem-lo (fx- rem-hi 2) ctx self iy 0 0 oj out x y ex ey pt))
+      ((fx>= iy (stripctx-y1 ctx))
+       (let* (((o1 !f64-vec) (f64-vec-set out oj ex))
+              ((o2 !f64-vec) (f64-vec-set o1 (fx+ oj 1) ey)))
+         (f64-vec-set o2 (fx+ oj 2) (f64- 0.0 pt))))
+      (t
+       (let* ((row-base (fx* iy (stripctx-side ctx)))
+              (lo (i32-vec-ref (stripctx-starts ctx) (fx+ (stripctx-x0 ctx) row-base)))
+              (hi (i32-vec-ref (stripctx-ends ctx) (fx+ (stripctx-x1m1 ctx) row-base)))
+              (ny (fx+ iy 1)))
+         (cond
+           ((fx>= lo hi)
+            (p2p-next-strip-safe pxyq ctx self ny 0 0 oj out x y ex ey pt))
+           ((and (fx>= self lo) (fx< self hi))
+            (if (fx< lo self)
+              (p2p-strip-safe pxyq lo (fx- self 2) ctx self ny (fx+ self 3) hi oj out x y ex ey pt)
+              (p2p-next-strip-safe pxyq ctx self ny (fx+ self 3) hi oj out x y ex ey pt)))
+           (t
+            (p2p-strip-safe pxyq lo (fx- hi 2) ctx self ny 0 0 oj out x y ex ey pt)))))))
+
+  ;; L2P Horner recurrence tail-calling p2p-next-strip-safe for tiny-charge inputs.
+  (def- l2p-to-near-safe ((a f64-vec) (j i64) (lx f64) (ly f64) (vr f64) (vi f64) (dr f64) (di f64)
+                          (pxyq f64-vec) (ctx StripCtx) (self i64) (oj i64) (out !f64-vec)
+                          (x f64) (y f64) (s f64)) -> !f64-vec
+    (if (fx< j 0)
+      (p2p-next-strip-safe pxyq ctx self (stripctx-y0 ctx) 0 0 oj out x y (f64* dr s) (f64* (f64- 0.0 di) s) vr)
+      (l2p-to-near-safe a (fx- j 2) lx ly
+                        (f64+ (f64-vec-ref a j) (cmr-m lx ly vr vi))
+                        (f64+ (f64-vec-ref a (fx+ j 1)) (cmi-m lx ly vr vi))
+                        (f64+ vr (cmr-m lx ly dr di)) (f64+ vi (cmi-m lx ly dr di))
+                        pxyq ctx self oj out x y s)))
+
+  ;; Evaluate all targets inside a leaf cell using the underflow-safe near-field path.
+  (def- eval-cell-targets-safe ((cp Compact) (a f64-vec) (j0 i64) (d Domain) (s f64) (ctx StripCtx)
+                                (cx f64) (cy f64) (t3 i64) (t3-hi i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= t3 t3-hi) out
+      (let* ((pxyq (compact-pxyq cp))
+             (x (f64-vec-ref pxyq t3)) (y (f64-vec-ref pxyq (fx+ t3 1)))
+             (lx (f64- (f64* (f64- x (domain-x0 d)) s) cx))
+             (ly (f64- (f64* (f64- y (domain-y0 d)) s) cy))
+             (oj (i32-vec-ref (compact-pid cp) (fx/ t3 3)))
+             ((next !f64-vec)
+              (l2p-to-near-safe a j0 lx ly 0.0 0.0 0.0 0.0 pxyq ctx t3 oj out x y s)))
+        (eval-cell-targets-safe cp a j0 d s ctx cx cy (fx+ t3 3) t3-hi next))))
+
+  ;; Walk occupied leaf cells using the underflow-safe path when tiny nonzero charges are present.
+  (def- eval-cells-safe ((cp Compact) (ls Tiles) (d Domain) (s f64) (side i64) (cells i64) (c i64) (out !f64-vec)) -> f64-vec
+    (if (fx>= c cells) out
+      (let ((t0 (i32-vec-ref (compact-starts cp) c)) (t1 (i32-vec-ref (compact-ends cp) c)))
+        (if (fx>= t0 t1)
+          (eval-cells-safe cp ls d s side cells (fx+ c 1) out)
+          (let* ((ix (fxmod c side)) (iy (fx/ c side)) (a (at ls c))
+                 (ctx (make-stripctx (compact-starts cp) (compact-ends cp) side
+                                     (clamp (fx- ix 4) side) (fx- (clamp (fx+ ix 5) side) 1)
+                                     (clamp (fx- iy 4) side) (clamp (fx+ iy 5) side)))
+                 ((next !f64-vec)
+                  (eval-cell-targets-safe cp a (fx- (len a) 2) d s ctx (f64+ 0.5 (f64 ix)) (f64+ 0.5 (f64 iy)) t0 t1 out)))
+            (eval-cells-safe cp ls d s side cells (fx+ c 1) next))))))
+
+  ;; Underflow-safe direct O(N^2) 2D kernel for tiny-charge inputs.
+  (def- direct-loop-safe ((xy f64-vec) (q f64-vec) (id i64) (n i64) (j i64) (oj i64) (out !f64-vec)
+                          (x f64) (y f64) (ex f64) (ey f64) (pt f64)) -> !f64-vec
+    (cond
+      ((fx>= j n)
+       (let* (((o1 !f64-vec) (f64-vec-set out oj ex))
+              ((o2 !f64-vec) (f64-vec-set o1 (fx+ oj 1) ey)))
+         (f64-vec-set o2 (fx+ oj 2) (f64- 0.0 pt))))
+      ((fx= j id) (direct-loop-safe xy q id n (fx+ j 1) oj out x y ex ey pt))
+      (t
+       (let* ((o (fx* 2 j)) (dx (f64- x (f64-vec-ref xy o))) (dy (f64- y (f64-vec-ref xy (fx+ o 1))))
+              (qj (f64-vec-ref q j)) (s (f64+ (f64* dx dx) (f64* dy dy)))
+              (inv (if (not (f64< s 1.0e-200)) (f64/ qj s) 0.0))
+              (ainv (if (f64< inv 0.0) (f64- 0.0 inv) inv)))
+         (if (and (not (f64< s 1.0e-200)) (or (f64= qj 0.0) (f64> ainv 1.0e-300)))
+           (let ((lp (f64* qj (f64* 0.5 (log-fast s)))))
+             (direct-loop-safe xy q id n (fx+ j 1) oj out x y (f64+ ex (f64* dx inv)) (f64+ ey (f64* dy inv)) (f64+ pt lp)))
+           (let* ((ax (if (f64< dx 0.0) (f64- 0.0 dx) dx)) (ay (if (f64< dy 0.0) (f64- 0.0 dy) dy))
+                  (a (if (f64> ax ay) ax ay)))
+             (if (f64= a 0.0)
+               (direct-loop-safe xy q id n (fx+ j 1) oj out x y ex ey (f64/ 0.0 0.0))
+               (let* ((u (f64/ dx a)) (v (f64/ dy a)) (dd (f64+ (f64* u u) (f64* v v)))
+                      (kk (f64/ (f64/ qj dd) a))
+                      (lp (f64* qj (f64+ (log-fast a) (f64* 0.5 (log-fast dd))))))
+                 (direct-loop-safe xy q id n (fx+ j 1) oj out x y
+                                   (f64+ ex (f64* u kk)) (f64+ ey (f64* v kk)) (f64+ pt lp))))))))))
+
+  ;; Run the underflow-safe direct O(N^2) kernel over all targets i in [0..n).
+  (def- direct-all-safe ((xy f64-vec) (q f64-vec) (i i64) (n i64) (out !f64-vec)) -> f64-vec
+    (if (fx>= i n) out
+      (let* ((o (fx* 2 i)) (x (f64-vec-ref xy o)) (y (f64-vec-ref xy (fx+ o 1)))
+             ((next !f64-vec) (direct-loop-safe xy q i n 0 (fx* 3 i) out x y 0.0 0.0 0.0)))
+        (direct-all-safe xy q (fx+ i 1) n next))))
+
+  ;; Shared shape checks precede all workspace allocation.
+  (def- input-ok? ((xy f64-vec) (q f64-vec) (lim t3/NbodyLimits)) -> bool
+    (and (t3/nbody-count-ok? (len q) lim) (fx= (len xy) (fx* 2 (len q)))
+         (t3/nbody-bounded-vector? xy) (t3/nbody-bounded-vector? q)))
+
+  ;; Fail closed on coincident particles or a result beyond representable range.
+  (def- checked ((a f64-vec)) -> (r/Result f64-vec str)
+    (if (t3/nbody-finite-vector? a) (r/Ok a) (r/Err "nbody-fmm: singular pair or field overflow")))
+
+  ;; Same physical kernel without expansions, for small N and exact differential oracles.
+  (def- direct ((xy f64-vec) (q f64-vec)) -> (r/Result f64-vec str)
+    (let ((n (len q)))
+      (checked (if (has-tiny-charge? q 0 n)
+                 (direct-all-safe xy q 0 n (f64-vec-make (fx* 3 n) 0.0))
+                 (direct-all xy q 0 n (f64-vec-make (fx* 3 n) 0.0))))))
+
+  ;; Allocate <= 2*side^2+3*N compacted row-strip buckets and O(Np) level coefficients.
+  (def- solve ((xy f64-vec) (q f64-vec) (side i64) (p i64)) -> (r/Result f64-vec str)
+    (let* ((n (len q)) (cells (fx* side side))
+           (d (domain xy 0 (len xy) 1.0e51 1.0e51 -1.0e51 -1.0e51))
+           (s (f64/ (f64 side) (domain-width d)))
+           (bc (count-bins xy (domain-x0 d) (domain-y0 d) s side 0 n (i32-vec-make cells 0) (i32-vec-make n 0)))
+           (se (prefix-bins (car bc) 0 cells 0 (i32-vec-make cells 0) (i32-vec-make cells 0))))
+      (if (fx= (len (car se)) 0) (r/Err "nbody-fmm: leaf occupancy exceeds limit")
+        (let* ((cp (scatter-bins xy q (cdr bc) 0 n (car se) (cdr se)
+                                 (copy-i32 (car se) 0 cells (i32-vec-make cells 0))
+                                 (f64-vec-make (fx* 3 n) 0.0) (i32-vec-make n 0)))
+               (p1 (fx+ p 1)) (lanes (fx* 2 p1)) (empty (f64-vec-make 0 0.0))
+               (ls (leaves cp d side cells p s empty 0 (vec-make cells empty)))
+               (up (shifts 0 p1 0 (vec-make 4 empty))) (down (shifts 1 p1 0 (vec-make 4 empty)))
+               (kern (m2l-tiles p1 0 (vec-make 361 empty)))
+               (levels (ascend ls up side lanes empty nil))
+               (local (descend (cdr levels) (vec empty) down kern 2 lanes (f64* (domain-width d) 0.5) empty)))
+          (checked (if (has-tiny-charge? q 0 n)
+                     (eval-cells-safe cp local d s side cells 0 (f64-vec-make (fx* 3 n) 0.0))
+                     (eval-cells cp local d s side cells 0 (f64-vec-make (fx* 3 n) 0.0))))))))
+
+  ;; Exact 2D field and potential, excluding self but rejecting pairs of coincident indices.
+  (def nbody-fmm-direct ((xy f64-vec) (q f64-vec) (lim t3/NbodyLimits)) -> (r/Result f64-vec str)
+    (if (input-ok? xy q lim) (direct xy q) (r/Err "nbody-fmm: invalid particles or limits")))
+
+  ;; Order 4..16 FMM; admission bounds the finest-grid occupancy to keep total near work linear.
+  (def nbody-fmm ((xy f64-vec) (q f64-vec) (p int) (lim t3/NbodyLimits)) -> (r/Result f64-vec str)
+    (cond
+      ((not (input-ok? xy q lim)) (r/Err "nbody-fmm: invalid particles or limits"))
+      ((and (fixnump p) (fx>= p 4) (fx<= p 16))
+       (let ((b (t3/nbodylimits-leaf-size lim)) (d (t3/nbodylimits-max-depth lim)) (n (len q)))
+         (if (and (fixnump b) (fixnump d))
+           (let ((side (leaf-side n b d 1)))
+             (cond ((and (fx<= side 4) (fx< n 256)) (direct xy q))
+                   ((fx= side 1) (r/Err "nbody-fmm: leaf occupancy exceeds limit"))
+                   (t (solve xy q side p))))
+           (r/Err "nbody-fmm: invalid limits"))))
+      (t (r/Err "nbody-fmm: order must be in [4, 16]")))))

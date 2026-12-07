@@ -20,4 +20,4 @@ The native references are standalone implementations for these fixtures, with no
 
 Prerequisites: Linux `taskset`, `timeout`, `uptime`, `mktemp`, GCC, Rust, Go, Node and Python with NumPy. Optional executable overrides: `GEOM3D_CC`, `GEOM3D_SAN_CC`, `GEOM3D_RUSTC`, `GEOM3D_GO`, `GEOM3D_NODE`, and `GEOM3D_PYTHON`. C uses `-O3 -march=native -ffp-contract=off`, Rust uses `opt-level=3` and `target-cpu=native`, Go uses `CGO_ENABLED=0`, and Alien uses `-O2`. The sanitizer arm separately compiles and checks all three C workloads with ASan, UBSan, and LSan. Missing sanitizer libraries are reported as a skip, not a pass.
 
-The [recorded comparison](results.json) includes the raw nanoseconds, medians and round-boundary load averages from five interleaved rounds. Run `./tests/run_exp_pkg_test.aln geom3d` for the pure correctness and malformed-input gates.
+The [recorded comparison](results.json) includes the raw nanoseconds, medians and round-boundary load averages from five interleaved rounds. Run `./tests/run_pkg_test.aln geom3d` for the pure correctness and malformed-input gates.

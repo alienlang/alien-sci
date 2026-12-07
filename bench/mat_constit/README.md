@@ -14,7 +14,7 @@ All six arms execute the same deterministic fixture generation and hash every ou
 
 The runner pins one logical CPU, sets single-thread library environment variables, rotates arm order each round, and records `uptime` around every round. Process start and warmup are excluded; fixture construction and full output checksums are included.
 
-- Alien: `-O2 --strict-types --caps io`, calling the checked public `exp.mat_hyper`, `exp.mat_plastic`, and `exp.mat_visco` APIs.
+- Alien: `-O2 --strict-types --caps io`, calling the checked public `mat_hyper`, `mat_plastic`, and `mat_visco` APIs.
 - C: `-std=c11 -O3 -march=native -ffp-contract=fast -lm`.
 - Rust: `--edition=2021 -C opt-level=3 -C target-cpu=native`.
 - Go: `GOAMD64=v3` with `CGO_ENABLED=0`.

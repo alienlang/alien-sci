@@ -73,7 +73,7 @@ def definitions():
                     yield scope + name, (scope, args, ret, body)
     d = {}
     for scope, file in MODULES.items():
-        module, = parse((ROOT / 'lib/exp' / (file + '.aln')).read_text())
+        module, = parse((ROOT / 'lib' / (file + '.aln')).read_text())
         d.update(typed(module[2:], scope + '/'))
     d.update(typed(parse((ROOT / 'bench/specfn/alien_arm.aln').read_text()), ''))
     d.update(typed(parse(ADAPTERS), ''))

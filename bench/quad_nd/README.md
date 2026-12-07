@@ -16,14 +16,14 @@ Pass an idle CPU index in place of `0` and an optional round count (`1..15`, def
 
 ## Matched Flags and Parity
 
-- **Alien**: `-O2 --strict-types --caps io` calling `exp.quad_gk`, `exp.quad_osc`, and `exp.quad_cubature` directly.
+- **Alien**: `-O2 --strict-types --caps io` calling `quad_gk`, `quad_osc`, and `quad_cubature` directly.
 - **C**: `-std=c11 -O3 -march=native -ffp-contract=fast` (plus ASan+UBSan+LSan pass at `-O1 -g`).
 - **Rust**: `--edition=2021 -C opt-level=3 -C target-cpu=native`.
 - **Go**: `GOAMD64=v3` (`GOMAXPROCS=1`).
 - **Node (warmed)**: V8 JIT warmed before timing, flat `Float64Array` workspaces.
 - **Python/NumPy**: contiguous `numpy.ndarray` rule evaluations and workspaces (`OPENBLAS_NUM_THREADS=1`).
 
-Every arm runs on one pinned CPU with compilation and checksum computation excluded from timings. Output agreement is enforced via 32-bit FNV-1a over every result rounded to the nearest `2^-20` (`2881116386`, `224762120`, `922268640`). Tighter `< 1e-12` / `< 1e-8` analytical and SciPy reference oracles plus bit-exact SHA-256 cross-target parity run in `./tests/run_exp_pkg_test.aln quad_nd`.
+Every arm runs on one pinned CPU with compilation and checksum computation excluded from timings. Output agreement is enforced via 32-bit FNV-1a over every result rounded to the nearest `2^-20` (`2881116386`, `224762120`, `922268640`). Tighter `< 1e-12` / `< 1e-8` analytical and SciPy reference oracles plus bit-exact SHA-256 cross-target parity run in `./tests/run_pkg_test.aln quad_nd`.
 
 <details>
 <summary>Recorded median timings from results.json (milliseconds, single pinned CPU)</summary>

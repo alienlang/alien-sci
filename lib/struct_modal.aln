@@ -1,0 +1,293 @@
+;;; Mass-normalized vibration modes and Rayleigh-damped Newmark/HHT time histories.
+
+(module struct_modal
+  (export StructSpectrum structspectrum-values structspectrum-vectors struct-symmetric-pencil
+          StructModal structmodal-omega structmodal-hz structmodal-modes structmodal-free
+          structmodal-participation structmodal-effective-mass struct-modal-solve
+          StructHistory structhistory-displacement structhistory-velocity structhistory-acceleration
+          structhistory-dofs structhistory-samples struct-newmark-run)
+  (import result :as r)
+  (import linalg_core :as lc)
+  (import sdp_core :as sdp)
+  (import struct_frame :as fr)
+
+  ;; Eigenvalues in ascending order and eigenvectors in columns of a row-major square array.
+  (struct StructSpectrum (values f64-vec) (vectors f64-vec))
+
+  ;; Free-space modes and directional participation for each frequency in ascending order.
+  (struct StructModal (omega f64-vec) (hz f64-vec) (modes f64-vec) (free i64-vec)
+    (participation f64-vec) (effective-mass f64-vec))
+
+  ;; Sample-major displacement, velocity and acceleration, including the initial state.
+  (struct StructHistory (displacement f64-vec) (velocity f64-vec) (acceleration f64-vec) (dofs int) (samples int))
+
+  ;; Constant coefficients for the displacement/velocity predictors and weighted equilibrium.
+  (struct Integration (dt f64) (alpha f64) (bu f64) (bv f64) (pu f64) (pv f64))
+
+  ;; Carries one time slice without exposing a raw integration state to callers.
+  (struct Motion (u f64-vec) (v f64-vec) (a f64-vec))
+
+  ;; Reusable row-packed operators and forward/backward factors for all time steps.
+  (struct StepSystem (k (vec f64-vec)) (c (vec f64-vec)) (lower (vec f64-vec)) (upper (vec f64-vec)))
+
+  ;; IEEE finiteness test, independent of sign or magnitude.
+  (def- finite? ((x f64)) -> bool (f64= (f64- x x) 0.0))
+
+  ;; Narrows a dimension only after the shared structural range check succeeds.
+  (def- (narrow a b) ((v a)) -> b (let ((i 1)) (at (vec 0 v) i)))
+
+  ;; One private backend policy, no larger than any accepted structural DOF dimension.
+  (def- pencil-limits () -> sdp/SdpLimits
+    (match (sdp/sdp-limits 1024 1024 1048576 80)
+      ((r/Ok x) x)
+      ((r/Err _) (sdp/sdp-default-limits))))
+
+  ;; Lanes [s, n) of column i of the row-major factor, with s = i & -16: the operand of back-substitution row i.
+  (def- col-from ((l &f64-vec) (n i64) (i i64) (s i64) (r i64) (z !f64-vec)) -> f64-vec
+    (if (fx>= r n) z (col-from l n i s (fx+ r 1) (f64-vec-set z (fx- r s) (f64-vec-ref l (fx+ (fx* r n) i))))))
+
+  ;; Cut factor columns [i, n) for back substitution.
+  (def- cut-cols ((l &f64-vec) (n i64) (i i64) (out (vec f64-vec))) -> (vec f64-vec)
+    (if (fx>= i n) out
+      (let ((s (fxand i -16))) (cut-cols l n (fx+ i 1) (put out i (col-from l n i s s (f64-vec-make (fx- n s) 0.0)))))))
+
+  ;; Solves L^T x = y from row i up, bit-identical to the full-width packed-tri: lanes below i & -16 of that
+  ;; dot are zero products (signed-zero factor entries times still-zero unknowns), which leave every 16-lane
+  ;; accumulator of f64-vec-dot at +0.0, so each dot starts at that block; z holds lanes [(i & -16), n).
+  (def- bwd ((cols (vec f64-vec)) (y &f64-vec) (z !f64-vec) (i i64) (n i64)) -> f64-vec
+    (if (fx< i 0) z
+      (let* ((s (fxand i -16)) (w (fx- n s)) (m (f64-vec-len z))
+             ((zw !f64-vec) (if (fx= m w) z (lc/copy-f64-into z 0 (f64-vec-make w 0.0) (fx- w m) 0 m)))
+             (col (at cols i)) (x (f64/ (f64- (f64-vec-ref y i) (f64-vec-dot col zw)) (f64-vec-ref col (fx- i s)))))
+        (bwd cols y (f64-vec-set zw (fx- i s) x) (fx- i 1) n))))
+
+  ;; Solves L^T*phi = y for every mode using cut factor columns and contiguous eigenvector columns.
+  (def- mode-columns ((upper (vec f64-vec)) (q (vec f64-vec)) (out (vec f64-vec))
+                     (j i64) (n i64)) -> (vec f64-vec)
+    (if (fx>= j n) out
+      (let ((phi (bwd upper (at q j) (f64-vec-make (fx- n (fxand (fx- n 1) -16)) 0.0) (fx- n 1) n)))
+        (mode-columns upper q (put out j phi) (fx+ j 1) n))))
+
+  ;; Cuts the transposed factor once, making the last modal solve cache-contiguous.
+  (def- modes-from-factor ((l f64-vec) (q f64-vec) (n i64)) -> f64-vec
+    (let* ((upper (cut-cols l n 0 (vec-make n (f64-vec-make 0 0.0))))
+           (cols (lc/mat-to-cols (lc/make-matrix n n q)))
+           (modes (mode-columns upper cols (vec-make n (f64-vec-make 0 0.0)) 0 n)))
+      (lc/matrix-data (lc/cols-to-mat modes n n))))
+
+  ;; Applies the symmetric congruence and independently checks finite backtransformed modes.
+  (def- diagonalize ((a f64-vec) (l f64-vec) (n i64)) -> (r/Result StructSpectrum str)
+    (let ((p (pencil-limits)))
+      (match (sdp/sdp-cong-inv l a n p)
+        ((r/Err msg) (r/Err msg))
+        ((r/Ok c)
+         (match (sdp/sdp-sym-eig c n p)
+           ((r/Err msg) (r/Err msg))
+           ((r/Ok eig)
+            (let* ((v (sdp/sdpeig-values eig))
+                   (m (modes-from-factor l (sdp/sdpeig-vectors eig) n)))
+              (if (and (lc/f64-vec-all-finite-p v) (lc/f64-vec-all-finite-p m))
+                (r/Ok (make-structspectrum v m))
+                (r/Err "struct: non-finite spectrum")))))))))
+
+  ;; Solves A*x = lambda*B*x for symmetric A and positive definite B, without assuming A is SPD.
+  (def (struct-symmetric-pencil a) ((lhs f64-vec) (rhs f64-vec) (n int) (lim a)) -> (r/Result StructSpectrum str)
+    (match (fr/struct-limit-check lim n 0)
+      ((r/Err msg) (r/Err msg))
+      ((r/Ok _)
+       (if (and (fixnump n) (> n 0))
+         (match (sdp/sdp-check-symmetric lhs n (pencil-limits))
+           ((r/Err msg) (r/Err msg))
+           ((r/Ok _)
+            (match (fr/struct-cholesky rhs n lim)
+              ((r/Err msg) (r/Err msg))
+              ((r/Ok l) (diagonalize lhs l (narrow n))))))
+         (r/Err "struct: no free DOFs in symmetric pencil")))))
+
+  ;; Gives the cyclic frequencies from the strictly positive squared circular frequencies.
+  (def- roots ((v &f64-vec) (out !f64-vec) (i i64) (n i64)) -> (r/Result f64-vec str)
+    (if (fx>= i n) (r/Ok out)
+      (let ((x (f64-vec-ref v i)))
+        (if (f64> x 0.0) (roots v (f64-vec-set out i (f64sqrt x)) (fx+ i 1) n)
+          (r/Err "struct: non-positive vibration eigenvalue")))))
+
+  ;; Reduces the product of one mode column with the directional inertia load.
+  (def- column-dot ((v &f64-vec) (b &f64-vec) (i i64) (j i64) (n i64) (s f64)) -> f64
+    (if (fx>= i n) s
+      (column-dot v b (fx+ i 1) j n
+        (f64+ s (f64* (f64-vec-ref v (fx+ (fx* i n) j)) (f64-vec-ref b i))))))
+
+  ;; Fills participation Gamma = Phi^T M r and mass fraction = Gamma^2 / (r^T M r).
+  (def- participation ((v &f64-vec) (b &f64-vec) (den f64) (p !f64-vec) (m !f64-vec) (j i64) (n i64))
+    -> (r/Result (pair f64-vec f64-vec) str)
+    (if (fx>= j n) (r/Ok (cons p m))
+      (let* ((x (column-dot v b 0 j n 0.0)) (y (f64/ x den)) (f (f64* y y)))
+        (if (and (finite? x) (finite? f))
+          (participation v b den (f64-vec-set p j x) (f64-vec-set m j f) (fx+ j 1) n)
+          (r/Err "struct: non-finite modal participation")))))
+
+  ;; Measures vibration participation in the caller's direction, not an all-DOF unit load.
+  (def- (modal-result a) ((k f64-vec) (m f64-vec) (d f64-vec) (free i64-vec) (lim a))
+    -> (r/Result StructModal str)
+    (let ((n (i64-vec-len free)))
+      (match (fr/struct-matvec m d lim)
+        ((r/Err msg) (r/Err msg))
+        ((r/Ok b)
+         (let ((den (f64-vec-dot d b)))
+           (if (not (and (finite? den) (f64> den 0.0))) (r/Err "struct: influence must carry finite positive mass")
+             (match (struct-symmetric-pencil k m n lim)
+               ((r/Err msg) (r/Err msg))
+               ((r/Ok eig)
+                (let ((v (structspectrum-vectors eig)))
+                  (match (roots (structspectrum-values eig) (f64-vec-make n 0.0) 0 n)
+                    ((r/Err msg) (r/Err msg))
+                    ((r/Ok w)
+                     (match (participation v b (f64sqrt den) (f64-vec-make n 0.0) (f64-vec-make n 0.0) 0 n)
+                       ((r/Err msg) (r/Err msg))
+                       ((r/Ok p) (r/Ok (make-structmodal w (f64-vec-scale w 0.15915494309189535)
+                                                             v free (car p) (cdr p))))))))))))))))
+
+  ;; Assembles mass, reduces constraints, and solves all modes of the supported structure.
+  (def (struct-modal-solve a b) ((model a) (lim b) (kind sym) (direction f64-vec)) -> (r/Result StructModal str)
+    (cond
+      ((not (or (eq kind 'consistent) (eq kind 'lumped))) (r/Err "struct: invalid mass selector"))
+      (t
+       (match (fr/struct-assemble model lim)
+         ((r/Err msg) (r/Err msg))
+         ((r/Ok a)
+          (let* ((free (fr/structassembly-free a)) (n (i64-vec-len free)))
+            (if (not (fx= n (f64-vec-len direction))) (r/Err "struct: influence vector must use free DOFs")
+              ;; Reject zero-energy elastic modes even if the mass congruence rounds one to a positive eigenvalue.
+              (let ((k (fr/structassembly-stiffness a)))
+                (match (fr/struct-cholesky k n lim)
+                  ((r/Err msg) (r/Err msg))
+                  ((r/Ok _)
+                   (match (fr/struct-operator model lim kind (f64-vec-make 0 0.0) t)
+                     ((r/Err msg) (r/Err msg))
+                     ((r/Ok m) (modal-result k m direction free lim)))))))))))))
+
+  ;; Forms a*x + b*y lane-wise without contraction, so target checksums remain reproducible.
+  (def- blend-loop ((x &f64-vec) (y &f64-vec) (a f64) (b f64) (z !f64-vec) (i i64) (n i64)) -> f64-vec
+    (if (fx>= i n) z
+      (blend-loop x y a b (f64-vec-set z i (f64+ (f64* a (f64-vec-ref x i)) (f64* b (f64-vec-ref y i))))
+        (fx+ i 1) n)))
+
+  ;; Forms a*x + b*y for internal arrays which have already passed shape checks.
+  (def- blend ((x f64-vec) (y f64-vec) (a f64) (b f64)) -> f64-vec
+    (let ((n (f64-vec-len x))) (blend-loop x y a b (f64-vec-make n 0.0) 0 n)))
+
+  ;; Reads one sample of packed forcing without exposing an alias to the caller.
+  (def- sample ((p &f64-vec) (z !f64-vec) (off i64) (i i64) (n i64)) -> f64-vec
+    (if (fx>= i n) z
+      (sample p (f64-vec-set z i (f64-vec-ref p (fx+ off i))) off (fx+ i 1) n)))
+
+  ;; Writes one time slice into a sample-major output history.
+  (def- save ((z !f64-vec) (x &f64-vec) (off i64) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) z
+      (save (f64-vec-set z (fx+ off i) (f64-vec-ref x i)) x off (fx+ i 1) n)))
+
+  ;; Computes the dynamic residual f - K*u - C*v for an already checked time slice.
+  (def- (dynamic-rhs a) ((k f64-vec) (c f64-vec) (u f64-vec) (v f64-vec) (f f64-vec) (lim a))
+    -> (r/Result f64-vec str)
+    (match (fr/struct-matvec k u lim)
+      ((r/Err msg) (r/Err msg))
+      ((r/Ok ku)
+       (match (fr/struct-matvec c v lim)
+         ((r/Err msg) (r/Err msg))
+         ((r/Ok cv) (r/Ok (blend (blend f ku 1.0 -1.0) cv 1.0 -1.0)))))))
+
+  ;; Constructs packed rows once so time stepping needs neither strided reads nor repeated shape checks.
+  (def- pack-step ((k f64-vec) (c f64-vec) (l f64-vec) (n i64)) -> StepSystem
+    (let ((l0 (lc/make-matrix n n l)))
+      (make-stepsystem (lc/mat-to-rows (lc/make-matrix n n k)) (lc/mat-to-rows (lc/make-matrix n n c))
+                       (lc/mat-to-rows l0) (lc/mat-to-cols l0))))
+
+  ;; Forms f[i] - (K*u)[i] - (C*v)[i] without repacking either matrix inside the integration loop.
+  (def- packed-rhs ((p StepSystem) (u &f64-vec) (v &f64-vec) (f &f64-vec) (z !f64-vec) (i i64) (n i64)) -> f64-vec
+    (if (fx>= i n) z
+      (let* ((ku (f64-vec-dot (at (stepsystem-k p) i) u)) (cv (f64-vec-dot (at (stepsystem-c p) i) v))
+             (val (f64- (f64- (f64-vec-ref f i) ku) cv)))
+        (packed-rhs p u v f (f64-vec-set z i val) (fx+ i 1) n))))
+
+  ;; Triangular solve in either direction; the still-unassigned output lanes begin at zero.
+  (def- packed-tri ((rows (vec f64-vec)) (f &f64-vec) (z !f64-vec) (i i64) (n i64) (step i64)) -> f64-vec
+    (if (or (fx< i 0) (fx>= i n)) z
+      (let* ((row (at rows i)) (x (f64/ (f64- (f64-vec-ref f i) (f64-vec-dot row z)) (f64-vec-ref row i))))
+        (packed-tri rows f (f64-vec-set z i x) (fx+ i step) n step))))
+
+  ;; Advances one HHT step in the acceleration formulation using a reusable factor.
+  (def- advance ((sys StepSystem) (x Motion) (f0 f64-vec) (f1 f64-vec) (p Integration) (n i64)) -> (r/Result Motion str)
+    (let* ((u (motion-u x)) (v (motion-v x)) (acc (motion-a x)) (dt (integration-dt p))
+           (alpha (integration-alpha p)) (s (f64+ 1.0 alpha)) (h (f64- 0.0 alpha))
+           (up (blend (blend u v 1.0 dt) acc 1.0 (integration-pu p)))
+           (vp (blend v acc 1.0 (integration-pv p)))
+           (ub (if (f64= alpha 0.0) up (blend up u s h))) (vb (if (f64= alpha 0.0) vp (blend vp v s h)))
+           (fb (if (f64= alpha 0.0) f1 (blend f1 f0 s h)))
+           (rhs (packed-rhs sys ub vb fb (f64-vec-make n 0.0) 0 n))
+           (y (packed-tri (stepsystem-lower sys) rhs (f64-vec-make n 0.0) 0 n 1))
+           (an (packed-tri (stepsystem-upper sys) y (f64-vec-make n 0.0) (fx- n 1) n -1))
+           (un (blend up an 1.0 (integration-bu p))) (vn (blend vp an 1.0 (integration-bv p))))
+      (if (and (lc/f64-vec-all-finite-p un) (lc/f64-vec-all-finite-p vn) (lc/f64-vec-all-finite-p an))
+        (r/Ok (make-motion un vn an))
+        (r/Err "struct: non-finite dynamic state"))))
+
+  ;; Reuses the effective factor across all steps and records each converged time slice.
+  (def- history ((sys StepSystem) (p Integration) (forcing f64-vec) (x Motion) (f0 f64-vec)
+                 (u !f64-vec) (v !f64-vec) (acc !f64-vec) (i i64) (n i64) (samples i64)) -> (r/Result StructHistory str)
+    (let* ((off (fx* i n)) ((ou !f64-vec) (save u (motion-u x) off 0 n))
+           ((ov !f64-vec) (save v (motion-v x) off 0 n)) ((oa !f64-vec) (save acc (motion-a x) off 0 n)))
+      (if (fx>= (fx+ i 1) samples) (r/Ok (make-structhistory ou ov oa n samples))
+        (let ((f1 (sample forcing (f64-vec-make n 0.0) (fx+ off n) 0 n)))
+          (match (advance sys x f0 f1 p n)
+            ((r/Err msg) (r/Err msg))
+            ((r/Ok xn) (history sys p forcing xn f1 ou ov oa (fx+ i 1) n samples)))))))
+
+  ;; Initializes equilibrium acceleration, then factors the constant effective operator once.
+  (def- (integrate a) ((k f64-vec) (m f64-vec) (forcing f64-vec) (u f64-vec) (v f64-vec)
+                      (dt f64) (alpha f64) (damp-m f64) (damp-k f64) (lim a) (n i64) (samples i64))
+    -> (r/Result StructHistory str)
+    (let* ((a1 (f64- 1.0 alpha)) (beta (f64* 0.25 (f64* a1 a1))) (gamma (f64- 0.5 alpha))
+           (dt2 (f64* dt dt)) (bu (f64* beta dt2)) (bv (f64* gamma dt)) (s (f64+ 1.0 alpha))
+           (p (make-integration dt alpha bu bv (f64* (f64- 0.5 beta) dt2) (f64* (f64- 1.0 gamma) dt)))
+           (c (blend m k damp-m damp-k)) (f0 (sample forcing (f64-vec-make n 0.0) 0 0 n)))
+      (match (fr/struct-cholesky m n lim)
+        ((r/Err msg) (r/Err msg))
+        ((r/Ok ml)
+         (match (dynamic-rhs k c u v f0 lim)
+           ((r/Err msg) (r/Err msg))
+           ((r/Ok f)
+            (match (fr/struct-factor-solve ml f lim)
+              ((r/Err msg) (r/Err msg))
+              ((r/Ok a0)
+               (let ((eff (blend m (blend c k (f64* s bv) (f64* s bu)) 1.0 1.0)))
+                 (match (fr/struct-cholesky eff n lim)
+                   ((r/Err msg) (r/Err msg))
+                   ((r/Ok l)
+                    (let ((size (fx* n samples)))
+                      (history (pack-step k c l n) p forcing (make-motion u v a0) f0
+                        (f64-vec-make size 0.0) (f64-vec-make size 0.0) (f64-vec-make size 0.0) 0 n samples)))))))))))))
+
+  ;; Integrates sample-major loading on reduced K and M; alpha=0 is average-acceleration Newmark.
+  (def (struct-newmark-run a) ((k f64-vec) (m f64-vec) (forcing f64-vec) (u f64-vec) (v f64-vec)
+                              (dt f64) (alpha f64) (damp-m f64) (damp-k f64) (lim a))
+    -> (r/Result StructHistory str)
+    (let* ((n (f64-vec-len u)) (nf (f64-vec-len forcing)))
+      (if (or (fx= n 0) (fx< nf n)) (r/Err "struct: empty motion or forcing history")
+        (let ((samples (fx/ nf n)))
+          (match (fr/struct-limit-check lim n samples)
+            ((r/Err msg) (r/Err msg))
+            ((r/Ok _)
+             (cond
+               ((not (and (finite? dt) (finite? (f64* dt dt)) (f64> (f64* dt dt) 0.0)
+                          (f64> dt 0.0) (finite? alpha) (not (f64< alpha -0.3333333333333333)) (not (f64> alpha 0.0))
+                          (finite? damp-m) (not (f64< damp-m 0.0)) (finite? damp-k) (not (f64< damp-k 0.0))))
+                (r/Err "struct: invalid time step, alpha or Rayleigh coefficient"))
+               ((not (and (fx= (f64-vec-len v) n) (fx= nf (fx* n samples))
+                          (fx= (f64-vec-len m) (fx* n n))
+                          (lc/f64-vec-all-finite-p forcing) (lc/f64-vec-all-finite-p u) (lc/f64-vec-all-finite-p v)))
+                (r/Err "struct: invalid history shape or initial state"))
+               (t
+                (match (sdp/sdp-check-symmetric k n (pencil-limits))
+                  ((r/Err msg) (r/Err msg))
+                  ((r/Ok _) (integrate k m forcing u v dt alpha damp-m damp-k lim n samples)))))))))))
+)

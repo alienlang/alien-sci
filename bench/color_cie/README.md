@@ -38,5 +38,5 @@ must match all four hashes before timed rounds run.
 
 Numerical references: Sharma, Wu & Dalal (2005), CIEDE2000 Table 1; Li et al.
 (2017), CAM16 and CAM16-UCS; Ottosson (2020), Oklab; and Ohno (2014), CCT and
-Duv. See the [library catalog](../../lib/exp/README.md#expcolor_cie-color_ciealn-expcolor_cam16-color_cam16aln-and-expcolor_spectral-color_spectralaln)
+Duv. See the [library catalog](../../lib/README.md#color_cie-color_ciealn-color_cam16-color_cam16aln-and-color_spectral-color_spectralaln)
 for units and supported intervals.
