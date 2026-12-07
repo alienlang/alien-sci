@@ -22,9 +22,14 @@
   (def- mask ((k i64)) -> i64
     (if (fx= k 30) 1152921504606846975 (fx- (fxshl 1 (fx* k 2)) 1)))
 
-  ;; Body-only inline 2-bit DNA base decoder avoiding cross-module call and fixnump check.
-  (defmacro base-code-i (c)
-    `(case (fxand ,c 223) (65 0) (67 1) (71 2) (84 3) (t -1)))
+  ;; Compile-time 256-byte DNA lookup table: A/a->0, C/c->1, G/g->2, T/t->3, all other bytes->4 (zero branches!).
+  (defmacro base-lut ()
+    (let ((build (lambda (self i acc)
+                   (if (fx= i 256)
+                     (bytes-concat (reverse acc))
+                     (let ((v (case (fxand i 223) (65 0) (67 1) (71 2) (84 3) (t 4))))
+                       (self self (fx+ i 1) (cons (bytes-byte v) acc)))))))
+      (build build 0 nil)))
 
   ;; Body-only inline rolling forward 2-bit k-mer update.
   (defmacro fwd-step (f c mask2)
@@ -47,19 +52,164 @@
   (def- pop-tail-pow2 ((keys &i64-vec) (key i64) (tail i64) (cnt i64) (rmask i64)) -> (values i64 i64)
     (if (fx<= cnt 0) (values tail 0)
       (let ((last (fxand (fx- tail 1) rmask)))
-        (if (fx> (i64-vec-ref keys last) key)
+        (if (fx> (fx+ (i64-vec-ref keys last) 0) key)
           (pop-tail-pow2 keys key last (fx- cnt 1) rmask)
           (values tail cnt)))))
 
-  ;; Fast self-tail-recursive rolling 2-bit k-mer + power-of-two ring-buffer monotonic-deque minimizer scan.
-  ;; Eliminates SketchCtx struct loads and mutual tail-call TLS spills (pop-tail-pow2 stays in 5 GPRs!).
+  ;; Pops strictly larger packed (key << 28 | item) entries from back of ring deque buf[0..rcap) (5 GPR args).
+  (def- pop-tail-dq ((buf &i64-vec) (key-hi i64) (tail i64) (cnt i64) (rmask i64)) -> (values i64 i64)
+    (if (fx<= cnt 0) (values tail 0)
+      (let ((last (fxand (fx- tail 1) rmask)))
+        (if (fx>= (fx+ (i64-vec-ref buf last) 0) key-hi)
+          (pop-tail-dq buf key-hi last (fx- cnt 1) rmask)
+          (values tail cnt)))))
+
+  ;; Converts packed output entries buf[base .. end] backward into forward-order BioMinimizer list (zero reverse!).
+  (def- unpack-buf ((buf i64-vec) (i i64) (base i64) (acc (list BioMinimizer))) -> (list BioMinimizer)
+    (if (fx< i base) acc
+      (let* ((e (fx+ (i64-vec-ref buf i) 0))
+             (k (fxshr e 28))
+             (item (fxand e 268435455)))
+        (unpack-buf buf (fx- i 1) base
+          (cons (make-biominimizer k (fxshr item 1) (fx= (fxand item 1) 1)) acc)))))
+
+  ;; Copies [0..n) from src to dst in place (#505 BCE) when growing the combined deque+output buffer.
+  (def- copy-i64-vec ((src &i64-vec) (i i64) (n i64) (dst !i64-vec)) -> !i64-vec
+    (if (fx>= i n) dst (copy-i64-vec src (fx+ i 1) n (i64-vec-set dst i (fx+ (i64-vec-ref src i) 0)))))
+
+  ;; Single-byte tail scan finding the first non-ACGT byte (lut >= 4) in s[i .. end), returning end if all valid.
+  (def- find-bad-tail ((s str) (i i64) (end i64)) -> i64
+    (cond
+      ((fx>= i end) end)
+      ((fx>= (byte (base-lut) (byte s i)) 4) i)
+      (t (find-bad-tail s (fx+ i 1) end))))
+
+  ;; Single-latch 8-byte bulk scan finding the first non-ACGT byte in s[i .. end) using base-lut OR (#505 BCE).
+  (def- find-bad-8 ((s str) (i i64) (lim i64) (end i64)) -> i64
+    (if (fx>= i lim) (find-bad-tail s i end)
+      (let* ((lut (base-lut))
+             (b0 (fxor (byte lut (byte s i)) (byte lut (byte s (fx+ i 1)))))
+             (b1 (fxor (byte lut (byte s (fx+ i 2))) (byte lut (byte s (fx+ i 3)))))
+             (b2 (fxor (byte lut (byte s (fx+ i 4))) (byte lut (byte s (fx+ i 5)))))
+             (b3 (fxor (byte lut (byte s (fx+ i 6))) (byte lut (byte s (fx+ i 7))))))
+        (if (fx>= (fxor (fxor b0 b1) (fxor b2 b3)) 4)
+          (find-bad-tail s i end)
+          (find-bad-8 s (fx+ i 8) lim end)))))
+
+  ;; Warms up the first k-1 ACGT bases of a verified valid segment s[i .. end) (#505 BCE, zero N checks).
+  (def- seg-warmup ((s str) (i i64) (end i64) (mask2 i64) (shift i64) (f i64) (rv i64)) -> (values i64 i64)
+    (if (fx>= i end) (values f rv)
+      (let ((c (byte (base-lut) (byte s i))))
+        (seg-warmup s (fx+ i 1) end mask2 shift (fwd-step f c mask2) (rev-step rv c shift)))))
+
+  ;; Read-only segment sketch config passed to the outer segment driver (hoisted into scalars for the hot loop).
+  (struct SegCfg (s str) (slen i64) (k i64) (w i64) (kwm1 i64) (rcap i64) (rmask i64) (mask2 i64) (shift i64))
+
+  ;; Handles the rare slow step inside a valid ACGT segment: finishes >= 4 pops and/or grows output buffer, then resumes.
+  (def- sketch-seg-slow ((cfg SegCfg) (seg-end i64) (win-start i64) (i i64) (nf i64) (nr i64)
+                         (h1 i64) (t-start i64) (c-start i64) (prev i64) (olen i64)
+                         (ent i64) (key-hi i64) (buf !i64-vec)) -> (list BioMinimizer)
+    (let ((rmask (segcfg-rmask cfg)) (rcap (segcfg-rcap cfg)))
+      (bind ((t2 i64) (c2 i64))
+        (pop-tail-dq buf key-hi t-start c-start rmask)
+        (let* ((ntail (fxand (fx+ t2 1) rmask))
+               (w0 (if (fx> c2 0) (fx+ (i64-vec-ref buf h1) 0) ent))
+               (wpos (fxshr (fxand w0 268435455) 1))
+               ((buf1 !i64-vec) (i64-vec-set buf t2 ent)))
+          (if (and (fx>= i win-start) (not (fx= wpos prev)))
+            (let ((oidx (fx+ rcap olen)))
+              (if (fx< oidx (len buf1))
+                (sketch-seg-loop (segcfg-s cfg) seg-end (fx- (segcfg-k cfg) 1) (segcfg-w cfg)
+                  rmask rcap (segcfg-mask2 cfg) (segcfg-shift cfg) win-start
+                  (fx+ i 1) nf nr h1 ntail (fx+ c2 1) wpos (fx+ olen 1)
+                  (i64-vec-set buf1 oidx w0) cfg)
+                (let* ((windows (fx- (fx- (fx+ (segcfg-slen cfg) 2) (segcfg-k cfg)) (segcfg-w cfg)))
+                       (cap (fx- (len buf1) rcap))
+                       (ncap0 (fxshl cap 1))
+                       (ncap (if (fx< ncap0 windows) ncap0 windows))
+                       ((buf2 !i64-vec) (copy-i64-vec buf1 0 oidx (i64-vec-make (fx+ rcap ncap) 0))))
+                  (sketch-seg-loop (segcfg-s cfg) seg-end (fx- (segcfg-k cfg) 1) (segcfg-w cfg)
+                    rmask rcap (segcfg-mask2 cfg) (segcfg-shift cfg) win-start
+                    (fx+ i 1) nf nr h1 ntail (fx+ c2 1) wpos (fx+ olen 1)
+                    (i64-vec-set buf2 oidx w0) cfg))))
+            (sketch-seg-loop (segcfg-s cfg) seg-end (fx- (segcfg-k cfg) 1) (segcfg-w cfg)
+              rmask rcap (segcfg-mask2 cfg) (segcfg-shift cfg) win-start
+              (fx+ i 1) nf nr h1 ntail (fx+ c2 1) prev olen buf1 cfg))))))
+
+  ;; Zero-GC, zero-N, zero-warmup inner loop over a verified valid ACGT segment [seg+k-1 .. seg-end).
+  ;; Every iteration runs (i64-vec-set buf tb ent), triggering #576 wide-header PWF (xa-air-pwf-every-hdrs)
+  ;; AND #505 BCE on s with zero bit-packing overhead and zero inner function calls!
+  (def- sketch-seg-loop ((s str) (seg-end i64) (km1 i64) (w i64) (rmask i64) (rcap i64)
+                         (mask2 i64) (shift i64) (win-start i64)
+                         (i i64) (f i64) (rv i64) (head i64) (tail i64) (cnt i64)
+                         (prev i64) (olen i64) (buf !i64-vec) (cfg SegCfg)) -> (list BioMinimizer)
+    (if (fx>= i seg-end)
+      (sketch-seg-driver cfg (fx+ seg-end 1) olen buf)
+      (let* ((c (byte (base-lut) (byte s i)))
+             (nf (fwd-step f c mask2))
+             (nr (rev-step rv c shift))
+             (pos (fx- i km1))
+             (diff (fx- nr nf)) (neg (fxshr diff 60))
+             (key (fx+ nf (fxand diff neg)))
+             (ent (fxor (fxshl key 28) (fxor (fxshl pos 1) (fxand neg 1))))
+             (key-hi (fxshl (fx+ key 1) 28))
+             (ex-lim (fx- pos w)))
+        (bind ((ha i64) (ca i64))
+          (if (and (fx> cnt 0) (fx<= (fxshr (fxand (fx+ (i64-vec-ref buf head) 0) 268435455) 1) ex-lim))
+            (values (fxand (fx+ head 1) rmask) (fx- cnt 1))
+            (values head cnt))
+          (bind ((tb i64) (cb i64))
+            (if (fx<= ca 0) (values tail 0)
+              (let ((l0 (fxand (fx- tail 1) rmask)))
+                (if (fx< (fx+ (i64-vec-ref buf l0) 0) key-hi) (values tail ca)
+                  (let ((ca1 (fx- ca 1)))
+                    (if (fx<= ca1 0) (values l0 0)
+                      (let ((l1 (fxand (fx- l0 1) rmask)))
+                        (if (fx< (fx+ (i64-vec-ref buf l1) 0) key-hi) (values l0 ca1)
+                          (let ((ca2 (fx- ca1 1)))
+                            (if (fx<= ca2 0) (values l1 0)
+                              (let ((l2 (fxand (fx- l1 1) rmask)))
+                                (if (fx< (fx+ (i64-vec-ref buf l2) 0) key-hi) (values l1 ca2)
+                                  (values l2 (fx- -1 ca2)))))))))))))
+            (if (fx< cb 0)
+              (sketch-seg-slow cfg seg-end win-start i nf nr ha tb (fx- -1 (fx+ cb 1)) prev olen ent key-hi buf)
+              (let* ((nt1 (fxand (fx+ tb 1) rmask))
+                     (w0 (if (fx> cb 0) (fx+ (i64-vec-ref buf ha) 0) ent))
+                     (wpos (fxshr (fxand w0 268435455) 1))
+                     ((buf1 !i64-vec) (i64-vec-set buf tb ent))
+                     (em (if (and (fx>= i win-start) (not (fx= wpos prev))) 1 0))
+                     (oidx (fx+ rcap olen)))
+                (if (and (fx= em 1) (fx>= oidx (len buf1)))
+                  (sketch-seg-slow cfg seg-end win-start i nf nr ha tb cb prev olen ent key-hi buf1)
+                  (let (((buf2 !i64-vec) (if (fx= em 1) (i64-vec-set buf1 oidx w0) buf1)))
+                    (sketch-seg-loop s seg-end km1 w rmask rcap mask2 shift win-start
+                      (fx+ i 1) nf nr ha nt1 (fx+ cb 1)
+                      (if (fx= em 1) wpos prev) (fx+ olen em) buf2 cfg))))))))))
+
+  ;; Outer segment driver: skips any ACGT segment shorter than k+w-1 (0 possible windows!) and runs sketch-seg-loop.
+  (def- sketch-seg-driver ((cfg SegCfg) (pos i64) (olen i64) (buf !i64-vec)) -> (list BioMinimizer)
+    (let ((slen (segcfg-slen cfg)) (kwm1 (segcfg-kwm1 cfg)))
+      (if (fx> (fx+ pos kwm1) slen)
+        (let ((rcap (segcfg-rcap cfg)))
+          (unpack-buf buf (fx- (fx+ rcap olen) 1) rcap nil))
+        (let* ((s (segcfg-s cfg))
+               (seg-end (find-bad-8 s pos (fx- slen 7) slen)))
+          (if (fx< (fx- seg-end pos) kwm1)
+            (sketch-seg-driver cfg (fx+ seg-end 1) olen buf)
+            (let ((km1 (fx- (segcfg-k cfg) 1)) (mask2 (segcfg-mask2 cfg)) (shift (segcfg-shift cfg)))
+              (bind ((f0 i64) (rv0 i64))
+                (seg-warmup s pos (fx+ pos km1) mask2 shift 0 0)
+                (sketch-seg-loop s seg-end km1 (segcfg-w cfg) (segcfg-rmask cfg) (segcfg-rcap cfg)
+                  mask2 shift (fx- (fx+ pos kwm1) 1) (fx+ pos km1) f0 rv0 0 0 0 -1 olen buf cfg))))))))
+
+  ;; Fast self-tail-recursive rolling 2-bit k-mer + power-of-two ring-buffer monotonic-deque minimizer scan (k > 15).
   (def- sketch-pow2 ((s str) (slen i64) (k i64) (w i64) (rmask i64) (mask2 i64) (shift i64)
                      (i i64) (run i64) (f i64) (rv i64)
                      (head i64) (tail i64) (cnt i64) (keys !i64-vec) (positions !i32-vec)
                      (prev i64) (out (list BioMinimizer))) -> (list BioMinimizer)
     (if (fx>= i slen) (reverse out)
-      (let ((c (base-code-i (byte s i))))
-        (if (fx< c 0)
+      (let ((c (byte (base-lut) (byte s i))))
+        (if (fx>= c 4)
           (sketch-pow2 s slen k w rmask mask2 shift (fx+ i 1) 0 0 0 0 0 0 keys positions -1 out)
           (let* ((nf (fwd-step f c mask2))
                  (nr (rev-step rv c shift))
@@ -67,30 +217,35 @@
             (if (fx< n k)
               (sketch-pow2 s slen k w rmask mask2 shift (fx+ i 1) n nf nr head tail cnt keys positions prev out)
               (let* ((position (fx- (fx+ i 1) k))
-                     (flipped (fx< nr nf)) (key (if flipped nr nf))
-                     (item (fx+ (fxshl position 1) (if flipped 1 0)))
-                     (exp (and (fx> cnt 0) (fx<= (fxshr (i32-vec-ref positions head) 1) (fx- position w))))
-                     (h1 (if exp (fxand (fx+ head 1) rmask) head))
-                     (c1 (if exp (fx- cnt 1) cnt))
-                     (last (fxand (fx- tail 1) rmask)))
-                (bind ((t2 i64) (c2 i64))
-                  (if (and (fx> c1 0) (fx> (i64-vec-ref keys last) key))
-                    (pop-tail-pow2 keys key last (fx- c1 1) rmask)
-                    (values tail c1))
-                  (let* ((ntail (fxand (fx+ t2 1) rmask))
-                         (witem (if (fx> c2 0) (i32-vec-ref positions h1) item))
-                         (wkey (if (fx> c2 0) (i64-vec-ref keys h1) key))
-                         (winner (fxshr witem 1))
-                         (take (and (fx>= (fx- (fx+ n 1) k) w) (not (fx= winner prev))))
-                         (out1 (if take (cons (make-biominimizer wkey winner (fx= (fxand witem 1) 1)) out) out)))
-                    (sketch-pow2 s slen k w rmask mask2 shift (fx+ i 1) n nf nr h1 ntail (fx+ c2 1)
-                      (i64-vec-set keys t2 key) (i32-vec-set positions t2 item) (if take winner prev) out1))))))))))
+                     (diff (fx- nr nf)) (neg (fxshr diff 60))
+                     (key (fx+ nf (fxand diff neg)))
+                     (item (fxor (fxshl position 1) (fxand neg 1))))
+                (bind ((h1 i64) (c1 i64))
+                  (if (and (fx> cnt 0) (fx<= (fxshr (i32-vec-ref positions head) 1) (fx- position w)))
+                    (values (fxand (fx+ head 1) rmask) (fx- cnt 1))
+                    (values head cnt))
+                  (let ((last (fxand (fx- tail 1) rmask)))
+                    (bind ((t2 i64) (c2 i64))
+                      (if (and (fx> c1 0) (fx> (fx+ (i64-vec-ref keys last) 0) key))
+                        (pop-tail-pow2 keys key last (fx- c1 1) rmask)
+                        (values tail c1))
+                      (let* ((ntail (fxand (fx+ t2 1) rmask))
+                             (witem (if (fx> c2 0) (i32-vec-ref positions h1) item))
+                             (wkey (if (fx> c2 0) (fx+ (i64-vec-ref keys h1) 0) key))
+                             (winner (fxshr witem 1))
+                             ((keys1 !i64-vec) (i64-vec-set keys t2 key))
+                             ((pos1 !i32-vec) (i32-vec-set positions t2 item)))
+                        (if (and (fx>= (fx- (fx+ n 1) k) w) (not (fx= winner prev)))
+                          (sketch-pow2 s slen k w rmask mask2 shift (fx+ i 1) n nf nr h1 ntail (fx+ c2 1)
+                            keys1 pos1 winner (cons (make-biominimizer wkey winner (fx= (fxand witem 1) 1)) out))
+                          (sketch-pow2 s slen k w rmask mask2 shift (fx+ i 1) n nf nr h1 ntail (fx+ c2 1)
+                            keys1 pos1 prev out)))))))))))))
 
   ;; Exact-capacity fallback pop helper when next_pow2(w) would exceed caller max-items cap.
   (def- pop-tail-exact ((keys &i64-vec) (key i64) (tail i64) (cnt i64) (w i64)) -> (values i64 i64)
     (if (fx<= cnt 0) (values tail 0)
       (let ((last (if (fx= tail 0) (fx- w 1) (fx- tail 1))))
-        (if (fx> (i64-vec-ref keys last) key)
+        (if (fx> (fx+ (i64-vec-ref keys last) 0) key)
           (pop-tail-exact keys key last (fx- cnt 1) w)
           (values tail cnt)))))
 
@@ -99,8 +254,8 @@
                       (head i64) (tail i64) (cnt i64) (keys !i64-vec) (positions !i32-vec)
                       (prev i64) (out (list BioMinimizer))) -> (list BioMinimizer)
     (if (fx>= i (sketchctx-slen ctx)) (reverse out)
-      (let ((c (base-code-i (byte (sketchctx-s ctx) i))))
-        (if (fx< c 0)
+      (let ((c (byte (base-lut) (byte (sketchctx-s ctx) i))))
+        (if (fx>= c 4)
           (sketch-exact ctx (fx+ i 1) 0 0 0 0 0 0 keys positions -1 out)
           (let* ((nf (fwd-step f c (sketchctx-mask2 ctx)))
                  (nr (rev-step rv c (sketchctx-shift ctx)))
@@ -108,19 +263,20 @@
             (if (fx< n k)
               (sketch-exact ctx (fx+ i 1) n nf nr head tail cnt keys positions prev out)
               (let* ((w (sketchctx-w ctx)) (position (fx- (fx+ i 1) k))
-                     (flipped (fx< nr nf)) (key (if flipped nr nf))
-                     (item (fx+ (fxshl position 1) (if flipped 1 0)))
+                     (diff (fx- nr nf)) (neg (fxshr diff 60))
+                     (key (fx+ nf (fxand diff neg)))
+                     (item (fxor (fxshl position 1) (fxand neg 1)))
                      (exp (and (fx> cnt 0) (fx<= (fxshr (i32-vec-ref positions head) 1) (fx- position w))))
                      (h1 (if exp (let ((nh (fx+ head 1))) (if (fx= nh w) 0 nh)) head))
                      (c1 (if exp (fx- cnt 1) cnt))
                      (last (if (fx= tail 0) (fx- w 1) (fx- tail 1))))
                 (bind ((t2 i64) (c2 i64))
-                  (if (and (fx> c1 0) (fx> (i64-vec-ref keys last) key))
+                  (if (and (fx> c1 0) (fx> (fx+ (i64-vec-ref keys last) 0) key))
                     (pop-tail-exact keys key last (fx- c1 1) w)
                     (values tail c1))
                   (let* ((ntail (let ((t1 (fx+ t2 1))) (if (fx= t1 w) 0 t1)))
                          (witem (if (fx> c2 0) (i32-vec-ref positions h1) item))
-                         (wkey (if (fx> c2 0) (i64-vec-ref keys h1) key))
+                         (wkey (if (fx> c2 0) (fx+ (i64-vec-ref keys h1) 0) key))
                          (winner (fxshr witem 1))
                          (take (and (fx>= (fx- (fx+ n 1) k) w) (not (fx= winner prev))))
                          (out1 (if take (cons (make-biominimizer wkey winner (fx= (fxand witem 1) 1)) out) out)))
@@ -135,18 +291,24 @@
               ((> windows (b/biolimits-max-items l)) (r/Err "minimizer output budget exceeded"))
               (t (let* ((mask2 (fxshr (mask k) 2)) (shift (fx* (fx- k 1) 2))
                         (rcap (if (fx<= w 16777216) (pow2-ge w 1) 0)))
-                   (if (and (fx> rcap 0) (<= rcap (b/biolimits-max-items l)))
-                     (r/Ok (sketch-pow2 s (len s) k w (fx- rcap 1) mask2 shift 0 0 0 0 0 0 0
-                             (i64-vec-make rcap 0) (i32-vec-make rcap 0) -1 nil))
-                     (let ((ctx (make-sketchctx s (len s) k w mask2 shift)))
-                       (r/Ok (sketch-exact ctx 0 0 0 0 0 0 0 (i64-vec-make w 0) (i32-vec-make w 0) -1 nil))))))))))
+                   (cond
+                     ((and (fx> rcap 0) (<= (fx+ rcap windows) (b/biolimits-max-items l)) (fx<= k 15))
+                      (let* ((cap (if (fx< windows 96) windows 96))
+                             (cfg (make-segcfg s (len s) k w (fx- (fx+ k w) 1) rcap (fx- rcap 1) mask2 shift)))
+                        (r/Ok (sketch-seg-driver cfg 0 0 (i64-vec-make (fx+ rcap cap) 0)))))
+                     ((and (fx> rcap 0) (<= rcap (b/biolimits-max-items l)))
+                      (r/Ok (sketch-pow2 s (len s) k w (fx- rcap 1) mask2 shift 0 0 0 0 0 0 0
+                              (i64-vec-make rcap 0) (i32-vec-make rcap 0) -1 nil)))
+                     (t
+                      (let ((ctx (make-sketchctx s (len s) k w mask2 shift)))
+                        (r/Ok (sketch-exact ctx 0 0 0 0 0 0 0 (i64-vec-make w 0) (i32-vec-make w 0) -1 nil)))))))))))
 
   ;; Count every valid canonical key, not just keys that win minimizer windows.
   (def- count-kmers ((s str) (slen i64) (k i64) (mask2 i64) (shift i64) (i i64) (run i64) (f i64) (rv i64)
                       (out (!map i64 i64))) -> (map i64 i64)
     (if (fx= i slen) out
-      (let ((c (base-code-i (byte s i))))
-        (if (fx< c 0) (count-kmers s slen k mask2 shift (fx+ i 1) 0 0 0 out)
+      (let ((c (byte (base-lut) (byte s i))))
+        (if (fx>= c 4) (count-kmers s slen k mask2 shift (fx+ i 1) 0 0 0 out)
           (let* ((nf (fwd-step f c mask2)) (nr (rev-step rv c shift)) (n (fx+ run 1)) (key (if (fx< nr nf) nr nf)))
             (if (fx< n k) (count-kmers s slen k mask2 shift (fx+ i 1) n nf nr out)
               (count-kmers s slen k mask2 shift (fx+ i 1) n nf nr (put out key (fx+ 1 (get-or out key 0))))))))))
@@ -167,33 +329,45 @@
   ;; After anchors? validates each field, narrow the inputs for the colinear recurrence.
   (def- anchor-lane ((n int)) -> i64 (if (fixnump n) n 0))
 
-  ;; A transition rewards new span, penalizes diagonal drift, and accounts for uncovered colinear distance.
-  (def- link-score ((dx i64) (dy i64) (w i64) (drift i64) (dist i64)) -> i64
-    (let* ((span (if (fx< dx dy) dx dy)) (e (if (fx< dx dy) (fx- dy dx) (fx- dx dy)))
-           (gain (if (fx< span w) span w)))
-      (fx- (fx- gain (fx* e drift)) (fx* (fx- span gain) dist))))
+  ;; Packs validated anchor coordinates and weights into flat i32-vecs so chain-inner has zero struct/fixnump overhead.
+  (def- pack-anchors ((as (vec BioAnchor)) (i i64) (n i64) (qs !i32-vec) (rs !i32-vec) (ws !i32-vec))
+    -> (values i32-vec i32-vec i32-vec)
+    (if (fx>= i n) (values qs rs ws)
+      (let ((a (at as i)))
+        (pack-anchors as (fx+ i 1) n
+          (i32-vec-set qs i (anchor-lane (bioanchor-query a)))
+          (i32-vec-set rs i (anchor-lane (bioanchor-ref a)))
+          (i32-vec-set ws i (anchor-lane (bioanchor-weight a)))))))
+
+  ;; Single-latch inner predecessor scan over [j, i) using flat i32-vecs and W16A fxuse (#505 BCE).
+  (def- chain-inner ((qs i32-vec) (rs i32-vec) (scores &i64-vec) (qi i64) (ri i64) (wi i64)
+                     (drift i64) (dist i64) (j i64) (i i64) (v i64) (prev i64)) -> (values i64 i64)
+    (if (fx>= j i) (values v prev)
+      (let ((dx (fx- qi (i32-vec-ref qs j))) (dy (fx- ri (i32-vec-ref rs j))))
+        (if (and (fx> dx 0) (fx> dy 0))
+          (let* ((span (if (fx< dx dy) dx dy))
+                 (e (if (fx< dx dy) (fx- dy dx) (fx- dx dy)))
+                 (gain (if (fx< span wi) span wi))
+                 (cand (fx+ (fx+ (i64-vec-ref scores j) 0)
+                            (fx- (fx- gain (fx* e drift)) (fx* (fx- span gain) dist)))))
+            (chain-inner qs rs scores qi ri wi drift dist (fx+ j 1) i
+              (if (fx> cand v) cand v) (if (fx> cand v) j prev)))
+          (chain-inner qs rs scores qi ri wi drift dist (fx+ j 1) i v prev)))))
 
   ;; Recover the optimal chain by following strictly decreasing input indices.
   (def- chain-path ((parents i32-vec) (i i64) (out (list i64))) -> (list i64)
     (if (fx< i 0) out (chain-path parents (i32-vec-ref parents i) (cons i out))))
 
-  ;; Compute the exact DP with affine storage, scanning predecessors in increasing index order.
-  (def- chain-dp ((as (vec BioAnchor)) (band i64) (drift i64) (dist i64) (i i64) (j i64)
-                   (scores !i64-vec) (parents !i32-vec) (v i64) (prev i64) (best i64) (end i64)) -> BioChain
-    (cond
-      ((fx= i (len as)) (make-biochain best (chain-path parents end nil)))
-      ((fx= i j)
-       (let* ((next (fx+ i 1)) (low (if (fx> next band) (fx- next band) 0))
-              (weight (if (fx= next (len as)) 0 (anchor-lane (bioanchor-weight (at as next))))))
-         (chain-dp as band drift dist next low (i64-vec-set scores i v) (i32-vec-set parents i prev)
-           weight -1 (if (fx> v best) v best) (if (fx> v best) i end))))
-      (t
-       (let* ((a (at as i)) (other (at as j)) (dx (fx- (anchor-lane (bioanchor-query a)) (anchor-lane (bioanchor-query other))))
-              (dy (fx- (anchor-lane (bioanchor-ref a)) (anchor-lane (bioanchor-ref other))))
-              (candidate (if (and (fx> dx 0) (fx> dy 0))
-                           (fx+ (i64-vec-ref scores j) (link-score dx dy (anchor-lane (bioanchor-weight a)) drift dist)) 0)))
-         (chain-dp as band drift dist i (fx+ j 1) scores parents
-           (if (fx> candidate v) candidate v) (if (fx> candidate v) j prev) best end)))))
+  ;; Outer anchor-chaining DP advancing i = 0..n-1 with in-place !i64-vec scores and !i32-vec parents.
+  (def- chain-dp ((qs i32-vec) (rs i32-vec) (ws i32-vec) (n i64) (band i64) (drift i64) (dist i64)
+                  (i i64) (scores !i64-vec) (parents !i32-vec) (best i64) (end i64)) -> BioChain
+    (if (fx>= i n) (make-biochain best (chain-path parents end nil))
+      (let ((low (if (fx> i band) (fx- i band) 0)) (wi (i32-vec-ref ws i)))
+        (bind ((v i64) (prev i64))
+          (chain-inner qs rs scores (i32-vec-ref qs i) (i32-vec-ref rs i) wi drift dist low i wi -1)
+          (chain-dp qs rs ws n band drift dist (fx+ i 1)
+            (i64-vec-set scores i v) (i32-vec-set parents i prev)
+            (if (fx> v best) v best) (if (fx> v best) i end))))))
 
   ;; Input is sorted by query coordinate. Both coordinates must strictly increase along any chain.
   (def bio-chain-anchors ((as (vec BioAnchor)) (band int) (drift int) (distance int) (l b/BioLimits)) -> (r/Result BioChain str)
@@ -204,5 +378,6 @@
       (let* ((n (len as)) (width (if (fx< band n) band n)))
         (if (not (and (<= (fx* n (fx+ width 1)) (b/biolimits-max-work l)) (anchors? as 0 0)))
           (r/Err "invalid anchors or work budget")
-          (r/Ok (chain-dp as width drift distance 0 0 (i64-vec-make n 0) (i32-vec-make n -1)
-                  (if (fx= n 0) 0 (anchor-lane (bioanchor-weight (at as 0)))) -1 0 -1)))))))
+          (bind ((qs i32-vec) (rs i32-vec) (ws i32-vec))
+            (pack-anchors as 0 n (i32-vec-make n 0) (i32-vec-make n 0) (i32-vec-make n 0))
+            (r/Ok (chain-dp qs rs ws n width drift distance 0 (i64-vec-make n 0) (i32-vec-make n -1) 0 -1))))))))

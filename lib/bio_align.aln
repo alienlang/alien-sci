@@ -27,8 +27,9 @@
   ;; Each row has a consecutive span of in-band columns and its own packed-score base.
   (struct Row (i i64) (low i64) (high i64) (base i64) (prev-low i64) (prev-high i64) (prev-base i64))
 
-  ;; Read-only global parameters for the fast unbanded Smith-Waterman row driver.
-  (struct SwCtx (query str) (ref str) (m i64) (n i64) (width i64) (cfg-base i64) (nopen4 i64) (next4 i64))
+  ;; Read-only global parameters for the fast unbanded Smith-Waterman row drivers (profile & direct).
+  (struct SwCtx (query str) (ref str) (profs (vec i32-vec)) (qmap i32-vec)
+    (m i64) (n i64) (width i64) (op4 i64) (ex4 i64) (cfg-base i64))
 
   ;; This sentinel remains far below every possible score on a legal pair of strings.
   (def- unreachable () -> i64 -1000000000000000000)
@@ -88,103 +89,191 @@
   ;; Track the first maximum in row-major order and use its final state for traceback.
   (struct Best (score i64) (i i64) (j i64) (state i64))
 
-  ;; Single-latch branchless 2-lane pre-shifted (<< 2) Gotoh Smith-Waterman inner column loop.
-  ;; scores[2j] stores nonnegative numd in [2, 2^30-1]; scores[2j+1] stores biased ins4 + 2^29 in [0, 2^30-1].
-  ;; 2^29 bias & 2^30-1 mask cover the full 125M score limit (4*125M < 2^29) while eliminating range guards
-  ;; so #505 BCE + writable versioning hoist all bounds/FBIP checks out of all n cells, with packed best-pack.
-  (def- sw-cols ((ctx SwCtx) (s str) (cfg i64) (n1 i64) (tbase i64) (j i64)
+  ;; Single-latch branchless packed-i64 Gotoh Smith-Waterman inner column loop with per-row query profile.
+  ;; Each scores[j] lane packs signed ins4 in bits 30..60 and nonnegative numd in bits 0..29 (covers full 125M limit).
+  ;; Precomputing one i32-vec substitution row per distinct query byte (when cnt <= min(32, m/2)) eliminates s/qb/diff4/mm4
+  ;; from the hot loop, keeping prow register-resident under #505 BCE + lv-wdisp writable versioning with ~0 branch misses.
+  (def- sw-cols ((ctx SwCtx) (prow i32-vec) (op4 i64) (ex4 i64) (n1 i64) (tbase i64) (j i64)
                  (dpack i64) (lpack i64) (best-pack i64)
-                 (scores !i32-vec) (trace !u8-vec)) -> (values u8-vec Best)
+                 (scores !i64-vec) (trace !u8-vec)) -> (values u8-vec Best)
     (if (fx>= j n1)
-      (let* ((bslot (fxshl n1 1))
-             (cur-i (i32-vec-ref scores (fx+ bslot 2)))
-             (nb4 (fxshr best-pack 20))
-             (prev-best4 (i32-vec-ref scores (fx+ bslot 3)))
-             ((sc1 !i32-vec)
+      (let* ((cur-i (fx+ (i64-vec-ref scores (fx+ n1 2)) 0))
+             (nb4 (fxand (fxshr best-pack 20) -4))
+             (prev-best4 (fx+ (i64-vec-ref scores (fx+ n1 3)) 0))
+             ((sc1 !i64-vec)
               (if (fx> nb4 prev-best4)
                 (let ((bj (fx- 1048575 (fxand best-pack 1048575))))
-                  (i32-vec-set (i32-vec-set (i32-vec-set scores bslot cur-i) (fx+ bslot 1) bj) (fx+ bslot 3) nb4))
+                  (i64-vec-set (i64-vec-set (i64-vec-set scores n1 cur-i) (fx+ n1 1) bj) (fx+ n1 3) nb4))
                 scores)))
         (sw-rows ctx (fx+ cur-i 1) nb4 sc1 trace))
-      (let* ((p (fxshl j 1))
-             (umd (i32-vec-ref scores p))
-             (ui4 (fx- (i32-vec-ref scores (fx+ p 1)) 536870912))
-             (qb (fxand cfg 255))
+      (let* ((mg4 (fx+ (fxand dpack -4) (i32-vec-ref prow j)))
+             (pos (fxshr (fx- 0 mg4) 60))
+             (m42 (fxor (fxand mg4 pos) 2))
+             (mcode (fxand (fxxor (fxand dpack 3) 3) pos))
+             (packed (fx+ (i64-vec-ref scores j) 0))
+             (umd (fxand packed 1073741823))
+             (ui4 (fxshr packed 30))
+             (ndpack (fxmax umd (fxor ui4 1)))
+             (ic (fxmax (fx- umd op4) (fx- ui4 (fx- ex4 1))))
+             (code (fxand (fxor mcode (fxxor (fxor (fxshl (fxand ic 3) 2) (fxshl (fxand lpack 3) 4)) 60)) 255))
+             ((tr1 !u8-vec) (u8-vec-set trace (fx+ tbase j) code))
+             (ins4 (fxand ic -4))
+             (del4 (fxand lpack -4))
+             (numd (fxmax m42 del4))
+             ((sc1 !i64-vec) (i64-vec-set scores j (fxor (fxshl ins4 30) numd)))
+             (nlpack (fxmax (fx- (fxmax m42 (fxor ins4 1)) op4) (fx- del4 ex4)))
+             (m42s (fxshl m42 20))
+             (nbp (if (fx> m42s best-pack) (fxor m42s (fx- 1048575 j)) best-pack)))
+        (sw-cols ctx prow op4 ex4 n1 tbase (fx+ j 1) ndpack nlpack nbp sc1 tr1))))
+
+  ;; Advances row by row for profile-accelerated packed-i64 Gotoh Smith-Waterman.
+  (def- sw-rows ((ctx SwCtx) (i i64) (best4 i64) (scores !i64-vec) (trace !u8-vec)) -> (values u8-vec Best)
+    (let ((n1 (swctx-width ctx)))
+      (if (fx> i (swctx-m ctx))
+        (values trace (make-best (fxshr best4 2) (fx+ (i64-vec-ref scores n1) 0) (fx+ (i64-vec-ref scores (fx+ n1 1)) 0) 1))
+        (let* ((tbase (fx* i n1)) (nopen4 (fx- 0 (swctx-op4 ctx))) (next4 (fx- 0 (swctx-ex4 ctx)))
+               (packed0 (fx+ (i64-vec-ref scores 0) 0))
+               (umd (fxand packed0 1073741823)) (ui4 (fxshr packed0 30))
+               (ii4 (if (fx= ui4 -536870912) ui4 (fx+ ui4 next4)))
+               (ic (fxmax (fx+ umd nopen4) (fxor ii4 1)))
+               (ins4 (fxand ic -4)) (ip (fxxor (fxand ic 3) 3))
+               (dpack (fxmax umd (fxor ui4 1)))
+               (lpack (fxmax (fxor nopen4 2) (fxor (fx+ ins4 nopen4) 1)))
+               (prow (at (swctx-profs ctx) (i32-vec-ref (swctx-qmap ctx) (byte (swctx-query ctx) (fx- i 1)))))
+               (bpack0 (fxor (fxshl (fxor best4 2) 20) 1048575))
+               ((sc1 !i64-vec) (i64-vec-set (i64-vec-set scores 0 (fxor (fxshl ins4 30) 2)) (fx+ n1 2) i))
+               ((tr1 !u8-vec) (u8-vec-set trace tbase (fxor (fxshl ip 2) 16))))
+          (sw-cols ctx prow (swctx-op4 ctx) (swctx-ex4 ctx) n1 tbase 1 dpack lpack bpack0 sc1 tr1)))))
+
+  ;; Single-latch branchless packed-i64 Gotoh Smith-Waterman inner loop with direct byte compare (0 profile memory).
+  ;; Used for tiny queries, tight max-items limits, or high-cardinality binary queries (> 32 distinct bytes).
+  (def- sw-cols-direct ((ctx SwCtx) (s str) (cfg i64) (n1 i64) (tbase i64) (j i64)
+                        (dpack i64) (lpack i64) (best-pack i64)
+                        (scores !i64-vec) (trace !u8-vec)) -> (values u8-vec Best)
+    (if (fx>= j n1)
+      (let* ((cur-i (fx+ (i64-vec-ref scores (fx+ n1 2)) 0))
+             (nb4 (fxand (fxshr best-pack 20) -4))
+             (prev-best4 (fx+ (i64-vec-ref scores (fx+ n1 3)) 0))
+             ((sc1 !i64-vec)
+              (if (fx> nb4 prev-best4)
+                (let ((bj (fx- 1048575 (fxand best-pack 1048575))))
+                  (i64-vec-set (i64-vec-set (i64-vec-set scores n1 cur-i) (fx+ n1 1) bj) (fx+ n1 3) nb4))
+                scores)))
+        (sw-rows-direct ctx (fx+ cur-i 1) nb4 sc1 trace))
+      (let* ((qb (fxand cfg 255))
              (diff4 (fxand (fxshr cfg 8) 2047))
              (mm4 (fxand (fxshr cfg 19) 1023))
              (op4 (fxand (fxshr cfg 29) 1023))
              (ex4 (fxshr cfg 39))
              (eqm (fxshr (fx- (fxxor qb (byte s (fx- j 1))) 1) 60))
              (mg4 (fx+ (fxand dpack -4) (fx- (fxand diff4 eqm) mm4)))
-             (m4 (fxand mg4 (fxxor (fxshr mg4 60) -1)))
-             (mcode (fxand (fx- 3 (fxand dpack 3)) (fxshr (fx- 0 mg4) 60)))
-             (ic (fxmax (fx- umd op4) (fxor (fx- ui4 ex4) 1)))
+             (pos (fxshr (fx- 0 mg4) 60))
+             (m42 (fxor (fxand mg4 pos) 2))
+             (mcode (fxand (fxxor (fxand dpack 3) 3) pos))
+             (packed (fx+ (i64-vec-ref scores j) 0))
+             (umd (fxand packed 1073741823))
+             (ui4 (fxshr packed 30))
              (ndpack (fxmax umd (fxor ui4 1)))
+             (ic (fxmax (fx- umd op4) (fx- ui4 (fx- ex4 1))))
+             (code (fxand (fxor mcode (fxxor (fxor (fxshl (fxand ic 3) 2) (fxshl (fxand lpack 3) 4)) 60)) 255))
+             ((tr1 !u8-vec) (u8-vec-set trace (fx+ tbase j) code))
              (ins4 (fxand ic -4))
              (del4 (fxand lpack -4))
-             (code (fxand (fxor mcode (fx- 60 (fxor (fxshl (fxand ic 3) 2) (fxshl (fxand lpack 3) 4)))) 255))
-             ((tr1 !u8-vec) (u8-vec-set trace (fx+ tbase j) code))
-             (nlpack (fxmax (fx- (fxmax (fxor m4 2) (fxor ins4 1)) op4) (fx- del4 ex4)))
-             (numd (fxand (fxmax (fxor m4 2) del4) 1073741823))
-             (sins (fxand (fx+ ins4 536870912) 1073741823))
-             ((sc1 !i32-vec) (i32-vec-set (i32-vec-set scores p numd) (fx+ p 1) sins))
-             (nbp (fxmax (fxor (fxshl m4 20) (fx- 1048575 j)) best-pack)))
-        (sw-cols ctx s cfg n1 tbase (fx+ j 1) ndpack nlpack nbp sc1 tr1))))
+             (numd (fxmax m42 del4))
+             ((sc1 !i64-vec) (i64-vec-set scores j (fxor (fxshl ins4 30) numd)))
+             (nlpack (fxmax (fx- (fxmax m42 (fxor ins4 1)) op4) (fx- del4 ex4)))
+             (m42s (fxshl m42 20))
+             (nbp (if (fx> m42s best-pack) (fxor m42s (fx- 1048575 j)) best-pack)))
+        (sw-cols-direct ctx s cfg n1 tbase (fx+ j 1) ndpack nlpack nbp sc1 tr1))))
 
-  ;; Advances row by row for 2-lane Gotoh Smith-Waterman, precomputing column 0 and lpack for j=1.
-  (def- sw-rows ((ctx SwCtx) (i i64) (best4 i64) (scores !i32-vec) (trace !u8-vec)) -> (values u8-vec Best)
-    (let ((bslot (fxshl (swctx-width ctx) 1)))
+  ;; Advances row by row for direct (zero-profile) packed-i64 Gotoh Smith-Waterman.
+  (def- sw-rows-direct ((ctx SwCtx) (i i64) (best4 i64) (scores !i64-vec) (trace !u8-vec)) -> (values u8-vec Best)
+    (let ((n1 (swctx-width ctx)))
       (if (fx> i (swctx-m ctx))
-        (values trace (make-best (fxshr best4 2) (i32-vec-ref scores bslot) (i32-vec-ref scores (fx+ bslot 1)) 1))
-        (let* ((tbase (fx* i (swctx-width ctx))) (nopen4 (swctx-nopen4 ctx)) (next4 (swctx-next4 ctx))
-               (umd (i32-vec-ref scores 0)) (ui4 (fx- (i32-vec-ref scores 1) 536870912))
+        (values trace (make-best (fxshr best4 2) (fx+ (i64-vec-ref scores n1) 0) (fx+ (i64-vec-ref scores (fx+ n1 1)) 0) 1))
+        (let* ((tbase (fx* i n1)) (nopen4 (fx- 0 (swctx-op4 ctx))) (next4 (fx- 0 (swctx-ex4 ctx)))
+               (packed0 (fx+ (i64-vec-ref scores 0) 0))
+               (umd (fxand packed0 1073741823)) (ui4 (fxshr packed0 30))
                (ii4 (if (fx= ui4 -536870912) ui4 (fx+ ui4 next4)))
                (ic (fxmax (fx+ umd nopen4) (fxor ii4 1)))
-               (ins4 (fxand ic -4)) (ip (fx- 3 (fxand ic 3)))
+               (ins4 (fxand ic -4)) (ip (fxxor (fxand ic 3) 3))
                (dpack (fxmax umd (fxor ui4 1)))
                (lpack (fxmax (fxor nopen4 2) (fxor (fx+ ins4 nopen4) 1)))
                (cfg (fxor (swctx-cfg-base ctx) (byte (swctx-query ctx) (fx- i 1))))
-               (bpack0 (fxor (fxshl best4 20) 1048575))
-               ((sc1 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set scores 0 2) 1 (fx+ ins4 536870912))
-                                 (fx+ bslot 2) i))
+               (bpack0 (fxor (fxshl (fxor best4 2) 20) 1048575))
+               ((sc1 !i64-vec) (i64-vec-set (i64-vec-set scores 0 (fxor (fxshl ins4 30) 2)) (fx+ n1 2) i))
                ((tr1 !u8-vec) (u8-vec-set trace tbase (fxor (fxshl ip 2) 16))))
-          (sw-cols ctx (swctx-ref ctx) cfg (swctx-width ctx) tbase 1 dpack lpack bpack0 sc1 tr1)))))
+          (sw-cols-direct ctx (swctx-ref ctx) cfg n1 tbase 1 dpack lpack bpack0 sc1 tr1)))))
 
-  ;; Initializes row 0 columns 1..n in 2-lane (umd, biased ui4) i32-vec scores then enters the row driver.
-  (def- sw-init-loop ((ctx SwCtx) (n i64) (nopen4 i64) (next4 i64) (j i64) (ld4 i64)
-                      (scores !i32-vec) (trace !u8-vec)) -> (values u8-vec Best)
+  ;; Fills one query-profile i32-vec row with match4 where s[j-1] == qb else mm4 (single-latch #505 BCE).
+  (def- sw-fill-prow ((s str) (n1 i64) (qb i64) (match4 i64) (mm4 i64) (j i64) (row !i32-vec)) -> i32-vec
+    (if (fx>= j n1) row
+      (sw-fill-prow s n1 qb match4 mm4 (fx+ j 1)
+        (i32-vec-set row j (if (fx= (byte s (fx- j 1)) qb) match4 mm4)))))
+
+  ;; Maps distinct query bytes up to max-cnt into dense profile IDs, stopping early (-1) if alphabet exceeds max-cnt.
+  (def- sw-map-qbytes ((q str) (m i64) (max-cnt i64) (i i64) (cnt i64) (qmap !i32-vec)) -> (values i32-vec i64)
+    (if (fx>= i m) (values qmap cnt)
+      (let ((b (byte q i)))
+        (cond
+          ((fx>= (i32-vec-ref qmap b) 0) (sw-map-qbytes q m max-cnt (fx+ i 1) cnt qmap))
+          ((fx>= cnt max-cnt) (values qmap -1))
+          (t (sw-map-qbytes q m max-cnt (fx+ i 1) (fx+ cnt 1) (i32-vec-set qmap b cnt)))))))
+
+  ;; Populates the profile-row table for every byte present in qmap.
+  (def- sw-build-profs ((s str) (n1 i64) (match4 i64) (mm4 i64) (qmap i32-vec) (b i64)
+                        (profs (!vec i32-vec))) -> (vec i32-vec)
+    (if (fx>= b 256) profs
+      (let ((id (i32-vec-ref qmap b)))
+        (if (fx< id 0)
+          (sw-build-profs s n1 match4 mm4 qmap (fx+ b 1) profs)
+          (sw-build-profs s n1 match4 mm4 qmap (fx+ b 1)
+            (put profs id (sw-fill-prow s n1 b match4 mm4 1 (i32-vec-make n1 0))))))))
+
+  ;; Initializes row 0 columns 1..n in 30-bit packed-i64 (ins4 << 30 | numd) scores then dispatches profile or direct.
+  (def- sw-init-loop ((ctx SwCtx) (use-prof bool) (n i64) (nopen4 i64) (next4 i64) (j i64) (ld4 i64)
+                      (scores !i64-vec) (trace !u8-vec)) -> (values u8-vec Best)
     (if (fx> j n)
-      (sw-rows ctx 1 0 scores trace)
-      (let* ((p (fxshl j 1))
-             (dd4 (if (fx= j 1) -536870912 (fx+ ld4 next4)))
+      (if use-prof (sw-rows ctx 1 0 scores trace) (sw-rows-direct ctx 1 0 scores trace))
+      (let* ((dd4 (if (fx= j 1) -536870912 (fx+ ld4 next4)))
              (dc (fxmax (fxor nopen4 2) dd4))
-             (d4 (fxand dc -4)) (dp (fx- 3 (fxand dc 3))))
-        (sw-init-loop ctx n nopen4 next4 (fx+ j 1) d4
-          (i32-vec-set (i32-vec-set scores p (fxmax 2 d4)) (fx+ p 1) 0)
+             (d4 (fxand dc -4)) (dp (fxxor (fxand dc 3) 3)))
+        (sw-init-loop ctx use-prof n nopen4 next4 (fx+ j 1) d4
+          (i64-vec-set scores j (fxor (fxshl -536870912 30) (fxmax 2 d4)))
           (u8-vec-set trace j (fxor 4 (fxshl dp 4)))))))
 
-  ;; Checks whether all pre-shifted (<< 2) Smith-Waterman scores fit 2^29-biased 30-bit i32 and packed best-pack.
+  ;; Checks whether all pre-shifted (<< 2) Smith-Waterman scores fit 30-bit packed numd + signed ins4 and best-pack.
   (def- sw-fits-i32? ((q str) (s str) (sc Scoring)) -> bool
-    (let* ((lim (fx+ (len q) (len s))) (m (scoring-match sc)) (mm (fx- 0 (scoring-mismatch sc)))
+    (let* ((lim (fx+ (len q) (len s)))
+           (m (scoring-match sc)) (mm (fx- 0 (scoring-mismatch sc)))
            (op (scoring-gap-open sc)) (ex (scoring-gap-extend sc))
            (mx (hi m (hi mm (hi op ex)))))
       (and (fx<= mx 255) (fx<= lim 500000) (fx<= (fx* lim mx) 125000000))))
 
-  ;; Runs fast branchless 2-lane unbanded Smith-Waterman using one L1-resident i32 score row.
-  (def- sw-fast ((g Grid)) -> (values u8-vec Best)
+  ;; Runs fast packed-i64 unbanded Smith-Waterman: uses per-byte query profiles only when m*n >= 4096,
+  ;; distinct query bytes <= min(32, m/2), and profile budgets fit biolimits-max-items; else runs direct packed-i64.
+  (def- sw-fast ((g Grid) (l b/BioLimits)) -> (values u8-vec Best)
     (let* ((q (grid-query g)) (s (grid-ref g)) (m (len q)) (n (len s)) (w (fx+ n 1))
            (sc (grid-sc g)) (match4 (fxshl (scoring-match sc) 2))
-           (mm-pos4 (fxshl (fx- 0 (scoring-mismatch sc)) 2))
-           (op-pos4 (fxshl (scoring-gap-open sc) 2)) (ex-pos4 (fxshl (scoring-gap-extend sc) 2))
+           (mm-pos4 (fxshl (fx- 0 (scoring-mismatch sc)) 2)) (mm4 (fx- 0 mm-pos4))
+           (op4 (fxshl (scoring-gap-open sc) 2)) (ex4 (fxshl (scoring-gap-extend sc) 2))
            (diff4 (fx+ match4 mm-pos4))
-           (cfg-base (fxor (fxshl diff4 8) (fxor (fxshl mm-pos4 19) (fxor (fxshl op-pos4 29) (fxshl ex-pos4 39)))))
-           (nopen4 (fx- 0 op-pos4)) (next4 (fx- 0 ex-pos4))
-           (ctx (make-swctx q s m n w cfg-base nopen4 next4))
-           (bslot (fxshl w 1))
-           ((sc0 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-make (fx+ bslot 4) 0) 0 2)
-                                                       bslot 0) (fx+ bslot 1) 0) (fx+ bslot 3) 0))
+           (cfg-base (fxor (fxshl diff4 8) (fxor (fxshl mm-pos4 19) (fxor (fxshl op4 29) (fxshl ex4 39)))))
+           (max-cnt (lo 32 (fxshr m 1)))
+           (try-prof (and (fx>= (fx* m n) 4096) (fx>= max-cnt 1) (<= 256 (b/biolimits-max-items l))))
+           (empty (i32-vec-make 0 0))
+           ((sc0 !i64-vec) (i64-vec-set (i64-vec-make (fx+ w 4) 0) 0 (fxor (fxshl -536870912 30) 2)))
            ((tr0 !u8-vec) (u8-vec-set (u8-vec-make (grid-cells g) 0) 0 20)))
-      (sw-init-loop ctx n nopen4 next4 1 -536870912 sc0 tr0)))
+      (if try-prof
+        (bind ((qmap i32-vec) (cnt i64)) (sw-map-qbytes q m max-cnt 0 0 (i32-vec-make 256 -1))
+          (if (and (fx> cnt 0) (<= (fx* cnt w) (b/biolimits-max-items l)))
+            (let* ((profs (sw-build-profs s w match4 mm4 qmap 0 (vec-make cnt empty)))
+                   (ctx (make-swctx q s profs qmap m n w op4 ex4 cfg-base)))
+              (sw-init-loop ctx t n (fx- 0 op4) (fx- 0 ex4) 1 -536870912 sc0 tr0))
+            (let ((ctx (make-swctx q s (vec-make 0 empty) empty m n w op4 ex4 cfg-base)))
+              (sw-init-loop ctx nil n (fx- 0 op4) (fx- 0 ex4) 1 -536870912 sc0 tr0))))
+        (let ((ctx (make-swctx q s (vec-make 0 empty) empty m n w op4 ex4 cfg-base)))
+          (sw-init-loop ctx nil n (fx- 0 op4) (fx- 0 ex4) 1 -536870912 sc0 tr0)))))
 
   ;; Row zero has no predecessor. For all later rows, the score buffers alternate.
   (def- row-at ((g Grid) (i i64)) -> Row
@@ -315,7 +404,7 @@
           (r/Err "alignment budget exceeded")
           (let ((g (make-grid q s (fixed-scoring sc) mode band width cells)))
             (if (and (eq mode 'local) (fx>= band (hi (len q) (len s))) (sw-fits-i32? q s (grid-sc g)))
-              (bind ((trace u8-vec) (best Best)) (sw-fast g) (finish g trace best l))
+              (bind ((trace u8-vec) (best Best)) (sw-fast g l) (finish g trace best l))
               (let ((first (row-at g 0)))
                 (bind ((trace u8-vec) (best Best))
                   (fill-row g first 0 (i64-vec-make (fx+ (fx* width 6) 3) (unreachable)) (u8-vec-make cells 0)
@@ -394,14 +483,359 @@
   ;; Build a flat byte-indexed Peq matrix with bits-per-word in {59, 60}, touching one lane per pattern byte.
   (def- peq-build ((p str) (n i64) (top-bit i64) (i i64) (word i64) (bit i64) (v !i64-vec)) -> i64-vec
     (if (fx= i (len p)) v
-      (let* ((at (fx+ (fx* (byte p i) n) word)) ((next !i64-vec) (i64-vec-set v at (fxor (i64-vec-ref v at) (fxshl 1 bit)))))
+      (let* ((at (fx+ (fx* (byte p i) n) word))
+             (cur (fxor (i64-vec-ref v at) 0))
+             ((next !i64-vec) (i64-vec-set v at (fxor cur (fxshl 1 bit)))))
         (if (fx= bit top-bit) (peq-build p n top-bit (fx+ i 1) (fx+ word 1) 0 next)
           (peq-build p n top-bit (fx+ i 1) word (fx+ bit 1) next)))))
 
-  ;; Constant geometry and pattern tables for the split inner/outer Myers bit-parallel loop.
+  ;; Maps each distinct pattern byte to a compact 1-based ID (0 reserved for absent bytes; returns 256 if all occur).
+  (def- peq-map-ids ((p str) (plen i64) (i i64) (cnt i64) (bid !i32-vec)) -> (values i32-vec i64)
+    (if (fx>= i plen) (values bid cnt)
+      (let ((b (byte p i)))
+        (if (fx> (i32-vec-ref bid b) 0)
+          (peq-map-ids p plen (fx+ i 1) cnt bid)
+          (peq-map-ids p plen (fx+ i 1) (fx+ cnt 1) (i32-vec-set bid b (fx+ cnt 1)))))))
+
+  ;; Populates word-major compact Peq table eqs[word * rows + cid] (zero lanes for absent bytes).
+  (def- peq-build-wm ((p str) (plen i64) (rows i64) (full bool) (bid i32-vec) (i i64) (word i64) (bit i64)
+                      (v !i64-vec)) -> i64-vec
+    (if (fx>= i plen) v
+      (let* ((b (byte p i))
+             (cid (if full b (i32-vec-ref bid b)))
+             (at (fx+ (fx* word rows) cid))
+             (cur (fxor (i64-vec-ref v at) 0))
+             ((next !i64-vec) (i64-vec-set v at (fxor cur (fxshl 1 bit)))))
+        (if (fx= bit 58) (peq-build-wm p plen rows full bid (fx+ i 1) (fx+ word 1) 0 next)
+          (peq-build-wm p plen rows full bid (fx+ i 1) word (fx+ bit 1) next)))))
+
+  ;; Translates text slice s[base .. base+clen) into compact byte IDs in tcids[0 .. clen) (#505 BCE + lv-wdisp).
+  (def- myers-fill-cids ((s str) (base i64) (bid i32-vec) (j i64) (clen i64) (tcids !u8-vec)) -> !u8-vec
+    (if (fx>= j clen) tcids
+      (myers-fill-cids s base bid (fx+ j 1) clen
+        (u8-vec-set tcids j (fxand (i32-vec-ref bid (byte s (fx+ base j))) 255)))))
+
+  ;; Single-chunk word-0 sweep over [0, clen): pv/mv live purely in registers, writes carries in place (#505 BCE).
+  (def- myers-wm-first1 ((eqs i64-vec) (tcids u8-vec) (top i64) (j i64) (clen i64)
+                         (pv i64) (mv i64) (carries !u8-vec)) -> !u8-vec
+    (if (fx>= j clen) carries
+      (let* ((eq (fxor (i64-vec-ref eqs (u8-vec-ref tcids j)) 0))
+             (xv (fxor eq mv))
+             (xh (fxor (fxxor (add59-i (fxand eq pv) pv) pv) eq))
+             (hp (fxor mv (fxxor 576460752303423487 (fxor xh pv))))
+             (hm (fxand pv xh))
+             (cout (fxor (fxshr hp 58) (fxshl (fxshr hm 58) 1)))
+             (hps (shl59-i hp top))
+             (hms (shl59-i hm 0)))
+        (myers-wm-first1 eqs tcids top (fx+ j 1) clen
+          (fxor hms (fxxor 576460752303423487 (fxor xv hps)))
+          (fxand hps xv)
+          (u8-vec-set carries j (fxand cout 3))))))
+
+  ;; Single-chunk middle-word sweep over [0, clen): pv/mv live purely in registers, updates carries in place (#505 BCE).
+  (def- myers-wm-mid1 ((eqs i64-vec) (wbase i64) (tcids u8-vec) (j i64) (clen i64)
+                       (pv i64) (mv i64) (carries !u8-vec)) -> !u8-vec
+    (if (fx>= j clen) carries
+      (let* ((eq (fxor (i64-vec-ref eqs (fx+ wbase (u8-vec-ref tcids j))) 0))
+             (cin (u8-vec-ref carries j))
+             (hpin (fxand cin 1)) (hmin (fxshr cin 1))
+             (xv (fxor eq mv)) (eqh (fxor eq hmin))
+             (xh (fxor (fxxor (add59-i (fxand eqh pv) pv) pv) eqh))
+             (hp (fxor mv (fxxor 576460752303423487 (fxor xh pv))))
+             (hm (fxand pv xh))
+             (cout (fxor (fxshr hp 58) (fxshl (fxshr hm 58) 1)))
+             (hps (shl59-i hp hpin)) (hms (shl59-i hm hmin)))
+        (myers-wm-mid1 eqs wbase tcids (fx+ j 1) clen
+          (fxor hms (fxxor 576460752303423487 (fxor xv hps)))
+          (fxand hps xv)
+          (u8-vec-set carries j (fxand cout 3))))))
+
+  ;; Last-word sweep over [0, clen): keeps pv/mv/score/best/end in registers with zero carry writes (#505 BCE).
+  (def- myers-wm-last ((eqs i64-vec) (wbase i64) (tcids &u8-vec) (carries &u8-vec) (lbit i64) (base i64)
+                       (j i64) (clen i64) (pv i64) (mv i64) (score i64) (best i64) (end i64))
+    -> (values i64 i64 i64 i64 i64)
+    (if (fx>= j clen) (values pv mv score best end)
+      (let* ((eq (fxor (i64-vec-ref eqs (fx+ wbase (u8-vec-ref tcids j))) 0))
+             (cin (u8-vec-ref carries j))
+             (hpin (fxand cin 1)) (hmin (fxshr cin 1))
+             (xv (fxor eq mv)) (eqh (fxor eq hmin))
+             (xh (fxor (fxxor (add59-i (fxand eqh pv) pv) pv) eqh))
+             (hp (fxor mv (fxxor 576460752303423487 (fxor xh pv))))
+             (hm (fxand pv xh))
+             (hout (fx- (fxand (fxshr hp lbit) 1) (fxand (fxshr hm lbit) 1)))
+             (hps (shl59-i hp hpin)) (hms (shl59-i hm hmin))
+             (v (fx+ score hout))
+             (low (if (fx< v best) v best))
+             (pos (if (fx< v best) (fx+ (fx+ base j) 1) end)))
+        (myers-wm-last eqs wbase tcids carries lbit base (fx+ j 1) clen
+          (fxor hms (fxxor 576460752303423487 (fxor xv hps))) (fxand hps xv) v low pos))))
+
+  ;; 2-word software-pipelined wavefront for words (0, 1): Lane A has constant (top, 0) with zero carries reads!
+  (def- myers-wm-first2-loop ((eqs i64-vec) (rows i64) (tcids u8-vec) (top i64) (j i64) (clen i64)
+                              (pv0 i64) (mv0 i64) (pv1 i64) (mv1 i64) (cpid i64) (carries !u8-vec)) -> !u8-vec
+    (if (fx>= j clen)
+      (let* ((eq (fxor (i64-vec-ref eqs (fx+ rows (fxshr cpid 2))) 0))
+             (hpin (fxand cpid 1)) (hmin (fxand (fxshr cpid 1) 1))
+             (xv (fxor eq mv1)) (eqh (fxor eq hmin))
+             (xh (fxor (fxxor (add59-i (fxand eqh pv1) pv1) pv1) eqh))
+             (hp (fxor mv1 (fxxor 576460752303423487 (fxor xh pv1))))
+             (hm (fxand pv1 xh))
+             (cout (fxor (fxshr hp 58) (fxshl (fxshr hm 58) 1))))
+        (u8-vec-set carries (fx- clen 1) (fxand cout 3)))
+      (let* ((cida (u8-vec-ref tcids j))
+             (eqa (fxor (i64-vec-ref eqs cida) 0))
+             (xva (fxor eqa mv0))
+             (xha (fxor (fxxor (add59-i (fxand eqa pv0) pv0) pv0) eqa))
+             (hpa (fxor mv0 (fxxor 576460752303423487 (fxor xha pv0))))
+             (hma (fxand pv0 xha))
+             (ncpid (fxor (fxshl cida 2) (fxor (fxshr hpa 58) (fxshl (fxshr hma 58) 1))))
+             (hpsa (fxor (fxshl hpa 1) top)) (hmsa (fxshl hma 1))
+             (npv0 (fxand (fxor hmsa (fxxor -1 (fxor xva hpsa))) 576460752303423487))
+             (nmv0 (fxand hpsa xva))
+             (eqb (fxor (i64-vec-ref eqs (fx+ rows (fxshr cpid 2))) 0))
+             (hpinb (fxand cpid 1)) (hminb (fxand (fxshr cpid 1) 1))
+             (xvb (fxor eqb mv1)) (eqhb (fxor eqb hminb))
+             (xhb (fxor (fxxor (add59-i (fxand eqhb pv1) pv1) pv1) eqhb))
+             (hpb (fxor mv1 (fxxor 576460752303423487 (fxor xhb pv1))))
+             (hmb (fxand pv1 xhb))
+             (coutb (fxor (fxshr hpb 58) (fxshl (fxshr hmb 58) 1)))
+             (hpsb (fxor (fxshl hpb 1) hpinb)) (hmsb (fxor (fxshl hmb 1) hminb))
+             (npv1 (fxand (fxor hmsb (fxxor -1 (fxor xvb hpsb))) 576460752303423487))
+             (nmv1 (fxand hpsb xvb)))
+        (myers-wm-first2-loop eqs rows tcids top (fx+ j 1) clen npv0 nmv0 npv1 nmv1 ncpid
+          (u8-vec-set carries (fx- j 1) (fxand coutb 3))))))
+
+  ;; Launches the 2-word wavefront for words (0, 1): peels j=0 of word 0 then sweeps [1, clen).
+  (def- myers-wm-first2 ((eqs i64-vec) (rows i64) (tcids u8-vec) (top i64) (clen i64) (carries !u8-vec)) -> !u8-vec
+    (let* ((cid0 (u8-vec-ref tcids 0))
+           (eq (fxor (i64-vec-ref eqs cid0) 0))
+           (pv0 576460752303423487)
+           (xh (fxor (fxxor (add59-i (fxand eq pv0) pv0) pv0) eq))
+           (hp (fxxor 576460752303423487 (fxor xh pv0)))
+           (hm (fxand pv0 xh))
+           (cpid0 (fxor (fxshl cid0 2) (fxor (fxshr hp 58) (fxshl (fxshr hm 58) 1))))
+           (hps (fxor (fxshl hp 1) top)) (hms (fxshl hm 1)))
+      (myers-wm-first2-loop eqs rows tcids top 1 clen
+        (fxand (fxor hms (fxxor -1 (fxor eq hps))) 576460752303423487) (fxand hps eq)
+        576460752303423487 0 cpid0 carries)))
+
+  ;; 2-word software-pipelined wavefront over [1, clen): Lane A does word w at j, Lane B does word w+1 at j-1.
+  ;; Packs (cidp, cpipe) into one param cpid to avoid a second tcids load while hiding the 15-cycle pv/mv chain.
+  (def- myers-wm-mid2-loop ((eqs i64-vec) (wb0 i64) (wb1 i64) (tcids u8-vec) (j i64) (clen i64)
+                            (pv0 i64) (mv0 i64) (pv1 i64) (mv1 i64) (cpid i64)
+                            (carries !u8-vec)) -> !u8-vec
+    (if (fx>= j clen)
+      (let* ((eq (fxor (i64-vec-ref eqs (fx+ wb1 (fxshr cpid 2))) 0))
+             (hpin (fxand cpid 1)) (hmin (fxand (fxshr cpid 1) 1))
+             (xv (fxor eq mv1)) (eqh (fxor eq hmin))
+             (xh (fxor (fxxor (add59-i (fxand eqh pv1) pv1) pv1) eqh))
+             (hp (fxor mv1 (fxxor 576460752303423487 (fxor xh pv1))))
+             (hm (fxand pv1 xh))
+             (cout (fxor (fxshr hp 58) (fxshl (fxshr hm 58) 1))))
+        (u8-vec-set carries (fx- clen 1) (fxand cout 3)))
+      (let* ((cida (u8-vec-ref tcids j))
+             (eqa (fxor (i64-vec-ref eqs (fx+ wb0 cida)) 0))
+             (cina (u8-vec-ref carries j))
+             (hpina (fxand cina 1)) (hmina (fxshr cina 1))
+             (xva (fxor eqa mv0)) (eqha (fxor eqa hmina))
+             (xha (fxor (fxxor (add59-i (fxand eqha pv0) pv0) pv0) eqha))
+             (hpa (fxor mv0 (fxxor 576460752303423487 (fxor xha pv0))))
+             (hma (fxand pv0 xha))
+             (ncpid (fxor (fxshl cida 2) (fxor (fxshr hpa 58) (fxshl (fxshr hma 58) 1))))
+             (hpsa (fxor (fxshl hpa 1) hpina)) (hmsa (fxor (fxshl hma 1) hmina))
+             (npv0 (fxand (fxor hmsa (fxxor -1 (fxor xva hpsa))) 576460752303423487))
+             (nmv0 (fxand hpsa xva))
+             (eqb (fxor (i64-vec-ref eqs (fx+ wb1 (fxshr cpid 2))) 0))
+             (hpinb (fxand cpid 1)) (hminb (fxand (fxshr cpid 1) 1))
+             (xvb (fxor eqb mv1)) (eqhb (fxor eqb hminb))
+             (xhb (fxor (fxxor (add59-i (fxand eqhb pv1) pv1) pv1) eqhb))
+             (hpb (fxor mv1 (fxxor 576460752303423487 (fxor xhb pv1))))
+             (hmb (fxand pv1 xhb))
+             (coutb (fxor (fxshr hpb 58) (fxshl (fxshr hmb 58) 1)))
+             (hpsb (fxor (fxshl hpb 1) hpinb)) (hmsb (fxor (fxshl hmb 1) hminb))
+             (npv1 (fxand (fxor hmsb (fxxor -1 (fxor xvb hpsb))) 576460752303423487))
+             (nmv1 (fxand hpsb xvb)))
+        (myers-wm-mid2-loop eqs wb0 wb1 tcids (fx+ j 1) clen npv0 nmv0 npv1 nmv1 ncpid
+          (u8-vec-set carries (fx- j 1) (fxand coutb 3))))))
+
+  ;; Launches the 2-word wavefront for (w, w+1): peels j=0 of word w then runs myers-wm-mid2-loop over 1..clen-1.
+  (def- myers-wm-mid2 ((eqs i64-vec) (wb0 i64) (wb1 i64) (tcids u8-vec) (clen i64) (carries !u8-vec)) -> !u8-vec
+    (let* ((cid0 (u8-vec-ref tcids 0))
+           (eq (fxor (i64-vec-ref eqs (fx+ wb0 cid0)) 0))
+           (cin (u8-vec-ref carries 0))
+           (hpin (fxand cin 1)) (hmin (fxshr cin 1))
+           (pv0 576460752303423487)
+           (eqh (fxor eq hmin))
+           (xh (fxor (fxxor (add59-i (fxand eqh pv0) pv0) pv0) eqh))
+           (hp (fxxor 576460752303423487 (fxor xh pv0)))
+           (hm (fxand pv0 xh))
+           (cpid0 (fxor (fxshl cid0 2) (fxor (fxshr hp 58) (fxshl (fxshr hm 58) 1))))
+           (hps (fxor (fxshl hp 1) hpin)) (hms (fxor (fxshl hm 1) hmin)))
+      (myers-wm-mid2-loop eqs wb0 wb1 tcids 1 clen
+        (fxand (fxor hms (fxxor -1 (fxor eq hps))) 576460752303423487) (fxand hps eq)
+        576460752303423487 0 cpid0 carries)))
+
+  ;; 2-word wavefront for the final two words (last-1, last) with zero carry writes!
+  (def- myers-wm-last2-loop ((eqs i64-vec) (wb0 i64) (wb1 i64) (tcids u8-vec) (carries &u8-vec) (lbit i64)
+                             (j i64) (clen i64) (pv0 i64) (mv0 i64) (pv1 i64) (mv1 i64) (cpid i64)
+                             (score i64) (best i64) (end i64)) -> (values i64 i64 i64)
+    (if (fx>= j clen)
+      (let* ((eq (fxor (i64-vec-ref eqs (fx+ wb1 (fxshr cpid 2))) 0))
+             (hmin (fxand (fxshr cpid 1) 1))
+             (eqh (fxor eq hmin))
+             (xh (fxor (fxxor (add59-i (fxand eqh pv1) pv1) pv1) eqh))
+             (hp (fxor mv1 (fxxor 576460752303423487 (fxor xh pv1))))
+             (hm (fxand pv1 xh))
+             (hout (fx- (fxand (fxshr hp lbit) 1) (fxand (fxshr hm lbit) 1)))
+             (v (fx+ score hout))
+             (low (if (fx< v best) v best))
+             (pos (if (fx< v best) clen end)))
+        (values v low pos))
+      (let* ((cida (u8-vec-ref tcids j))
+             (eqa (fxor (i64-vec-ref eqs (fx+ wb0 cida)) 0))
+             (cina (u8-vec-ref carries j))
+             (hpina (fxand cina 1)) (hmina (fxshr cina 1))
+             (xva (fxor eqa mv0)) (eqha (fxor eqa hmina))
+             (xha (fxor (fxxor (add59-i (fxand eqha pv0) pv0) pv0) eqha))
+             (hpa (fxor mv0 (fxxor 576460752303423487 (fxor xha pv0))))
+             (hma (fxand pv0 xha))
+             (ncpid (fxor (fxshl cida 2) (fxor (fxshr hpa 58) (fxshl (fxshr hma 58) 1))))
+             (hpsa (fxor (fxshl hpa 1) hpina)) (hmsa (fxor (fxshl hma 1) hmina))
+             (npv0 (fxand (fxor hmsa (fxxor -1 (fxor xva hpsa))) 576460752303423487))
+             (nmv0 (fxand hpsa xva))
+             (eqb (fxor (i64-vec-ref eqs (fx+ wb1 (fxshr cpid 2))) 0))
+             (hpinb (fxand cpid 1)) (hminb (fxand (fxshr cpid 1) 1))
+             (xvb (fxor eqb mv1)) (eqhb (fxor eqb hminb))
+             (xhb (fxor (fxxor (add59-i (fxand eqhb pv1) pv1) pv1) eqhb))
+             (hpb (fxor mv1 (fxxor 576460752303423487 (fxor xhb pv1))))
+             (hmb (fxand pv1 xhb))
+             (hout (fx- (fxand (fxshr hpb lbit) 1) (fxand (fxshr hmb lbit) 1)))
+             (hpsb (fxor (fxshl hpb 1) hpinb)) (hmsb (fxor (fxshl hmb 1) hminb))
+             (npv1 (fxand (fxor hmsb (fxxor -1 (fxor xvb hpsb))) 576460752303423487))
+             (nmv1 (fxand hpsb xvb))
+             (v (fx+ score hout))
+             (low (if (fx< v best) v best))
+             (pos (if (fx< v best) j end)))
+        (myers-wm-last2-loop eqs wb0 wb1 tcids carries lbit (fx+ j 1) clen npv0 nmv0 npv1 nmv1 ncpid v low pos))))
+
+  ;; Launches the final 2-word wavefront for (last-1, last) over [0, clen) and returns BioDistance.
+  (def- myers-wm-last2 ((eqs i64-vec) (wb0 i64) (wb1 i64) (tcids u8-vec) (carries &u8-vec)
+                        (lbit i64) (top i64) (clen i64) (score i64)) -> BioDistance
+    (let* ((cid0 (u8-vec-ref tcids 0))
+           (eq (fxor (i64-vec-ref eqs (fx+ wb0 cid0)) 0))
+           (cin (u8-vec-ref carries 0))
+           (hpin (fxand cin 1)) (hmin (fxshr cin 1))
+           (pv0 576460752303423487)
+           (eqh (fxor eq hmin))
+           (xh (fxor (fxxor (add59-i (fxand eqh pv0) pv0) pv0) eqh))
+           (hp (fxxor 576460752303423487 (fxor xh pv0)))
+           (hm (fxand pv0 xh))
+           (cpid0 (fxor (fxshl cid0 2) (fxor (fxshr hp 58) (fxshl (fxshr hm 58) 1))))
+           (hps (fxor (fxshl hp 1) hpin)) (hms (fxor (fxshl hm 1) hmin)))
+      (bind ((v i64) (low i64) (pos i64))
+        (myers-wm-last2-loop eqs wb0 wb1 tcids carries lbit 1 clen
+          (fxand (fxor hms (fxxor -1 (fxor eq hps))) 576460752303423487) (fxand hps eq)
+          576460752303423487 0 cpid0 score score 0)
+        (if (fx= top 0) (make-biodistance low pos) (make-biodistance v clen)))))
+
+  ;; Single-chunk word-major driver pairing (0,1), middle pairs, and (last-1,last) with zero pv/mv vector allocation.
+  (def- myers-wm-single ((eqs i64-vec) (rows i64) (tcids u8-vec) (clen i64) (last i64) (lbit i64) (top i64)
+                         (w i64) (carries !u8-vec) (score i64)) -> BioDistance
+    (cond
+      ((fx= w 0)
+       (if (fx>= last 2)
+         (myers-wm-single eqs rows tcids clen last lbit top 2
+           (myers-wm-first2 eqs rows tcids top clen carries) score)
+         (myers-wm-single eqs rows tcids clen last lbit top 1
+           (myers-wm-first1 eqs tcids top 0 clen 576460752303423487 0 carries) score)))
+      ((fx= (fx+ w 1) last)
+       (myers-wm-last2 eqs (fx* w rows) (fx* last rows) tcids carries lbit top clen score))
+      ((fx<= (fx+ w 2) last)
+       (myers-wm-single eqs rows tcids clen last lbit top (fx+ w 2)
+         (myers-wm-mid2 eqs (fx* w rows) (fx* (fx+ w 1) rows) tcids clen carries) score))
+      (t
+       (bind ((_p i64) (_m i64) (v i64) (low i64) (pos i64))
+         (myers-wm-last eqs (fx* last rows) tcids carries lbit 0 0 clen 576460752303423487 0 score score 0)
+         (if (fx= top 0) (make-biodistance low pos) (make-biodistance v clen))))))
+
+  ;; Read-only tile metadata for multi-chunk word-major Myers streaming.
+  (struct MyersWmCtx (s str) (tlen i64) (blk i64) (eqs i64-vec) (rows i64) (full bool) (bid i32-vec)
+    (last i64) (lbit i64) (top i64))
+
+  ;; Multi-chunk word-0 sweep writing final (pv, mv) into state vectors at exit and tail-calling word driver.
+  (def- myers-wm-c0 ((ctx MyersWmCtx) (eqs i64-vec) (tcids !u8-vec) (base i64) (clen i64) (top i64)
+                     (j i64) (pv i64) (mv i64) (carries !u8-vec) (pvs !i64-vec) (mvs !i64-vec)) -> BioDistance
+    (if (fx>= j clen)
+      (myers-wm-cwords ctx tcids base clen 1 carries (i64-vec-set pvs 0 pv) (i64-vec-set mvs 0 mv))
+      (let* ((eq (fxor (i64-vec-ref eqs (u8-vec-ref tcids j)) 0))
+             (xv (fxor eq mv))
+             (xh (fxor (fxxor (add59-i (fxand eq pv) pv) pv) eq))
+             (hp (fxor mv (fxxor 576460752303423487 (fxor xh pv))))
+             (hm (fxand pv xh))
+             (cout (fxor (fxshr hp 58) (fxshl (fxshr hm 58) 1)))
+             (hps (shl59-i hp top)) (hms (shl59-i hm 0)))
+        (myers-wm-c0 ctx eqs tcids base clen top (fx+ j 1)
+          (fxor hms (fxxor 576460752303423487 (fxor xv hps))) (fxand hps xv)
+          (u8-vec-set carries j (fxand cout 3)) pvs mvs))))
+
+  ;; Multi-chunk middle-word sweep persisting final (pv, mv) at word w and tail-calling word driver.
+  (def- myers-wm-cmid ((ctx MyersWmCtx) (eqs i64-vec) (wbase i64) (tcids !u8-vec) (base i64) (clen i64) (w i64)
+                       (j i64) (pv i64) (mv i64) (carries !u8-vec) (pvs !i64-vec) (mvs !i64-vec)) -> BioDistance
+    (if (fx>= j clen)
+      (myers-wm-cwords ctx tcids base clen (fx+ w 1) carries (i64-vec-set pvs w pv) (i64-vec-set mvs w mv))
+      (let* ((eq (fxor (i64-vec-ref eqs (fx+ wbase (u8-vec-ref tcids j))) 0))
+             (cin (u8-vec-ref carries j))
+             (hpin (fxand cin 1)) (hmin (fxshr cin 1))
+             (xv (fxor eq mv)) (eqh (fxor eq hmin))
+             (xh (fxor (fxxor (add59-i (fxand eqh pv) pv) pv) eqh))
+             (hp (fxor mv (fxxor 576460752303423487 (fxor xh pv))))
+             (hm (fxand pv xh))
+             (cout (fxor (fxshr hp 58) (fxshl (fxshr hm 58) 1)))
+             (hps (shl59-i hp hpin)) (hms (shl59-i hm hmin)))
+        (myers-wm-cmid ctx eqs wbase tcids base clen w (fx+ j 1)
+          (fxor hms (fxxor 576460752303423487 (fxor xv hps))) (fxand hps xv)
+          (u8-vec-set carries j (fxand cout 3)) pvs mvs))))
+
+  ;; Multi-chunk word driver advancing w=0..last then advancing to next text tile (score/best/end in mvs[words..]).
+  (def- myers-wm-cwords ((ctx MyersWmCtx) (tcids !u8-vec) (base i64) (clen i64) (w i64)
+                         (carries !u8-vec) (pvs !i64-vec) (mvs !i64-vec)) -> BioDistance
+    (let ((last (myerswmctx-last ctx)) (eqs (myerswmctx-eqs ctx)) (rows (myerswmctx-rows ctx)))
+      (cond
+        ((fx= w 0)
+         (myers-wm-c0 ctx eqs tcids base clen (myerswmctx-top ctx) 0
+           (fxor (i64-vec-ref pvs 0) 0) (fxor (i64-vec-ref mvs 0) 0) carries pvs mvs))
+        ((fx< w last)
+         (myers-wm-cmid ctx eqs (fx* w rows) tcids base clen w 0
+           (fxor (i64-vec-ref pvs w) 0) (fxor (i64-vec-ref mvs w) 0) carries pvs mvs))
+        (t
+         (let ((words (fx+ last 1)))
+           (bind ((np i64) (nm i64) (v i64) (low i64) (pos i64))
+             (myers-wm-last eqs (fx* last rows) tcids carries (myerswmctx-lbit ctx) base 0 clen
+               (fxor (i64-vec-ref pvs last) 0) (fxor (i64-vec-ref mvs last) 0)
+               (fx+ (i64-vec-ref mvs words) 0) (fx+ (i64-vec-ref mvs (fx+ words 1)) 0)
+               (fx+ (i64-vec-ref mvs (fx+ words 2)) 0))
+             (let ((nbase (fx+ base clen)))
+               (if (fx>= nbase (myerswmctx-tlen ctx))
+                 (if (fx= (myerswmctx-top ctx) 0) (make-biodistance low pos) (make-biodistance v nbase))
+                 (let* ((rem (fx- (myerswmctx-tlen ctx) nbase))
+                        (nclen (if (fx< rem (myerswmctx-blk ctx)) rem (myerswmctx-blk ctx)))
+                        ((tc1 !u8-vec)
+                         (if (myerswmctx-full ctx)
+                           (myers-fill-raw (myerswmctx-s ctx) nbase 0 nclen tcids)
+                           (myers-fill-cids (myerswmctx-s ctx) nbase (myerswmctx-bid ctx) 0 nclen tcids)))
+                        ((pvs1 !i64-vec) (i64-vec-set pvs last np))
+                        ((mvs1 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set mvs last nm)
+                                           words v) (fx+ words 1) low) (fx+ words 2) pos)))
+                   (myers-wm-cwords ctx tc1 nbase nclen 0 carries pvs1 mvs1))))))))))
+
+  ;; Copies raw text bytes into tcids[0..clen) when all 256 byte values appear in the pattern.
+  (def- myers-fill-raw ((s str) (base i64) (j i64) (clen i64) (tcids !u8-vec)) -> !u8-vec
+    (if (fx>= j clen) tcids (myers-fill-raw s base (fx+ j 1) clen (u8-vec-set tcids j (byte s (fx+ base j))))))
+
+  ;; Constant geometry and pattern tables for the 60-bit fallback Myers bit-parallel loop.
   (struct MyersCtx (text str) (tlen i64) (eqs i64-vec) (words i64) (last i64) (last-bit i64) (top i64))
 
-  ;; Initializes interleaved [p0, m0, p1, m1, ...] Myers state with P=mask and M=0.
+  ;; Initializes interleaved [p0, m0, p1, m1, ...] Myers state with P=mask and M=0 (60-bit fallback).
   (def- myers-init-pm ((i i64) (end i64) (mask i64) (pm !i64-vec)) -> !i64-vec
     (if (fx= i end) pm (myers-init-pm (fx+ i 2) end mask (i64-vec-set pm i mask))))
 
@@ -410,7 +844,7 @@
                        (j i64) (pv i64) (mv i64) (score i64) (best i64) (end i64)) -> BioDistance
     (if (fx>= j tlen)
       (if (fx= top 0) (make-biodistance best end) (make-biodistance score tlen))
-      (let* ((eq (i64-vec-ref eqs (byte s j)))
+      (let* ((eq (fxor (i64-vec-ref eqs (byte s j)) 0))
              (xv (fxor eq mv))
              (xh (fxor (fxxor (add59-i (fxand eq pv) pv) pv) eq))
              (hp (fxor mv (fxxor 576460752303423487 (fxor xh pv))))
@@ -424,51 +858,13 @@
              (low (if (fx< v best) v best)) (pos (if (fx< v best) next end)))
         (myers-1word59 s tlen eqs lbit top next npv nmv v low pos))))
 
-  ;; Merged single-fn 59-bit Myers loop over w in [0, last) + peeled last word (zero cross-fn call & zero pm[pend+2] write!).
-  (def- myers-inner59 ((ctx MyersCtx) (j i64) (score i64) (best i64) (end i64)
-                       (eqs i64-vec) (off i64) (w i64) (last i64) (hpin i64) (hmin i64)
-                       (pm !i64-vec)) -> BioDistance
-    (if (fx>= w last)
-      (let* ((pend (fxshl last 1))
-             (eq (i64-vec-ref eqs (fx+ off last)))
-             (pv (i64-vec-ref pm pend)) (mv (i64-vec-ref pm (fx+ pend 1)))
-             (xv (fxor eq mv)) (eqh (fxor eq hmin))
-             (xh (fxor (fxxor (add59-i (fxand eqh pv) pv) pv) eqh))
-             (hp (fxor mv (fxxor 576460752303423487 (fxor xh pv))))
-             (hm (fxand pv xh))
-             (lbit (myersctx-last-bit ctx))
-             (hout (fx- (fxand (fxshr hp lbit) 1) (fxand (fxshr hm lbit) 1)))
-             (hps (shl59-i hp hpin))
-             (hms (shl59-i hm hmin))
-             ((pm1 !i64-vec) (i64-vec-set (i64-vec-set pm pend (fxor hms (fxxor 576460752303423487 (fxor xv hps))))
-                               (fx+ pend 1) (fxand hps xv)))
-             (next (fx+ j 1)) (v (fx+ score hout))
-             (low (if (fx< v best) v best)) (pos (if (fx< v best) next end)))
-        (if (fx>= next (myersctx-tlen ctx))
-          (if (fx= (myersctx-top ctx) 0) (make-biodistance low pos) (make-biodistance v next))
-          (myers-inner59 ctx next v low pos eqs (fx* (byte (myersctx-text ctx) next) (myersctx-words ctx))
-            0 last (myersctx-top ctx) 0 pm1)))
-      (let* ((eq (i64-vec-ref eqs (fx+ off w)))
-             (pidx (fxshl w 1)) (midx (fx+ pidx 1))
-             (pv (i64-vec-ref pm pidx)) (mv (i64-vec-ref pm midx))
-             (xv (fxor eq mv)) (eqh (fxor eq hmin))
-             (xh (fxor (fxxor (add59-i (fxand eqh pv) pv) pv) eqh))
-             (hp (fxor mv (fxxor 576460752303423487 (fxor xh pv))))
-             (hm (fxand pv xh))
-             (nhpin (fxshr hp 58)) (nhmin (fxshr hm 58))
-             (hps (shl59-i hp hpin))
-             (hms (shl59-i hm hmin)))
-        (myers-inner59 ctx j score best end eqs off (fx+ w 1) last nhpin nhmin
-          (i64-vec-set (i64-vec-set pm pidx (fxor hms (fxxor 576460752303423487 (fxor xv hps))))
-            midx (fxand hps xv))))))
-
   ;; Fallback 60-bit inner loop for extreme patterns whose 59-bit table would exceed 33554432 lanes.
   (def- myers-inner60 ((eqs i64-vec) (idx i64) (pidx i64) (pend i64) (hin2 i64) (pm !i64-vec)) -> !i64-vec
     (if (fx= pidx pend)
       (i64-vec-set pm (fx+ pend 2) hin2)
-      (let* ((eq (i64-vec-ref eqs idx))
+      (let* ((eq (fxor (i64-vec-ref eqs idx) 0))
              (midx (fx+ pidx 1))
-             (pv (i64-vec-ref pm pidx)) (mv (i64-vec-ref pm midx))
+             (pv (fxor (i64-vec-ref pm pidx) 0)) (mv (fxor (i64-vec-ref pm midx) 0))
              (hpin (fxand hin2 1)) (hmin (fxshr hin2 1))
              (xv (fxor eq mv)) (eqh (fxor eq hmin))
              (xh (fxor (fxxor (add60-i (fxand eqh pv) pv) pv) eqh))
@@ -486,10 +882,10 @@
     (let* ((words (myersctx-words ctx)) (last (myersctx-last ctx)) (pend (fxshl last 1))
            (off (fx* (byte (myersctx-text ctx) j) words)) (eqs (myersctx-eqs ctx))
            ((pm0 !i64-vec) (myers-inner60 eqs off 0 pend (myersctx-top ctx) pm))
-           (hin2 (i64-vec-ref pm0 (fx+ pend 2)))
+           (hin2 (fxor (i64-vec-ref pm0 (fx+ pend 2)) 0))
            (hpin (fxand hin2 1)) (hmin (fxshr hin2 1))
-           (eq (i64-vec-ref eqs (fx+ off last)))
-           (pv (i64-vec-ref pm0 pend)) (mv (i64-vec-ref pm0 (fx+ pend 1)))
+           (eq (fxor (i64-vec-ref eqs (fx+ off last)) 0))
+           (pv (fxor (i64-vec-ref pm0 pend) 0)) (mv (fxor (i64-vec-ref pm0 (fx+ pend 1)) 0))
            (xv (fxor eq mv)) (eqh (fxor eq hmin))
            (xh (fxor (fxxor (add60-i (fxand eqh pv) pv) pv) eqh))
            (hp (fxor mv (fxxor 1152921504606846975 (fxor xh pv))))
@@ -507,7 +903,7 @@
         (myers-outer60 ctx next v low pos pm1))))
 
   ;; Charge both item and work budgets at exact 60-bit block granularity (ceil(n/60)), then run the
-  ;; fast branchless 59-bit kernel whenever its table fits the packed vector cap (else 60-bit).
+  ;; word-major tiled 59-bit register-resident Myers kernel (or 60-bit fallback above the packed vector cap).
   (def- myers ((p str) (s str) (top i64) (l b/BioLimits)) -> (r/Result BioDistance str)
     (if (not (strings-fit? p s l)) (r/Err "edit distance byte budget exceeded")
       (let* ((n (len p)) (tlen (len s)) (words60 (fx/ (fx+ n 59) 60)) (lanes60 (fx* 256 words60)))
@@ -517,13 +913,28 @@
                    (> (fx+ (fx+ (fx* words60 tlen) lanes60) n) (b/biolimits-max-work l))) (r/Err "edit distance budget exceeded"))
               (t (let* ((words59 (fx/ (fx+ n 58) 59)) (lanes59 (fx* 256 words59)))
                    (if (fx<= lanes59 33554432)
-                     (let ((eqs (peq-build p words59 58 0 0 0 (i64-vec-make lanes59 0))))
-                       (if (fx= words59 1)
-                         (r/Ok (myers-1word59 s tlen eqs (fx- n 1) top 0 576460752303423487 0 n n 0))
-                         (let* ((ctx (make-myersctx s tlen eqs words59 (fx- words59 1) (fxmod (fx- n 1) 59) top))
-                                ((pm !i64-vec) (myers-init-pm 0 (fxshl words59 1) 576460752303423487
-                                                 (i64-vec-make (fxshl words59 1) 0))))
-                           (r/Ok (myers-inner59 ctx 0 n n 0 eqs (fx* (byte s 0) words59) 0 (fx- words59 1) top 0 pm)))))
+                     (if (fx= words59 1)
+                       (let ((eqs (peq-build p 1 58 0 0 0 (i64-vec-make 256 0))))
+                         (r/Ok (myers-1word59 s tlen eqs (fx- n 1) top 0 576460752303423487 0 n n 0)))
+                       (bind ((bid i32-vec) (cnt i64)) (peq-map-ids p n 0 0 (i32-vec-make 256 0))
+                         (let* ((full (fx= cnt 256))
+                                (rows (if full 256 (fx+ cnt 1)))
+                                (eqs (peq-build-wm p n rows full bid 0 0 0 (i64-vec-make (fx* rows words59) 0)))
+                                (last (fx- words59 1))
+                                (lbit (fxmod (fx- n 1) 59))
+                                (mcap (fixed-score (b/biolimits-max-items l)))
+                                (blk (lo tlen (lo 2048 mcap))))
+                           (if (fx= blk tlen)
+                             (let ((tcids (if full (myers-fill-raw s 0 0 tlen (u8-vec-make tlen 0))
+                                            (myers-fill-cids s 0 bid 0 tlen (u8-vec-make tlen 0)))))
+                               (r/Ok (myers-wm-single eqs rows tcids tlen last lbit top 0 (u8-vec-make tlen 0) n)))
+                             (let* ((ctx (make-myerswmctx s tlen blk eqs rows full bid last lbit top))
+                                    ((tc0 !u8-vec) (if full (myers-fill-raw s 0 0 blk (u8-vec-make blk 0))
+                                                     (myers-fill-cids s 0 bid 0 blk (u8-vec-make blk 0))))
+                                    ((pvs !i64-vec) (i64-vec-make words59 576460752303423487))
+                                    ((mvs !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-make (fx+ words59 3) 0)
+                                                      words59 n) (fx+ words59 1) n)))
+                               (r/Ok (myers-wm-cwords ctx tc0 0 blk 0 (u8-vec-make blk 0) pvs mvs)))))))
                      (let* ((eqs (peq-build p words60 59 0 0 0 (i64-vec-make lanes60 0)))
                             (ctx (make-myersctx s tlen eqs words60 (fx- words60 1) (fxmod (fx- n 1) 60) top))
                             ((pm !i64-vec) (myers-init-pm 0 (fxshl words60 1) 1152921504606846975
