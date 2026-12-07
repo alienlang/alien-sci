@@ -1,0 +1,313 @@
+;;; One-sided sea-state spectra. Frequencies and their moments are angular unless explicitly in Hz.
+(module ocean_spec
+  (import result :as r)
+  (import ml.math_pure :as m)
+  (import mat_hyper :as num)
+  (import ocean_wave :as w)
+  (export OceanSpectrum ocean-pm-spectrum ocean-jonswap-spectrum ocean-tma-spectrum
+    ocean-spectrum-density ocean-spectrum-variance ocean-pm-cumulative ocean-spectral-moments
+    ocean-rayleigh-stats ocean-forristall-survival ocean-sea-components ocean-sea-synthesis)
+
+  ;; Stores angular peak, integrated variance, log gamma, relative peak depth, and shape scale.
+  (struct OceanSpectrum (wp f64) (m0 f64) (lg f64) (b f64) (scale f64))
+
+  ;; Narrows only after testing the runtime kind (including actual raw-f64 struct layout).
+  (def- (narrow a b) ((x a)) -> b (let ((i 1)) (at (vec 0 x) i)))
+
+  ;; Packs a fixed number of native f64 lanes without exposing mutable storage.
+  (defmacro f64-vec (&rest xs)
+    (let ((go (lambda (self acc i rest)
+                (if (null rest) acc (self self `(f64-vec-set ,acc ,i ,(car rest)) (fx+ i 1) (cdr rest))))))
+      (go go `(f64-vec-make ,(len xs) 0.0) 0 xs)))
+
+  ;; Ordered inclusive comparisons keep NaN out of domain checks.
+  (defmacro f64>= (a b) `(let ((a# ,a) (b# ,b)) (or (f64> a# b#) (f64= a# b#))))
+
+  ;; Ordered upper bound, also rejecting NaN.
+  (defmacro f64<= (a b) `(f64>= ,b ,a))
+
+  ;; Fast local arithmetic guards keep invalid model parameters out of the kernels.
+  (defmacro fin (x) `(let ((v# ,x)) (f64= (f64- v# v#) 0.0)))
+
+  ;; Accepts zero energy and zero frequency, but not non-finite values.
+  (defmacro nonnegative (x) `(let ((v# ,x)) (and (f64>= v# 0.0) (fin v#))))
+
+  ;; Validates all model fields before using any of them; zero angular peak signals failure.
+  (def- (parameters a) ((x a)) -> (values f64 f64 f64 f64 f64)
+    (if (oceanspectrum-p x)
+      (let* (((s OceanSpectrum) (narrow x)) (wp (oceanspectrum-wp s)) (v (oceanspectrum-m0 s))
+             (lg (oceanspectrum-lg s)) (b (oceanspectrum-b s)) (sc (oceanspectrum-scale s)))
+        (if (and (f64> wp 0.0) (fin wp) (nonnegative v) (fin lg) (nonnegative b) (nonnegative sc))
+          (values wp v lg b sc) (values 0.0 0.0 0.0 0.0 0.0)))
+      (values 0.0 0.0 0.0 0.0 0.0)))
+
+  ;; Positive abscissas with mirrored weights for composite 16-point Gauss-Legendre.
+  (def- gl16 () -> f64-vec
+    (f64-vec 0.09501250983763744 0.18945061045506850 0.28160355077925891 0.18260341504492359
+      0.45801677765722739 0.16915651939500254 0.61787624440264375 0.14959598881657673
+      0.75540440835500303 0.12462897125553387 0.86563120238783176 0.09515851168249278
+      0.94457502307323258 0.06225352393864789 0.98940093499164993 0.02715245941175409))
+
+  ;; Evaluates gamma^r with r defined using the unequal widths either side of the peak.
+  (def- boost ((u f64) (lg f64)) -> f64
+    (if (or (f64= lg 0.0) (f64<= u 0.25)) 1.0
+      (let* ((dx (f64/ (f64- 1.0 u) (f64* u (if (f64> u 1.0) 0.07 0.09))))
+             (r0 (m/exp (f64* -0.5 (f64* dx dx)))))
+        (m/exp (f64* lg r0)))))
+
+  ;; Evaluates the TMA transfer using exact dispersion, with lossless deep-water saturation.
+  (def- transfer ((u2 f64) (b f64)) -> f64
+    (if (or (f64= b 0.0) (f64>= b (f64* 24.0 u2))) 1.0
+      (match (w/ocean-tma-factor (f64/ b u2)) ((r/Ok value) value) ((r/Err _) 0.0))))
+
+  ;; Shared spectral shape against reciprocal frequency. Normalization has its own integration cutoff.
+  (def- shape ((u f64) (u2 f64) (lg f64) (b f64)) -> f64
+    (f64* (m/exp (f64* -1.25 (f64* u2 u2))) (f64* (boost u lg) (transfer u2 b))))
+
+  ;; Jacobian of d(omega/omega_p) against u=omega_p/omega removes the infinite tail.
+  (def- norm-lane ((u f64) (lg f64) (b f64)) -> f64
+    (let ((u2 (f64* u u))) (f64* (f64* u u2) (shape u u2 lg b))))
+
+  ;; Reduces a single quadrature panel using the two mirrored nodes in each row.
+  (def- norm-panel ((gl f64-vec) (mid f64) (half f64) (lg f64) (b f64) (i i64) (sum f64)) -> f64
+    (if (fx= i 16) (f64* half sum)
+      (let* ((x (f64* half (f64-vec-ref gl i))) (p (f64-vec-ref gl (fx+ i 1)))
+             (v (f64+ (norm-lane (f64- mid x) lg b) (norm-lane (f64+ mid x) lg b))))
+        (norm-panel gl mid half lg b (fx+ i 2) (f64+ sum (f64* p v))))))
+
+  ;; Fixed breakpoints resolve the peak, asymmetry and low-frequency rolloff before normalization.
+  (def- norm-panels ((cuts f64-vec) (gl f64-vec) (lg f64) (b f64) (i i64) (sum f64)) -> f64
+    (if (fx= i (f64-vec-len cuts)) sum
+      (let* ((a (f64-vec-ref cuts (fx- i 1))) (z (f64-vec-ref cuts i)) (half (f64* 0.5 (f64- z a))))
+        (norm-panels cuts gl lg b (fx+ i 1) (f64+ sum (norm-panel gl (f64+ a half) half lg b 0 0.0))))))
+
+  ;; The TMA shallow-water transition in the reciprocal-frequency tail needs finer panels.
+  (def- norm-tail ((gl f64-vec) (lg f64) (b f64)) -> f64
+    (norm-panels (f64-vec 0.0 0.0009765625 0.00390625 0.0078125 0.015625 0.03125 0.046875
+                   0.0625 0.078125 0.09375 0.109375 0.125 0.15625 0.1875 0.21875 0.25)
+      gl lg b 1 0.0))
+
+  ;; PM normalization is analytical; unit-gamma JONSWAP uses that same path and representation.
+  (def- spectrum ((hs f64) (wp f64) (gamma f64) (b f64)) -> (r/Result OceanSpectrum str)
+    (if (not (and (nonnegative hs) (f64> wp 0.0) (fin wp) (f64> gamma 0.0) (fin gamma) (nonnegative b)))
+      (r/Err "ocean: invalid spectrum parameters")
+      (let* ((h (f64* 0.25 hs)) (v (f64* h h)) (lg (m/log gamma))
+             (area (if (and (f64= gamma 1.0) (f64= b 0.0)) 0.2
+                     (let* ((gl (gl16))
+                            (start (if (f64= b 0.0) 0.0 0.25))
+                            (tail (if (f64= b 0.0) 0.0 (norm-tail gl lg b))))
+                       (norm-panels (f64-vec start 0.25 0.5 0.75 0.875 1.0 1.125 1.25 1.5 1.75 2.0 2.4 2.8 3.2)
+                         gl lg b 1 tail))))
+             (a (f64/ v area)))
+        (if (and (fin v) (fin lg) (fin a) (fin area) (f64> area 0.0))
+          (r/Ok (make-oceanspectrum wp v lg b a)) (r/Err "ocean: non-finite normalization")))))
+
+  ;; Pierson-Moskowitz (Bretschneider form) parameterized by significant height and angular peak.
+  (def ocean-pm-spectrum ((hs f64) (omega-p f64)) -> (r/Result OceanSpectrum str) (spectrum hs omega-p 1.0 0.0))
+
+  ;; JONSWAP normalized over all positive angular frequencies to Hs^2/16.
+  (def ocean-jonswap-spectrum ((hs f64) (omega-p f64) (gamma f64)) -> (r/Result OceanSpectrum str)
+    (spectrum hs omega-p gamma 0.0))
+
+  ;; Renormalizes the exact finite-depth TMA transfer of a JONSWAP spectrum to the local Hs.
+  (def ocean-tma-spectrum ((hs f64) (omega-p f64) (gamma f64) (depth f64) (gravity f64)) -> (r/Result OceanSpectrum str)
+    (if (not (and (nonnegative depth) (f64> depth 0.0) (f64> gravity 0.0) (fin gravity)))
+      (r/Err "ocean: invalid TMA depth or gravity")
+      (let ((b (f64* omega-p (f64* (f64/ omega-p gravity) depth))))
+        (if (f64> b 0.0) (spectrum hs omega-p gamma b) (r/Err "ocean: unrepresentable TMA depth")))))
+
+  ;; Native angular density, including the analytic limit at zero and negligible underflow tail.
+  (def- density ((omega f64) (wp f64) (lg f64) (b f64) (scale f64)) -> f64
+    (if (or (f64= omega 0.0) (f64= scale 0.0)) 0.0
+      (let* ((u (f64/ wp omega)) (u2 (f64* u u)))
+        (if (f64> u 5.0) 0.0
+          (f64* (f64/ scale wp) (f64* (f64* u (f64* u2 u2)) (shape u u2 lg b)))))))
+
+  ;; Evaluates S(omega) or, when hz is true, S(f)=2*pi*S(2*pi*f).
+  (def (ocean-spectrum-density a) ((model a) (frequency f64) (hz bool)) -> (r/Result f64 str)
+    (bind ((wp f64) (v f64) (lg f64) (b f64) (sc f64)) (parameters model)
+      (if (not (and (f64> wp 0.0) (nonnegative frequency))) (r/Err "ocean: invalid spectrum or frequency")
+        (let* ((factor (if hz 6.283185307179586 1.0)) (om (f64* frequency factor))
+               (s (f64* factor (density om wp lg b sc))))
+          (if (and (fin om) (nonnegative s)) (r/Ok s) (r/Err "ocean: non-finite density"))))))
+
+  ;; Returns the full, normalized zeroth moment, independently of finite-band moments.
+  (def (ocean-spectrum-variance a) ((model a)) -> (r/Result f64 str)
+    (bind ((wp f64) (v f64) (lg f64) (b f64) (sc f64)) (parameters model)
+      (if (f64> wp 0.0) (r/Ok v) (r/Err "ocean: invalid spectrum"))))
+
+  ;; Analytical PM variance in [0,omega]; the full integral is Hs^2/16.
+  (def (ocean-pm-cumulative a) ((model a) (omega f64)) -> (r/Result f64 str)
+    (bind ((wp f64) (v f64) (lg f64) (b f64) (sc f64)) (parameters model)
+      (cond
+        ((not (and (f64> wp 0.0) (nonnegative omega) (f64= lg 0.0) (f64= b 0.0)))
+         (r/Err "ocean: PM cumulative requires a PM model and nonnegative frequency"))
+        ((f64= omega 0.0) (r/Ok 0.0))
+        (t
+         (let* ((u (f64/ wp omega)) (u2 (f64* u u)))
+           (r/Ok (f64* v (m/exp (f64* -1.25 (f64* u2 u2))))))))))
+
+  ;; Jacobian in log(u) both resolves narrow frequency bands and removes the m4 tail singularity.
+  (def- moment-lane ((l f64) (lg f64) (b f64)) -> (values f64 f64 f64 f64)
+    (let* ((u (m/exp l)) (u2 (f64* u u)) (z (shape u u2 lg b)) (z2 (f64* z u2)))
+      (values (f64* z2 u2) (f64* z2 u) z2 z)))
+
+  ;; Traverses one 16-point panel, accumulating the dimensionless moments in native lanes.
+  (def- moment-panel ((a f64) (c f64) (d f64) (e f64) (gl f64-vec) (mid f64) (half f64)
+                    (lg f64) (b f64) (i i64)) -> (values f64 f64 f64 f64)
+    (if (fx= i 16) (values (f64* half a) (f64* half c) (f64* half d) (f64* half e))
+      (let ((x (f64* half (f64-vec-ref gl i))) (p (f64-vec-ref gl (fx+ i 1))))
+        (bind ((a0 f64) (c0 f64) (d0 f64) (e0 f64)) (moment-lane (f64- mid x) lg b)
+          (bind ((a1 f64) (c1 f64) (d1 f64) (e1 f64)) (moment-lane (f64+ mid x) lg b)
+            (moment-panel (f64+ a (f64* p (f64+ a0 a1))) (f64+ c (f64* p (f64+ c0 c1)))
+              (f64+ d (f64* p (f64+ d0 d1))) (f64+ e (f64* p (f64+ e0 e1))) gl mid half lg b (fx+ i 2)))))))
+
+  ;; Composite rule over one side of the spectral peak.
+  (def- moments-interval ((a f64) (c f64) (d f64) (e f64) (gl f64-vec) (lo f64) (step f64)
+                         (lg f64) (b f64) (i i64) (n i64)) -> (values f64 f64 f64 f64)
+    (if (or (fx= i n) (f64= step 0.0)) (values a c d e)
+      (let* ((half (f64* 0.5 step)) (mid (f64+ lo (f64* (f64+ 0.5 (f64 i)) step))))
+        (bind ((a0 f64) (c0 f64) (d0 f64) (e0 f64)) (moment-panel 0.0 0.0 0.0 0.0 gl mid half lg b 0)
+          (moments-interval (f64+ a a0) (f64+ c c0) (f64+ d d0) (f64+ e e0) gl lo step lg b (fx+ i 1) n)))))
+
+  ;; Integral of exp(power*l) in the asymptotic region, accurately including narrow intervals.
+  (def- tail-power ((power f64) (top f64) (width f64)) -> f64
+    (f64* (m/exp (f64* power top)) (f64/ (num/mat-expm1 (f64* (f64- 0.0 power) width)) (f64- 0.0 power))))
+
+  ;; Once both shape and depth transfer round to one, no quadrature nodes are needed in the tail.
+  (def- moment-tail ((lo f64) (hi f64)) -> (values f64 f64 f64 f64)
+    (if (f64< lo hi)
+      (let ((width (f64- hi lo))) (values (tail-power 4.0 hi width) (tail-power 3.0 hi width) (tail-power 2.0 hi width) width))
+      (values 0.0 0.0 0.0 0.0)))
+
+  ;; The peak shoulder, asymmetric peak and low-frequency rolloff each get a panel budget.
+  (def- moment-bands ((a f64) (c f64) (d f64) (e f64) (gl f64-vec) (lo f64) (hi f64)
+                     (lg f64) (b f64) (n i64) (i i64)) -> (values f64 f64 f64 f64)
+    (if (not (f64< lo hi)) (values a c d e)
+      (let* ((cut (case i ((0) -1.3862943611198906) ((1) 0.0) ((2) 1.1631508098056809) (else hi)))
+             (end (if (f64< cut hi) cut hi)))
+        (if (not (f64< lo end)) (moment-bands a c d e gl lo hi lg b n (fx+ i 1))
+          (bind ((a0 f64) (c0 f64) (d0 f64) (e0 f64))
+            (moments-interval a c d e gl lo (f64/ (f64- end lo) (f64 n)) lg b 0 n)
+            (moment-bands a0 c0 d0 e0 gl end hi lg b n (fx+ i 1)))))))
+
+  ;; Integrates the finite log band, retaining the representable low-frequency tail past u=3.2.
+  (def- moments-core ((wp f64) (lg f64) (b f64) (lo f64) (hi f64) (n i64)) -> (values f64 f64 f64 f64)
+    (let* ((logp (m/log wp)) (h (f64- logp (m/log hi))) (l0 (if (f64= lo 0.0) 1.6094379124341003 (f64- logp (m/log lo))))
+           (l (if (f64< l0 1.6094379124341003) l0 1.6094379124341003))
+           (deep (if (f64= b 0.0) -16.0 (f64* 0.5 (f64- (m/log b) 3.1780538303479458))))
+           (cut (if (f64< deep -16.0) deep -16.0))
+           (tail (if (f64< l cut) l cut)) (start (if (f64> h cut) h cut)))
+      (if (not (f64< h l)) (values 0.0 0.0 0.0 0.0)
+        (bind ((a f64) (c f64) (d f64) (e f64)) (moment-tail h tail)
+          (moment-bands a c d e (gl16) start l lg b n 0)))))
+
+  ;; Restores physical units and derives bandwidth from dimensionless ratios to avoid squaring m2.
+  (def- moment-result ((a f64) (c f64) (d f64) (e f64) (wp f64) (sc f64)) -> (r/Result f64-vec str)
+    (let* ((m0 (f64* a sc)) (m1 (f64* (f64* c sc) wp)) (m2 (f64* (f64* (f64* d sc) wp) wp))
+           (m4 (f64* (f64* (f64* (f64* (f64* e sc) wp) wp) wp) wp))
+           (hm (f64* 4.0 (f64sqrt m0))) (tp (f64/ 6.283185307179586 wp))
+           (t01 (f64* tp (f64/ a c))) (t02 (f64* tp (f64sqrt (f64/ a d))))
+           (gap (f64- 1.0 (f64* (f64/ d a) (f64/ d e)))) (eps (f64sqrt (if (f64> gap 0.0) gap 0.0))))
+      (if (and (f64> m0 0.0) (fin m0) (fin m1) (fin m2) (fin m4) (fin hm) (fin t01) (fin t02) (fin gap))
+        (r/Ok (f64-vec m0 m1 m2 m4 hm t01 t02 eps)) (r/Err "ocean: undefined or non-finite moments"))))
+
+  ;; Returns [m0,m1,m2,m4,Hm0,T01,T02,epsilon]; a finite upper frequency is required since m4 diverges.
+  ;; Panels are specified per active frequency sub-band, with at most four GL16 sub-bands.
+  (def (ocean-spectral-moments a b) ((model a) (omega-lo f64) (omega-hi f64) (panels int) (limits b)) -> (r/Result f64-vec str)
+    (bind ((lanes i64) (components i64) (samples i64)) (w/ocean-budget limits)
+      (bind ((wp f64) (v f64) (lg f64) (b0 f64) (sc f64)) (parameters model)
+        (if (not (and (fixnump panels) (fx> panels 0) (fx<= panels samples) (fx<= panels (fx/ lanes 64))
+                    (f64> wp 0.0) (f64> v 0.0) (nonnegative omega-lo) (fin omega-hi) (f64> omega-hi omega-lo)))
+          (r/Err "ocean: invalid moment band or quadrature budget")
+          (bind ((a0 f64) (c f64) (d f64) (e f64)) (moments-core wp lg b0 omega-lo omega-hi panels)
+            (moment-result a0 c d e wp sc))))))
+
+  ;; Bisects the unique stationary point of the Rayleigh maximum density in (H/Hrms)^2.
+  (def- mode-bisect ((n f64) (lo f64) (hi f64) (i i64)) -> f64
+    (let* ((x (f64* 0.5 (f64+ lo hi)))
+           (p (m/exp (f64- 0.0 x)))
+           (slope (f64+ (f64- (f64/ 0.5 x) 1.0) (f64/ (f64* n p) (f64- 1.0 p)))))
+      (cond
+        ((fx= i 0) x)
+        ((f64> slope 0.0) (mode-bisect n x hi (fx- i 1)))
+        (t (mode-bisect n lo x (fx- i 1))))))
+
+  ;; Returns [Hrms, Hmean, conditional upper-third mean, sqrt(2*ln(3))*Hrms, survival, max-density mode].
+  (def ocean-rayleigh-stats ((hs f64) (height f64) (waves int)) -> (r/Result f64-vec str)
+    (if (not (and (f64> hs 0.0) (fin hs) (nonnegative height) (fixnump waves) (fx> waves 0)))
+      (r/Err "ocean: invalid Rayleigh height or count")
+      (let* ((rms (f64* hs 0.7071067811865475244)) (h (f64/ height hs)) (nn (f64 waves))
+             (p (m/exp (f64* -2.0 (f64* h h))))
+             ;; E[H/Hrms | H exceeds its upper-third quantile] = sqrt(log(3)) + 3*sqrt(pi)/2*erfc(sqrt(log(3))).
+             (upper (f64* rms 1.4157348841597912)) (proxy (f64* rms 1.4823038073675112))
+             (mode (f64* rms (f64sqrt (if (fx= waves 1) 0.5 (mode-bisect (f64- nn 1.0) 0.5 (f64+ 2.0 (m/log nn)) 54))))))
+        (if (and (fin upper) (fin proxy) (fin mode) (fin p))
+          (r/Ok (f64-vec rms (f64* rms 0.8862269254527580136) upper proxy p mode))
+          (r/Err "ocean: non-finite Rayleigh result")))))
+
+  ;; Forristall (1978) individual wave-height Weibull fit, using sigma=Hs/4, not the crest-height model.
+  (def ocean-forristall-survival ((hs f64) (height f64)) -> (r/Result f64 str)
+    (if (not (and (f64> hs 0.0) (fin hs) (nonnegative height))) (r/Err "ocean: invalid Forristall height")
+      (let* ((x (f64* 4.0 (f64/ height hs))) (p (m/exp (f64/ (m/pow x 2.126) -8.42))))
+        (if (nonnegative p) (r/Ok p) (r/Err "ocean: non-finite Forristall result")))))
+
+  ;; Produces deterministic [omega,k,amplitude,phase] rows using midpoint bin energy and a fixed LCG.
+  (def- component-loop ((i i64) (n i64) (out !f64-vec) (seed i64) (lo f64) (step f64)
+                       (wp f64) (lg f64) (b f64) (sc f64) (depth f64) (gravity f64)) -> (r/Result f64-vec str)
+    (if (fx= i n) (r/Ok out)
+      (let* ((omega (f64+ lo (f64* step (f64+ 0.5 (f64 i))))) (a (f64sqrt (f64* 2.0 (f64* step (density omega wp lg b sc)))))
+             (s (fxand (fx+ (fx* seed 1664525) 1013904223) 4294967295)) (off (fx* 4 i)))
+        (if (not (and (f64> omega 0.0) (fin omega) (fin a))) (r/Err "ocean: non-finite component")
+          (match (w/ocean-dispersion (f64/ 6.283185307179586 omega) depth gravity)
+            ((r/Err err) (r/Err err))
+            ((r/Ok wave)
+             (bind ((d f64) (g f64) (om f64) (q f64) (k f64) (c f64) (cg f64)) (w/ocean-wave-parameters wave)
+               (let (((next !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set out off omega)
+                       (fx+ off 1) k) (fx+ off 2) a) (fx+ off 3) (f64* 1.4629180792671596e-9 (f64 s)))))
+                 (component-loop (fx+ i 1) n next s lo step wp lg b sc depth gravity)))))))))
+
+  ;; Bounds the packed component table before allocating; seed is an exact unsigned 32-bit integer.
+  (def (ocean-sea-components a b) ((model a) (omega-lo f64) (omega-hi f64) (depth f64) (gravity f64) (count int) (seed int) (limits b))
+                                 -> (r/Result f64-vec str)
+    (bind ((lanes i64) (components i64) (samples i64)) (w/ocean-budget limits)
+      (bind ((wp f64) (v f64) (lg f64) (b0 f64) (sc f64)) (parameters model)
+        (if (not (and (f64> wp 0.0) (fixnump count) (fx> count 0) (fx<= count components) (fx<= count (fx/ lanes 4))
+                    (fixnump seed) (fx>= seed 0) (fx<= seed 4294967295) (nonnegative omega-lo) (fin omega-hi) (f64> omega-hi omega-lo)
+                    (fin depth) (f64> depth 0.0) (fin gravity) (f64> gravity 0.0)))
+          (r/Err "ocean: invalid component grid, seed or limits")
+          (let ((step (f64/ (f64- omega-hi omega-lo) (f64 count))))
+            (if (f64> step 0.0) (component-loop 0 count (f64-vec-make (fx* 4 count) 0.0) seed omega-lo step wp lg b0 sc depth gravity)
+              (r/Err "ocean: unrepresentable frequency spacing")))))))
+
+  ;; Checks each externally supplied row once, before allocating output or computing any samples.
+  (def- rows? ((v f64-vec) (i i64) (n i64)) -> bool
+    (if (fx= i n) t
+      (let ((om (f64-vec-ref v i)) (k (f64-vec-ref v (fx+ i 1))))
+        (and (f64> om 0.0) (fin om) (f64> k 0.0) (fin k) (nonnegative (f64-vec-ref v (fx+ i 2)))
+          (fin (f64-vec-ref v (fx+ i 3))) (rows? v (fx+ i 4) n)))))
+
+  ;; Reduces terms in fixed component order, without recurrence drift or global RNG state.
+  (def- sea-at ((sum f64) (v f64-vec) (x f64) (tm f64) (i i64) (n i64)) -> f64
+    (if (fx= i n) sum
+      (let* ((angle (f64+ (f64- (f64* (f64-vec-ref v i) tm) (f64* (f64-vec-ref v (fx+ i 1)) x)) (f64-vec-ref v (fx+ i 3))))
+             (a (f64-vec-ref v (fx+ i 2))))
+        (sea-at (f64+ sum (f64* a (m/cos angle))) v x tm (fx+ i 4) n))))
+
+  ;; Rejects any unrepresentable position/time result rather than returning a partial series.
+  (def- sea-loop ((v f64-vec) (out !f64-vec) (x f64) (start f64) (dt f64) (i i64) (n i64) (lanes i64)) -> (r/Result f64-vec str)
+    (if (fx= i n) (r/Ok out)
+      (let ((y (sea-at 0.0 v x (f64+ start (f64* dt (f64 i))) 0 lanes)))
+        (if (fin y) (sea-loop v (f64-vec-set out i y) x start dt (fx+ i 1) n lanes)
+          (r/Err "ocean: non-finite sea elevation")))))
+
+  ;; Evaluates sum(a*cos(omega*t-k*x+phase)) at evenly spaced times, respecting a total work budget.
+  (def (ocean-sea-synthesis a b) ((rows a) (x f64) (start f64) (dt f64) (count int) (limits b)) -> (r/Result f64-vec str)
+    (bind ((lanes i64) (components i64) (samples i64)) (w/ocean-budget limits)
+      (if (not (and (fixnump count) (fx> count 0) (fx<= count samples) (fin x) (fin start) (fin dt) (f64> dt 0.0)
+                  (f64-vecp rows))) (r/Err "ocean: invalid synthesis grid, table or limits")
+        (let* (((v f64-vec) (narrow rows)) (len0 (f64-vec-len v)) (n (fx/ len0 4)))
+          (if (and (fx> n 0) (fx= (fxand len0 3) 0) (fx<= n components) (fx<= len0 lanes) (fx<= n (fx/ lanes count))
+                (rows? v 0 len0))
+            (sea-loop v (f64-vec-make count 0.0) x start dt 0 count len0)
+            (r/Err "ocean: invalid component lanes or synthesis work budget")))))))
