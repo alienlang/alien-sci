@@ -1,4 +1,4 @@
-# Delaunay, Voronoi and quality-mesh benchmark
+# Delaunay, point location and Lloyd benchmark
 
 From the repository root, after `make -j4 compiler tools`:
 
@@ -6,14 +6,16 @@ From the repository root, after `make -j4 compiler tools`:
 PATH="$PWD/build:$PATH" ./bench/delaunay/run.aln /tmp 4 5
 ```
 
-Replace `4` with an idle logical CPU allowed to this process. The runner creates a private scratch directory, pins all arms to that CPU, rotates their order each round, reports `uptime`, and prints median in-process microseconds. `DELAUNAY_CC`, `DELAUNAY_RUSTC`, `DELAUNAY_GO`, `DELAUNAY_NODE`, and `DELAUNAY_PYTHON` can select specific binaries. The Python reference needs NumPy and SciPy. The C reference is built with `-O3 -march=native`; an additional untimed C run checks ASan, UBSan, and LSan. Set `DELAUNAY_SAN_CC` if the timing compiler lacks sanitizer libraries.
+Replace `4` with an idle logical CPU allowed to this process. The runner creates private scratch storage, pins all arms to the same CPU, rotates their order each round, and records `uptime` at both ends of each round. It writes checked raw timings and medians in nanoseconds to [results.json](results.json). An optional fourth argument overrides that path. `DELAUNAY_CC`, `DELAUNAY_RUSTC`, `DELAUNAY_GO`, `DELAUNAY_NODE`, and `DELAUNAY_PYTHON` select specific binaries. The Python arm needs NumPy, not SciPy; it does not call Qhull.
 
 | Workload | Input and checked output |
 |---|---|
-| Delaunay | 20,000 seeded random points. Both triangle count and the sum of triangle areas are checked: `39973:998763206` with area scaled by `1e9`. |
-| Clipped Voronoi + Lloyd | 2,000 seeded random sites in the unit square, with the initial diagram plus five centroid updates. Cell count, area and quantization energy are checked: `2000:1000000000000:89304236`, with area and energy scaled by `1e12`. |
-| Two-hole plate | Slotted, conforming quarter-grid plate with two holes and 12 deliberately omitted interior sites. All arms insert computed circumcenters. The refined triangle count, area and retained boundary edges are checked: `2688:84000000000:240`, with area scaled by `1e9`. |
+| Delaunay | 50,000 seeded random sites. Face count and a rotation- and numbering-independent sum of canonical triangle fingerprints: `99968:408738248`. |
+| Point location | 50,000 seeded random queries on the same mesh. Walk from the last successful face over the first separating half-edge. The checksum hashes the containing triangle of each query in order, with zero for an exterior point: `50000:2896762643`. |
+| Clipped Voronoi + Lloyd | 2,000 seeded random sites in the unit square, initial diagram plus ten improving centroid updates. The cell count, area, and quantization energy, scaled by `1e12`, give `2000:1000000000000:85761995`. |
 
-The Alien arm includes exact predicates, certification, rational half-plane clipping, and the general constrained mesher. C, Rust, Go and Node reuse the older geometry benchmark's radial sweep; Python uses SciPy Qhull. The reference arms use binary64 clipping, not exact rational clipping, and verify the plate's existing conforming barriers rather than implement arbitrary segment recovery. The unseeded, 18-to-2,937-triangle plate in the package suite exercises the general mesher separately.
+All six arms use the same radial hull insertion and legalization, a packed half-edge visibility walk, and binary64 Sutherland-Hodgman clipping against unique Delaunay neighbors. They compute the same site-centered polygon fan moments. These are matched kernel timings, not timings for the extra validation and rational clipping of the checked `exp.delaunay_*` APIs. The randomized workloads do not measure pathological exact-predicate fallback or segment recovery. Checksumming and input generation are outside the timed intervals. Node runs the workload once before measuring it in the same process.
 
-To regenerate the exact predicate fixtures independently, run `python3 bench/delaunay/fractions_oracle.py`. It evaluates the original IEEE-754 inputs as Python `fractions.Fraction` values and prints the pinned sign pairs used by the pure suite.
+C is timed with `-O3 -march=native -ffp-contract=fast`, Rust with `-C opt-level=3 -C target-cpu=native`, Go with `GOAMD64=v3`, and Alien with `-O2`. An additional untimed C run must pass ASan, UBSan, and LSan before the runner publishes results. Set `DELAUNAY_SAN_CC` if the timing compiler lacks sanitizer libraries.
+
+`python3 bench/delaunay/fractions_oracle.py` regenerates the independent `fractions.Fraction` sign fixtures used by the pure package suites. Their adversarial inputs and the constrained/refinement, exact dual, and interpolation oracles are not included in the timings.

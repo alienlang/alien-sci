@@ -432,7 +432,7 @@ static double circumradius(const double *c, int a, int b, int d) {
   return x * x + y * y;
 }
 /* returns triangle count; triangles in *out (caller frees) */
-static int delaunay(const double *c, int n, int **out) {
+static int delaunay_mesh(const double *c, int n, int **out, int **twins) {
   double minx = c[0], miny = c[1], maxx = c[0], maxy = c[1];
   for (int i = 1; i < n; i++) {
     double x = c[2 * i], y = c[2 * i + 1];
@@ -451,7 +451,7 @@ static int delaunay(const double *c, int n, int **out) {
     double r = circumradius(c, i0, i1, i);
     if (r < HUGE_VAL && (i2 < 0 || r < circumradius(c, i0, i1, i2)) && dt_orient(c, i0, i1, i) != 0) i2 = i;
   }
-  if (i2 < 0) { *out = NULL; return 0; }
+  if (i2 < 0) { *out = NULL; *twins = NULL; return 0; }
   if (dt_orient(c, i0, i1, i2) < 0) { int t = i1; i1 = i2; i2 = t; }
   DT t; memset(&t, 0, sizeof t);
   t.c = c; t.n = n; t.hs = isqrt_ceil(n);
@@ -514,8 +514,14 @@ static int delaunay(const double *c, int n, int **out) {
     t.hash[dt_hash_key(&t, i)] = i; t.hash[dt_hash_key(&t, e)] = e;
   }
   *out = t.tri;
-  free(t.half); free(t.hprev); free(t.hnext); free(t.htri); free(t.hash); free(t.stack); free(tr);
+  *twins = t.half;
+  free(t.hprev); free(t.hnext); free(t.htri); free(t.hash); free(t.stack); free(tr);
   return t.tl / 3;
+}
+static int delaunay(const double *c, int n, int **out) {
+  int *twins, count = delaunay_mesh(c, n, out, &twins);
+  free(twins);
+  return count;
 }
 static void bench_delaunay(void) {
   int n = 50000;
