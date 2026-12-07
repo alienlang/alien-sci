@@ -284,8 +284,8 @@ def scipy_oracle():
     except ImportError:
         return 77
     print(''';;; Optional live SciPy objective oracle, generated from deterministic matrices.
-(import exp.assign :as a)
-(import exp.combopt_limits :as lim)
+(import assign :as a)
+(import combopt_limits :as lim)
 (import result :as res)
 ;; Checks reproducible rectangular and square signed SciPy cases independently.
 (def- verify ((r i64) (c i64) (mode sym) (value f64) (data f64-vec)) -> bool

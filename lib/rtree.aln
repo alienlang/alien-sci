@@ -1,0 +1,457 @@
+;;; lib/rtree.aln -- STR bulk-loaded flat R-tree: window, point and exact k-nearest-neighbor queries
+;;; Usage:
+;;;   (import rtree :as rt)
+;;;   (rt/rtree-build boxes)                     ; boxes: f64-vec of minx miny maxx maxy per entry -> (res/Ok RTree)
+;;;   (rt/rtree-query-bbox tree 0.0 0.0 1.0 1.0) ; -> i32-vec of entry ids whose boxes intersect the window
+;;;   (rt/rtree-knn tree 0.5 0.5 10)             ; -> i32-vec of the 10 nearest ids, nearest first
+;;;
+;;; 100% pure (`--caps none --strict-types`). Sort-Tile-Recursive packing puts every node's children in one
+;;; contiguous run, so the tree is a handful of flat vectors (node boxes, child ranges, entry boxes in leaf order and
+;;; original ids) with no pointers. k-NN is a best-first search over a binary min-heap keyed by (squared mindist,
+;;; node-before-entry, id), which returns exactly the brute-force order (distance, then id). Limits are checked before
+;;; anything is allocated; malformed or non-finite boxes return `(res/Err ...)`.
+
+(module rtree
+  (import result :as res)
+  (import geo_geom :as gg)
+  (export RTree rtree-p rtree-count rtree-fanout rtree-node-count rtree-height rtree-bounds make-rtreelimits
+          RTreeLimits rtreelimits-p rtree-default-limits rtreelimits-max-entries rtreelimits-max-fanout
+          rtree-build rtree-build-points rtree-build-opts
+          rtree-query-bbox rtree-count-bbox rtree-query-point rtree-knn rtree-knn-batch box-mindist2)
+
+  ;; A packed tree. Nodes [0, leaves) are leaves whose child range indexes entries (ebox, ids in leaf order); other
+  ;; nodes index nodes. The root is the last node. nchild holds (start end) per node, nbox (minx miny maxx maxy).
+  (struct RTree
+    (n i64)
+    (fanout i64)
+    (leaves i64)
+    (height i64)
+    (nbox f64-vec)
+    (nchild i32-vec)
+    (ebox f64-vec)
+    (ids i32-vec))
+
+  ;; Size limits checked before allocation: entry count and node fanout (children per node).
+  (struct RTreeLimits (max-entries i64) (max-fanout i64))
+
+  ;; Default limits: 5,000,000 entries (geo-max-points, the most the builder's scratch fits under the typed-vector
+  ;; lane cap; larger max-entries values are clamped to it), fanout up to 256.
+  (def rtree-default-limits () -> RTreeLimits
+    (make-rtreelimits (gg/geo-max-points) 256))
+
+  ;; Effective entry cap of a limits value (never above geo-max-points).
+  (def- entry-cap ((lim RTreeLimits)) -> i64
+    (let ((m (rtreelimits-max-entries lim))) (if (fx< m (gg/geo-max-points)) m (gg/geo-max-points))))
+
+  ;; Number of entries.
+  (def rtree-count ((tr RTree)) -> i64 (rtree-n tr))
+
+  ;; Total node count.
+  (def rtree-node-count ((tr RTree)) -> i64 (fxshr (len (rtree-nchild tr)) 1))
+
+  ;; Root bounds (minx miny maxx maxy), empty for an empty tree.
+  (def rtree-bounds ((tr RTree)) -> f64-vec
+    (let ((m (rtree-node-count tr)))
+      (if (fx= m 0)
+        (f64-vec-from-list nil)
+        (let ((o (fx* 4 (fx- m 1))) (b (rtree-nbox tr)))
+          (f64-vec-from-list (list (f64-vec-ref b o) (f64-vec-ref b (fx+ o 1)) (f64-vec-ref b (fx+ o 2))
+                                   (f64-vec-ref b (fx+ o 3))))))))
+
+  ;; Gap from p to the interval [lo, hi] along one axis (0 inside), by comparisons, so infinite differences of huge
+  ;; coordinates can never form inf - inf.
+  (def- axis-gap ((lo f64) (hi f64) (p f64)) -> f64
+    (cond ((f64< p lo) (f64- lo p)) ((f64> p hi) (f64- p hi)) (t 0.0)))
+
+  ;; Squared distance from (px, py) to the closed box; 0 inside. Saturates to +inf when the distance squared
+  ;; overflows; never NaN for finite input.
+  (def box-mindist2 ((x0 f64) (y0 f64) (x1 f64) (y1 f64) (px f64) (py f64)) -> f64
+    (let ((dx (axis-gap x0 x1 px)) (dy (axis-gap y0 y1 py)))
+      (f64+ (f64* dx dx) (f64* dy dy))))
+
+  ;; k-NN heap key of box lane o of b against q = (qx * s, qy * s, s): the squared distance on coordinates scaled by
+  ;; the per-query power of two s, which keeps every difference in [-2, 2] (no overflow, no inf - inf) and orders
+  ;; boxes exactly as unscaled squared distances would whenever those are representable. max(a, 0) = (a + |a|) / 2.
+  (def- knn-key ((b f64-vec) (o i64) (q f64-vec)) -> f64
+    (let* ((s (f64-vec-ref q 2))
+           (a (f64- (f64* (f64-vec-ref b o) s) (f64-vec-ref q 0))) (bb (f64- (f64-vec-ref q 0) (f64* (f64-vec-ref b (fx+ o 2)) s)))
+           (c (f64- (f64* (f64-vec-ref b (fx+ o 1)) s) (f64-vec-ref q 1))) (d (f64- (f64-vec-ref q 1) (f64* (f64-vec-ref b (fx+ o 3)) s)))
+           (dx (f64* 0.5 (f64+ (f64+ a (f64* a (f64 (if (f64< a 0.0) -1 1)))) (f64+ bb (f64* bb (f64 (if (f64< bb 0.0) -1 1)))))))
+           (dy (f64* 0.5 (f64+ (f64+ c (f64* c (f64 (if (f64< c 0.0) -1 1)))) (f64+ d (f64* d (f64 (if (f64< d 0.0) -1 1))))))))
+      (f64+ (f64* dx dx) (f64* dy dy))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Packing helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; True when box i of b (4 lanes per box) is finite and not inverted (x - x is 0.0 exactly for every finite x and
+  ;; NaN for infinities and NaN, so one sum tests all four lanes without a call).
+  (def- box-ok? ((b f64-vec) (i i64)) -> bool
+    (let* ((o (fx* 4 i)) (x0 (f64-vec-ref b o)) (y0 (f64-vec-ref b (fx+ o 1)))
+           (x1 (f64-vec-ref b (fx+ o 2))) (y1 (f64-vec-ref b (fx+ o 3))))
+      (and (f64= (f64+ (f64+ (f64- x0 x0) (f64- y0 y0)) (f64+ (f64- x1 x1) (f64- y1 y1))) 0.0) (not (f64> x0 x1))
+           (not (f64> y0 y1)))))
+
+  ;; Index of the first bad box, or -1.
+  (def- first-bad ((b f64-vec) (i i64) (n i64)) -> i64
+    (cond ((fx>= i n) -1) ((box-ok? b i) (first-bad b (fx+ i 1) n)) (t i)))
+
+  ;; (cx, cy, i) triples of box centers (or (cy, cx, i) when swap is true) for items [lo, hi) listed in ord.
+  (def- center-trips ((out !f64-vec) (b f64-vec) (ord i32-vec) (lo i64) (k i64) (cnt i64) (swap bool)) -> !f64-vec
+    (if (fx>= k cnt)
+      out
+      (let* ((i (at ord (fx+ lo k))) (o (fx* 4 i)) (q (fx* 3 k))
+             (cx (f64+ (f64* 0.5 (f64-vec-ref b o)) (f64* 0.5 (f64-vec-ref b (fx+ o 2)))))
+             (cy (f64+ (f64* 0.5 (f64-vec-ref b (fx+ o 1))) (f64* 0.5 (f64-vec-ref b (fx+ o 3))))))
+        (if swap
+          (center-trips (f64-vec-set (f64-vec-set (f64-vec-set out q cy) (fx+ q 1) cx) (fx+ q 2) (f64 i)) b ord lo (fx+ k 1) cnt swap)
+          (center-trips (f64-vec-set (f64-vec-set (f64-vec-set out q cx) (fx+ q 1) cy) (fx+ q 2) (f64 i)) b ord lo (fx+ k 1) cnt swap)))))
+
+  ;; Writes the id lanes of sorted triples into out from slot lo.
+  (def- put-ids ((out !i32-vec) (trip f64-vec) (lo i64) (k i64) (cnt i64)) -> !i32-vec
+    (if (fx>= k cnt) out (put-ids (put out (fx+ lo k) (f64->int (f64-vec-ref trip (fx+ (fx* 3 k) 2)))) trip lo (fx+ k 1) cnt)))
+
+  ;; Identity order 0..m-1.
+  (def- iota ((out !i32-vec) (i i64)) -> !i32-vec
+    (if (fx>= i (len out)) out (iota (put out i i) (fx+ i 1))))
+
+  ;; Writes each slice [s, s + width) of the x-ordered ids xord, sorted by (cy, cx, id), into out.
+  (def- sort-slices ((out !i32-vec) (xord i32-vec) (b f64-vec) (s i64) (width i64) (m i64)) -> !i32-vec
+    (if (fx>= s m)
+      out
+      (let* ((cnt (if (fx< (fx+ s width) m) width (fx- m s)))
+             (trip (gg/sort-triples (center-trips (gg/f64-vec-zeros (fx* 3 cnt)) b xord s 0 cnt t) cnt)))
+        (sort-slices (put-ids out trip s 0 cnt) xord b (fx+ s width) width m))))
+
+  ;; Ceiling of the square root of a positive integer.
+  (def- isqrt-ceil ((n i64)) -> i64
+    (let ((r (f64->int (f64sqrt (f64 n)))))
+      (cond ((fx< (fx* r r) n) (fx+ r 1)) ((and (fx> r 1) (fx>= (fx* (fx- r 1) (fx- r 1)) n)) (fx- r 1)) (t r))))
+
+  ;; Sort-Tile-Recursive order of m boxes: x-sorted, cut into vertical slices of sqrt(P) * fanout, each y-sorted.
+  (def- str-order ((b f64-vec) (m i64) (fanout i64)) -> i32-vec
+    (let* ((p (fx/ (fx+ m (fx- fanout 1)) fanout)) (s (isqrt-ceil p)) (width (fx* s fanout))
+           (all (iota (i32-vec-make m 0) 0))
+           (xs (gg/sort-triples (center-trips (gg/f64-vec-zeros (fx* 3 m)) b all 0 0 m nil) m)))
+      (sort-slices (i32-vec-make m 0) (put-ids (i32-vec-make m 0) xs 0 0 m) b 0 width m)))
+
+  ;; Copies boxes of b in ord order into out.
+  (def- permute-boxes ((out !f64-vec) (b f64-vec) (ord i32-vec) (k i64)) -> !f64-vec
+    (if (fx>= k (len ord))
+      out
+      (let* ((o (fx* 4 (at ord k))) (q (fx* 4 k))
+             (x0 (f64-vec-ref b o)) (y0 (f64-vec-ref b (fx+ o 1))) (x1 (f64-vec-ref b (fx+ o 2))) (y1 (f64-vec-ref b (fx+ o 3))))
+        (permute-boxes (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set out q x0) (fx+ q 1) y0) (fx+ q 2) x1) (fx+ q 3) y1)
+                       b ord (fx+ k 1)))))
+
+  ;; Copies child-range pairs of c in ord order, shifted by delta.
+  (def- permute-ranges ((out !i32-vec) (c i32-vec) (ord i32-vec) (k i64)) -> !i32-vec
+    (if (fx>= k (len ord))
+      out
+      (let* ((o (fx* 2 (at ord k))) (s (at c o)) (e (at c (fx+ o 1))))
+        (permute-ranges (put (put out (fx* 2 k) s) (fx+ (fx* 2 k) 1) e) c ord (fx+ k 1)))))
+
+  ;; Union box of items [lo, hi) of b into node slot j of out.
+  (def- union-into ((out !f64-vec) (b f64-vec) (j i64) (lo i64) (hi i64)) -> !f64-vec
+    (let* ((o (fx* 4 lo)) (q (fx* 4 j))
+           ((s1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set out q (f64-vec-ref b o)) (fx+ q 1) (f64-vec-ref b (fx+ o 1)))
+                                                    (fx+ q 2) (f64-vec-ref b (fx+ o 2))) (fx+ q 3) (f64-vec-ref b (fx+ o 3)))))
+      (union-loop s1 b q (fx+ lo 1) hi)))
+
+  ;; Grows the box at lane q by items [i, hi) of b (each branch stores, so no f64 joins).
+  (def- union-loop ((out !f64-vec) (b f64-vec) (q i64) (i i64) (hi i64)) -> !f64-vec
+    (if (fx>= i hi)
+      out
+      (let* ((o (fx* 4 i))
+             (x0 (f64-vec-ref b o)) (y0 (f64-vec-ref b (fx+ o 1))) (x1 (f64-vec-ref b (fx+ o 2))) (y1 (f64-vec-ref b (fx+ o 3)))
+             ((s1 !f64-vec) (if (f64< x0 (f64-vec-ref out q)) (f64-vec-set out q x0) out))
+             ((s2 !f64-vec) (if (f64< y0 (f64-vec-ref s1 (fx+ q 1))) (f64-vec-set s1 (fx+ q 1) y0) s1))
+             ((s3 !f64-vec) (if (f64> x1 (f64-vec-ref s2 (fx+ q 2))) (f64-vec-set s2 (fx+ q 2) x1) s2))
+             ((s4 !f64-vec) (if (f64> y1 (f64-vec-ref s3 (fx+ q 3))) (f64-vec-set s3 (fx+ q 3) y1) s3)))
+        (union-loop s4 b q (fx+ i 1) hi))))
+
+  ;; Parent boxes for consecutive groups of fanout items.
+  (def- parent-boxes ((out !f64-vec) (b f64-vec) (m i64) (fanout i64) (j i64)) -> !f64-vec
+    (if (fx>= (fx* j fanout) m)
+      out
+      (let* ((lo (fx* j fanout)) (hi (if (fx< (fx+ lo fanout) m) (fx+ lo fanout) m)))
+        (parent-boxes (union-into out b j lo hi) b m fanout (fx+ j 1)))))
+
+  ;; Parent child ranges [base + lo, base + hi) for consecutive groups.
+  (def- parent-ranges ((out !i32-vec) (m i64) (fanout i64) (base i64) (j i64)) -> !i32-vec
+    (if (fx>= (fx* j fanout) m)
+      out
+      (let* ((lo (fx* j fanout)) (hi (if (fx< (fx+ lo fanout) m) (fx+ lo fanout) m)))
+        (parent-ranges (put (put out (fx* 2 j) (fx+ base lo)) (fx+ (fx* 2 j) 1) (fx+ base hi)) m fanout base (fx+ j 1)))))
+
+  ;; Builds the levels above one packed level (boxes b, ranges c, global offset base); returns the levels as a list
+  ;; of (boxes . ranges) from this level up, each already in final (STR-packed) order.
+  (def- build-levels ((b f64-vec) (c i32-vec) (base i64) (fanout i64) (acc (list (pair f64-vec i32-vec))))
+      -> (list (pair f64-vec i32-vec))
+    (let ((m (fxshr (len c) 1)))
+      (if (fx<= m 1)
+        (reverse (cons (cons b c) acc))
+        (let* ((ord (str-order b m fanout))
+               (pb (permute-boxes (gg/f64-vec-zeros (fx* 4 m)) b ord 0))
+               (pc (permute-ranges (i32-vec-make (fx* 2 m) 0) c ord 0))
+               (np (fx/ (fx+ m (fx- fanout 1)) fanout))
+               (ub (parent-boxes (gg/f64-vec-zeros (fx* 4 np)) pb m fanout 0))
+               (uc (parent-ranges (i32-vec-make (fx* 2 np) 0) m fanout base 0)))
+          (build-levels ub uc (fx+ base m) fanout (cons (cons pb pc) acc))))))
+
+  ;; Concatenates level box vectors.
+  (def- cat-boxes ((out !f64-vec) (lv (list (pair f64-vec i32-vec))) (k i64)) -> !f64-vec
+    (if (null lv) out (cat-boxes (copy-f64 out (car (car lv)) 0 k) (cdr lv) (fx+ k (len (car (car lv)))))))
+
+  ;; Copies v into out from lane k.
+  (def- copy-f64 ((out !f64-vec) (v f64-vec) (i i64) (k i64)) -> !f64-vec
+    (if (fx>= i (len v)) out (copy-f64 (f64-vec-set out (fx+ k i) (f64-vec-ref v i)) v (fx+ i 1) k)))
+
+  ;; Concatenates level range vectors.
+  (def- cat-ranges ((out !i32-vec) (lv (list (pair f64-vec i32-vec))) (k i64)) -> !i32-vec
+    (if (null lv) out (cat-ranges (copy-i32 out (cdr (car lv)) 0 k) (cdr lv) (fx+ k (len (cdr (car lv)))))))
+
+  ;; Copies v into out from lane k.
+  (def- copy-i32 ((out !i32-vec) (v i32-vec) (i i64) (k i64)) -> !i32-vec
+    (if (fx>= i (len v)) out (copy-i32 (put out (fx+ k i) (at v i)) v (fx+ i 1) k)))
+
+  ;; Total lanes of all level box vectors.
+  (def- lanes-of ((lv (list (pair f64-vec i32-vec))) (acc i64)) -> i64
+    (if (null lv) acc (lanes-of (cdr lv) (fx+ acc (len (car (car lv)))))))
+
+  ;; Leaf ranges [j*fanout, min((j+1)*fanout, n)) over entries in leaf order.
+  (def- leaf-ranges ((n i64) (fanout i64)) -> i32-vec
+    (parent-ranges (i32-vec-make (fx* 2 (fx/ (fx+ n (fx- fanout 1)) fanout)) 0) n fanout 0 0))
+
+  ;; Bulk-loads boxes (minx miny maxx maxy per entry) with the given fanout and limits.
+  (def rtree-build-opts ((boxes f64-vec) (fanout i64) (lim RTreeLimits)) -> (res/Result RTree str)
+    (let ((n (fxshr (len boxes) 2)))
+      (cond
+        ((not (fx= (fxand (len boxes) 3) 0)) (res/Err "rtree: boxes need 4 lanes each"))
+        ((fx> n (entry-cap lim)) (res/Err "rtree: entry count exceeds the limit"))
+        ((or (fx< fanout 2) (fx> fanout (rtreelimits-max-fanout lim))) (res/Err "rtree: fanout out of range"))
+        ((fx>= (first-bad boxes 0 n) 0) (res/Err (cat "rtree: box " (str (first-bad boxes 0 n)) " is non-finite or inverted")))
+        ((fx= n 0) (res/Ok (make-rtree 0 fanout 0 0 (f64-vec-from-list nil) (i32-vec-make 0 0) (f64-vec-from-list nil) (i32-vec-make 0 0))))
+        (t (let* ((ord (str-order boxes n fanout))
+                  (eb (permute-boxes (gg/f64-vec-zeros (fx* 4 n)) boxes ord 0))
+                  (nl (fx/ (fx+ n (fx- fanout 1)) fanout))
+                  (lb (parent-boxes (gg/f64-vec-zeros (fx* 4 nl)) eb n fanout 0))
+                  (lv (build-levels lb (leaf-ranges n fanout) 0 fanout nil))
+                  (nb (cat-boxes (gg/f64-vec-zeros (lanes-of lv 0)) lv 0))
+                  (nc (cat-ranges (i32-vec-make (fxshr (lanes-of lv 0) 1) 0) lv 0)))
+             (res/Ok (make-rtree n fanout nl (len lv) nb nc eb ord)))))))
+
+  ;; Bulk-loads boxes with fanout 16 and the default limits.
+  (def rtree-build ((boxes f64-vec)) -> (res/Result RTree str)
+    (rtree-build-opts boxes 16 (rtree-default-limits)))
+
+  ;; Degenerate boxes of interleaved points.
+  (def- point-boxes ((out !f64-vec) (p f64-vec) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n)
+      out
+      (let ((x (f64-vec-ref p (fx* 2 i))) (y (f64-vec-ref p (fx+ (fx* 2 i) 1))) (q (fx* 4 i)))
+        (point-boxes (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set out q x) (fx+ q 1) y) (fx+ q 2) x) (fx+ q 3) y) p (fx+ i 1) n))))
+
+  ;; Bulk-loads interleaved points (x y per entry) as degenerate boxes.
+  (def rtree-build-points ((pts f64-vec)) -> (res/Result RTree str)
+    (if (or (not (fx= (fxand (len pts) 1) 0)) (fx> (fxshr (len pts) 1) (entry-cap (rtree-default-limits))))
+      (res/Err "rtree: points need 2 lanes each and at most the entry limit")
+      (rtree-build (point-boxes (gg/f64-vec-zeros (fx* 2 (len pts))) pts 0 (fxshr (len pts) 1)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Window queries (iterative DFS over one state buffer)
+  ;; ---------------------------------------------------------------------------
+  ;; State lanes: 0 stack size, 1 result count, 2 stack capacity, 3 collect flag; stack from lane 8, results after.
+
+  ;; True when box at lane o of b intersects the query window qb (closed boxes).
+  (defmacro box-hit (b o qb)
+    `(and (not (f64> (f64-vec-ref ,b ,o) (f64-vec-ref ,qb 2))) (not (f64< (f64-vec-ref ,b (fx+ ,o 2)) (f64-vec-ref ,qb 0)))
+          (not (f64> (f64-vec-ref ,b (fx+ ,o 1)) (f64-vec-ref ,qb 3))) (not (f64< (f64-vec-ref ,b (fx+ ,o 3)) (f64-vec-ref ,qb 1)))))
+
+  ;; Copies lanes [0, n) of st into out.
+  (def- grow-copy ((out !i32-vec) (st i32-vec) (i i64) (n i64)) -> !i32-vec
+    (if (fx>= i n) out (grow-copy (put out i (at st i)) st (fx+ i 1) n)))
+
+  ;; Appends original id v to the results, doubling the buffer when full (counting only when not collecting).
+  (def- add-result ((st !i32-vec) (v i64)) -> !i32-vec
+    (let* ((cnt (at st 1)) (base (fx+ 8 (at st 2))))
+      (cond
+        ((fx= (at st 3) 0) (put st 1 (fx+ cnt 1)))
+        ((fx< (fx+ base cnt) (len st)) (let ((slot (fx+ base cnt))) (put (put st slot v) 1 (fx+ cnt 1))))
+        (t (let* ((n (len st)) ((big !i32-vec) (grow-copy (i32-vec-make (fx* 2 n) 0) st 0 n)))
+             (put (put big (fx+ base cnt) v) 1 (fx+ cnt 1)))))))
+
+  ;; Scans entries [k, hi) of a leaf, recording those that intersect qb.
+  (def- scan-leaf ((st !i32-vec) (tr RTree) (qb f64-vec) (k i64) (hi i64)) -> !i32-vec
+    (if (fx>= k hi)
+      st
+      (let ((eb (rtree-ebox tr)) (o (fx* 4 k)))
+        (if (box-hit eb o qb)
+          (scan-leaf (add-result st (at (rtree-ids tr) k)) tr qb (fx+ k 1) hi)
+          (scan-leaf st tr qb (fx+ k 1) hi)))))
+
+  ;; Pushes child nodes [k, hi) whose boxes intersect qb.
+  (def- push-children ((st !i32-vec) (tr RTree) (qb f64-vec) (k i64) (hi i64)) -> !i32-vec
+    (if (fx>= k hi)
+      st
+      (let ((nb (rtree-nbox tr)) (o (fx* 4 k)))
+        (if (box-hit nb o qb)
+          (let* ((sp (at st 0)) (slot (fx+ 8 sp)))
+            (push-children (put (put st slot k) 0 (fx+ sp 1)) tr qb (fx+ k 1) hi))
+          (push-children st tr qb (fx+ k 1) hi)))))
+
+  ;; Pops nodes until the stack is empty.
+  (def- bbox-dfs ((st !i32-vec) (tr RTree) (qb f64-vec)) -> !i32-vec
+    (let ((sp (at st 0)))
+      (if (fx= sp 0)
+        st
+        (let* ((node (at st (fx+ 7 sp))) (c (rtree-nchild tr)) (lo (at c (fx* 2 node))) (hi (at c (fx+ (fx* 2 node) 1)))
+               ((s1 !i32-vec) (put st 0 (fx- sp 1))))
+          (if (fx< node (rtree-leaves tr))
+            (bbox-dfs (scan-leaf s1 tr qb lo hi) tr qb)
+            (bbox-dfs (push-children s1 tr qb lo hi) tr qb))))))
+
+  ;; Runs a window query; collect selects ids versus a bare count. Returns the final state.
+  (def- bbox-run ((tr RTree) (qb f64-vec) (collect bool)) -> i32-vec
+    (let* ((m (rtree-node-count tr)) (cap (fx+ (fx* (fx+ (rtree-height tr) 1) (rtree-fanout tr)) 8))
+           ((s0 !i32-vec) (put (put (i32-vec-make (fx+ (fx+ 8 cap) (if collect 64 0)) 0) 2 cap) 3 (if collect 1 0))))
+      (if (or (fx= m 0) (not (box-hit (rtree-nbox tr) (fx* 4 (fx- m 1)) qb)))
+        s0
+        (let ((root (fx- m 1)) (sp (at s0 0)))
+          (bbox-dfs (put (put s0 8 root) 0 1) tr qb)))))
+
+  ;; Copies result lanes into an exact-size vector.
+  (def- results-of ((out !i32-vec) (st i32-vec) (base i64) (i i64)) -> !i32-vec
+    (if (fx>= i (len out)) out (results-of (put out i (at st (fx+ base i))) st base (fx+ i 1))))
+
+  ;; Ids of entries whose boxes intersect the closed window [x0, x1] x [y0, y1], in tree order; an inverted
+  ;; (x0 > x1 or y0 > y1) or non-finite window is empty.
+  (def rtree-query-bbox ((tr RTree) (x0 f64) (y0 f64) (x1 f64) (y1 f64)) -> i32-vec
+    (if (or (not (and (gg/finite? x0) (gg/finite? y0) (gg/finite? x1) (gg/finite? y1))) (f64> x0 x1) (f64> y0 y1))
+      (i32-vec-make 0 0)
+      (let ((st (bbox-run tr (f64-vec-from-list (list x0 y0 x1 y1)) t)))
+        (results-of (i32-vec-make (at st 1) 0) st (fx+ 8 (at st 2)) 0))))
+
+  ;; Number of entries whose boxes intersect the window (no id vector is built); 0 for an inverted or non-finite
+  ;; window.
+  (def rtree-count-bbox ((tr RTree) (x0 f64) (y0 f64) (x1 f64) (y1 f64)) -> i64
+    (if (or (not (and (gg/finite? x0) (gg/finite? y0) (gg/finite? x1) (gg/finite? y1))) (f64> x0 x1) (f64> y0 y1))
+      0
+      (at (bbox-run tr (f64-vec-from-list (list x0 y0 x1 y1)) nil) 1)))
+
+  ;; Ids of entries whose boxes contain the point (boundary included).
+  (def rtree-query-point ((tr RTree) (x f64) (y f64)) -> i32-vec
+    (rtree-query-bbox tr x y x y))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Exact k nearest neighbors (best-first search, binary min-heap of (d, key) pairs)
+  ;; ---------------------------------------------------------------------------
+  ;; Heap lanes: 0 size, 1 unused; slot s >= 1 at lanes 2s (squared distance) and 2s + 1 (key). The key packs
+  ;; kind * 2^32 + id (kind 0 = node with its index, 1 = entry with its original id), exact in an f64, so ordering
+  ;; by (d, key) is ordering by (d, kind, id).
+
+  ;; Slot i orders before slot j.
+  (defmacro hlt (h i j)
+    `(let ((ai# (fx* 2 ,i)) (bj# (fx* 2 ,j)))
+       (cond ((f64< (f64-vec-ref ,h ai#) (f64-vec-ref ,h bj#)) t)
+             ((f64> (f64-vec-ref ,h ai#) (f64-vec-ref ,h bj#)) nil)
+             (t (f64< (f64-vec-ref ,h (fx+ ai# 1)) (f64-vec-ref ,h (fx+ bj# 1)))))))
+
+  ;; Swaps heap slots i and j.
+  (def- hswap ((h !f64-vec) (i i64) (j i64)) -> !f64-vec
+    (let* ((a (fx* 2 i)) (b (fx* 2 j))
+           (a0 (f64-vec-ref h a)) (a1 (f64-vec-ref h (fx+ a 1))) (b0 (f64-vec-ref h b)) (b1 (f64-vec-ref h (fx+ b 1))))
+      (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set h a b0) (fx+ a 1) b1) b a0) (fx+ b 1) a1)))
+
+  ;; Restores the heap upward from slot i.
+  (def- sift-up ((h !f64-vec) (i i64)) -> !f64-vec
+    (if (fx<= i 1)
+      h
+      (let ((p (fxshr i 1)))
+        (if (hlt h i p) (sift-up (hswap h i p) p) h))))
+
+  ;; Restores the heap downward from slot i (size n).
+  (def- sift-down ((h !f64-vec) (i i64) (n i64)) -> !f64-vec
+    (let* ((l (fx* 2 i)) (r (fx+ l 1))
+           (m1 (if (and (fx<= l n) (hlt h l i)) l i))
+           (m (if (and (fx<= r n) (hlt h r m1)) r m1)))
+      (if (fx= m i) h (sift-down (hswap h i m) m n))))
+
+  ;; Copies lanes [0, n) of h into out.
+  (def- hcopy ((out !f64-vec) (h f64-vec) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) out (hcopy (f64-vec-set out i (f64-vec-ref h i)) h (fx+ i 1) n)))
+
+  ;; Pushes (knn-key of box lane o of b against q, kind * 2^32 + id), growing the heap when full.
+  (def- hpush ((h !f64-vec) (b f64-vec) (o i64) (q f64-vec) (kind i64) (id i64)) -> !f64-vec
+    (let* ((n (f64->int (f64-vec-ref h 0))) (s (fx+ n 1)) (lane (fx* 2 s))
+           (d (knn-key b o q))
+           (hn (len h))
+           ((h1 !f64-vec) (if (fx< (fx+ lane 1) hn) h (hcopy (gg/f64-vec-zeros (fx* 2 hn)) h 0 hn))))
+      (sift-up (f64-vec-set (f64-vec-set (f64-vec-set h1 lane d) (fx+ lane 1) (f64 (fx+ (fxshl kind 32) id))) 0 (f64 s)) s)))
+
+  ;; Removes the minimum slot.
+  (def- hpop ((h !f64-vec)) -> !f64-vec
+    (let* ((n (f64->int (f64-vec-ref h 0))) (l (fx* 2 n)) (x0 (f64-vec-ref h l)) (x1 (f64-vec-ref h (fx+ l 1))))
+      (sift-down (f64-vec-set (f64-vec-set (f64-vec-set h 2 x0) 3 x1) 0 (f64 (fx- n 1))) 1 (fx- n 1))))
+
+  ;; Pushes the children [k, hi) of a popped node (entries of a leaf carry their original ids).
+  (def- push-kids ((h !f64-vec) (tr RTree) (q f64-vec) (leaf bool) (k i64) (hi i64)) -> !f64-vec
+    (cond
+      ((fx>= k hi) h)
+      (leaf
+       (push-kids (hpush h (rtree-ebox tr) (fx* 4 k) q 1 (at (rtree-ids tr) k)) tr q leaf (fx+ k 1) hi))
+      (t
+       (push-kids (hpush h (rtree-nbox tr) (fx* 4 k) q 0 k) tr q leaf (fx+ k 1) hi))))
+
+  ;; Best-first loop: pops the nearest item; entries go to out (count in lane k of out), nodes expand.
+  (def- knn-loop ((h !f64-vec) (out !i32-vec) (tr RTree) (q f64-vec) (k i64)) -> !i32-vec
+    (let ((cnt (at out k)) (n (f64->int (f64-vec-ref h 0))))
+      (if (or (fx>= cnt k) (fx= n 0))
+        out
+        (let* ((key (f64->int (f64-vec-ref h 3))) (kind (fxshr key 32)) (id (fxand key 4294967295))
+               ((h1 !f64-vec) (hpop h)))
+          (if (fx= kind 1)
+            (knn-loop h1 (put (put out cnt id) k (fx+ cnt 1)) tr q k)
+            (let* ((c (rtree-nchild tr)) (lo (at c (fx* 2 id))) (hi (at c (fx+ (fx* 2 id) 1))))
+              (knn-loop (push-kids h1 tr q (fx< id (rtree-leaves tr)) lo hi) out tr q k)))))))
+
+  ;; Ids of the k entries nearest to (x, y) by box distance, nearest first; ties go to the smaller id, so the
+  ;; answer equals a brute-force sort by (squared distance, id). Keys are computed on coordinates scaled by one
+  ;; power of two per query (see knn-key), so distances near 1e200 or 1e308 still order correctly. Fewer than k
+  ;; entries yield them all.
+  (def rtree-knn ((tr RTree) (x f64) (y f64) (k i64)) -> i32-vec
+    (let ((m (rtree-node-count tr)) (kk (if (fx< k (rtree-n tr)) k (rtree-n tr))))
+      (if (or (fx<= kk 0) (fx= m 0) (not (gg/finite? x)) (not (gg/finite? y)))
+        (i32-vec-make 0 0)
+        (let* ((rb (rtree-bounds tr))
+               (sc (pow2-inv (max-abs-6 (f64-vec-ref rb 0) (f64-vec-ref rb 1) (f64-vec-ref rb 2) (f64-vec-ref rb 3) x y) 1.0))
+               (q (f64-vec-from-list (list (f64* x sc) (f64* y sc) sc)))
+               ((h0 !f64-vec) (hpush (gg/f64-vec-zeros 128) (rtree-nbox tr) (fx* 4 (fx- m 1)) q 0 (fx- m 1)))
+               ((out i32-vec) (knn-loop h0 (i32-vec-make (fx+ kk 1) 0) tr q kk)))
+          (results-of (i32-vec-make kk 0) out 0 0)))))
+
+  ;; Larger magnitude of the running maximum m and x.
+  (def- max-abs ((m f64) (x f64)) -> f64
+    (let ((a (f64* x (f64 (if (f64< x 0.0) -1 1))))) (if (f64> a m) a m)))
+
+  ;; Largest magnitude of six values.
+  (def- max-abs-6 ((a f64) (b f64) (c f64) (d f64) (e f64) (f f64)) -> f64
+    (max-abs (max-abs (max-abs (max-abs (max-abs (max-abs 0.0 a) b) c) d) e) f))
+
+  ;; Power of two s with m * s in [0.5, 1) (s capped at 2^1000 for tiny m; 1 for m = 0).
+  (def- pow2-inv ((m f64) (s f64)) -> f64
+    (cond ((f64= m 0.0) 1.0)
+          ((not (f64< (f64* m s) 1.0)) (pow2-inv m (f64* s 0.5)))
+          ((and (f64< (f64* m s) 0.5) (f64< s 1.0715086071862673e+301)) (pow2-inv m (f64* s 2.0)))
+          (t s)))
+
+  ;; Index vector 0 .. n - 1 as a generic vector for pmap-vec dispatch.
+  (def- index-vec ((i i64) (acc (list i64))) -> (vec i64)
+    (if (fx< i 0) (apply vec acc) (index-vec (fx- i 1) (cons i acc))))
+
+  ;; k-NN for every query point (interleaved x y), run in parallel with pmap-vec; one id vector per query.
+  (def rtree-knn-batch ((tr RTree) (pts f64-vec) (k i64)) -> (vec i32-vec)
+    (let ((m (fxshr (len pts) 1)))
+      (pmap-vec (lambda ((i i64)) -> i32-vec
+                  (rtree-knn tr (f64-vec-ref pts (fx* 2 i)) (f64-vec-ref pts (fx+ (fx* 2 i) 1)) k))
+                (index-vec (fx- m 1) nil)))))

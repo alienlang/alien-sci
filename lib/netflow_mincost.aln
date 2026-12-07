@@ -1,0 +1,488 @@
+;;; Pure exact minimum-cost maximum flow and bounded min-cost k-flow via
+;;; Successive Shortest Augmenting Path with multi-source SPFA initialization,
+;;; negative-cycle detection, indexed binary-heap Dijkstra Johnson potentials,
+;;; and independent complementary-slackness optimality certification.
+(module netflow_mincost
+  (import result :as r)
+  (import netflow_max :as nf)
+  (export MinCostResult mincostresult-flow mincostresult-cost
+    mincostresult-edge-flows mincostresult-potentials
+    netflow-mincost-max-flow netflow-mincost-flow
+    netflow-verify-mincost netflow-verify-mincost-flow)
+
+  ;; Exact flow value, arbitrary-precision total cost, per-edge flows, and dual potentials.
+  (struct MinCostResult (flow int) (cost int) (edge-flows i64-vec) (potentials i64-vec))
+
+  ;; Internal contiguous CSR residual graph with per-arc signed costs (never exported).
+  (struct McCsr (head i32-vec) (to i32-vec) (rev i32-vec) (fwd-arc i32-vec) (arc-cost i64-vec))
+
+  ;; Restore static type after an explicit runtime representation check.
+  (def- (narrow a b) ((x a)) -> b (let ((k 1)) (at (vec 0 x) k)))
+
+  ;; Maximum allowed sum of absolute edge costs (2^56) leaving ample fixnum headroom.
+  (def- cost-sum-bound () -> i64 72057594037927936)
+
+  ;; Safe potential magnitude ceiling (2^57) ensuring reduced costs never overflow 61-bit fixnums.
+  (def- pot-bound () -> i64 144115188075855872)
+
+  ;; Distance sentinel strictly above any valid shortest path under cost-sum-bound (2^58).
+  (def- dist-inf () -> i64 288230376151711744)
+
+  ;; Validate every edge cost is a fixnum with sum(|cost|) <= cost-sum-bound; return whether any active cost < 0.
+  (def- check-costs-loop ((cap i64-vec) (cost i64-vec) (i i64) (m i64) (acc i64) (has-neg bool)) -> (r/Result bool str)
+    (if (fx= i m) (r/Ok has-neg)
+      (let ((x (i64-vec-ref cost i)))
+        (if (fixnump x)
+          (let* (((xf i64) (narrow x))
+                 (ax (if (fx< xf 0) (fx- 0 xf) xf))
+                 (bnd (cost-sum-bound)))
+            (if (and (fx>= ax 0) (fx<= ax bnd) (fx<= ax (fx- bnd acc)))
+              (let ((neg (or has-neg (and (fx< xf 0) (fx> (at cap i) 0)))))
+                (check-costs-loop cap cost (fx+ i 1) m (fx+ acc ax) neg))
+              (r/Err "netflow: edge cost sum exceeds safe bound")))
+          (r/Err "netflow: non-fixnum wide edge cost")))))
+
+  ;; Tally out-degrees of both directions for contiguous CSR allocation.
+  (def- csr-count-deg ((deg !i32-vec) (u i32-vec) (v i32-vec) (i i64) (m i64)) -> !i32-vec
+    (if (fx= i m) deg
+      (let* ((a (at u i)) (b (at v i))
+             (da (fx+ (at deg a) 1))
+             ((deg !i32-vec) (put deg a da))
+             (db (fx+ (at deg b) 1)))
+        (csr-count-deg (put deg b db) u v (fx+ i 1) m))))
+
+  ;; Prefix-sum degrees into head[0..n] (slots 0..n) and write cursors cur[0..n-1] (slots n+1..2n).
+  (def- csr-prefix ((deg i32-vec) (hc !i32-vec) (i i64) (n i64) (off i64)) -> !i32-vec
+    (if (fx= i n) (put hc n off)
+      (let ((d (at deg i)))
+        (csr-prefix deg (put (put hc i off) (fx+ (fx+ n 1) i) off) (fx+ i 1) n (fx+ off d)))))
+
+  ;; Copy [0, k) from an i32-vec into a fresh destination slice.
+  (def- copy-slice-i32 ((src i32-vec) (dst !i32-vec) (i i64) (k i64)) -> !i32-vec
+    (if (fx= i k) dst (copy-slice-i32 src (put dst i (at src i)) (fx+ i 1) k)))
+
+  ;; Fill contiguous CSR arrays including forward (+cost) and reverse (-cost) arc costs.
+  (def- csr-fill ((u i32-vec) (v i32-vec) (ec i64-vec) (hc !i32-vec) (to !i32-vec) (rev !i32-vec)
+                  (fwd !i32-vec) (ac !i64-vec) (n i64) (i i64) (m i64)) -> McCsr
+    (if (fx= i m)
+      (make-mccsr (copy-slice-i32 hc (i32-vec-make (fx+ n 1) 0) 0 (fx+ n 1)) to rev fwd ac)
+      (let* ((a (at u i)) (b (at v i)) (c (at ec i)) (cb (fx+ n 1))
+             (pa (at hc (fx+ cb a)))
+             ((hc !i32-vec) (put hc (fx+ cb a) (fx+ pa 1)))
+             (pb (at hc (fx+ cb b)))
+             ((hc !i32-vec) (put hc (fx+ cb b) (fx+ pb 1)))
+             ((to !i32-vec) (put (put to pa b) pb a))
+             ((rev !i32-vec) (put (put rev pa pb) pb pa))
+             ((fwd !i32-vec) (put fwd i pa))
+             ((ac !i64-vec) (put (put ac pa c) pb (fx- 0 c))))
+        (csr-fill u v ec hc to rev fwd ac n (fx+ i 1) m))))
+
+  ;; Build contiguous CSR graph with arc costs for min-cost flow.
+  (def- build-mc-csr ((n i64) (u i32-vec) (v i32-vec) (ec i64-vec)) -> McCsr
+    (let* ((m (len u))
+           (deg (csr-count-deg (i32-vec-make n 0) u v 0 m))
+           ((hc !i32-vec) (csr-prefix deg (i32-vec-make (fx+ (fx* 2 n) 1) 0) 0 n 0))
+           (arcs (fx* 2 m)))
+      (csr-fill u v ec hc (i32-vec-make arcs 0) (i32-vec-make arcs 0)
+        (i32-vec-make m 0) (i64-vec-make arcs 0) n 0 m)))
+
+  ;; Seed forward arc residual capacities from the validated input capacity vector.
+  (def- seed-rem ((w !i64-vec) (fwd i32-vec) (cap i64-vec) (i i64) (m i64)) -> !i64-vec
+    (if (fx= i m) w (seed-rem (put w (at fwd i) (at cap i)) fwd cap (fx+ i 1) m)))
+
+  ;; Single packed !i64-vec w of length base + 6n + 4 (base = 2m):
+  ;;   0..base-1 = rem
+  ;;   base + 4*v + 0 = pi[v], +1 = dist[v], +2 = hp[v] (or SPFA in-q), +3 = prev-arc[v] (or SPFA path-len)
+  ;;   base + 4n = heap-v (or SPFA ring q), base + 5n = heap-d
+  ;;   base + 6n + 0 = meta0 (hsz/qcnt), +1 = meta1 (status/bot), +2 = meta2 (spfa-steps), +3 = n.
+
+  ;; Initialize multi-source SPFA ring queue with all vertices 0..n-1 at potential 0.
+  (def- spfa-init ((w !i64-vec) (base i64) (n i64) (v i64)) -> !i64-vec
+    (if (fx= v n) w
+      (let ((k (fx+ base (fxshl v 2))))
+        (spfa-init (put (put (put (put w k 0) (fx+ k 2) 1) (fx+ k 3) 0) (fx+ base (fx+ (fx* 4 n) v)) v)
+          base n (fx+ v 1)))))
+
+  ;; Relax outgoing positive-capacity arcs of u in multi-source SPFA; detect negative cycles via path length >= n.
+  (def- spfa-relax ((to i32-vec) (ac i64-vec) (w !i64-vec) (base i64) (n i64)
+                    (u-pi i64) (u-len i64) (a i64) (end i64) (qh i64) (qcnt i64)
+                    (steps i64) (max-iters i64)) -> !i64-vec
+    (let ((m0 (fx+ base (fx* 6 n))))
+      (cond
+        ((fx= a end)
+         (put (put (put w m0 qcnt) (fx+ m0 1) 0) (fx+ m0 2) steps))
+        ((fx<= (at w a) 0)
+         (spfa-relax to ac w base n u-pi u-len (fx+ a 1) end qh qcnt steps max-iters))
+        (t
+         (let* ((nb (at to a)) (k (fx+ base (fxshl nb 2))) (cand (fx+ u-pi (at ac a))))
+           (if (fx< cand (at w k))
+             (let ((nlen (fx+ u-len 1)) (bnd (pot-bound)))
+               (cond
+                 ((or (fx< cand (fx- 0 bnd)) (fx> cand bnd)) (put w (fx+ m0 1) -3))
+                 ((fx>= nlen n) (put w (fx+ m0 1) -1))
+                 ((fx>= steps max-iters) (put w (fx+ m0 1) -2))
+                 (t (let* ((was-in (at w (fx+ k 2)))
+                           ((w !i64-vec) (put (put w k cand) (fx+ k 3) nlen)))
+                      (if (fx= was-in 0)
+                        (let* ((pos (fx+ qh qcnt))
+                               (slot (if (fx>= pos n) (fx- pos n) pos))
+                               ((w !i64-vec) (put (put w (fx+ base (fx+ (fx* 4 n) slot)) nb) (fx+ k 2) 1)))
+                          (spfa-relax to ac w base n u-pi u-len (fx+ a 1) end qh (fx+ qcnt 1) (fx+ steps 1) max-iters))
+                        (spfa-relax to ac w base n u-pi u-len (fx+ a 1) end qh qcnt (fx+ steps 1) max-iters))))))
+             (spfa-relax to ac w base n u-pi u-len (fx+ a 1) end qh qcnt steps max-iters)))))))
+
+  ;; Run multi-source SPFA loop until queue empties or negative cycle / budget error triggers.
+  (def- spfa-loop ((head i32-vec) (to i32-vec) (ac i64-vec) (w !i64-vec) (base i64) (n i64)
+                   (qh i64) (qcnt i64) (steps i64) (max-iters i64)) -> !i64-vec
+    (let ((m0 (fx+ base (fx* 6 n))))
+      (if (fx= qcnt 0) (put w (fx+ m0 1) 0)
+        (let* ((u (at w (fx+ base (fx+ (fx* 4 n) qh))))
+               (nqh (let ((t0 (fx+ qh 1))) (if (fx= t0 n) 0 t0)))
+               (nqcnt (fx- qcnt 1))
+               (ku (fx+ base (fxshl u 2)))
+               (u-pi (at w ku)) (u-len (at w (fx+ ku 3)))
+               ((w !i64-vec) (put w (fx+ ku 2) 0))
+               ((w !i64-vec) (spfa-relax to ac w base n u-pi u-len (at head u) (at head (fx+ u 1))
+                               nqh nqcnt steps max-iters))
+               (st (at w (fx+ m0 1))))
+          (if (fx< st 0) w
+            (let ((nq2 (at w m0)) (nst (at w (fx+ m0 2))))
+              (spfa-loop head to ac w base n nqh nq2 nst max-iters)))))))
+
+  ;; Reset AoS Dijkstra fields (dist=INF, hp=-1, prev-arc=-1) in one linear cache sweep, keeping pi.
+  (def- dijk-reset ((w !i64-vec) (k i64) (end-k i64) (inf i64)) -> !i64-vec
+    (if (fx= k end-k) w
+      (dijk-reset (put (put (put w (fx+ k 1) inf) (fx+ k 2) -1) (fx+ k 3) -1) (fx+ k 4) end-k inf)))
+
+  ;; Sift vertex v with distance d upward in the indexed binary min-heap.
+  (def- heap-up ((w !i64-vec) (base i64) (hv-off i64) (hd-off i64) (k i64) (v i64) (d i64)) -> !i64-vec
+    (if (fx= k 0)
+      (put (put (put w hv-off v) hd-off d) (fx+ (fx+ base (fxshl v 2)) 2) 0)
+      (let* ((par (fxshr (fx- k 1) 1))
+             (pu (at w (fx+ hv-off par)))
+             (pd (at w (fx+ hd-off par))))
+        (if (or (fx< d pd) (and (fx= d pd) (fx< v pu)))
+          (heap-up (put (put (put w (fx+ hv-off k) pu) (fx+ hd-off k) pd) (fx+ (fx+ base (fxshl pu 2)) 2) k)
+            base hv-off hd-off par v d)
+          (put (put (put w (fx+ hv-off k) v) (fx+ hd-off k) d) (fx+ (fx+ base (fxshl v 2)) 2) k)))))
+
+  ;; Sift vertex v with distance d downward in the indexed binary min-heap of size hsz.
+  (def- heap-down ((w !i64-vec) (base i64) (hv-off i64) (hd-off i64)
+                   (k i64) (hsz i64) (v i64) (d i64)) -> !i64-vec
+    (let ((l (fx+ (fxshl k 1) 1)))
+      (if (fx>= l hsz)
+        (put (put (put w (fx+ hv-off k) v) (fx+ hd-off k) d) (fx+ (fx+ base (fxshl v 2)) 2) k)
+        (let* ((r (fx+ l 1))
+               (lv (at w (fx+ hv-off l))) (ld (at w (fx+ hd-off l)))
+               (use-r (and (fx< r hsz)
+                           (let ((rd (at w (fx+ hd-off r))) (rv (at w (fx+ hv-off r))))
+                             (or (fx< rd ld) (and (fx= rd ld) (fx< rv lv))))))
+               (ci (if use-r r l))
+               (cv (if use-r (at w (fx+ hv-off r)) lv))
+               (cd (if use-r (at w (fx+ hd-off r)) ld)))
+          (if (or (fx< cd d) (and (fx= cd d) (fx< cv v)))
+            (heap-down (put (put (put w (fx+ hv-off k) cv) (fx+ hd-off k) cd) (fx+ (fx+ base (fxshl cv 2)) 2) k)
+              base hv-off hd-off ci hsz v d)
+            (put (put (put w (fx+ hv-off k) v) (fx+ hd-off k) d) (fx+ (fx+ base (fxshl v 2)) 2) k))))))
+
+  ;; Pop the minimum vertex u from the heap, mark it settled (hp = -2), and restore heap invariant.
+  (def- heap-pop ((w !i64-vec) (base i64) (hv-off i64) (hd-off i64) (m0 i64) (u i64)) -> !i64-vec
+    (let* ((nsz (fx- (at w m0) 1))
+           (lv (at w (fx+ hv-off nsz))) (ld (at w (fx+ hd-off nsz)))
+           ((w !i64-vec) (put (put w m0 nsz) (fx+ (fx+ base (fxshl u 2)) 2) -2)))
+      (if (fx= nsz 0) w (heap-down w base hv-off hd-off 0 nsz lv ld))))
+
+  ;; Cold helper performing heap insert / decrease-key only when a shorter distance is discovered.
+  (def- dijk-relax-upd ((w !i64-vec) (base i64) (nb i64) (k i64) (cand i64) (a i64) (pos i64)) -> !i64-vec
+    (let* ((n (at w (fx- (len w) 1)))
+           (hv-off (fx+ base (fxshl n 2)))
+           (hd-off (fx+ hv-off n))
+           (m0 (fx+ hd-off n))
+           ((w !i64-vec) (put (put w (fx+ k 1) cand) (fx+ k 3) a)))
+      (if (fx< pos 0)
+        (let ((sz (at w m0)))
+          (heap-up (put w m0 (fx+ sz 1)) base hv-off hd-off sz nb cand))
+        (heap-up w base hv-off hd-off pos nb cand))))
+
+  ;; Tight 7-arg register-resident arc scan over single-cache-line AoS vertex records.
+  (def- dijk-relax ((to i32-vec) (ac i64-vec) (w !i64-vec) (base i64) (key i64) (a i64) (end i64)) -> !i64-vec
+    (cond
+      ((fx= a end) w)
+      ((fx<= (at w a) 0) (dijk-relax to ac w base key (fx+ a 1) end))
+      (t
+       (let* ((nb (at to a)) (k (fx+ base (fxshl nb 2))) (pos (at w (fx+ k 2))))
+         (if (fx< pos -1)
+           (dijk-relax to ac w base key (fx+ a 1) end)
+           (let ((cand (fx- (fx+ key (at ac a)) (at w k))))
+             (if (fx< cand (at w (fx+ k 1)))
+               (dijk-relax to ac (dijk-relax-upd w base nb k cand a pos) base key (fx+ a 1) end)
+               (dijk-relax to ac w base key (fx+ a 1) end))))))))
+
+  ;; Run indexed binary-heap Dijkstra until sink settles or heap becomes empty.
+  (def- dijk-loop ((head i32-vec) (to i32-vec) (ac i64-vec) (w !i64-vec) (base i64) (n i64) (sink i64)) -> !i64-vec
+    (let* ((hv-off (fx+ base (fxshl n 2))) (hd-off (fx+ hv-off n)) (m0 (fx+ hd-off n))
+           (sz (at w m0)))
+      (if (fx= sz 0) w
+        (let ((u (at w hv-off)))
+          (if (fx= u sink) w
+            (let* ((key (fx+ (at w hd-off) (at w (fx+ base (fxshl u 2)))))
+                   ((w !i64-vec) (heap-pop w base hv-off hd-off m0 u))
+                   ((w !i64-vec) (dijk-relax to ac w base key (at head u) (at head (fx+ u 1)))))
+              (dijk-loop head to ac w base n sink)))))))
+
+  ;; Shift potentials by min(dist[v], dt) - dt so global residual feasibility holds everywhere.
+  (def- adjust-potentials ((w !i64-vec) (k i64) (end-k i64) (m1 i64) (dt i64)) -> !i64-vec
+    (if (fx= k end-k) (put w m1 0)
+      (let ((dv (at w (fx+ k 1))))
+        (if (fx< dv dt)
+          (let* ((np (fx+ (at w k) (fx- dv dt))) (bnd (pot-bound)))
+            (if (or (fx< np (fx- 0 bnd)) (fx> np bnd))
+              (put w m1 -3)
+              (adjust-potentials (put w k np) (fx+ k 4) end-k m1 dt)))
+          (adjust-potentials w (fx+ k 4) end-k m1 dt)))))
+
+  ;; Trace predecessor chain from sink to src to find bottleneck capacity capped at rem-need.
+  (def- path-bottleneck ((to i32-vec) (rev i32-vec) (w !i64-vec) (base i64) (m1 i64)
+                         (v i64) (src i64) (bot i64)) -> !i64-vec
+    (if (fx= v src) (put w m1 bot)
+      (let* ((a (at w (fx+ (fx+ base (fxshl v 2)) 3)))
+             (c (at w a)) (nb (if (fx< c bot) c bot))
+             (u (at to (at rev a))))
+        (path-bottleneck to rev w base m1 u src nb))))
+
+  ;; Push delta flow backward along the shortest augmenting path from sink to src.
+  (def- path-augment ((to i32-vec) (rev i32-vec) (w !i64-vec) (base i64)
+                      (v i64) (src i64) (delta i64)) -> !i64-vec
+    (if (fx= v src) w
+      (let* ((a (at w (fx+ (fx+ base (fxshl v 2)) 3))) (ra (at rev a))
+             (fa (fx- (at w a) delta)) (rb (fx+ (at w ra) delta))
+             (u (at to ra)))
+        (path-augment to rev (put (put w a fa) ra rb) base u src delta))))
+
+  ;; Main Successive Shortest Augmenting Path loop pushing up to flow-limit units of flow.
+  (def- ssap-loop ((head i32-vec) (to i32-vec) (rev i32-vec) (ac i64-vec) (w !i64-vec)
+                   (base i64) (n i64) (src i64) (sink i64) (flow-limit i64)
+                   (flow i64) (iters i64) (max-iters i64)) -> (r/Result (pair i64-vec i64) str)
+    (cond
+      ((fx>= flow flow-limit) (r/Ok (cons w flow)))
+      ((fx>= iters max-iters)
+       (r/Err "netflow: min-cost flow iteration limit exceeded"))
+      (t
+       (let* ((end-k (fx+ base (fxshl n 2))) (hv-off end-k) (hd-off (fx+ hv-off n))
+              (m0 (fx+ hd-off n)) (m1 (fx+ m0 1)) (ks (fx+ base (fxshl src 2)))
+              ((w !i64-vec) (dijk-reset w base end-k (dist-inf)))
+              ((w !i64-vec) (put (put (put (put (put w (fx+ ks 1) 0) (fx+ ks 2) 0) hv-off src)
+                                        hd-off 0) m0 1))
+              ((w !i64-vec) (dijk-loop head to ac w base n sink))
+              (dt (at w (fx+ (fx+ base (fxshl sink 2)) 1))))
+         (if (fx>= dt (dist-inf)) (r/Ok (cons w flow))
+           (let* (((w !i64-vec) (adjust-potentials w base end-k m1 dt)))
+             (if (fx< (at w m1) 0)
+               (r/Err "netflow: potential overflow during augmentation")
+               (let* ((rem-need (fx- flow-limit flow))
+                      ((w !i64-vec) (path-bottleneck to rev w base m1 sink src rem-need))
+                      (delta (at w m1))
+                      ((w !i64-vec) (path-augment to rev w base sink src delta)))
+                 (ssap-loop head to rev ac w base n src sink flow-limit
+                   (fx+ flow delta) (fx+ iters 1) max-iters)))))))))
+
+  ;; Extract primal edge flows in input order from reverse residual arc capacities.
+  (def- extract-flows ((w i64-vec) (rev i32-vec) (fwd i32-vec) (out !i64-vec) (i i64) (m i64)) -> !i64-vec
+    (if (fx= i m) out
+      (extract-flows w rev fwd (put out i (at w (at rev (at fwd i)))) (fx+ i 1) m)))
+
+  ;; Copy globally feasible vertex potentials from AoS records w[base + 4*v] into out.
+  (def- extract-potentials ((w i64-vec) (base i64) (out !i64-vec) (v i64) (n i64)) -> !i64-vec
+    (if (fx= v n) out
+      (extract-potentials w base (put out v (at w (fx+ base (fxshl v 2)))) (fx+ v 1) n)))
+
+  ;; Compute exact arbitrary-precision total cost sum(cost[i] * flow[i]) without overflow.
+  (def- exact-total-cost ((ec i64-vec) (flows i64-vec) (i i64) (m i64) (acc int)) -> int
+    (if (fx= i m) acc
+      (exact-total-cost ec flows (fx+ i 1) m (+ acc (* (i64-vec-ref ec i) (i64-vec-ref flows i))))))
+
+  ;; Independently verify capacity bounds, conservation balance, and exact complementary slackness.
+  (def- cert-mc-edges ((u i32-vec) (v i32-vec) (cap i64-vec) (ec i64-vec) (flows i64-vec)
+                       (pi i64-vec) (net !i64-vec) (i i64) (m i64)) -> (r/Result i64-vec str)
+    (if (fx= i m) (r/Ok net)
+      (let ((f (i64-vec-ref flows i)) (c (i64-vec-ref cap i)) (w (i64-vec-ref ec i)))
+        (if (not (and (fixnump f) (fixnump c) (fixnump w) (fx>= f 0) (fx<= f c)))
+          (r/Err "netflow: min-cost flow violates capacity bounds")
+          (let* (((ff i64) (narrow f)) ((cc i64) (narrow c)) ((cw i64) (narrow w))
+                 (a (at u i)) (b (at v i))
+                 (pa (i64-vec-ref pi a)) (pb (i64-vec-ref pi b)))
+            (if (not (and (fixnump pa) (fixnump pb)))
+              (r/Err "netflow: non-fixnum dual potential")
+              (let* ((rc (+ (+ cw pa) (- 0 pb)))
+                     (fwd-ok (or (fx= ff cc) (>= rc 0)))
+                     (rev-ok (or (fx= ff 0) (<= rc 0))))
+                (if (and fwd-ok rev-ok)
+                  (let* ((na (fx- (at net a) ff))
+                         ((net !i64-vec) (put net a na))
+                         (nb (fx+ (at net b) ff)))
+                    (cert-mc-edges u v cap ec flows pi (put net b nb) (fx+ i 1) m))
+                  (r/Err "netflow: complementary slackness certificate failed")))))))))
+
+  ;; Verify exact flow conservation at every node.
+  (def- cert-conservation ((net i64-vec) (src i64) (sink i64) (flow i64) (v i64) (n i64)) -> bool
+    (if (fx= v n) t
+      (let ((want (cond ((fx= v src) (fx- 0 flow)) ((fx= v sink) flow) (t 0))))
+        (if (fx= (at net v) want) (cert-conservation net src sink flow (fx+ v 1) n) nil))))
+
+  ;; Check whether sink is reachable from src in the residual graph of an edge-flow vector.
+  (def- residual-bfs-arcs ((to i32-vec) (w i64-vec) (vis !i32-vec) (a i64) (end i64) (n i64) (qt i64)) -> !i32-vec
+    (cond
+      ((fx= a end) (put vis (fx* 2 n) qt))
+      ((fx> (at w a) 0)
+       (let ((nb (at to a)))
+         (if (fx= (at vis nb) 0)
+           (residual-bfs-arcs to w (put (put vis nb 1) (fx+ n qt) nb) (fx+ a 1) end n (fx+ qt 1))
+           (residual-bfs-arcs to w vis (fx+ a 1) end n qt))))
+      (t (residual-bfs-arcs to w vis (fx+ a 1) end n qt))))
+
+  ;; Run residual reachability BFS from src to certify maximality when flow < flow-limit.
+  (def- residual-bfs ((head i32-vec) (to i32-vec) (w i64-vec) (vis !i32-vec) (n i64) (qh i64) (qt i64)) -> !i32-vec
+    (if (fx= qh qt) vis
+      (let* ((u (at vis (fx+ n qh)))
+             ((vis !i32-vec) (residual-bfs-arcs to w vis (at head u) (at head (fx+ u 1)) n qt))
+             (nqt (at vis (fx* 2 n))))
+        (residual-bfs head to w vis n (fx+ qh 1) nqt))))
+
+  ;; Shared certified min-cost solver handling both unbounded max-flow and bounded k-flow.
+  (def- solve-mincost ((n int) (u i32-vec) (v i32-vec) (cap i64-vec) (edge-cost i64-vec)
+                       (src int) (sink int) (flow-limit int) (bounded bool) (max-cells i64) (max-iters i64))
+      -> (r/Result MinCostResult str)
+    (let ((m (len u)))
+      (if (not (and (fixnump n) (fixnump src) (fixnump sink) (fixnump flow-limit)))
+        (r/Err "netflow: non-fixnum vertex count, terminal, or flow limit")
+        (let (((ni i64) (narrow n)) ((si i64) (narrow src)) ((ti i64) (narrow sink))
+              ((flim i64) (narrow flow-limit)))
+          (if (not (and (fx>= ni 2) (fx<= ni max-cells) (fx>= si 0) (fx< si ni) (fx>= ti 0) (fx< ti ni)
+                        (not (fx= si ti)) (fx>= flim 0) (fx<= flim (fx+ (nf/netflow-max-sum) 1))
+                        (fx= m (len v)) (fx= m (len cap)) (fx= m (len edge-cost))
+                        (fx<= m max-cells) (fx<= (fx+ (fx+ (fx* 6 ni) (fx* 9 m)) 5) max-cells)
+                        (nf/netflow-check-directed-edges ni u v)))
+            (r/Err "netflow: invalid min-cost network dimensions, endpoints, self-loop, or workspace limit")
+            (match (nf/netflow-check-caps cap (nf/netflow-max-sum))
+              ((r/Err e) (r/Err e))
+              ((r/Ok _)
+               (match (check-costs-loop cap edge-cost 0 m 0 nil)
+                 ((r/Err e) (r/Err e))
+                 ((r/Ok has-neg)
+                  (let* ((csr (build-mc-csr ni u v edge-cost))
+                         (head (mccsr-head csr)) (to (mccsr-to csr)) (rev (mccsr-rev csr))
+                         (fwd (mccsr-fwd-arc csr)) (ac (mccsr-arc-cost csr))
+                         (base (fx* 2 m)) (wlen (fx+ base (fx+ (fx* 6 ni) 4)))
+                         ((w0 !i64-vec) (put (seed-rem (i64-vec-make wlen 0) fwd cap 0 m) (fx- wlen 1) ni))
+                         ((w1 !i64-vec) (if has-neg
+                                          (spfa-loop head to ac (spfa-init w0 base ni 0) base ni 0 ni 0 max-iters)
+                                          w0))
+                         (st (at w1 (fx+ base (fx+ (fx* 6 ni) 1)))))
+                    (cond
+                      ((fx= st -1) (r/Err "netflow: negative-cost cycle detected"))
+                      ((fx= st -2) (r/Err "netflow: SPFA iteration limit exceeded"))
+                      ((fx= st -3) (r/Err "netflow: potential overflow in SPFA initialization"))
+                      (t (match (ssap-loop head to rev ac w1 base ni si ti flim 0 0 max-iters)
+                           ((r/Err e) (r/Err e))
+                           ((r/Ok done)
+                            (let* ((fw (car done)) (flow (cdr done))
+                                   (flows (extract-flows fw rev fwd (i64-vec-make m 0) 0 m))
+                                   (pi (extract-potentials fw base (i64-vec-make ni 0) 0 ni))
+                                   (tot-cost (exact-total-cost edge-cost flows 0 m 0))
+                                   (max-ok (if (or (not bounded) (fx< flow flim))
+                                             (let ((vis (residual-bfs head to fw
+                                                          (put (put (i32-vec-make (fx+ (fx* 2 ni) 1) 0) si 1) ni si)
+                                                          ni 0 1)))
+                                               (fx= (at vis ti) 0))
+                                             (fx= flow flim))))
+                              (if (not max-ok)
+                                (r/Err "netflow: min-cost maximality certificate failed")
+                                (match (cert-mc-edges u v cap edge-cost flows pi (i64-vec-make ni 0) 0 m)
+                                  ((r/Err e) (r/Err e))
+                                  ((r/Ok net)
+                                   (if (cert-conservation net si ti flow 0 ni)
+                                     (r/Ok (make-mincostresult flow tot-cost flows pi))
+                                     (r/Err "netflow: min-cost flow conservation failed"))))))))))))))))))))
+
+  ;; Exact minimum-cost maximum flow with SPFA negative-cost initialization and dual certificate.
+  (def (netflow-mincost-max-flow a) ((n int) (u i32-vec) (v i32-vec) (cap i64-vec) (edge-cost i64-vec)
+                                     (src int) (sink int) (limits a)) -> (r/Result MinCostResult str)
+    (match (nf/netflow-checked-limits limits)
+      ((r/Err e) (r/Err e))
+      ((r/Ok lim)
+       (solve-mincost n u v cap edge-cost src sink (fx+ (nf/netflow-max-sum) 1) nil (car lim) (cdr lim)))))
+
+  ;; Exact minimum-cost flow sending up to flow-limit units with full complementary-slackness certificate.
+  (def (netflow-mincost-flow a) ((n int) (u i32-vec) (v i32-vec) (cap i64-vec) (edge-cost i64-vec)
+                                 (src int) (sink int) (flow-limit int) (limits a)) -> (r/Result MinCostResult str)
+    (match (nf/netflow-checked-limits limits)
+      ((r/Err e) (r/Err e))
+      ((r/Ok lim)
+       (if (and (fixnump flow-limit) (fx>= flow-limit 0) (fx<= flow-limit (nf/netflow-max-sum)))
+         (solve-mincost n u v cap edge-cost src sink flow-limit t (car lim) (cdr lim))
+         (r/Err "netflow: invalid bounded flow limit")))))
+
+  ;; Seed residual forward (cap - f) and reverse (f) capacities from a candidate edge-flow vector.
+  (def- seed-rem-from-flows ((w !i64-vec) (rev i32-vec) (fwd i32-vec) (cap i64-vec)
+                              (ef i64-vec) (i i64) (m i64)) -> !i64-vec
+    (if (fx= i m) w
+      (let* ((fa (at fwd i)) (ra (at rev fa)) (f (at ef i)) (c (at cap i)))
+        (seed-rem-from-flows (put (put w fa (fx- c f)) ra f) rev fwd cap ef (fx+ i 1) m))))
+
+  ;; Shared min-cost verifier checking bounds, conservation, exact cost, complementary slackness, and maximality.
+  (def- (verify-mincost-core a) ((res a) (n int) (u i32-vec) (v i32-vec) (cap i64-vec)
+                                 (edge-cost i64-vec) (src int) (sink int)
+                                 (flow-limit int) (bounded bool)) -> bool
+    (if (not (and (vecp res) (fx= (len res) 5) (eq (at res 0) '__struct_netflow_mincost/mincostresult)
+                  (fixnump (at res 1)) (integerp (at res 2)) (i64-vecp (at res 3)) (i64-vecp (at res 4))
+                  (fixnump n) (fixnump src) (fixnump sink) (or (not bounded) (fixnump flow-limit))))
+      nil
+      (let (((ni i64) (narrow n))
+            ((si i64) (narrow src))
+            ((ti i64) (narrow sink))
+            ((fl i64) (narrow (at res 1)))
+            ((tc int) (narrow (at res 2)))
+            ((ef i64-vec) (narrow (at res 3)))
+            ((pi i64-vec) (narrow (at res 4)))
+            ((flim i64) (if bounded (narrow flow-limit) 0)))
+        (let ((m (len u)))
+          (if (not (and (fx>= ni 2) (fx>= si 0) (fx< si ni) (fx>= ti 0) (fx< ti ni) (not (fx= si ti))
+                        (fx>= fl 0) (or (not bounded) (and (fx>= flim 0) (fx<= fl flim)))
+                        (fx= m (len v)) (fx= m (len cap)) (fx= m (len edge-cost))
+                        (fx= m (len ef)) (fx= ni (len pi))
+                        (nf/netflow-check-directed-edges ni u v)))
+            nil
+            (match (nf/netflow-check-caps cap (nf/netflow-max-sum))
+              ((r/Err _) nil)
+              ((r/Ok _)
+                (match (check-costs-loop cap edge-cost 0 m 0 nil)
+                  ((r/Err _) nil)
+                  ((r/Ok _)
+                    (match (cert-mc-edges u v cap edge-cost ef pi (i64-vec-make ni 0) 0 m)
+                      ((r/Err _) nil)
+                      ((r/Ok net)
+                        (cond
+                          ((not (and (cert-conservation net si ti fl 0 ni)
+                                     (= tc (exact-total-cost edge-cost ef 0 m 0))))
+                           nil)
+                          ((and bounded (fx= fl flim)) t)
+                          ((fx> (fx+ (fx+ (fx* 6 ni) (fx* 9 m)) 5) 33554432)
+                           nil)
+                          (t
+                           (let* ((csr (build-mc-csr ni u v edge-cost))
+                                  (rw (seed-rem-from-flows (i64-vec-make (fxshl m 1) 0)
+                                        (mccsr-rev csr) (mccsr-fwd-arc csr) cap ef 0 m))
+                                  (vis (residual-bfs (mccsr-head csr) (mccsr-to csr) rw
+                                         (put (put (i32-vec-make (fx+ (fxshl ni 1) 1) 0) si 1) ni si)
+                                         ni 0 1)))
+                             (fx= (at vis ti) 0)))))))))))))))
+
+  ;; Public verifier for unbounded min-cost max-flow checking feasibility, complementary slackness, and maximality.
+  (def (netflow-verify-mincost a) ((res a) (n int) (u i32-vec) (v i32-vec) (cap i64-vec)
+                                   (edge-cost i64-vec) (src int) (sink int)) -> bool
+    (verify-mincost-core res n u v cap edge-cost src sink 0 nil))
+
+  ;; Public verifier for bounded min-cost k-flow checking feasibility, complementary slackness, and k-maximality.
+  (def (netflow-verify-mincost-flow a) ((res a) (n int) (u i32-vec) (v i32-vec) (cap i64-vec)
+                                        (edge-cost i64-vec) (src int) (sink int) (flow-limit int)) -> bool
+    (verify-mincost-core res n u v cap edge-cost src sink flow-limit t)))

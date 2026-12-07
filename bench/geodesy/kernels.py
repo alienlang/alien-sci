@@ -2,7 +2,7 @@
 
 The benchmark translates this small scalar subset to C, Rust, Go and JS. Python
 runs the same file directly. Input samples stay away from the special pole/axis
-and evolute branches. GeographicLib notices: lib/exp/GEODESY-LICENSE.txt.
+and evolute branches. GeographicLib notices: lib/GEODESY-LICENSE.txt.
 """
 
 from math import asinh, atan2, cbrt, cos, hypot, sin, sinh, sqrt

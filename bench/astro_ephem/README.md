@@ -29,9 +29,9 @@ The Alien arm calls the public library. The comparison implementations use
 its coefficient snapshot in [`coefficients.txt`](coefficients.txt) and their
 native trigonometric functions. The snapshot is ordered as `nut-table`,
 `eq-table`, `lunar-lr`, `lunar-b`, and the `vsop-*` blocks (L, B, R), from
-[`astro_time.aln`](../../lib/exp/astro_time.aln) and
-[`astro_ephem.aln`](../../lib/exp/astro_ephem.aln). See the
-[coefficient notices](../../lib/exp/ASTRO-NOTICES.md). NumPy vectorizes across
+[`astro_time.aln`](../../lib/astro_time.aln) and
+[`astro_ephem.aln`](../../lib/astro_ephem.aln). See the
+[coefficient notices](../../lib/ASTRO-NOTICES.md). NumPy vectorizes across
 epochs or observations without changing the terms evaluated. Native arms
 use `gcc -O3 -march=native -ffp-contract=fast`, `rustc -C opt-level=3
 -C target-cpu=native`, and `GOAMD64=v3`; Node uses binary64 numbers, no BigInt.

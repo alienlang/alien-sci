@@ -1,0 +1,1006 @@
+;;; Dense simplex dictionary for the bounded-variable MILP API: two-phase primal simplex with a
+;;; Harris ratio test, dual-simplex reoptimization of one appended row, and exportable warm-start hints.
+(module milp_dict
+  (import stats_num :as n)
+  (import milp_exact :as ex)
+  (export Hint Detailed Certified Infeasible Ray Numerical Unpriced solve-detailed warm-basic warm-row-prices basis-bound refined-bound)
+
+  ;; Binary64 |x| exactly as stats_num/abs, expanded inline: --caps builds keep small calls out of line, which would
+  ;; box the operand and the result of every call.
+  (defmacro abs-f (x) `(let ((v# ,x)) (if (f64< v# 0.0) (f64- 0.0 v#) v#)))
+
+  ;; The larger operand exactly as stats_num/max-f (the second one on a tie or NaN), expanded inline.
+  (defmacro max-f (x y) `(let ((a# ,x) (b# ,y)) (if (f64> a# b#) a# b#)))
+
+  ;; The smaller operand exactly as stats_num/min-f (the second one on a tie or NaN), expanded inline.
+  (defmacro min-f (x y) `(let ((a# ,x) (b# ,y)) (if (f64< a# b#) a# b#)))
+
+  ;; Finiteness exactly as stats_num/finite? (x - x is zero only for a finite x), expanded inline.
+  (defmacro finite-f? (x) `(let ((v# ,x)) (f64= (f64- v# v#) 0.0)))
+
+  ;; Reads cell (i, j) of a row-major dictionary with p + 2 columns, expanded inline; all subscripts use dimensions
+  ;; checked before allocation.
+  (defmacro cell (dv p i j) `(f64-vec-ref ,dv (fx+ (fx* ,i (fx+ ,p 2)) ,j)))
+
+  ;; Reads cell (i, j) of a stored tableau, expanded inline.
+  (defmacro entry (t0 i j) `(let ((tab# ,t0)) (cell (tableau-d tab#) (tableau-p tab#) ,i ,j)))
+
+  (type Hint (tuple sym f64-vec i32-vec i32-vec))
+
+  ;; Reads raw hint slots only after checking the enclosing vector.
+  (def- (slot a b) ((v a) (i i64)) -> b
+    (let* ((k 1) ((data (vec b)) (vec-ref (vec 0 v) k))) (at data i)))
+
+  ;; A solved dictionary carries primal and dual witnesses and an untrusted warm-start hint.
+  (data Detailed (Certified (x f64-vec) (dual f64-vec) (gap f64) (hint Hint))
+    (Infeasible) (Ray (x f64-vec) (direction f64-vec)) (Numerical (reason str))
+    (Unpriced (x f64-vec) (hint Hint) (reason str)))
+
+  ;; Slack identities are p+i; the artificial variable has identity -1. The pivot loops carry the same fields
+  ;; unpacked, with the dictionary as a private vector updated in place. Without drift the feasibility floor is the
+  ;; absolute 1e-12; drift scales it by max(1, |x_B|_inf) for the last-resort cold retry.
+  (struct Tableau (d f64-vec) (basic i32-vec) (free i32-vec) (m i64) (p i64) (drift bool))
+
+  ;; Copies the constraint rows i.. into the zeroed dictionary, each followed by the artificial -1 and its RHS.
+  (def- fill-rows ((a f64-vec) (b f64-vec) (d !f64-vec) (m i64) (p i64) (i i64)) -> !f64-vec
+    (if (fx>= i m) d
+      (let* ((off (fx* i (fx+ p 2))) ((row !f64-vec) (copy-lanes a d off (fx+ off p) (fx- (fx* i p) off))))
+        (fill-rows a b (f64-vec-set (f64-vec-set row (fx+ off p) -1.0) (fx+ off (fx+ p 1)) (f64-vec-ref b i))
+          m p (fx+ i 1)))))
+
+  ;; Writes 0 - c over lanes k..stop-1 from c lanes k+delta.
+  (def- negate-lanes ((c f64-vec) (d !f64-vec) (k i64) (stop i64) (delta i64)) -> !f64-vec
+    (if (fx>= k stop) d (negate-lanes c (put d k (f64- 0.0 (f64-vec-ref c (fx+ k delta)))) (fx+ k 1) stop delta)))
+
+  ;; Adds the artificial column, negated objective, and phase-I objective to the rows; every other lane of the zeroed
+  ;; dictionary stays 0.0.
+  (def- fill ((a f64-vec) (b f64-vec) (c f64-vec) (d !f64-vec) (m i64) (p i64)) -> !f64-vec
+    (let* ((w (fx+ p 2)) ((rows !f64-vec) (fill-rows a b d m p 0))
+           ((obj !f64-vec) (negate-lanes c rows (fx* m w) (fx+ (fx* m w) p) (fx- 0 (fx* m w)))))
+      (put obj (fx+ (fx* (fx+ m 1) w) p) 1.0)))
+
+  ;; Populates increasing labels for deterministic Bland ordering.
+  (def- labels ((v !i32-vec) (i i64) (base i64)) -> !i32-vec
+    (if (fx= i (len v)) v (labels (put v i (fx+ base i)) (fx+ i 1) base)))
+
+  ;; Packs nonzero pivot values nzvals[3..nz-end) and stores piv-max = max |v| at nzvals[0] (#505 BCE).
+  (def- fill-piv-vals ((d &f64-vec) (nzcols &i32-vec) (nzvals !f64-vec) (off i64) (k i64) (end i64) (mx f64)) -> !f64-vec
+    (if (fx>= k end) (f64-vec-set nzvals 0 mx)
+      (let ((v (f64-vec-ref d (fx+ off (i32-vec-ref nzcols k)))))
+        (fill-piv-vals d nzcols (f64-vec-set nzvals k v) off (fx+ k 1) end (max-f mx (abs-f v))))))
+
+  ;; Computes exact max |v[i]| over [i..n) and returns +inf if any entry is non-finite (#505 BCE).
+  (def- max-abs-lanes ((v &f64-vec) (i i64) (n i64) (mx f64)) -> f64
+    (if (fx>= i n) mx
+      (let ((x (f64-vec-ref v i)))
+        (if (f64= x 0.0) (max-abs-lanes v (fx+ i 1) n mx)
+          (let ((ax (abs-f x)))
+            (if (finite-f? ax) (max-abs-lanes v (fx+ i 1) n (if (f64> ax mx) ax mx)) (f64/ 1.0 0.0)))))))
+
+  ;; Fast rigorous upper bound on max |v[i]| via non-negative dot(v, v); returns +inf on non-finite.
+  (def- fast-max-bound ((v &f64-vec)) -> f64
+    (let ((n (len v)))
+      (if (fx< n 16)
+        (max-abs-lanes v 0 n 0.0)
+        (let ((s2 (f64-vec-dot v v)))
+          (cond
+            ((not (finite-f? s2)) (max-abs-lanes v 0 n 0.0))
+            ((f64< s2 1e16) 1e8)
+            ((f64< s2 1e100) 1e50)
+            ((f64< s2 1e200) 1e100)
+            (t (max-abs-lanes v 0 n 0.0)))))))
+
+  ;; Collects nonzero cols j!=s of pivot row into nzcols[3..nz-end); header: [0]=s, [1]=w, [2]=nz-end, [w+3]=lo, [w+4]=hi, [w+5]=off.
+  (def- collect-piv-cols ((d &f64-vec) (nzcols !i32-vec) (off i64) (s i64) (j i64) (w i64)
+                          (out i64) (lo i64) (hi i64)) -> !i32-vec
+    (cond
+      ((fx>= j w)
+       (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set nzcols 0 s) 1 w) 2 out)
+         (fx+ w 3) lo) (fx+ w 4) hi) (fx+ w 5) off))
+      ((or (fx= j s) (f64= (f64-vec-ref d (fx+ off j)) 0.0))
+       (collect-piv-cols d nzcols off s (fx+ j 1) w out lo hi))
+      (t
+       (collect-piv-cols d (i32-vec-set nzcols out j) off s (fx+ j 1) w (fx+ out 1) (if (fx< lo 0) j lo) j))))
+
+  ;; Divides ONLY collected nonzero columns nzcols[k..end) by divisor (#505 BCE).
+  (def- divide-sparse ((d !f64-vec) (nzcols &i32-vec) (off i64) (k i64) (end i64) (divisor f64)) -> !f64-vec
+    (if (fx>= k end)
+      (f64-vec-set d (fx+ off (i32-vec-ref nzcols 0)) (f64/ 1.0 divisor))
+      (let* ((j (i32-vec-ref nzcols k)) (di (fx+ off j)) (nv (f64/ (f64-vec-ref d di) divisor)))
+        (divide-sparse (f64-vec-set d di nv) nzcols off (fx+ k 1) end divisor))))
+
+  ;; Contiguous #505-BCE row subtraction across [j..end) without a serial accumulator dependency.
+  (def- sub-dense-rng ((d !f64-vec) (off i64) (src i64) (j i64) (end i64) (f f64)) -> !f64-vec
+    (if (fx>= j end) d
+      (let* ((di (fx+ off j)) (nv (f64- (f64-vec-ref d di) (f64* f (f64-vec-ref d (fx+ src j))))))
+        (sub-dense-rng (f64-vec-set d di nv) off src (fx+ j 1) end f))))
+
+  ;; Sparse subtraction over packed nzvals[k..end) without a serial accumulator dependency (#505 BCE on nzcols/nzvals).
+  (def- sub-sparse ((d !f64-vec) (nzcols &i32-vec) (nzvals &f64-vec) (off i64) (k i64) (end i64) (f f64)) -> !f64-vec
+    (if (fx>= k end) d
+      (let* ((j (i32-vec-ref nzcols k)) (di (fx+ off j))
+             (nv (f64- (f64-vec-ref d di) (f64* f (f64-vec-ref nzvals k)))))
+        (sub-sparse (f64-vec-set d di nv) nzcols nzvals off (fx+ k 1) end f))))
+
+  ;; Band eliminator stepping by +w; writes max |f| into pivot cell d[r-off+s] (or NaN on non-finite f).
+  (def- elim-band-rng ((d !f64-vec) (nzcols &i32-vec) (col-idx i64) (end-idx i64) (w i64) (r-off i64)
+                       (divisor f64) (fmax f64)) -> !f64-vec
+    (if (fx>= col-idx end-idx) (f64-vec-set d (fx+ r-off (i32-vec-ref nzcols 0)) fmax)
+      (let ((cell (f64-vec-ref d col-idx)))
+        (if (f64= cell 0.0)
+          (elim-band-rng d nzcols (fx+ col-idx w) end-idx w r-off divisor fmax)
+          (let* ((f (f64/ cell divisor)) (af (abs-f f)) (s (i32-vec-ref nzcols 0)))
+            (if (not (finite-f? af))
+              (f64-vec-set d (fx+ r-off s) (f64/ 0.0 0.0))
+              (let* ((off (fx- col-idx s)) (lo (i32-vec-ref nzcols (fx+ w 3)))
+                     (hi1 (fx+ (i32-vec-ref nzcols (fx+ w 4)) 1))
+                     ((d1 !f64-vec) (f64-vec-set (sub-dense-rng d off r-off lo hi1 f) col-idx (f64- 0.0 f))))
+                (elim-band-rng d1 nzcols (fx+ col-idx w) end-idx w r-off divisor (max-f fmax af)))))))))
+
+  ;; Sparse eliminator stepping by +w; writes max |f| into pivot cell d[r-off+s] (or NaN on non-finite f).
+  (def- elim-sparse-rng ((d !f64-vec) (nzcols &i32-vec) (nzvals &f64-vec) (col-idx i64) (end-idx i64) (w i64)
+                         (divisor f64) (fmax f64)) -> !f64-vec
+    (if (fx>= col-idx end-idx) (f64-vec-set d (fx+ (i32-vec-ref nzcols (fx+ w 5)) (i32-vec-ref nzcols 0)) fmax)
+      (let ((cell (f64-vec-ref d col-idx)))
+        (if (f64= cell 0.0)
+          (elim-sparse-rng d nzcols nzvals (fx+ col-idx w) end-idx w divisor fmax)
+          (let* ((f (f64/ cell divisor)) (af (abs-f f)) (s (i32-vec-ref nzcols 0)))
+            (if (not (finite-f? af))
+              (f64-vec-set d (fx+ (i32-vec-ref nzcols (fx+ w 5)) s) (f64/ 0.0 0.0))
+              (let* ((off (fx- col-idx s)) (nz-end (i32-vec-ref nzcols 2))
+                     ((d1 !f64-vec)
+                      (cond
+                        ((fx= nz-end 3) (f64-vec-set d col-idx (f64- 0.0 f)))
+                        ((fx= nz-end 4)
+                         (let* ((j0 (i32-vec-ref nzcols 3)) (di (fx+ off j0))
+                                (nv (f64- (f64-vec-ref d di) (f64* f (f64-vec-ref nzvals 3)))))
+                           (f64-vec-set (f64-vec-set d di nv) col-idx (f64- 0.0 f))))
+                        ((fx= nz-end 5)
+                         (let* ((j0 (i32-vec-ref nzcols 3)) (di0 (fx+ off j0))
+                                (nv0 (f64- (f64-vec-ref d di0) (f64* f (f64-vec-ref nzvals 3))))
+                                ((dt !f64-vec) (f64-vec-set d di0 nv0))
+                                (j1 (i32-vec-ref nzcols 4)) (di1 (fx+ off j1))
+                                (nv1 (f64- (f64-vec-ref dt di1) (f64* f (f64-vec-ref nzvals 4)))))
+                           (f64-vec-set (f64-vec-set dt di1 nv1) col-idx (f64- 0.0 f))))
+                        (t (f64-vec-set (sub-sparse d nzcols nzvals off 3 nz-end f) col-idx (f64- 0.0 f))))))
+                (elim-sparse-rng d1 nzcols nzvals (fx+ col-idx w) end-idx w divisor (max-f fmax af)))))))))
+
+  ;; Dispatches [0..r) and [r+1..end) with ZERO acc chain; returns dv with max|f| in d[r*w+s] (or NaN on failure).
+  (def- elim-rows-fmax ((d !f64-vec) (nzcols &i32-vec) (nzvals &f64-vec) (w i64) (end i64) (r i64) (s i64)
+                        (divisor f64)) -> !f64-vec
+    (let ((r-off (fx* r w))
+          (r-col (fx+ (fx* r w) s)))
+      (if (or (not (finite-f? divisor)) (f64= divisor 0.0))
+        (f64-vec-set d r-col (f64/ 0.0 0.0))
+        (let* ((nz-end (i32-vec-ref nzcols 2))
+               (cnt (fx- nz-end 3))
+               (lo (i32-vec-ref nzcols (fx+ w 3)))
+               (hi (i32-vec-ref nzcols (fx+ w 4)))
+               (span (if (fx>= lo 0) (fx+ (fx- hi lo) 1) 0))
+               (end-col (fx+ (fx* end w) s))
+               (band? (and (fx>= span 8) (fx<= span (fxshl cnt 2))))
+               ((d1 !f64-vec) (if band?
+                                (elim-band-rng d nzcols s r-col w r-off divisor 0.0)
+                                (elim-sparse-rng d nzcols nzvals s r-col w divisor 0.0)))
+               (fm1 (f64-vec-ref d1 r-col)))
+          (cond
+            ((not (finite-f? fm1)) d1)
+            (band?
+             (elim-band-rng d1 nzcols (fx+ r-col w) end-col w r-off divisor fm1))
+            (t
+             (elim-sparse-rng d1 nzcols nzvals (fx+ r-col w) end-col w divisor fm1)))))))
+
+  ;; Computes next conservative triangle-inequality tableau bound (falling back to fast-max-bound only if >= 1e300).
+  (def- next-tab-bound ((d &f64-vec) (bound f64) (fmax f64) (pmax f64) (inv f64)) -> f64
+    (let ((nb (max-f (max-f (f64+ bound (f64* fmax pmax)) (f64* pmax inv)) (max-f fmax inv))))
+      (if (and (finite-f? nb) (f64< nb 1e300)) nb (fast-max-bound d))))
+
+  ;; Exchanges the basic and nonbasic labels after a single affine tableau update.
+  (def- pivot ((t0 Tableau) (r i64) (s i64)) -> Tableau
+    (let* ((m (tableau-m t0)) (p (tableau-p t0)) (w (fx+ p 2)) (r-off (fx* r w)) (b (tableau-basic t0)) (f (tableau-free t0))
+           ((d0 !f64-vec) (f64-vec-scale (tableau-d t0) 1.0))
+           (nz (collect-piv-cols d0 (i32-vec-make (fx+ w 6) 0) r-off s 0 w 3 -1 -1))
+           (nv (fill-piv-vals d0 nz (f64-vec-make (fx+ w 4) 0.0) r-off 3 (i32-vec-ref nz 2) 0.0))
+           (piv (entry t0 r s))
+           ((d1 !f64-vec) (elim-rows-fmax d0 nz nv w (fx+ m 2) r s piv))
+           (d (if (finite-f? (f64-vec-ref d1 (fx+ r-off s))) (divide-sparse d1 nz r-off 3 (i32-vec-ref nz 2) piv) d1)))
+      (make-tableau d (put b r (at f s)) (put f s (at b r)) m p (tableau-drift t0))))
+
+  ;; Copies an immutable i32-vec into a fresh unique !i32-vec for zero-alloc in-place pivot swaps.
+  (def- clone-i32 ((src i32-vec) (out !i32-vec) (i i64) (n i64)) -> !i32-vec
+    (if (fx>= i n) out (clone-i32 src (i32-vec-set out i (i32-vec-ref src i)) (fx+ i 1) n)))
+
+  ;; Zero-multiply Bland entering column scan over obj-off + j (#505 BCE).
+  (def- enter-off ((dv &f64-vec) (free &i32-vec) (obj-off i64) (j i64) (end i64) (pick i64) (tol f64)) -> i64
+    (if (fx>= j end) pick
+      (let* ((id (i32-vec-ref free j))
+             (choose (and (fx>= id 0) (f64< (f64-vec-ref dv (fx+ obj-off j)) tol)
+                       (or (fx< pick 0) (fx< id (i32-vec-ref free pick))))))
+        (enter-off dv free obj-off (fx+ j 1) end (if choose j pick) tol))))
+
+  ;; Selects the smallest eligible nonbasic identity and excludes the artificial variable.
+  (def- enter ((dv &f64-vec) (free &i32-vec) (p i64) (obj i64) (j i64) (pick i64) (tol f64)) -> i64
+    (enter-off dv free (fx* obj (fx+ p 2)) j (fx+ p 1) pick (f64- 0.0 tol)))
+
+  ;; First seek a well-scaled pivot; the caller retries smaller positive divisors before allowing a ray.
+  (def- leave ((dv &f64-vec) (basic &i32-vec) (m i64) (p i64) (s i64) (i i64) (pick i64) (ratio f64) (min-pivot f64)) -> i64
+    (if (fx>= i m) pick
+      (let ((d (cell dv p i s)))
+        (if (not (f64> d min-pivot)) (leave dv basic m p s (fx+ i 1) pick ratio min-pivot)
+          (let* ((q (f64/ (max-f 0.0 (cell dv p i (fx+ p 1))) d))
+                 (choose (or (fx< pick 0) (f64< q ratio)
+                           (and (f64= q ratio) (fx< (i32-vec-ref basic i) (i32-vec-ref basic pick))))))
+            (leave dv basic m p s (fx+ i 1) (if choose i pick) (if choose q ratio) min-pivot))))))
+
+  ;; The dual price of a basic slack is zero; a nonbasic slack carries its price in the objective row.
+  (def- prices ((dv &f64-vec) (free &i32-vec) (p i64) (obj i64) (out !f64-vec) (j i64)) -> !f64-vec
+    (if (fx>= j (fx+ p 1)) out
+      (let ((id (i32-vec-ref free j)))
+        (prices dv free p obj (if (fx>= id p) (put out (fx- id p) (max-f 0.0 (cell dv p obj j))) out) (fx+ j 1)))))
+
+  ;; Collects nonzero indices of finite vector v into -1-terminated out[0..cnt], storing -2 at out[0] if non-finite.
+  (def- collect-nz-vec ((v f64-vec) (i i64) (n i64) (out !i32-vec) (cnt i64)) -> i32-vec
+    (if (fx>= i n) (i32-vec-set out cnt -1)
+      (let ((vi (f64-vec-ref v i)))
+        (cond
+          ((f64= vi 0.0) (collect-nz-vec v (fx+ i 1) n out cnt))
+          ((finite-f? vi) (collect-nz-vec v (fx+ i 1) n (i32-vec-set out cnt i) (fx+ cnt 1)))
+          (t (i32-vec-set out 0 -2))))))
+
+  ;; Accumulates c_j - A'_j*y with a compensated sum and a per-column magnitude. A zero coefficient against a finite
+  ;; price, with a finite running sum, adds a signed zero that no caller observes, so it is skipped.
+  (def- reduced ((a f64-vec) (y f64-vec) (w i64) (j i64) (i i64)
+                 (sum f64) (err f64) (scale f64)) -> (values f64 f64)
+    (if (fx>= i (len y)) (values (f64+ sum err) scale)
+      (let ((aij (f64-vec-ref a (fx+ (fx* i w) j))) (yi (f64-vec-ref y i)))
+        (if (and (f64= aij 0.0) (finite-f? yi) (finite-f? sum)) (reduced a y w j (fx+ i 1) sum err scale)
+          (let* ((v (f64* (f64- 0.0 aij) yi))
+                 (z (f64+ sum v))
+                 (e (if (f64> (abs-f sum) (abs-f v)) (f64+ (f64- sum z) v) (f64+ (f64- v z) sum))))
+            (reduced a y w j (fx+ i 1) z (f64+ err e) (max-f scale (abs-f v))))))))
+
+  ;; Collects pre-multiplied row offsets i*w of nonzero y[i] into -1-terminated out; -2 at out[0] if non-finite.
+  (def- collect-nz-rows ((y f64-vec) (i i64) (m i64) (w i64) (off i64) (out !i32-vec) (cnt i64)) -> i32-vec
+    (if (fx>= i m) (i32-vec-set out cnt -1)
+      (let ((yi (f64-vec-ref y i)))
+        (cond
+          ((f64= yi 0.0) (collect-nz-rows y (fx+ i 1) m w (fx+ off w) out cnt))
+          ((finite-f? yi) (collect-nz-rows y (fx+ i 1) m w (fx+ off w) (i32-vec-set out cnt off) (fx+ cnt 1)))
+          (t (i32-vec-set out 0 -2))))))
+
+  ;; Packs negated nonzero prices (-y[i]) aligned with collect-nz-rows for zero-multiply unit-stride dual-col-nz?.
+  (def- pack-nz-neg ((y f64-vec) (i i64) (m i64) (out !f64-vec) (cnt i64)) -> f64-vec
+    (if (fx>= i m) out
+      (let ((yi (f64-vec-ref y i)))
+        (if (f64= yi 0.0) (pack-nz-neg y (fx+ i 1) m out cnt)
+          (pack-nz-neg y (fx+ i 1) m (f64-vec-set out cnt (f64- 0.0 yi)) (fx+ cnt 1))))))
+
+  ;; Zero-multiply compensated reduced-cost check over pre-scaled offsets nzo and negated prices nzv.
+  (def- dual-col-nz? ((a f64-vec) (nzo &i32-vec) (nzv &f64-vec) (j i64) (k i64)
+                      (sum f64) (err f64) (scale f64)) -> bool
+    (let ((ro (i32-vec-ref nzo k)))
+      (if (fx< ro 0)
+        (let ((resid (f64+ sum err)))
+          (and (finite-f? resid) (finite-f? scale) (not (f64> resid (f64* 1e-9 scale)))))
+        (let ((aij (f64-vec-ref a (fx+ ro j))))
+          (if (and (f64= aij 0.0) (finite-f? sum))
+            (dual-col-nz? a nzo nzv j (fx+ k 1) sum err scale)
+            (let* ((v (f64* aij (f64-vec-ref nzv k))) (z (f64+ sum v))
+                   (e (if (f64> (abs-f sum) (abs-f v)) (f64+ (f64- sum z) v) (f64+ (f64- v z) sum))))
+              (dual-col-nz? a nzo nzv j (fx+ k 1) z (f64+ err e) (max-f scale (abs-f v)))))))))
+
+  ;; Loops dual-col-nz? across all columns j..w-1 using pre-multiplied row offsets and negated nonzero prices.
+  (def- dual-ok-nz-loop ((a f64-vec) (c f64-vec) (nzo &i32-vec) (nzv &f64-vec) (w i64) (j i64)) -> bool
+    (or (fx>= j w)
+      (let ((z (f64-vec-ref c j)))
+        (and (dual-col-nz? a nzo nzv j 0 z 0.0 (abs-f z))
+          (dual-ok-nz-loop a c nzo nzv w (fx+ j 1))))))
+
+  ;; Fallback column-wise dual feasibility check when y contains a non-finite entry.
+  (def- dual-ok-slow? ((a f64-vec) (c f64-vec) (y f64-vec) (j i64)) -> bool
+    (or (fx>= j (len c))
+      (let ((z (f64-vec-ref c j)))
+        (bind ((resid f64) (scale f64)) (reduced a y (len c) j 0 z 0.0 (abs-f z))
+          (and (finite-f? resid) (finite-f? scale) (not (f64> resid (f64* 1e-9 scale))) (dual-ok-slow? a c y (fx+ j 1)))))))
+
+  ;; A dual-infeasible reduced column prevents declaring an optimal relaxation.
+  (def- dual-ok? ((a f64-vec) (c f64-vec) (y f64-vec) (j i64)) -> bool
+    (if (not (fx= j 0))
+      (dual-ok-slow? a c y j)
+      (let* ((m (len y)) (w (len c))
+             (nzo (collect-nz-rows y 0 m w 0 (i32-vec-make (fx+ m 1) -1) 0)))
+        (if (fx= (i32-vec-ref nzo 0) -2) (dual-ok-slow? a c y 0)
+          (dual-ok-nz-loop a c nzo (pack-nz-neg y 0 m (f64-vec-make m 0.0) 0) w 0)))))
+
+  ;; A one-column upper bound can repair a dual deficit without weakening any other column.
+  (def- cap-row? ((a f64-vec) (off i64) (w i64) (col i64) (j i64)) -> bool
+    (or (fx= j w)
+      (and (or (fx= j col) (f64= (f64-vec-ref a (fx+ off j)) 0.0)) (cap-row? a off w col (fx+ j 1)))))
+
+  ;; Finds an existing cap row; all synthetic upper bounds already have this shape.
+  (def- cap-row ((a f64-vec) (b f64-vec) (w i64) (col i64) (r i64)) -> i64
+    (cond
+      ((fx= r (len b)) -1)
+      ((and (not (f64< (f64-vec-ref b r) 0.0)) (f64> (f64-vec-ref a (fx+ (fx* r w) col)) 0.0)
+         (cap-row? a (fx* r w) w col 0)) r)
+      (t (cap-row a b w col (fx+ r 1)))))
+
+  ;; Reprices only capped columns when recomputed reduced costs disagree with the terminal basis.
+  (def- repair-prices ((a f64-vec) (b f64-vec) (c f64-vec) (base f64-vec) (out !f64-vec) (j i64)) -> !f64-vec
+    (if (fx= j (len c)) out
+      (let* ((w (len c)) (z (f64-vec-ref c j)))
+        (bind ((resid f64) (scale f64)) (reduced a base w j 0 z 0.0 (abs-f z))
+          (let ((r (if (and (finite-f? resid) (f64> resid (f64* 1e-9 scale))) (cap-row a b w j 0) -1)))
+            (if (fx< r 0) (repair-prices a b c base out (fx+ j 1))
+              (let* ((d (f64/ (f64* resid 1.000000001) (f64-vec-ref a (fx+ (fx* r w) j))))
+                     (v (f64+ (f64-vec-ref base r) d)))
+                (repair-prices a b c base (put out r v) (fx+ j 1)))))))))
+
+  ;; Reads either the feasible basic point or the change along an unblocked entering column.
+  (def- basis-values ((t0 Tableau) (out !f64-vec) (i i64) (col i64) (ray bool)) -> !f64-vec
+    (if (fx= i (tableau-m t0)) out
+      (let* ((id (at (tableau-basic t0) i)) (x (entry t0 i col)))
+        (basis-values t0 (if (and (fx>= id 0) (fx< id (len out)))
+                           (put out id (if ray (max-f 0.0 (f64- 0.0 x)) (max-f 0.0 x))) out) (fx+ i 1) col ray))))
+
+  ;; Largest basic magnitude; elimination roundoff in a degenerate zero-level row scales with it.
+  (def- rhs-scale ((dv &f64-vec) (m i64) (p i64) (i i64) (best f64)) -> f64
+    (if (fx>= i m) best (rhs-scale dv m p (fx+ i 1) (max-f best (abs-f (cell dv p i (fx+ p 1)))))))
+
+  ;; Feasibility floor for basic values and the artificial coordinate: 1e-12, or 1e-12 of max(1, |x_B|_inf)
+  ;; in drift mode, where cancelling eliminations leave zero-level basics near -eps*|x_B|_inf.
+  (def- drift-floor ((dv &f64-vec) (m i64) (p i64) (drift bool)) -> f64
+    (if drift (f64* 1e-12 (max-f 1.0 (rhs-scale dv m p 0 0.0))) 1e-12))
+
+  ;; Checks basic rows from i against the floor.
+  (def- basic-within? ((dv &f64-vec) (m i64) (p i64) (i i64) (floor f64)) -> bool
+    (or (fx>= i m) (and (not (f64< (cell dv p i (fx+ p 1)) floor)) (basic-within? dv m p (fx+ i 1) floor))))
+
+  ;; Rejects feasibility drift before extracting either the primal point or a direction.
+  (def- basic-ok? ((dv &f64-vec) (m i64) (p i64) (drift bool)) -> bool
+    (basic-within? dv m p 0 (f64- 0.0 (drift-floor dv m p drift))))
+
+  ;; Supplies the primal point in transformed coordinates without rounding integer variables.
+  (def- primal ((t0 Tableau)) -> f64-vec
+    (basis-values t0 (f64-vec-make (tableau-p t0) 0.0) 0 (fx+ (tableau-p t0) 1) nil))
+
+  ;; Rechecks transformed feasibility rather than relying on the tableau's basic RHS alone. A zero coefficient against a
+  ;; finite coordinate, with a finite running sum, only flips the sign of a zero, so it is skipped; a failing
+  ;; (reported) residual is never zero.
+  (def- primal-residual ((a f64-vec) (x f64-vec) (off i64) (j i64) (sum f64) (err f64)) -> f64
+    (if (fx>= j (len x)) (f64+ sum err)
+      (let ((aj (f64-vec-ref a (fx+ off j))) (xj (f64-vec-ref x j)))
+        (if (and (f64= aj 0.0) (finite-f? xj) (finite-f? sum)) (primal-residual a x off (fx+ j 1) sum err)
+          (let* ((v (f64* aj xj)) (z (f64+ sum v))
+                 (e (if (f64> (abs-f sum) (abs-f v)) (f64+ (f64- sum z) v) (f64+ (f64- v z) sum))))
+            (primal-residual a x off (fx+ j 1) z (f64+ err e)))))))
+
+  ;; Sparse compensated primal residual over -1-terminated nonzero x indices nzx.
+  (def- primal-res-nz ((a f64-vec) (x f64-vec) (nzx &i32-vec) (off i64) (k i64) (sum f64) (err f64)) -> f64
+    (let ((j (i32-vec-ref nzx k)))
+      (if (fx< j 0) (f64+ sum err)
+        (let ((aj (f64-vec-ref a (fx+ off j))))
+          (if (and (f64= aj 0.0) (finite-f? sum)) (primal-res-nz a x nzx off (fx+ k 1) sum err)
+            (let* ((v (f64* aj (f64-vec-ref x j))) (z (f64+ sum v))
+                   (e (if (f64> (abs-f sum) (abs-f v)) (f64+ (f64- sum z) v) (f64+ (f64- v z) sum))))
+              (primal-res-nz a x nzx off (fx+ k 1) z (f64+ err e))))))))
+
+  ;; Finds first bad primal row using -1-terminated nonzero x indices nzx.
+  (def- bad-primal-nz ((a f64-vec) (b f64-vec) (x f64-vec) (nzx &i32-vec) (w i64) (i i64)) -> i64
+    (if (fx>= i (len b)) -1
+      (let ((r (primal-res-nz a x nzx (fx* i w) 0 (f64- 0.0 (f64-vec-ref b i)) 0.0)))
+        (if (and (finite-f? r) (not (f64> r 1e-9))) (bad-primal-nz a b x nzx w (fx+ i 1)) i))))
+
+  ;; Checks the affine-transformed rows before passing the relaxation bound to branch-and-bound.
+  (def- primal-ok? ((a f64-vec) (b f64-vec) (x f64-vec) (i i64)) -> bool
+    (fx< (bad-primal-row a b x i) 0))
+
+  ;; Identifies the first bad row for a useful numerical certificate diagnostic.
+  (def- bad-primal-row ((a f64-vec) (b f64-vec) (x f64-vec) (i i64)) -> i64
+    (let* ((w (len x)) (nzx (collect-nz-vec x 0 w (i32-vec-make (fx+ w 1) -1) 0)))
+      (if (fx= (i32-vec-ref nzx 0) -2) (bad-primal-slow a b x i)
+        (bad-primal-nz a b x nzx w i))))
+
+  ;; Fallback dense primal row scan when x contains a non-finite lane.
+  (def- bad-primal-slow ((a f64-vec) (b f64-vec) (x f64-vec) (i i64)) -> i64
+    (if (fx= i (len b)) -1
+      (let ((r (primal-residual a x (fx* i (len x)) 0 (f64- 0.0 (f64-vec-ref b i)) 0.0)))
+        (if (and (finite-f? r) (not (f64> r 1e-9))) (bad-primal-slow a b x (fx+ i 1)) i))))
+
+  ;; Preserves the conservative dual correction instead of pruning from a rounded primal objective.
+  (def- optimal ((t0 Tableau) (a f64-vec) (b f64-vec) (c f64-vec) (y f64-vec)) -> Detailed
+    (let* ((x (primal t0)) (u (f64-vec-dot c x)) (v (f64-vec-dot b y)) (gap (f64- v u))
+           (scale (max-f 1.0 (max-f (abs-f u) (abs-f v)))) (bad (bad-primal-row a b x 0)))
+      (cond
+        ((fx>= bad 0) (Numerical (cat "milp: LP transformed primal certificate failed at row " (str bad) " residual "
+          (str (primal-residual a x (fx* bad (len x)) 0 (f64- 0.0 (f64-vec-ref b bad)) 0.0)))))
+        ((and (finite-f? u) (finite-f? v) (not (f64> (abs-f gap) (f64* 1e-9 scale))))
+         (Certified x y (max-f 0.0 gap) (export-hint t0)))
+        (t (Unpriced x (export-hint t0) (cat "milp: LP primal-dual gap " (str u) " vs " (str v)))))))
+
+  ;; Verify the repaired dual independently, including its objective gap, before returning a bound.
+  (def- repaired ((t0 Tableau) (a f64-vec) (b f64-vec) (c f64-vec) (y f64-vec)) -> Detailed
+    (let ((v (repair-prices a b c y (f64-vec-scale y 1.0) 0)))
+      (if (and (n/finite-vector? v) (dual-ok? a c v 0)) (optimal t0 a b c v)
+        (let ((x (primal t0)))
+          (if (primal-ok? a b x 0) (Unpriced x (export-hint t0) "milp: LP reduced-cost certificate failed")
+            (Numerical "milp: LP reduced-cost and primal certificates failed"))))))
+
+  ;; The adapter must independently certify any recession direction in the original model.
+  (def- ray-result ((t0 Tableau) (s i64)) -> Detailed
+    (let* ((p (tableau-p t0)) (id (at (tableau-free t0) s))
+           ((out !f64-vec) (if (fx< id p) (put (f64-vec-make p 0.0) id 1.0) (f64-vec-make p 0.0))))
+      (Ray (primal t0) (basis-values t0 out 0 s t))))
+
+  ;; Uses the phase-I dictionary as a source of Farkas multipliers, then checks them against A and b exactly:
+  ;; the raw prices, the bounded rational basis solve, then refined duals of the phase-I basis.
+  (def- infeasibility ((t0 Tableau) (a f64-vec) (b f64-vec) (m i64) (p i64)) -> Detailed
+    (let* ((u (prices (tableau-d t0) (tableau-free t0) p (fx+ m 1) (f64-vec-make m 0.0) 0))
+           (y (f64-vec-scale u -1.0)) (zero (f64-vec-make p 0.0))
+           (d (ex/dual-lower-bound a b zero y)))
+      (cond
+        ((and (not (null d)) (f64> d 0.0)) (Infeasible))
+        ((positive? (ex/basis-lower-bound a b zero (tableau-basic t0) (tableau-free t0) t)) (Infeasible))
+        ((positive? (degenerate-bound t0 a b zero y t 4)) (Infeasible))
+        (t (Numerical "milp: phase-I Farkas certificate failed")))))
+
+  ;; A certified bound strictly above zero proves infeasibility.
+  (def- positive? ((v (? f64))) -> bool (and (not (null v)) (f64> v 0.0)))
+
+  ;; A zero auxiliary objective yields feasibility. A negative one continues only after a Farkas proof
+  ;; (infeasible) or an exactly feasible point (the basic point, or the basis solved in rationals) rules it
+  ;; out as roundoff; otherwise the solve fails closed.
+  (def- end-phase1 ((t0 Tableau) (a f64-vec) (b f64-vec) (c f64-vec) (left i64) (tries i64)) -> Detailed
+    (let* ((m (tableau-m t0)) (p (tableau-p t0)) (q (entry t0 (fx+ m 1) (fx+ p 1))) (drift (tableau-drift t0)))
+      (cond
+        ((f64> q (drift-floor (tableau-d t0) m p drift)) (Numerical "milp: inconsistent phase-I objective"))
+        ((not (f64< q 0.0)) (finish-phase1 t0 a b c 0 left))
+        (t (match (infeasibility t0 a b m p)
+             ((Infeasible) (Infeasible))
+             (_ (if (or (and (basic-ok? (tableau-d t0) m p drift) (ex/standard-anchor? a b (primal t0)))
+                        (ex/basis-anchor? a b (tableau-basic t0) (tableau-free t0) p t))
+                  (finish-phase1 t0 a b c 0 left)
+                  (retry-phase1 t0 a b c left tries))))))))
+
+  ;; Pivots on a tiny improving phase-I reduced cost, a bounded number of times, before declaring an
+  ;; uncertified negative residual a numerical failure.
+  (def- retry-phase1 ((t0 Tableau) (a f64-vec) (b f64-vec) (c f64-vec) (left i64) (tries i64)) -> Detailed
+    (let* ((m (tableau-m t0)) (p (tableau-p t0)) (dv (tableau-d t0)) (s (enter dv (tableau-free t0) p (fx+ m 1) 0 -1 0.0))
+           (r (if (or (fx< s 0) (fx= tries 0) (fx= left 0)) -1
+                (leave dv (tableau-basic t0) m p s 0 -1 0.0 (pivot-floor dv m p s)))))
+      (if (fx< r 0) (Numerical "milp: phase-I Farkas certificate failed")
+        (let ((t1 (pivot t0 r s)))
+          (if (fx>= (enter (tableau-d t1) (tableau-free t1) p (fx+ m 1) 0 -1 1e-12) 0) (iterate t1 a b c t (fx- left 1))
+            (end-phase1 t1 a b c (fx- left 1) (fx- tries 1)))))))
+
+  ;; Removes a zero artificial basic variable directly from affine dv/free before Phase II.
+  (def- remove-art-in ((dv &f64-vec) (free &i32-vec) (r-off i64) (j i64) (end i64) (best i64) (mag f64)) -> i64
+    (if (fx>= j end) best
+      (let* ((z (abs-f (f64-vec-ref dv (fx+ r-off j)))) (ok (and (fx>= (i32-vec-ref free j) 0) (f64> z mag))))
+        (remove-art-in dv free r-off (fx+ j 1) end (if ok j best) (if ok z mag)))))
+
+  ;; Drops zero artificial basic variable in place with ZERO tableau copy when entering Phase II!
+  (def- finish-phase1-in ((dv !f64-vec) (basic !i32-vec) (free !i32-vec) (nzcols !i32-vec) (nzvals !f64-vec)
+                          (m i64) (p i64) (a f64-vec) (b f64-vec) (c f64-vec) (drift bool) (i i64) (left i64)
+                          (bound f64)) -> Detailed
+    (let ((w (fx+ p 2)) (rhs (fx+ p 1)))
+      (cond
+        ((fx>= i m) (iterate-in dv basic free nzcols nzvals m p a b c nil drift left bound))
+        ((fx>= (i32-vec-ref basic i) 0)
+         (finish-phase1-in dv basic free nzcols nzvals m p a b c drift (fx+ i 1) left bound))
+        ((f64> (abs-f (cell dv p i rhs)) (drift-floor dv m p drift))
+         (Numerical "milp: nonzero artificial variable"))
+        (t (let* ((r-off (fx* i w)) (s (remove-art-in dv free r-off 0 rhs -1 1e-12))
+                  ((dv0 !f64-vec) (f64-vec-set dv (fx+ r-off rhs) 0.0)))
+             (cond
+               ((fx< s 0) (iterate-in dv0 basic free nzcols nzvals m p a b c nil drift left bound))
+               ((fx= left 0) (Numerical "milp: LP pivot budget exhausted"))
+               (t (let* ((bi (i32-vec-ref basic i)) (fs (i32-vec-ref free s)) (piv (cell dv0 p i s))
+                         ((nz1 !i32-vec) (collect-piv-cols dv0 nzcols r-off s 0 w 3 -1 -1))
+                         ((nv1 !f64-vec) (fill-piv-vals dv0 nz1 nzvals r-off 3 (i32-vec-ref nz1 2) 0.0))
+                         ((dv1 !f64-vec) (elim-rows-fmax dv0 nz1 nv1 w (fx+ m 2) i s piv))
+                         (fmax (f64-vec-ref dv1 (fx+ r-off s))))
+                    (if (not (finite-f? fmax)) (Numerical "milp: non-finite LP tableau")
+                      (let* (((dv2 !f64-vec) (divide-sparse dv1 nz1 r-off 3 (i32-vec-ref nz1 2) piv))
+                             (nb (next-tab-bound dv2 bound fmax (f64-vec-ref nv1 0) (abs-f (f64/ 1.0 piv)))))
+                        (if (not (finite-f? nb)) (Numerical "milp: non-finite LP tableau")
+                          (iterate-in dv2 (i32-vec-set basic i fs) (i32-vec-set free s bi) nz1 nv1
+                            m p a b c nil drift (fx- left 1) nb))))))))))))
+
+  ;; Drops the zero artificial coordinate after feasibility or a harmless phase-I roundoff residual.
+  (def- finish-phase1 ((t0 Tableau) (a f64-vec) (b f64-vec) (c f64-vec) (i i64) (left i64)) -> Detailed
+    (let* ((m (tableau-m t0)) (p (tableau-p t0))
+           ((dv !f64-vec) (f64-vec-scale (tableau-d t0) 1.0))
+           (b0 (fast-max-bound dv))
+           ((basic !i32-vec) (clone-i32 (tableau-basic t0) (i32-vec-make m 0) 0 m))
+           ((free !i32-vec) (clone-i32 (tableau-free t0) (i32-vec-make (fx+ p 1) 0) 0 (fx+ p 1)))
+           ((nzcols !i32-vec) (i32-vec-make (fx+ p 8) 0))
+           ((nzvals !f64-vec) (f64-vec-make (fx+ p 6) 0.0)))
+      (if (not (finite-f? b0)) (Numerical "milp: non-finite LP tableau")
+        (finish-phase1-in dv basic free nzcols nzvals m p a b c (tableau-drift t0) i left b0))))
+
+  ;; Zero-multiply column infinity-norm scan advancing col-idx by +w across rows [0..m).
+  (def- column-scale-step ((dv &f64-vec) (col-idx i64) (end-idx i64) (w i64) (best f64)) -> f64
+    (if (fx>= col-idx end-idx) best
+      (let ((v (f64-vec-ref dv col-idx)))
+        (column-scale-step dv (fx+ col-idx w) end-idx w (if (f64= v 0.0) best (max-f best (abs-f v)))))))
+
+  ;; Treats entries within 1e-12 of the column scale (never below 1e-12) as cancellation dust.
+  (def- pivot-floor ((dv &f64-vec) (m i64) (p i64) (s i64)) -> f64
+    (let ((w (fx+ p 2)))
+      (f64* 1e-12 (max-f 1.0 (column-scale-step dv s (fx+ (fx* m w) s) w 0.0)))))
+
+  ;; Unboxed zero-alloc Harris first pass (bound < 0.0 denotes none found), advancing col-idx by +w (zero multiplies!).
+  (def- harris-step-ub ((dv &f64-vec) (col-idx i64) (end-idx i64) (w i64) (rhs-d i64) (dust f64) (bound f64)) -> f64
+    (if (fx>= col-idx end-idx) bound
+      (let ((q (f64-vec-ref dv col-idx)))
+        (if (not (f64> q dust))
+          (harris-step-ub dv (fx+ col-idx w) end-idx w rhs-d dust bound)
+          (let ((r (f64/ (max-f 0.0 (f64+ (f64-vec-ref dv (fx+ col-idx rhs-d)) 1e-12)) q)))
+            (harris-step-ub dv (fx+ col-idx w) end-idx w rhs-d dust (if (f64< bound 0.0) r (min-f r bound))))))))
+
+  ;; Zero-multiply Harris second pass advancing col-idx by +w across rows [0..m).
+  (def- harris-leave-step ((dv &f64-vec) (basic &i32-vec) (col-idx i64) (w i64) (rhs-d i64) (i i64)
+                           (dust f64) (bound f64) (best i64) (pivot-size f64)) -> i64
+    (if (fx>= i (len basic)) best
+      (let ((q (f64-vec-ref dv col-idx)))
+        (if (and (f64> q dust)
+                 (not (f64> (f64/ (max-f 0.0 (f64-vec-ref dv (fx+ col-idx rhs-d))) q) bound))
+                 (or (f64> q pivot-size) (and (f64= q pivot-size) (fx< (i32-vec-ref basic i) (i32-vec-ref basic best)))))
+          (harris-leave-step dv basic (fx+ col-idx w) w rhs-d (fx+ i 1) dust bound i q)
+          (harris-leave-step dv basic (fx+ col-idx w) w rhs-d (fx+ i 1) dust bound best pivot-size)))))
+
+  ;; Blends Harris stability with a periodic exact Bland ratio step on long degenerate sequences.
+  (def- leaving-row ((dv &f64-vec) (basic &i32-vec) (m i64) (p i64) (s i64) (left i64)) -> i64
+    (let* ((w (fx+ p 2)) (end-idx (fx+ (fx* m w) s)) (rhs-d (fx- (fx+ p 1) s))
+           (dust (f64* 1e-12 (max-f 1.0 (column-scale-step dv s end-idx w 0.0))))
+           (bound (harris-step-ub dv s end-idx w rhs-d dust -1.0)))
+      (cond ((f64< bound 0.0) -1)
+        ((fx= (fxand left 63) 0) (leave dv basic m p s 0 -1 0.0 dust))
+        (t (let ((r (harris-leave-step dv basic s w rhs-d 0 dust bound -1 0.0)))
+             (if (fx>= r 0) r (leave dv basic m p s 0 -1 0.0 dust)))))))
+
+  ;; Certifies the direction when the stable ratio test has no eligible pivot, publishing the proved ray and
+  ;; preferring a refined ray with strict slack on tight rows, which lets callers walk roundoff out of an anchor.
+  ;; An exact rational basis ray covers directions whose ratios no bounded denominator recovers.
+  (def- recession-result ((t0 Tableau) (a f64-vec) (b f64-vec) (c f64-vec) (s i64)) -> Detailed
+    (let ((result (ray-result t0 s)))
+      (match result
+        ((Ray x d)
+         (let* ((cost (f64-vec-scale c -1.0)) (ok (primal-ok? a b x 0)) (entering (at (tableau-free t0) s))
+                (refined (if ok (ex/refined-ray a (tableau-m t0) (tableau-basic t0) (tableau-free t0) entering) nil))
+                (strict (if (null refined) nil (ex/recession-ray a b cost nil refined)))
+                (raw (if (and ok (null strict)) (ex/recession-ray a b cost nil d) nil))
+                (exact (if (and ok (null strict) (null raw)) (ex/basis-ray a b cost (tableau-basic t0) (tableau-free t0) entering) nil))
+                (proved (cond ((not ok) nil) ((not (null strict)) strict) ((not (null raw)) raw)
+                          ((null exact) nil) (t (ex/recession-ray a b cost nil exact)))))
+           (if (null proved) (Numerical "milp: recession certificate failed after rejecting small pivots") (Ray x proved))))
+        (_ result))))
+
+  ;; Pivots on a stable coefficient in place (zero allocs, zero acc chain via triangle-inequality bound).
+  (def- step-in ((dv !f64-vec) (basic !i32-vec) (free !i32-vec) (nzcols !i32-vec) (nzvals !f64-vec)
+                 (m i64) (p i64) (a f64-vec) (b f64-vec) (c f64-vec) (phase1 bool) (drift bool)
+                 (left i64) (s i64) (bound f64)) -> Detailed
+    (if (fx= left 0) (Numerical "milp: LP pivot budget exhausted")
+      (let ((r (leaving-row dv basic m p s left)))
+        (if (fx>= r 0)
+          (let* ((bi (i32-vec-ref basic r)) (fs (i32-vec-ref free s)) (w (fx+ p 2)) (r-off (fx* r w))
+                 (piv (cell dv p r s))
+                 ((nz1 !i32-vec) (collect-piv-cols dv nzcols r-off s 0 w 3 -1 -1))
+                 ((nv1 !f64-vec) (fill-piv-vals dv nz1 nzvals r-off 3 (i32-vec-ref nz1 2) 0.0))
+                 ((dv1 !f64-vec) (elim-rows-fmax dv nz1 nv1 w (fx+ m 2) r s piv))
+                 (fmax (f64-vec-ref dv1 (fx+ r-off s))))
+            (if (not (finite-f? fmax)) (Numerical "milp: non-finite LP tableau")
+              (let* (((dv2 !f64-vec) (divide-sparse dv1 nz1 r-off 3 (i32-vec-ref nz1 2) piv))
+                     (nb (next-tab-bound dv2 bound fmax (f64-vec-ref nv1 0) (abs-f (f64/ 1.0 piv)))))
+                (if (not (finite-f? nb)) (Numerical "milp: non-finite LP tableau")
+                  (iterate-in dv2 (i32-vec-set basic r fs) (i32-vec-set free s bi) nz1 nv1
+                    m p a b c phase1 drift (fx- left 1) nb)))))
+          (step-ray (make-tableau dv basic free m p drift) a b c phase1 left s)))))
+
+  ;; With no stable pivot, proves a recession ray, and only then accepts a sub-floor pivot.
+  (def- step-ray ((t0 Tableau) (a f64-vec) (b f64-vec) (c f64-vec) (phase1 bool) (left i64) (s i64)) -> Detailed
+    (let* ((m (tableau-m t0)) (p (tableau-p t0))
+           (ray (if (or phase1 (not (basic-ok? (tableau-d t0) m p (tableau-drift t0))))
+                  (Numerical "milp: invalid basic point for recession")
+                  (recession-result t0 a b c s))))
+      (match ray
+        ((Ray _ _) ray)
+        (_ (let ((tiny (leave (tableau-d t0) (tableau-basic t0) m p s 0 -1 0.0 0.0)))
+             (if (fx>= tiny 0) (repivot t0 a b c phase1 (fx- left 1) tiny s) ray))))))
+
+  ;; A tiny genuine improving reduced cost may still pivot when the exact-scale dual check fails. All workspace
+  ;; vectors (dv, basic, free, nzcols, nzvals) mutate in place; zero-copy transition from Phase I to Phase II!
+  (def- iterate-in ((dv !f64-vec) (basic !i32-vec) (free !i32-vec) (nzcols !i32-vec) (nzvals !f64-vec)
+                    (m i64) (p i64) (a f64-vec) (b f64-vec) (c f64-vec) (phase1 bool) (drift bool)
+                    (left i64) (bound f64)) -> Detailed
+    (let ((s (enter dv free p (if phase1 (fx+ m 1) m) 0 -1 1e-12)))
+      (cond
+        ((fx>= s 0) (step-in dv basic free nzcols nzvals m p a b c phase1 drift left s bound))
+        (phase1
+         (let ((q (cell dv p (fx+ m 1) (fx+ p 1))))
+           (if (and (not (f64> q (drift-floor dv m p drift))) (not (f64< q 0.0)))
+             (finish-phase1-in dv basic free nzcols nzvals m p a b c drift 0 left bound)
+             (end-phase1 (make-tableau dv basic free m p drift) a b c left 8))))
+        ((not (basic-ok? dv m p drift)) (Numerical "milp: LP primal basis drift"))
+        (t (let ((y (prices dv free p m (f64-vec-make m 0.0) 0)))
+             (if (dual-ok? a c y 0) (optimal (make-tableau dv basic free m p drift) a b c y)
+               (let ((small (enter dv free p m 0 -1 0.0)))
+                 (if (fx< small 0) (repaired (make-tableau dv basic free m p drift) a b c y)
+                   (step-in dv basic free nzcols nzvals m p a b c nil drift left small bound)))))))))
+
+  ;; Enters the in-place primal loop from a stored tableau through one private copy.
+  (def- iterate ((t0 Tableau) (a f64-vec) (b f64-vec) (c f64-vec) (phase1 bool) (left i64)) -> Detailed
+    (let* ((m (tableau-m t0)) (p (tableau-p t0))
+           ((dv !f64-vec) (f64-vec-scale (tableau-d t0) 1.0))
+           (b0 (fast-max-bound dv))
+           ((basic !i32-vec) (clone-i32 (tableau-basic t0) (i32-vec-make m 0) 0 m))
+           ((free !i32-vec) (clone-i32 (tableau-free t0) (i32-vec-make (fx+ p 1) 0) 0 (fx+ p 1)))
+           ((nzcols !i32-vec) (i32-vec-make (fx+ p 8) 0))
+           ((nzvals !f64-vec) (f64-vec-make (fx+ p 6) 0.0)))
+      (if (not (finite-f? b0)) (Numerical "milp: non-finite LP tableau")
+        (iterate-in dv basic free nzcols nzvals m p a b c phase1 (tableau-drift t0) left b0))))
+
+  ;; Pivots a stored tableau into a private copy and continues the in-place primal loop.
+  (def- repivot ((t0 Tableau) (a f64-vec) (b f64-vec) (c f64-vec) (phase1 bool) (left i64) (r i64) (s i64)) -> Detailed
+    (let* ((m (tableau-m t0)) (p (tableau-p t0)) (w (fx+ p 2)) (r-off (fx* r w))
+           ((basic !i32-vec) (clone-i32 (tableau-basic t0) (i32-vec-make m 0) 0 m))
+           ((free !i32-vec) (clone-i32 (tableau-free t0) (i32-vec-make (fx+ p 1) 0) 0 (fx+ p 1)))
+           ((nzcols !i32-vec) (i32-vec-make (fx+ p 8) 0))
+           ((nzvals !f64-vec) (f64-vec-make (fx+ p 6) 0.0))
+           (bi (i32-vec-ref basic r)) (fs (i32-vec-ref free s))
+           ((dv0 !f64-vec) (f64-vec-scale (tableau-d t0) 1.0))
+           (b0 (fast-max-bound dv0)))
+      (if (not (finite-f? b0)) (Numerical "milp: non-finite LP tableau")
+        (let* ((piv (cell dv0 p r s))
+               ((nz1 !i32-vec) (collect-piv-cols dv0 nzcols r-off s 0 w 3 -1 -1))
+               ((nv1 !f64-vec) (fill-piv-vals dv0 nz1 nzvals r-off 3 (i32-vec-ref nz1 2) 0.0))
+               ((dv1 !f64-vec) (elim-rows-fmax dv0 nz1 nv1 w (fx+ m 2) r s piv))
+               (fmax (f64-vec-ref dv1 (fx+ r-off s))))
+          (if (not (finite-f? fmax)) (Numerical "milp: non-finite LP tableau")
+            (let* (((dv2 !f64-vec) (divide-sparse dv1 nz1 r-off 3 (i32-vec-ref nz1 2) piv))
+                   (nb (next-tab-bound dv2 b0 fmax (f64-vec-ref nv1 0) (abs-f (f64/ 1.0 piv)))))
+              (if (not (finite-f? nb)) (Numerical "milp: non-finite LP tableau")
+                (iterate-in dv2 (i32-vec-set basic r fs) (i32-vec-set free s bi) nz1 nv1 m p a b c phase1
+                  (tableau-drift t0) left nb))))))))
+
+  ;; Locates the most negative RHS for the initial auxiliary pivot.
+  (def- min-row ((b f64-vec) (i i64) (best i64)) -> i64
+    (if (fx= i (len b)) best
+      (min-row b (fx+ i 1) (if (f64< (f64-vec-ref b i) (f64-vec-ref b best)) i best))))
+
+  ;; Serializes a dictionary as a hint only, never as an authority for solver results.
+  (def- export-hint ((d Tableau)) -> Hint
+    (vec 'simplex-dictionary (tableau-d d) (tableau-basic d) (tableau-free d)))
+
+  ;; Checks the entire partition, including the artificial column sentinel.
+  (def- scan-labels ((basic i32-vec) (free i32-vec) (i i64) (seen !u8-vec)) -> bool
+    (let ((m (len basic)))
+      (if (fx= i (fx+ m (len free))) t
+        (let* ((b (fx< i m)) (k (fx+ 1 (if b (at basic i) (at free (fx- i m))))))
+          (and (fx>= k (if b 1 0)) (fx< k (len seen)) (fx= (at seen k) 0)
+            (scan-labels basic free (fx+ i 1) (put seen k 1)))))))
+
+  ;; The dimensions derive from packed vectors; a forged hint cannot invent them or create aliases.
+  (def- (import-hint a) ((hint a) (m i64) (p i64)) -> (? Tableau)
+    (if (not (and (vecp hint) (fx= (len hint) 4) (eq (slot hint 0) 'simplex-dictionary)
+                  (f64-vecp (slot hint 1)) (i32-vecp (slot hint 2)) (i32-vecp (slot hint 3))))
+      nil
+      (let (((d f64-vec) (slot hint 1))
+            ((b i32-vec) (slot hint 2))
+            ((f i32-vec) (slot hint 3)))
+        (if (and (fx= (len b) m)
+              (fx= (len f) (fx+ p 1))
+              (= (len d) (* (+ m 2) (+ p 2)))
+              (n/finite-vector? d)
+              (scan-labels b f 0 (u8-vec-make (fx+ (fx+ m p) 1) 0)))
+          (make-tableau d b f m p nil)
+          nil))))
+
+  ;; Returns the row-ordered basic identities of a structurally valid dictionary.
+  (def (warm-basic a) ((hint a) (rows int) (cols int)) -> (? i32-vec)
+    (if (and (fixnump rows) (fixnump cols) (fx>= rows 0) (fx>= cols 0)
+             (<= (* (+ rows 2) (+ cols 2)) 16000000))
+      (let ((d (import-hint hint rows cols))) (if (null d) nil (tableau-basic d))) nil))
+
+  ;; Recovers a rigorous lower bound from the selected basis, ignoring all numeric tableau coefficients.
+  (def (basis-bound h) ((a f64-vec) (b f64-vec) (c f64-vec) (hint h)) -> (? f64)
+    (if (> (* (+ (len b) 2) (+ (len c) 2)) 16000000) nil
+      (let ((d (import-hint hint (len b) (len c))))
+        (if (null d) nil (ex/basis-lower-bound a b c (tableau-basic d) (tableau-free d) nil)))))
+
+  ;; Margins for refined duals, tightest first: unshifted, then 2^-50 and 2^-44 of each column's magnitude.
+  (def- refine-margins () -> (list f64) (list 0.0 8.881784197001252e-16 5.684341886080802e-14))
+
+  ;; Returns the bound of the first refined dual of this basis that certifies exactly, trying each margin.
+  ;; A phase-I bound must also be positive to prove infeasibility.
+  (def- ladder-bound ((d Tableau) (a f64-vec) (b f64-vec) (c f64-vec) (y f64-vec) (phase1 bool) (margins (list f64))) -> (? f64)
+    (if (null margins) nil
+      (let* ((z (ex/refined-dual a b c y (tableau-basic d) (tableau-free d) (car margins) phase1))
+             (v (if (null z) nil (ex/dual-lower-bound a b c z))))
+        (if (and (not (null v)) (or (not phase1) (f64> v 0.0))) v (ladder-bound d a b c y phase1 (cdr margins))))))
+
+  ;; A zero reduced cost on a nonbasic column can block every interior margin. A degenerate pivot on it
+  ;; keeps the same dual vertex in a basis whose margins may clear it; tries bounds the pivots.
+  (def- degenerate-bound ((d Tableau) (a f64-vec) (b f64-vec) (c f64-vec) (y f64-vec) (phase1 bool) (tries i64)) -> (? f64)
+    (let ((v (ladder-bound d a b c y phase1 (refine-margins))))
+      (if (or (not (null v)) (fx= tries 0)) v
+        (let* ((z (ex/refined-dual a b c y (tableau-basic d) (tableau-free d) 8.881784197001252e-16 phase1))
+               (s (if (null z) -1 (ex/negative-column a c z (tableau-free d))))
+               (r (if (fx< s 0) -1 (leave (tableau-d d) (tableau-basic d) (tableau-m d) (tableau-p d) s 0 -1 0.0
+                                      (pivot-floor (tableau-d d) (tableau-m d) (tableau-p d) s)))))
+          (if (fx< r 0) nil (degenerate-bound (pivot d r s) a b c y phase1 (fx- tries 1)))))))
+
+  ;; Certifies a refined binary64 dual of the selected basis; works for bases too large for the rational solve.
+  (def (refined-bound h) ((a f64-vec) (b f64-vec) (c f64-vec) (y f64-vec) (hint h)) -> (? f64)
+    (if (> (* (+ (len b) 2) (+ (len c) 2)) 16000000) nil
+      (let ((d (import-hint hint (len b) (len c))))
+        (if (or (null d) (not (fx= (len y) (len b)))) nil (degenerate-bound d a b c y nil 4)))))
+
+  ;; Reads the coefficient of each nonbasic row slack; basic slacks contribute zero.
+  (def- slack-weights ((d Tableau) (r i64) (j i64) (out !f64-vec)) -> !f64-vec
+    (if (fx> j (tableau-p d)) out
+      (let ((k (fx- (at (tableau-free d) j) (tableau-p d))))
+        (slack-weights d r (fx+ j 1) (if (fx< k 0) out (put out k (entry d r j)))))))
+
+  ;; These multipliers are a hint. Cut generation must rederive and check the row against the model.
+  (def (warm-row-prices a) ((hint a) (rows int) (cols int) (row int)) -> (? f64-vec)
+    (if (and (fixnump rows) (fixnump cols) (fixnump row) (fx>= row 0) (fx< row rows)
+             (fx>= cols 0) (<= (* (+ rows 2) (+ cols 2)) 16000000))
+      (let ((d (import-hint hint rows cols)))
+        (if (null d) nil (slack-weights d row 0 (f64-vec-make rows 0.0)))) nil))
+
+  ;; Bare-index unit-stride prefix copy out[i] = src[i] for i in [0..end) (#505 BCE & zero offset add).
+  (def- copy-prefix ((src f64-vec) (out !f64-vec) (i i64) (end i64)) -> !f64-vec
+    (if (fx>= i end) out (copy-prefix src (f64-vec-set out i (f64-vec-ref src i)) (fx+ i 1) end)))
+
+  ;; Copies lanes o..stop-1 of out from src lanes o+delta..; one index keeps the loop eligible for bounds versioning.
+  (def- copy-lanes ((src f64-vec) (out !f64-vec) (o i64) (stop i64) (delta i64)) -> !f64-vec
+    (if (fx>= o stop) out (copy-lanes src (f64-vec-set out o (f64-vec-ref src (fx+ o delta))) (fx+ o 1) stop delta)))
+
+  ;; Seeds the appended row: the RHS column with the incoming right-hand side, a structural nonbasic column with its
+  ;; incoming coefficient, and slack and artificial columns with zero.
+  (def- appended-seed ((d Tableau) (a f64-vec) (rhs f64) (out !f64-vec) (base i64) (j i64)) -> !f64-vec
+    (let ((m (tableau-m d)) (p (tableau-p d)))
+      (if (fx>= j (fx+ p 2)) out
+        (let* ((id (if (fx<= j p) (at (tableau-free d) j) -1))
+               (v (cond ((fx= id -1) (if (fx> j p) rhs 0.0)) ((fx< id p) (f64-vec-ref a (fx+ (fx* m p) id))) (t 0.0))))
+          (appended-seed d a rhs (put out (fx+ base j) v) base (fx+ j 1))))))
+
+  ;; Subtracts alpha times the source lanes k+delta from lanes k..stop-1.
+  (def- sub-scaled ((out !f64-vec) (k i64) (stop i64) (delta i64) (src f64-vec) (alpha f64)) -> !f64-vec
+    (if (fx>= k stop) out
+      (sub-scaled (put out k (f64- (f64-vec-ref out k) (f64* alpha (f64-vec-ref src (fx+ k delta))))) (fx+ k 1) stop delta src alpha)))
+
+  ;; Substitutes the old structural basics into the appended row in row order, skipping exact zero coefficients.
+  (def- appended-rows ((d Tableau) (a f64-vec) (out !f64-vec) (base i64) (i i64)) -> !f64-vec
+    (let ((m (tableau-m d)) (p (tableau-p d)))
+      (if (fx>= i m) out
+        (let ((id (at (tableau-basic d) i)))
+          (if (fx< id p)
+            (let ((alpha (f64-vec-ref a (fx+ (fx* m p) id))))
+              (if (f64= alpha 0.0)
+                (appended-rows d a out base (fx+ i 1))
+                (appended-rows d a (sub-scaled out base (fx+ base (fx+ p 2)) (fx- (fx* i (fx+ p 2)) base)
+                                     (tableau-d d) alpha) base (fx+ i 1))))
+            (appended-rows d a out base (fx+ i 1)))))))
+
+  ;; The nonbasic column holding the artificial variable, or -1.
+  (def- artificial-column ((free i32-vec) (j i64)) -> i64
+    (cond ((fx>= j (len free)) -1) ((fx= (at free j) -1) j) (t (artificial-column free (fx+ j 1)))))
+
+  ;; Copies the parent rows and inserts the substituted inequality immediately before its objective; the phase-I row
+  ;; and the artificial column of the new row stay zero.
+  (def- append-cells ((d Tableau) (a f64-vec) (rhs f64) (out !f64-vec)) -> !f64-vec
+    (let* ((m (tableau-m d)) (w (fx+ (tableau-p d) 2)) (src (tableau-d d)) (base (fx* m w))
+           ((top !f64-vec) (copy-prefix src out 0 base))
+           ((obj !f64-vec) (copy-lanes src top (fx+ base w) (fx+ base (fx* 2 w)) (fx- 0 w)))
+           ((row !f64-vec) (appended-rows d a (appended-seed d a rhs obj base 0) base 0))
+           (art (artificial-column (tableau-free d) 0)))
+      (if (fx< art 0) row (put row (fx+ base art) 0.0))))
+
+  ;; Appends the bound row to a private copy of the hint, giving its slack a zero objective coefficient so the
+  ;; dictionary stays dual feasible, and reoptimizes it in place by dual simplex.
+  (def- dual-warm ((d Tableau) (a f64-vec) (b f64-vec) (c f64-vec) (left i64)) -> Detailed
+    (let* ((m (tableau-m d)) (p (tableau-p d)) (w (fx+ p 2)) (size (fx* (fx+ m 3) w))
+           ((dv !f64-vec) (append-cells d a (f64-vec-ref b m) (f64-vec-make size 0.0)))
+           (b0 (fast-max-bound dv))
+           ((basic !i32-vec) (append-labels (tableau-basic d) (labels (i32-vec-make (fx+ m 1) 0) 0 p) 0))
+           ((free !i32-vec) (clone-i32 (tableau-free d) (i32-vec-make (fx+ p 1) 0) 0 (fx+ p 1)))
+           ((nzcols !i32-vec) (i32-vec-make (fx+ p 8) 0))
+           ((nzvals !f64-vec) (f64-vec-make (fx+ p 6) 0.0)))
+      (if (not (finite-f? b0))
+        (Numerical "milp: non-finite warm dictionary")
+        (dual-iterate-in dv basic free nzcols nzvals (fx+ m 1) p a b c left b0))))
+
+  ;; Copies the historical basic labels, leaving the new last entry as the new slack.
+  (def- append-labels ((old i32-vec) (out !i32-vec) (i i64)) -> !i32-vec
+    (if (fx>= i (len old)) out (append-labels old (put out i (at old i)) (fx+ i 1))))
+
+  ;; Zero-multiply Dual Bland scan advancing rhs-idx by +w across rows [i..m).
+  (def- dual-leave-step ((dv &f64-vec) (basic &i32-vec) (rhs-idx i64) (w i64) (i i64) (best i64)) -> i64
+    (if (fx>= i (len basic)) best
+      (let ((pick (and (f64< (f64-vec-ref dv rhs-idx) -1e-12)
+                    (or (fx< best 0) (fx< (i32-vec-ref basic i) (i32-vec-ref basic best))))))
+        (dual-leave-step dv basic (fx+ rhs-idx w) w (fx+ i 1) (if pick i best)))))
+
+  ;; Dual Bland chooses the smallest-labelled negative basic row.
+  (def- dual-leave ((dv &f64-vec) (basic &i32-vec) (p i64)) -> i64
+    (dual-leave-step dv basic (fx+ p 1) (fx+ p 2) 0 -1))
+
+  ;; Zero-multiply row infinity-norm scan over non-artificial entries of row r-off (#505 BCE).
+  (def- row-scale-off ((dv &f64-vec) (free &i32-vec) (r-off i64) (j i64) (end i64) (best f64)) -> f64
+    (cond
+      ((fx>= j end) best)
+      ((fx< (i32-vec-ref free j) 0)
+       (row-scale-off dv free r-off (fx+ j 1) end best))
+      (t
+       (let ((v (f64-vec-ref dv (fx+ r-off j))))
+         (row-scale-off dv free r-off (fx+ j 1) end (if (f64= v 0.0) best (max-f best (abs-f v))))))))
+
+  ;; Minimum dual ratio test using precomputed row offsets r-off and m-off (#505 BCE).
+  (def- dual-enter-off ((dv &f64-vec) (free &i32-vec) (r-off i64) (m-off i64) (j i64) (best i64)
+                        (neg-dust f64) (ratio f64)) -> i64
+    (if (fx>= j (len free)) best
+      (let ((v (f64-vec-ref dv (fx+ r-off j))))
+        (if (or (not (f64< v neg-dust)) (fx< (i32-vec-ref free j) 0))
+          (dual-enter-off dv free r-off m-off (fx+ j 1) best neg-dust ratio)
+          (let* ((q (f64/ (max-f 0.0 (f64-vec-ref dv (fx+ m-off j))) (f64- 0.0 v)))
+                 (pick (or (fx< best 0) (f64< q ratio)
+                         (and (f64= q ratio) (fx< (i32-vec-ref free j) (i32-vec-ref free best))))))
+            (dual-enter-off dv free r-off m-off (fx+ j 1) (if pick j best) neg-dust (if pick q ratio)))))))
+
+  ;; Extracts negative Farkas multipliers from an infeasible dual-simplex row r for exact Farkas certification.
+  (def- dual-row-farkas ((dv &f64-vec) (free &i32-vec) (p i64) (r i64) (j i64) (out !f64-vec)) -> !f64-vec
+    (if (fx> j p) out
+      (let ((k (fx- (i32-vec-ref free j) p)))
+        (if (fx< k 0)
+          (dual-row-farkas dv free p r (fx+ j 1) out)
+          (let ((v (cell dv p r j)))
+            (dual-row-farkas dv free p r (fx+ j 1)
+              (if (f64> v 0.0) (f64-vec-set out k (f64- 0.0 v)) out)))))))
+
+  ;; Certifies warm dual-simplex infeasibility directly via exact Farkas bound before falling back to cold solve.
+  (def- warm-farkas ((dv &f64-vec) (basic &i32-vec) (free &i32-vec) (a f64-vec) (b f64-vec)
+                     (m i64) (p i64) (r i64)) -> Detailed
+    (let* ((bk (fx- (i32-vec-ref basic r) p))
+           ((y0 !f64-vec) (dual-row-farkas dv free p r 0 (f64-vec-make m 0.0)))
+           (y (if (and (fx>= bk 0) (fx< bk m)) (f64-vec-set y0 bk -1.0) y0))
+           (d (ex/dual-lower-bound a b (f64-vec-make p 0.0) y)))
+      (if (and (not (null d)) (f64> d 0.0)) (Infeasible) (Numerical "milp: warm Farkas certificate failed"))))
+
+  ;; Reoptimizes a warm dictionary in place by dual simplex (zero allocs, zero acc chain via triangle bound).
+  (def- dual-iterate-in ((dv !f64-vec) (basic !i32-vec) (free !i32-vec) (nzcols !i32-vec) (nzvals !f64-vec)
+                         (m i64) (p i64) (a f64-vec) (b f64-vec) (c f64-vec) (left i64) (bound f64)) -> Detailed
+    (let ((r (dual-leave dv basic p)))
+      (cond
+        ((fx< r 0)
+         (let ((y (prices dv free p m (f64-vec-make m 0.0) 0)))
+           (if (dual-ok? a c y 0) (optimal (make-tableau dv basic free m p nil) a b c y)
+             (Numerical "milp: warm dual certificate failed"))))
+        ((fx= left 0) (Numerical "milp: dual pivot budget exhausted"))
+        (t (let* ((w (fx+ p 2)) (r-off (fx* r w)) (m-off (fx* m w))
+                  (dust (f64* 1e-12 (max-f 1.0 (row-scale-off dv free r-off 0 (fx+ p 1) 0.0))))
+                  (s (dual-enter-off dv free r-off m-off 0 -1 (f64- 0.0 dust) 0.0)))
+             (if (fx< s 0) (warm-farkas dv basic free a b m p r)
+               (let* ((bi (i32-vec-ref basic r)) (fs (i32-vec-ref free s)) (piv (cell dv p r s))
+                      ((nz1 !i32-vec) (collect-piv-cols dv nzcols r-off s 0 w 3 -1 -1))
+                      ((nv1 !f64-vec) (fill-piv-vals dv nz1 nzvals r-off 3 (i32-vec-ref nz1 2) 0.0))
+                      ((dv1 !f64-vec) (elim-rows-fmax dv nz1 nv1 w (fx+ m 2) r s piv))
+                      (fmax (f64-vec-ref dv1 (fx+ r-off s))))
+                 (if (not (finite-f? fmax)) (Numerical "milp: non-finite warm dictionary")
+                   (let* (((dv2 !f64-vec) (divide-sparse dv1 nz1 r-off 3 (i32-vec-ref nz1 2) piv))
+                          (nb (next-tab-bound dv2 bound fmax (f64-vec-ref nv1 0) (abs-f (f64/ 1.0 piv)))))
+                     (if (not (finite-f? nb)) (Numerical "milp: non-finite warm dictionary")
+                       (dual-iterate-in dv2 (i32-vec-set basic r fs) (i32-vec-set free s bi) nz1 nv1
+                         m p a b c (fx- left 1) nb)))))))))))
+
+  ;; Starts with the slack basis and introduces the auxiliary variable only if needed; all workspace vectors are affine.
+  (def- cold ((a f64-vec) (b f64-vec) (c f64-vec) (limit i64) (m i64) (p i64) (cells i64) (drift bool)) -> Detailed
+    (let* (((d !f64-vec) (fill a b c (f64-vec-make cells 0.0) m p))
+           (b0 (max-f 1.0 (max-f (fast-max-bound a) (max-f (fast-max-bound b) (fast-max-bound c)))))
+           ((free !i32-vec) (put (labels (i32-vec-make (fx+ p 1) 0) 0 0) p -1))
+           ((basic !i32-vec) (labels (i32-vec-make m 0) 0 p))
+           ((nzcols !i32-vec) (i32-vec-make (fx+ p 8) 0))
+           ((nzvals !f64-vec) (f64-vec-make (fx+ p 6) 0.0))
+           (r (if (fx= m 0) -1 (min-row b 1 0))))
+      (if (and (fx>= r 0) (f64< (f64-vec-ref b r) 0.0))
+        (let* ((bi (i32-vec-ref basic r)) (fs (i32-vec-ref free p)) (w (fx+ p 2)) (r-off (fx* r w))
+               (piv (cell d p r p))
+               ((nz1 !i32-vec) (collect-piv-cols d nzcols r-off p 0 w 3 -1 -1))
+               ((nv1 !f64-vec) (fill-piv-vals d nz1 nzvals r-off 3 (i32-vec-ref nz1 2) 0.0))
+               ((d1 !f64-vec) (elim-rows-fmax d nz1 nv1 w (fx+ m 2) r p piv))
+               (fmax (f64-vec-ref d1 (fx+ r-off p))))
+          (if (not (finite-f? fmax)) (Numerical "milp: non-finite LP tableau")
+            (let* (((d2 !f64-vec) (divide-sparse d1 nz1 r-off 3 (i32-vec-ref nz1 2) piv))
+                   (nb (next-tab-bound d2 b0 fmax (f64-vec-ref nv1 0) (abs-f (f64/ 1.0 piv)))))
+              (if (not (finite-f? nb)) (Numerical "milp: non-finite LP tableau")
+                (iterate-in d2 (i32-vec-set basic r fs) (i32-vec-set free p bi) nz1 nv1 m p a b c t drift (fx- limit 1) nb)))))
+        (iterate-in d basic free nzcols nzvals m p a b c nil drift limit b0))))
+
+  ;; A reversed structural order supplies a second deterministic pivot path after numerical breakdown.
+  (def- reverse-columns ((x f64-vec) (w i64) (i i64) (out !f64-vec)) -> !f64-vec
+    (if (fx= i (len x)) out
+      (let* ((j (fxmod i w)) (k (fx+ (fx- i j) (fx- (fx- w 1) j))))
+        (reverse-columns x w (fx+ i 1) (put out i (f64-vec-ref x k))))))
+
+  ;; Maps reversed structural labels back while keeping slack and artificial labels unchanged.
+  (def- reverse-labels ((ids i32-vec) (w i64) (i i64) (out !i32-vec)) -> !i32-vec
+    (if (fx= i (len ids)) out
+      (let ((j (at ids i)))
+        (reverse-labels ids w (fx+ i 1) (put out i (if (and (fx>= j 0) (fx< j w)) (fx- (fx- w 1) j) j))))))
+
+  ;; Retains the verified dual and resets labels and coordinates after the alternate cold solve.
+  (def- reverse-result ((r Detailed) (w i64)) -> Detailed
+    (match r
+      ((Certified x y gap h)
+       (let* (((b i32-vec) (at h 2)) ((f i32-vec) (at h 3)))
+         (Certified (reverse-columns x w 0 (f64-vec-make w 0.0)) y gap
+           (vec 'simplex-dictionary (at h 1) (reverse-labels b w 0 (i32-vec-make (len b) 0))
+             (reverse-labels f w 0 (i32-vec-make (len f) 0))))))
+      ((Ray x d) (Ray (reverse-columns x w 0 (f64-vec-make w 0.0)) (reverse-columns d w 0 (f64-vec-make w 0.0))))
+      (_ r)))
+
+  ;; Transposes and negates the source matrix for max -b'y subject to -A'y <= -c.
+  (def- transpose-negated ((a f64-vec) (m i64) (p i64) (i i64) (out !f64-vec)) -> !f64-vec
+    (if (fx= i (len a)) out
+      (let ((k (fx+ (fx* (fxmod i m) p) (fx/ i m))))
+        (transpose-negated a m p (fx+ i 1) (put out i (f64- 0.0 (f64-vec-ref a k)))))))
+
+  ;; Both candidates are checked against the original data rather than trusted as optimal pivots.
+  (def- certify-pair ((a f64-vec) (b f64-vec) (c f64-vec) (x f64-vec) (y f64-vec) (hint Hint) (reason str)) -> Detailed
+    (let* ((u (f64-vec-dot c x)) (v (f64-vec-dot b y)) (gap (f64- v u)))
+      (if (and (finite-f? u) (finite-f? v) (primal-ok? a b x 0) (dual-ok? a c y 0)
+               (not (f64> (abs-f gap) (f64* 1e-9 (max-f 1.0 (abs-f u))))))
+        (Certified x y (max-f 0.0 gap) hint) (Numerical reason))))
+
+  ;; Re-establishes dual prices independently when a feasible primal dictionary lost numerical dual accuracy.
+  (def- solve-prices ((raw Detailed) (a f64-vec) (b f64-vec) (c f64-vec) (limit i64) (m i64) (p i64) (cells i64)
+                      (drift bool)) -> Detailed
+    (match raw
+      ((Unpriced x hint reason)
+       (let ((da (transpose-negated a m p 0 (f64-vec-make (len a) 0.0)))
+             (db (f64-vec-scale c -1.0)) (dc (f64-vec-scale b -1.0)))
+         (match (cold da db dc limit p m cells drift)
+           ((Certified y _ _ _) (certify-pair a b c x y hint reason))
+           ((Unpriced y _ _) (certify-pair a b c x y hint reason))
+           (_ (Numerical reason)))))
+      (_ raw)))
+
+  ;; Failure recovery first changes the pivot path, then solves the dual as a separate LP.
+  (def- strict-retry ((a f64-vec) (b f64-vec) (c f64-vec) (limit i64) (m i64) (p i64) (cells i64)) -> Detailed
+    (let ((r (cold a b c limit m p cells nil)))
+      (if (or (fx<= p 1) (match r ((Numerical _) nil) ((Unpriced _ _ _) nil) (_ t)))
+        (solve-prices r a b c limit m p cells nil)
+        (let ((v (cold (reverse-columns a p 0 (f64-vec-make (len a) 0.0)) b
+                   (reverse-columns c p 0 (f64-vec-make p 0.0)) limit m p cells nil)))
+          (match v
+            ((Certified _ _ _ _) (reverse-result v p))
+            ((Ray _ _) (reverse-result v p))
+            ((Infeasible) (Infeasible))
+            (_ (solve-prices r a b c limit m p cells nil)))))))
+
+  ;; Only after every strict path fails, re-solves once with the magnitude-scaled drift floor. Every result
+  ;; still meets the same residual, exact dual-bound and exact ray checks; the strict reason is kept otherwise.
+  (def- cold-retry ((a f64-vec) (b f64-vec) (c f64-vec) (limit i64) (m i64) (p i64) (cells i64)) -> Detailed
+    (let ((r (strict-retry a b c limit m p cells)))
+      (match r
+        ((Numerical reason)
+         (let ((v (solve-prices (cold a b c limit m p cells t) a b c limit m p cells t)))
+           (match v ((Numerical _) r) ((Unpriced _ _ _) r) (_ v))))
+        (_ r))))
+
+  ;; Validates dimensions and budgets before allocating, then attempts dual reoptimization of one appended row.
+  (def (solve-detailed h) ((a f64-vec) (b f64-vec) (c f64-vec) (limit int) (hint h)) -> Detailed
+    (let* ((m (len b)) (p (len c)) (cells (* (+ m 2) (+ p 2))))
+      (cond
+        ((not (and (fixnump limit) (fx>= limit 1) (fx<= limit 33554432)
+                   (= (* m p) (len a)) (fixnump cells) (<= cells 16000000)
+                   (n/finite-vector? a) (n/finite-vector? b) (n/finite-vector? c)))
+         (Numerical "milp: invalid or overflowing LP transform"))
+        (t (let ((d (if (fx> m 0) (import-hint hint (fx- m 1) p) nil)))
+             (if (null d) (cold-retry a b c limit m p cells)
+               (match (dual-warm d a b c limit)
+                 ((Certified x y gap h) (Certified x y gap h))
+                 ((Infeasible) (Infeasible))
+                 (_ (cold-retry a b c limit m p cells))))))))))

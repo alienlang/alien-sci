@@ -1,0 +1,533 @@
+;;; Original-space model and nonnegative-variable two-phase simplex adapter for MILP.
+(module milp_lp
+  (import result :as res)
+  (import milp_tableau :as lp)
+  (import milp_exact :as exact)
+  (import stats_num :as n)
+  (export Model build-model model-a model-b model-c model-integer model-width model-lattice
+    Bounds make-bounds bounds-lo bounds-hi Candidate make-candidate candidate-value candidate-x
+    Probe Dead Pending Bad probe bounds-valid? round-bounds empty-box? branch-index snap certify floor-f ceil-f
+    snapped? has-integer? all-ints-fixed? fix-integers single-unfixed-int)
+
+  ;; Dense constraints are row-major Ax <= b; the byte mask identifies integer coordinates.
+  (struct Model (a f64-vec) (b f64-vec) (c f64-vec) (integer u8-vec) (width i64)
+    (row-scales f64-vec) (integer-rows u8-vec) (lattice bool))
+
+  ;; Avoids gratuitous rescaling of ordinary tableaus, but protects tiny (including subnormal) and huge rows.
+  (def- scale-of ((v f64)) -> f64
+    (cond
+      ((not (f64> v 0.0)) 1.0)
+      ((f64< v 2.2250738585072014e-308)
+       (n/scale2 1.0 (fx- (n/pow2-exp (f64* v 18446744073709551616.0)) 64)))
+      ((or (f64< v 1e-4) (f64> v 1e4)) (n/scale2 1.0 (n/pow2-exp v)))
+      (t 1.0)))
+
+  ;; Computes a row norm without boxing its coefficients.
+  (def- norm ((a f64-vec) (i i64) (end i64) (v f64)) -> f64
+    (if (fx= i end) v (norm a (fx+ i 1) end (n/max-f v (n/abs (f64-vec-ref a i))))))
+
+  ;; The scale includes the RHS, so a tiny coefficient cannot overflow an already large RHS.
+  (def- denominators ((a f64-vec) (b f64-vec) (out !f64-vec) (w i64) (i i64) (k i64)) -> !f64-vec
+    (if (fx= i (len out)) out
+      (let* ((end (fx+ k w)) (normal (norm a k end 0.0)) (hi (n/abs (f64-vec-ref b i)))
+             (scale (if (or (f64> hi 1e150) (f64> normal 1e4) (f64< normal 1e-4))
+                      (scale-of (n/max-f normal hi)) 1.0)))
+        (denominators a b (put out i scale) w (fx+ i 1) end))))
+
+  ;; A nonzero continuous coefficient requires an approximate rather than lattice feasibility check.
+  (def- discrete-row? ((a f64-vec) (flags u8-vec) (off i64) (j i64)) -> bool
+    (or (fx= j (len flags))
+      (and (or (fx= (at flags j) 1) (f64= (f64-vec-ref a (fx+ off j)) 0.0))
+        (discrete-row? a flags off (fx+ j 1)))))
+
+  ;; Preclassifies original rows so repeated incumbent checks do not rescan the integer mask.
+  (def- row-flags ((a f64-vec) (flags u8-vec) (out !u8-vec) (i i64)) -> !u8-vec
+    (if (fx= i (len out)) out
+      (row-flags a flags (put out i (if (discrete-row? a flags (fx* i (len flags)) 0) 1 0)) (fx+ i 1))))
+
+  ;; A nonzero coefficient needs an integer coordinate and a bounded exact objective envelope.
+  (def- lattice? ((c f64-vec) (flags u8-vec) (lo (vec (? f64))) (hi (vec (? f64))) (j i64) (sum f64)) -> bool
+    (if (fx= j (len c)) t
+      (let ((x (f64-vec-ref c j)) (l (at lo j)) (u (at hi j)))
+        (cond
+          ((f64= x 0.0) (lattice? c flags lo hi (fx+ j 1) sum))
+          ((and (fx= (at flags j) 1) (not (null l)) (not (null u)) (f64< (n/abs x) 4503599627370496.0)
+             (f64< (n/abs l) 4503599627370496.0) (f64< (n/abs u) 4503599627370496.0) (f64= x (f64 (f64->int x))))
+           (let ((next (f64+ sum (f64* (n/abs x) (n/max-f (n/abs l) (n/abs u))))))
+             (and (f64< next 1125899906842624.0) (lattice? c flags lo hi (fx+ j 1) next))))
+          (t nil)))))
+
+  ;; Precomputes scales and objective integrality after the API has checked every vector shape.
+  (def build-model ((a f64-vec) (b f64-vec) (c f64-vec) (integer u8-vec) (w i64)
+                    (lo (vec (? f64))) (hi (vec (? f64)))) -> Model
+    (make-model a b c integer w (denominators a b (f64-vec-make (len b) 1.0) w 0 0)
+      (row-flags a integer (u8-vec-make (len b) 0) 0) (lattice? c integer lo hi 0 0.0)))
+
+  ;; Division rather than a reciprocal supports finite subnormal denominators.
+  (def- scaled ((x f64) (by f64)) -> f64
+    (if (f64= by 1.0) x (f64/ x by)))
+
+  ;; Nil means no bound on that side, so non-finite numeric inputs are never sent to simplex.
+  (struct Bounds (lo (vec (? f64))) (hi (vec (? f64))))
+
+  ;; A feasible incumbent is always certified in original coordinates.
+  (struct Candidate (value f64) (x f64-vec))
+
+  ;; An unbounded relaxation carries a feasibility point, not a claimed mixed-integer ray.
+  (data Probe (Dead) (Pending (x f64-vec) (value f64) (ray bool)) (Bad (message str)))
+
+  ;; This range makes ceil, floor, and integer branching exact as doubles.
+  (def- integer-range? ((x f64)) -> bool
+    (and (n/finite? x) (not (f64> (n/abs x) 4503599627370496.0))))
+
+  ;; Converts a finite coordinate within the exact integer branching range downwards.
+  (def floor-f ((x f64)) -> f64
+    (let ((q (f64 (f64->int x)))) (if (f64> q x) (f64- q 1.0) q)))
+
+  ;; Converts a finite coordinate within the exact integer branching range upwards.
+  (def ceil-f ((x f64)) -> f64
+    (let ((q (f64 (f64->int x)))) (if (f64< q x) (f64+ q 1.0) q)))
+
+  ;; Continuous bounds must be finite, and integer coordinates must split exactly.
+  (def- valid-bound? ((v (? f64)) (integer bool)) -> bool
+    (or (null v) (if integer (integer-range? v) (n/finite? v))))
+
+  ;; Checks shape, mask values and all numeric bound lanes before model construction.
+  (def bounds-valid? ((m Model) (box Bounds) (j i64)) -> bool
+    (or (fx= j (model-width m))
+      (let ((tag (at (model-integer m) j)))
+        (and (or (fx= tag 0) (fx= tag 1))
+          (valid-bound? (at (bounds-lo box) j) (fx= tag 1))
+          (valid-bound? (at (bounds-hi box) j) (fx= tag 1))
+          (bounds-valid? m box (fx+ j 1))))))
+
+  ;; Integer hull of the interval tightens the first LP before any branching.
+  (def- round-side ((m Model) (orig (vec (? f64))) (out (!vec (? f64))) (lo bool) (j i64)) -> (!vec (? f64))
+    (if (fx= j (model-width m))
+      out
+      (let* ((x (at orig j))
+             (y
+               (cond
+                 ((or (null x) (fx= 0 (at (model-integer m) j))) x)
+                 (lo (ceil-f x))
+                 (t (floor-f x)))))
+        (round-side m orig (put out j y) lo (fx+ j 1)))))
+
+  ;; Normalizes the two sides without modifying caller-owned vectors.
+  (def round-bounds ((m Model) (box Bounds)) -> Bounds
+    (let ((w (model-width m)))
+      (make-bounds (round-side m (bounds-lo box) (vec-make w nil) t 0)
+        (round-side m (bounds-hi box) (vec-make w nil) nil 0))))
+
+  ;; An empty box needs no LP solve, including after a branch tightens one side.
+  (def empty-box? ((box Bounds) (i i64)) -> bool
+    (and (fx< i (len (bounds-lo box)))
+      (let ((l (at (bounds-lo box) i)) (u (at (bounds-hi box) i)))
+        (or (and (not (null l)) (not (null u)) (f64> l u)) (empty-box? box (fx+ i 1))))))
+
+  ;; Split unrestricted variables and any interval whose shift or span is unsafe.
+  (def- split? ((box Bounds) (j i64)) -> bool
+    (let ((l (at (bounds-lo box) j)) (u (at (bounds-hi box) j)))
+      (cond
+        ((null l) (or (null u) (f64> (n/abs u) 1e150)))
+        ((f64> (n/abs l) 1e150) t)
+        ((null u) nil)
+        (t (not (n/finite? (f64- u l)))))))
+
+  ;; A split coordinate may need its own second, nonnegative column.
+  (def- has-split? ((box Bounds) (j i64)) -> bool
+    (and (fx< j (len (bounds-lo box))) (or (split? box j) (has-split? box (fx+ j 1)))))
+
+  ;; Only split coordinates with a lower bound need the extra lower-bound row block.
+  (def- extra-rows? ((box Bounds) (j i64)) -> bool
+    (and (fx< j (len (bounds-lo box)))
+      (or (and (not (null (at (bounds-lo box) j))) (split? box j)) (extra-rows? box (fx+ j 1)))))
+
+  ;; A straddling interval can bound each split component separately, without cancellation.
+  (def- separate? ((box Bounds) (j i64)) -> bool
+    (let ((l (at (bounds-lo box) j)) (u (at (bounds-hi box) j)))
+      (and (or (null l) (not (f64> l 0.0))) (or (null u) (not (f64< u 0.0))))))
+
+  ;; True when j is fixed to a single unsplit value, so its shifted variable is identically zero.
+  (def- fixed? ((box Bounds) (j i64)) -> bool
+    (let ((l (at (bounds-lo box) j)) (u (at (bounds-hi box) j)))
+      (and (not (split? box j)) (not (null l)) (not (null u)) (f64= l u))))
+
+  ;; Primary variable is added to a finite lower bound, or subtracted from an upper bound.
+  (def- sign ((box Bounds) (j i64)) -> f64
+    (if (and (not (split? box j)) (null (at (bounds-lo box) j)) (not (null (at (bounds-hi box) j)))) -1.0 1.0))
+
+  ;; An origin-centered split avoids multiplying a huge bound into the original RHS.
+  (def- shift ((box Bounds) (j i64)) -> f64
+    (let ((l (at (bounds-lo box) j)) (u (at (bounds-hi box) j)))
+      (cond ((split? box j) 0.0) ((not (null l)) l) ((not (null u)) u) (t 0.0))))
+
+  ;; Largest normalized coefficient magnitude over unfixed variables in row r.
+  (def- active-norm ((m Model) (box Bounds) (r i64) (scale f64) (j i64) (best f64)) -> f64
+    (if (fx= j (model-width m)) best
+      (let ((v (if (fixed? box j) 0.0 (n/abs (scaled (f64-vec-ref (model-a m) (fx+ (fx* r (model-width m)) j)) scale)))))
+        (active-norm m box r scale (fx+ j 1) (n/max-f best v)))))
+
+  ;; Exact Dekker product error for normal operands in [1e-140, 1e140], else 0.0.
+  (def- two-prod-err ((x f64) (y f64) (p f64)) -> f64
+    (let ((ax (n/abs x)) (ay (n/abs y)))
+      (if (and (f64< ax 1e140) (f64< ay 1e140) (f64> ax 1e-140) (f64> ay 1e-140))
+        (let* ((cx (f64* 134217729.0 x)) (xh (f64- cx (f64- cx x))) (xl (f64- x xh))
+               (cy (f64* 134217729.0 y)) (yh (f64- cy (f64- cy y))) (yl (f64- y yh)))
+          (f64+ (f64+ (f64+ (f64- (f64* xh yh) p) (f64* xh yl)) (f64* xl yh)) (f64* xl yl)))
+        0.0)))
+
+  ;; Materializes the affine shift vector of box for exact sign verification under heavy cancellation.
+  (def- shift-vec ((box Bounds) (out !f64-vec) (j i64)) -> f64-vec
+    (if (fx= j (len out)) out (shift-vec box (put out j (shift box j)) (fx+ j 1))))
+
+  ;; Removes the coordinate shift from row r with TwoProduct and Neumaier compensation.
+  (def- shift-rhs ((m Model) (box Bounds) (r i64) (j i64) (sum f64) (comp f64) (mag f64) (scale f64)) -> (values f64 f64)
+    (if (fx= j (model-width m)) (values (f64+ sum comp) mag)
+      (let* ((a (scaled (f64-vec-ref (model-a m) (fx+ (fx* r (model-width m)) j)) scale))
+             (sh (shift box j)) (p (f64* a sh)) (pe (two-prod-err a sh p))
+             (v (f64- 0.0 p)) (s (f64+ sum v))
+             (e (if (f64> (n/abs sum) (n/abs v)) (f64+ (f64- sum s) v) (f64+ (f64- v s) sum))))
+        (shift-rhs m box r (fx+ j 1) s (f64+ comp (f64- e pe)) (f64+ mag (n/abs v)) scale))))
+
+  ;; Computes shifted RHS for row r and checks exact sign when heavy cancellation could flip feasibility.
+  (def- shift-rhs-checked ((m Model) (box Bounds) (r i64) (scale f64) (anorm f64)) -> (values f64 f64)
+    (let ((b0 (scaled (f64-vec-ref (model-b m) r) scale))
+          (int-row (fx= (at (model-integer-rows m) r) 1)))
+      (bind ((sr f64) (mag f64)) (shift-rhs m box r 0 b0 0.0 (n/abs b0) scale)
+        (cond
+          ((or (not (n/finite? sr)) (f64> (n/abs sr) (f64* 1e-10 mag))) (values sr mag))
+          ((and (not int-row) (f64> anorm 0.0) (f64< sr 0.0) (not (f64< sr (f64* -1e-16 mag))))
+           (values 0.0 mag))
+          (t (let* ((sv (shift-vec box (f64-vec-make (model-width m) 0.0) 0))
+                    (sig (exact/residual-sign (model-a m) sv (fx* r (model-width m)) (f64-vec-ref (model-b m) r))))
+               (cond
+                 ((and (fx<= sig 0) (f64< sr 0.0)) (values 0.0 mag))
+                 ((and (fx> sig 0) (not (f64< sr 0.0)) (f64= anorm 0.0)) (values -1.0 mag))
+                 (t (values sr mag)))))))))
+
+  ;; Computes per-node power-of-two rescaling factors over unfixed variables so fixing big-M variables restores row conditioning.
+  (def- node-scales ((m Model) (box Bounds) (out !f64-vec) (r i64)) -> f64-vec
+    (if (fx= r (len (model-b m))) out
+      (let* ((base (f64-vec-ref (model-row-scales m) r))
+             (anorm (active-norm m box r base 0 0.0)))
+        (bind ((sr f64) (mag f64)) (shift-rhs-checked m box r base anorm)
+          (let* ((hi (n/abs sr))
+                 (extra
+                   (cond
+                     ((f64> anorm 0.0)
+                      (if (or (f64> hi 1e150) (f64> anorm 1e4) (f64< anorm 1e-4))
+                        (scale-of (n/max-f anorm hi)) 1.0))
+                     ((and (f64< sr 0.0)
+                        (or (fx= (at (model-integer-rows m) r) 1) (f64> hi (f64* 1e-12 mag))))
+                      (scale-of hi))
+                     (t 1.0))))
+            (node-scales m box (put out r extra) (fx+ r 1)))))))
+
+  ;; Stores nonnegative-coordinate coefficients and any reflected free column, leaving fixed columns zero.
+  (def- row ((m Model) (box Bounds) (extras f64-vec) (out !f64-vec) (r i64) (p i64) (j i64)) -> !f64-vec
+    (cond
+      ((fx= j (model-width m)) out)
+      ((fixed? box j) (row m box extras out r p (fx+ j 1)))
+      (t
+       (let* ((c0 (scaled (f64-vec-ref (model-a m) (fx+ (fx* r (model-width m)) j)) (f64-vec-ref (model-row-scales m) r)))
+              (coef (scaled c0 (f64-vec-ref extras r))) (base (fx* r p))
+              ((out !f64-vec) (put out (fx+ base j) (f64* coef (sign box j)))))
+         (row m box extras (if (split? box j) (put out (fx+ (fx+ base (model-width m)) j) (f64- 0.0 coef)) out)
+           r p (fx+ j 1))))))
+
+  ;; Encodes either one shifted upper bound or the original bound on a split coordinate; fixed variables need no bound row.
+  (def- bound-row ((box Bounds) (out !f64-vec) (off i64) (w i64) (j i64) (lower bool)) -> !f64-vec
+    (let* ((l (at (bounds-lo box) j)) (u (at (bounds-hi box) j)) (k (fx+ off j)) (mirror (fx+ k w)))
+      (cond
+        ((fixed? box j) out)
+        ((split? box j)
+         (cond
+           (lower (cond ((null l) out) ((separate? box j) (put out mirror 1.0)) (t (put (put out k -1.0) mirror 1.0))))
+           ((null u) out)
+           ((separate? box j) (put out k 1.0))
+           (t (put (put out k 1.0) mirror -1.0))))
+        ((or lower (null l) (null u)) out)
+        (t (put out k 1.0)))))
+
+  ;; The final zero row keeps a constraint-free model admissible to the tableau.
+  (def- bound-rows ((box Bounds) (out !f64-vec) (r i64) (p i64) (w i64) (i i64)) -> !f64-vec
+    (if (fx= (fx+ r i) (fx- (fx/ (len out) p) 1)) out
+      (let* ((lower (fx>= i w)) (j (if lower (fx- i w) i)))
+        (bound-rows box (bound-row box out (fx* (fx+ r i) p) w j lower) r p w (fx+ i 1)))))
+
+  ;; Combines shifted original inequalities with a separately constructed bound block.
+  (def- matrix ((m Model) (box Bounds) (extras f64-vec) (out !f64-vec) (p i64) (r i64)) -> !f64-vec
+    (if (fx= r (len (model-b m))) (bound-rows box out r p (model-width m) 0)
+      (matrix m box extras (row m box extras out r p 0) p (fx+ r 1))))
+
+  ;; A split avoids computing a possibly nonrepresentable upper-minus-lower difference.
+  (def- bound-rhs ((box Bounds) (j i64) (lower bool)) -> f64
+    (let ((l (at (bounds-lo box) j)) (u (at (bounds-hi box) j)))
+      (cond
+        ((fixed? box j) 0.0)
+        (lower (if (and (split? box j) (not (null l))) (f64- 0.0 l) 0.0))
+        ((null u) 0.0)
+        ((split? box j) u)
+        ((null l) 0.0)
+        (t (f64- u l)))))
+
+  ;; Builds normalized original and bound right-hand sides in tableau row order.
+  (def- rhs ((m Model) (box Bounds) (extras f64-vec) (out !f64-vec) (i i64)) -> !f64-vec
+    (let* ((r (len (model-b m))) (w (model-width m)))
+      (cond
+        ((fx< i r)
+         (let* ((scale (f64-vec-ref (model-row-scales m) i)) (anorm (active-norm m box i scale 0 0.0)))
+           (bind ((sr f64) (_mag f64)) (shift-rhs-checked m box i scale anorm)
+             (rhs m box extras (put out i (scaled sr (f64-vec-ref extras i))) (fx+ i 1)))))
+        ((fx= i (fx- (len out) 1)) out)
+        (t (let* ((k (fx- i r)) (lower (fx>= k w)) (j (if lower (fx- k w) k)))
+             (rhs m box extras (put out i (bound-rhs box j lower)) (fx+ i 1)))))))
+
+  ;; Negates the minimization objective without scaling away a non-dominant coefficient; fixed coordinates have zero cost.
+  (def- costs ((m Model) (box Bounds) (out !f64-vec) (j i64)) -> !f64-vec
+    (cond
+      ((fx= j (model-width m)) out)
+      ((fixed? box j) (costs m box out (fx+ j 1)))
+      (t
+       (let* ((x (f64-vec-ref (model-c m) j)) ((out !f64-vec) (put out j (f64* (f64- 0.0 x) (sign box j)))))
+         (costs m box (if (split? box j) (put out (fx+ (model-width m) j) x) out) (fx+ j 1))))))
+
+  ;; A direction has the same linear coordinate change as a point, without the affine shift; fixed coordinates stay exact.
+  (def- translate ((m Model) (box Bounds) (y f64-vec) (x !f64-vec) (j i64) (ray bool)) -> !f64-vec
+    (if (fx= j (model-width m)) x
+      (let ((v (if (fixed? box j)
+                 (if ray 0.0 (shift box j))
+                 (let* ((a (f64-vec-ref y j)) (b (if (split? box j) (f64-vec-ref y (fx+ (model-width m) j)) 0.0))
+                        (d (f64- (f64* a (sign box j)) b)))
+                   (if ray d (f64+ (shift box j) d))))))
+        (translate m box y (put x j v) (fx+ j 1) ray))))
+
+  ;; Feasibility checks never pass a non-finite or out-of-domain integer coordinate to rounding.
+  (def- well-formed-point? ((m Model) (x f64-vec) (j i64)) -> bool
+    (or (fx= j (model-width m))
+      (let ((v (f64-vec-ref x j)))
+        (and (if (fx= (at (model-integer m) j) 1) (integer-range? v) (n/finite? v))
+          (well-formed-point? m x (fx+ j 1))))))
+
+  ;; Publishes an LP point with its original objective, rejecting gaps widened by shift cancellation.
+  (def- point ((m Model) (box Bounds) (solution f64-vec) (gap f64) (ray bool)) -> Probe
+    (let* ((x (translate m box solution (f64-vec-make (model-width m) 0.0) 0 nil))
+           (cx (if ray 0.0 (f64-vec-dot (model-c m) x)))
+           (v (if ray 0.0 (f64- cx gap))))
+      (cond
+        ((not (and (n/finite? v) (well-formed-point? m x 0))) (Bad "milp: unusable LP point"))
+        ((and (not ray) (f64> gap (f64* 1e-9 (n/max-f 1.0 (n/abs cx))))) (Bad "milp: LP primal-dual gap"))
+        (t (Pending x v ray)))))
+
+  ;; A ray must stay inside every original box face for all nonnegative step sizes.
+  (def- ray-box? ((box Bounds) (d f64-vec) (j i64)) -> bool
+    (or (fx= j (len d))
+      (let ((x (f64-vec-ref d j)))
+        (and (or (null (at (bounds-lo box) j)) (not (f64< x 0.0)))
+          (or (null (at (bounds-hi box) j)) (not (f64> x 0.0)))
+          (ray-box? box d (fx+ j 1))))))
+
+  ;; Certifies recession against the original rows strictly with exact dyadic signs.
+  (def- ray-rows? ((m Model) (d f64-vec) (i i64)) -> bool
+    (or (fx= i (len (model-b m)))
+      (and (fx<= (exact/residual-sign (model-a m) d (fx* i (model-width m)) 0.0) 0)
+        (ray-rows? m d (fx+ i 1)))))
+
+  ;; True when d is an exact improving recession direction in original coordinates.
+  (def- ray-valid? ((m Model) (box Bounds) (d f64-vec)) -> bool
+    (and (n/finite-vector? d) (ray-box? box d 0) (ray-rows? m d 0)
+      (fx< (exact/residual-sign (model-c m) d 0 0.0) 0)))
+
+  ;; Tallies per-coordinate nudge signs across rows violated by candidate ray d.
+  (def- vote-row ((a f64-vec) (d f64-vec) (off i64) (votes !i64-vec) (j i64)) -> !i64-vec
+    (if (fx= j (len d)) votes
+      (let ((prod (f64* (f64-vec-ref a (fx+ off j)) (f64-vec-ref d j))))
+        (vote-row a d off
+          (cond
+            ((f64> prod 0.0) (put votes j (fx+ (i64-vec-ref votes j) 1)))
+            ((f64< prod 0.0) (put votes j (fx- (i64-vec-ref votes j) 1)))
+            (t votes))
+          (fx+ j 1)))))
+
+  ;; Scans all rows to gather nudge votes for exact inequality-face ray repair.
+  (def- nudge-votes ((m Model) (d f64-vec) (votes !i64-vec) (i i64)) -> i64-vec
+    (if (fx= i (len (model-b m))) votes
+      (let ((off (fx* i (model-width m))))
+        (if (fx> (exact/residual-sign (model-a m) d off 0.0) 0)
+          (nudge-votes m d (vote-row (model-a m) d off votes 0) (fx+ i 1))
+          (nudge-votes m d votes (fx+ i 1))))))
+
+  ;; Applies a sign-preserving multiplicative nudge to candidate ray d without crossing any box face.
+  (def- apply-nudge ((d f64-vec) (votes i64-vec) (eps f64) (out !f64-vec) (j i64)) -> f64-vec
+    (if (fx= j (len d)) out
+      (let* ((v (f64-vec-ref d j)) (vt (i64-vec-ref votes j))
+             (nv (cond ((fx> vt 0) (f64* v (f64- 1.0 eps)))
+                   ((fx< vt 0) (f64* v (f64+ 1.0 eps)))
+                   (t v))))
+        (apply-nudge d votes eps (put out j nv) (fx+ j 1)))))
+
+  ;; Builds one nudged candidate ray from exact row-violation votes.
+  (def- nudge-ray ((m Model) (d f64-vec) (eps f64)) -> f64-vec
+    (let ((w (len d)))
+      (apply-nudge d (nudge-votes m d (i64-vec-make w 0) 0) eps (f64-vec-make w 0.0) 0)))
+
+  ;; Searches exact rationalized and sign-preserving nudged variants of d, accepting only an exact ray proof.
+  (def- find-exact-ray ((m Model) (box Bounds) (d f64-vec)) -> (? f64-vec)
+    (if (ray-valid? m box d) d
+      (let ((r1 (exact/rationalize-vec d 1000)))
+        (if (and (not (null r1)) (ray-valid? m box r1)) r1
+          (let ((r2 (exact/rationalize-vec d 1000000)))
+            (if (and (not (null r2)) (ray-valid? m box r2)) r2
+              (let ((n1 (nudge-ray m d 1e-12)))
+                (if (ray-valid? m box n1) n1
+                  (let ((n2 (nudge-ray m d 1e-9)))
+                    (if (ray-valid? m box n2) n2
+                      (let ((n3 (nudge-ray m d 1e-6)))
+                        (if (ray-valid? m box n3) n3 nil))))))))))))
+
+  ;; True when stepping by an integer multiple of d preserves integrality of every integer coordinate.
+  (def- int-dir? ((m Model) (d f64-vec) (j i64)) -> bool
+    (or (fx= j (model-width m))
+      (let ((v (f64-vec-ref d j)))
+        (and (or (fx= (at (model-integer m) j) 0) (and (integer-range? v) (f64= v (floor-f v))))
+          (int-dir? m d (fx+ j 1))))))
+
+  ;; Computes x + step * d in original coordinates.
+  (def- add-scaled ((x f64-vec) (d f64-vec) (step f64) (out !f64-vec) (j i64)) -> f64-vec
+    (if (fx= j (len x)) out
+      (add-scaled x d step (put out j (f64+ (f64-vec-ref x j) (f64* step (f64-vec-ref d j)))) (fx+ j 1))))
+
+  ;; Steps a boundary point along an exact recession ray to find an exact feasible witness point when one exists.
+  (def- try-ray-witness ((m Model) (box Bounds) (x f64-vec) (d f64-vec) (steps (list f64))) -> f64-vec
+    (if (null steps) x
+      (let ((cand (add-scaled x d (car steps) (f64-vec-make (len x) 0.0) 0)))
+        (if (and (well-formed-point? m cand 0) (in-box? m cand box t 0) (in-rows? m cand t 0))
+          cand (try-ray-witness m box x d (cdr steps))))))
+
+  ;; An independently exact-checked direction rules out any false ray from scaling or pivotal roundoff.
+  (def- ray-point ((m Model) (box Bounds) (x f64-vec) (direction f64-vec)) -> Probe
+    (let* ((d (translate m box direction (f64-vec-make (model-width m) 0.0) 0 t))
+           (exact-d (if (n/finite-vector? d) (find-exact-ray m box d) nil)))
+      (if (null exact-d) (Bad "milp: LP recession certificate failed")
+        (let ((x0 (translate m box x (f64-vec-make (model-width m) 0.0) 0 nil)))
+          (cond
+            ((not (well-formed-point? m x0 0)) (Bad "milp: unusable LP point"))
+            ((and (in-box? m x0 box t 0) (in-rows? m x0 t 0)) (Pending x0 0.0 t))
+            ((int-dir? m exact-d 0)
+             (let* ((steps (if (has-integer? m 0) (list 1.0 16.0 1024.0 1048576.0 1073741824.0)
+                             (list 1e-6 1e-3 1.0 16.0 1024.0 1048576.0 1073741824.0 1099511627776.0)))
+                    (x1 (try-ray-witness m box x0 exact-d steps)))
+               (Pending x1 0.0 t)))
+            (t (Pending x0 0.0 t)))))))
+
+  ;; Solves one LP relaxation, distinguishing infeasibility from unresolved numerical failures.
+  (def probe ((m Model) (box Bounds) (pivots i64)) -> Probe
+    (if (empty-box? box 0) (Dead)
+      (let* ((w (model-width m)) (p (fx* w (if (has-split? box 0) 2 1)))
+             (rows (fx+ (fx+ (len (model-b m)) (fx* w (if (extra-rows? box 0) 2 1))) 1))
+             (extras (node-scales m box (f64-vec-make (len (model-b m)) 1.0) 0))
+             (a (matrix m box extras (f64-vec-make (fx* p rows) 0.0) p 0))
+             (b (rhs m box extras (f64-vec-make rows 0.0) 0)) (c (costs m box (f64-vec-make p 0.0) 0)))
+        (match (lp/solve-lp a b c pivots
+                 (exact/make-farkasctx (model-a m) (model-b m) (bounds-lo box) (bounds-hi box)
+                   (model-row-scales m) extras))
+          ((lp/LpOptimal x gap) (point m box x gap nil))
+          ((lp/LpRay x d) (ray-point m box x d))
+          ((lp/LpInfeasible) (Dead))
+          ((lp/LpNumerical e) (Bad e))))))
+
+  ;; Most-fractional branching over integer coordinates strictly inside box, guaranteeing every child shrinks the box.
+  (def branch-index ((m Model) (box Bounds) (x f64-vec) (j i64) (best i64) (gap f64)) -> i64
+    (cond
+      ((fx= j (model-width m)) best)
+      ((fx= 0 (at (model-integer m) j)) (branch-index m box x (fx+ j 1) best gap))
+      (t (let* ((v (f64-vec-ref x j)) (l (at (bounds-lo box) j)) (u (at (bounds-hi box) j))
+                (inside (and (or (null l) (f64> v l)) (or (null u) (f64< v u))))
+                (d (if inside (n/min-f (f64- v (floor-f v)) (f64- (ceil-f v) v)) 0.0)))
+           (if (f64> d gap) (branch-index m box x (fx+ j 1) j d) (branch-index m box x (fx+ j 1) best gap))))))
+
+  ;; Returns exact integer lanes in an incumbent, rather than tolerance-fractional lanes.
+  (def snap ((m Model) (x f64-vec) (out !f64-vec) (j i64)) -> !f64-vec
+    (if (fx= j (model-width m)) out
+      (let* ((v (f64-vec-ref x j)) (q (if (fx= 0 (at (model-integer m) j)) v
+                                      (let ((l (floor-f v))) (if (f64< (f64- v l) 0.5) l (ceil-f v))))))
+        (snap m x (put out j q) (fx+ j 1)))))
+
+  ;; True when snapping changed any coordinate, including coordinates that drifted at or past box bounds.
+  (def snapped? ((x f64-vec) (exact f64-vec) (j i64)) -> bool
+    (and (fx< j (len x))
+      (or (not (f64= (f64-vec-ref x j) (f64-vec-ref exact j))) (snapped? x exact (fx+ j 1)))))
+
+  ;; True when the model declares at least one integer variable.
+  (def has-integer? ((m Model) (j i64)) -> bool
+    (and (fx< j (model-width m)) (or (fx= (at (model-integer m) j) 1) (has-integer? m (fx+ j 1)))))
+
+  ;; True when every integer coordinate is already fixed to a single value in box.
+  (def all-ints-fixed? ((m Model) (box Bounds) (j i64)) -> bool
+    (or (fx= j (model-width m))
+      (and (or (fx= (at (model-integer m) j) 0) (fixed? box j)) (all-ints-fixed? m box (fx+ j 1)))))
+
+  ;; Copies one bound side with every integer coordinate tightened to x without ever widening box.
+  (def- fix-side ((m Model) (orig (vec (? f64))) (x f64-vec) (out (!vec (? f64))) (lo bool) (j i64)) -> (!vec (? f64))
+    (if (fx= j (model-width m)) out
+      (let* ((cur (at orig j))
+             (v (if (fx= (at (model-integer m) j) 0) cur
+                  (let ((q (f64-vec-ref x j)))
+                    (cond ((null cur) q) (lo (n/max-f cur q)) (t (n/min-f cur q)))))))
+        (fix-side m orig x (put out j v) lo (fx+ j 1)))))
+
+  ;; Returns box intersected with all integer coordinates fixed to x for exact continuous re-verification.
+  (def fix-integers ((m Model) (box Bounds) (x f64-vec)) -> Bounds
+    (let ((w (model-width m)))
+      (make-bounds (fix-side m (bounds-lo box) x (vec-make w nil) t 0)
+        (fix-side m (bounds-hi box) x (vec-make w nil) nil 0))))
+
+  ;; Returns the unique unfixed integer coordinate index in box, -1 if none, or -2 if more than one.
+  (def single-unfixed-int ((m Model) (box Bounds) (j i64) (found i64)) -> i64
+    (cond
+      ((fx= j (model-width m)) found)
+      ((and (fx= (at (model-integer m) j) 1) (not (fixed? box j)))
+       (if (fx>= found 0) -2 (single-unfixed-int m box (fx+ j 1) j)))
+      (t (single-unfixed-int m box (fx+ j 1) found))))
+
+  ;; Integer coordinates, ray witnesses, and snapped points may not cross a box bound by even one ulp.
+  (def- in-box? ((m Model) (x f64-vec) (box Bounds) (strict bool) (j i64)) -> bool
+    (or (fx= j (len x))
+      (let* ((v (f64-vec-ref x j)) (l (at (bounds-lo box) j)) (u (at (bounds-hi box) j))
+             (eps (if (or strict (fx= (at (model-integer m) j) 1)) 0.0 1e-9)))
+        (and (or (null l) (not (f64> (f64- l v) (f64* eps (n/max-f 1.0 (n/abs l))))))
+          (or (null u) (not (f64> (f64- v u) (f64* eps (n/max-f 1.0 (n/abs u))))))
+          (in-box? m x box strict (fx+ j 1))))))
+
+  ;; Neumaier summation in normalized row units, returning both residual and active product magnitude.
+  (def- residual ((a f64-vec) (x f64-vec) (off i64) (denom f64) (j i64)
+                  (sum f64) (comp f64) (scale f64)) -> (values f64 f64)
+    (if (fx= j (len x)) (values (f64+ sum comp) scale)
+      (let* ((v (f64* (scaled (f64-vec-ref a (fx+ off j)) denom) (f64-vec-ref x j))) (s (f64+ sum v))
+             (e (if (f64> (n/abs sum) (n/abs v)) (f64+ (f64- sum s) v) (f64+ (f64- v s) sum))))
+        (residual a x off denom (fx+ j 1) s (f64+ comp e) (f64+ scale (n/abs v))))))
+
+  ;; Integer rows and strict checks use exact signs; continuous rows check exact dyadic residuals against a bounded tolerance.
+  (def- row-ok? ((m Model) (x f64-vec) (i i64) (strict bool)) -> bool
+    (let* ((a (model-a m)) (off (fx* i (model-width m))) (b (f64-vec-ref (model-b m) i)))
+      (if (or strict (fx= (at (model-integer-rows m) i) 1))
+        (fx<= (exact/residual-sign a x off b) 0)
+        (let* ((denom (f64-vec-ref (model-row-scales m) i)) (bs (scaled b denom)))
+          (bind ((_r f64) (sc f64)) (residual a x off denom 0 (f64- 0.0 bs) 0.0 (n/abs bs))
+            (let* ((cap (if (f64< denom 1.0) (n/max-f 1.0 (n/abs bs)) (n/max-f (f64/ 1.0 denom) (n/abs bs))))
+                   (tol-norm (f64* 1e-9 (if (n/finite? sc) (n/min-f sc cap) cap)))
+                   (tol (f64* tol-norm denom)))
+              (if (and (n/finite? tol) (f64> tol 0.0))
+                (exact/residual-within? a x off b tol)
+                (fx<= (exact/residual-sign a x off b) 0))))))))
+
+  ;; Rechecks original rows independently of the transformed basis.
+  (def- in-rows? ((m Model) (x f64-vec) (strict bool) (i i64)) -> bool
+    (or (fx= i (len (model-b m))) (and (row-ok? m x i strict) (in-rows? m x strict (fx+ i 1)))))
+
+  ;; Reports a certified feasible point; ray witnesses and strict snaps always require exact row/box signs.
+  (def certify ((m Model) (box Bounds) (x f64-vec) (ray bool) (strict bool)) -> (res/Option Candidate)
+    (let ((v (if ray 0.0 (f64-vec-dot (model-c m) x))) (exact-check (or ray strict)))
+      (if (and (n/finite? v) (in-box? m x box exact-check 0) (in-rows? m x exact-check 0))
+        (res/Some (make-candidate v x)) (res/None)))))

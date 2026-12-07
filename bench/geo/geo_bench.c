@@ -1,4 +1,4 @@
-/* bench/geo/geo_bench.c -- C -O3 arm of the exp.geo cross-language benchmark (see bench/geo/run.aln).
+/* bench/geo/geo_bench.c -- C -O3 arm of the geo cross-language benchmark (see bench/geo/run.aln).
  * Same data (shared 48-bit LCG), same algorithms (bucket sort of (k1, k2, id) triples, STR packing, best-first
  * k-NN, Delaunator sweep with exact predicates, monotone chain, crossing-number PIP, validating WKB codec) and the
  * same RESULT line as bench/geo/geo_bench.aln.  Build: cc -O3 -o geo_bench_c geo_bench.c -lm
@@ -626,7 +626,7 @@ static uint32_t rd32(const uint8_t *p, int be) {
   return be ? ((uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3])
             : ((uint32_t)p[3] << 24 | (uint32_t)p[2] << 16 | (uint32_t)p[1] << 8 | p[0]);
 }
-/* full validation as exp.geo_io: header, counts against the remaining bytes and limits, finite coordinates,
+/* full validation as geo_io: header, counts against the remaining bytes and limits, finite coordinates,
  * no trailing bytes. Returns 0 on success. */
 static int wkb_decode_polygon(const uint8_t *s, size_t len, Poly *out) {
   if (len < 5 || s[0] > 1) return -1;

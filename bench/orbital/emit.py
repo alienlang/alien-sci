@@ -21,7 +21,7 @@ NK, NL, NP = 200_000, 20_000, 200
 
 
 def tables():
-    source = (HERE / '../../lib/exp/orbit_prop.aln').read_text()
+    source = (HERE / '../../lib/orbit_prop.aln').read_text()
     out = []
     for name, size in [('dop-table', 102), ('sym-table', 8)]:
         found = re.search(r'\(def- ' + name + r' \(\) -> f64-vec\s*\(table\s+([^()]*)\)\)', source)

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""bench/geo/geo_bench.py -- CPython arm of the exp.geo cross-language benchmark (see bench/geo/run.aln).
+"""bench/geo/geo_bench.py -- CPython arm of the geo cross-language benchmark (see bench/geo/run.aln).
 
 Same data (shared 48-bit LCG), algorithms and RESULT line as bench/geo/geo_bench.c for rtree, hull, pip and wkb
 (the Delaunay workload has no Python arm).  Sorting uses CPython's built-in list.sort on (k1, k2, id) tuples: it is

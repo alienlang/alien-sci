@@ -1,18 +1,18 @@
 # bench/sat: Certified SAT, weighted MaxSAT and exact cover
 
-This suite measures the pure zero-capability CDCL engine of [`exp.sat`](../../lib/exp/README.md#expsat-sataln)
+This suite measures the pure zero-capability CDCL engine of [`sat`](../../lib/README.md#sat-sataln)
 against implementations of **the same search** in C, Rust, Go, Node.js and Python. Every entrant makes the same
 decisions in the same order, so conflict, decision, propagation, restart, reduction and deletion counts agree
 exactly on every instance, and the timings compare implementations of one algorithm rather than different
-heuristics. Instances come from the deterministic generators of [`exp.sat_gen`](../../lib/exp/sat_gen.aln), so the
+heuristics. Instances come from the deterministic generators of [`sat_gen`](../../lib/sat_gen.aln), so the
 repository holds no CNF fixtures.
 
 | File | Role |
 | --- | --- |
 | [`run.aln`](run.aln) | Benchmark runner: builds the entrants, certifies every answer, then times interleaved pinned rounds |
 | [`differential.aln`](differential.aln) | Soundness driver: compiler configurations, the C comparator, the legacy API and a baseline revision |
-| [`sat_alien.aln`](sat_alien.aln) | Alien entrant (`exp.sat/sat-solve-flat`); `check` self-certifies, `drat PROOF` checks another solver's proof |
-| [`sat_legacy.aln`](sat_legacy.aln) | Legacy-API entrant (`sat-solve-opts`), buildable against older revisions of `lib/exp/sat.aln` |
+| [`sat_alien.aln`](sat_alien.aln) | Alien entrant (`sat/sat-solve-flat`); `check` self-certifies, `drat PROOF` checks another solver's proof |
+| [`sat_legacy.aln`](sat_legacy.aln) | Legacy-API entrant (`sat-solve-opts`), buildable against older revisions of `lib/sat.aln` |
 | [`diff_cases.aln`](diff_cases.aln), [`diff_legacy.aln`](diff_legacy.aln) | Per-configuration case runners of the differential |
 | [`fuzz.aln`](fuzz.aln) | Hostile DIMACS/DRAT fuzzer |
 | [`cdcl.c`](cdcl.c), [`cdcl.rs`](cdcl.rs), [`cdcl.go`](cdcl.go), [`cdcl.js`](cdcl.js), [`cdcl.py`](cdcl.py) | CDCL comparators implementing the specification below |
@@ -74,7 +74,7 @@ Both scripts need `build/alien` (or `--compiler`), GNU time at `/usr/bin/time` (
 
 **Certification before timing.** For every instance the runner solves with the C comparator and certifies its
 answer independently: a SAT model is re-evaluated against every clause, an UNSAT answer's DRAT proof is replayed
-by the RUP checker of `exp.sat` (`sat_alien drat`). Every other entrant must then report the same status and
+by the RUP checker of `sat` (`sat_alien drat`). Every other entrant must then report the same status and
 identical search counters, and each reported model is re-checked; the Alien entrant also certifies its own answer
 in process (`sat_alien check`: the model re-evaluated, its proof log replayed). Only then do the timed rounds run,
 interleaved (the entrant order rotates every round) and pinned with `taskset`, with `/proc/loadavg` printed before

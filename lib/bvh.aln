@@ -1,0 +1,423 @@
+;;; lib/bvh.aln -- BVH ray queries: closest hit, any hit and the exact brute-force oracle
+;;; Usage:
+;;;   (import bvh :as bvh)
+;;;   (bvh/bvh-build mesh)                                  ; -> (res/Result Bvh str)
+;;;   (bvh/bvh-intersect b (bvh/ray ox oy oz dx dy dz 0.0 1e30))   ; -> Hit (hit-tri -1 on a miss)
+;;;   (bvh/bvh-any-hit b r)                                 ; -> bool (shadow-ray early exit)
+;;;   Compile with: build/alien --lib-dir lib --caps none --strict-types -O2 --file app.aln ...
+;;;
+;;; 100% pure (`--caps none --strict-types`). Traversal is one stackless loop over per-octant skip links (no
+;;; recursion, no allocation per ray), sign-based slab tests and front-to-back ordering by split axis. Slab
+;;; tests treat the NaN of a zero direction component on a box plane as unconstrained, so dir == 0 rays work.
+;;; Moller-Trumbore accepts a hit only with u, v, u + v inside [0, 1] (NaN-safe comparisons), t inside
+;;; [tmin, tmax] and t inside the slab interval of the triangle's padded box. Node boxes are exact unions of
+;;; those padded boxes, so the node test can never cull an acceptable hit; with ties broken by the lower
+;;; original triangle index, bvh-intersect returns exactly the brute-force answer for every ray. Rays with
+;;; NaN/Inf components, a zero direction or tmin > tmax miss without raising.
+
+(module bvh
+  (export Bvh bvh-p bvh-node-bounds bvh-node-meta bvh-tri-verts bvh-tri-bounds bvh-tri-ids
+          bvh-node-count bvh-tri-count bvh-depth bvh-pad bvh-sah-cost bvh-leaf-count
+          BvhConfig default-bvh-config bvh-config bvh-build bvh-build-cfg bvh-check
+          Ray make-ray ray-p ray-ox ray-oy ray-oz ray-dx ray-dy ray-dz ray-ix ray-iy ray-iz ray-tmin ray-tmax
+          ray ray-valid?
+          Hit make-hit hit-p hit-tri hit-t hit-u hit-v hit-nx hit-ny hit-nz hit? hit-miss
+          bvh-new-scratch bvh-trace-scratch bvh-occluded-scratch scratch-set-ray bvh-intersect bvh-any-hit
+          Brute brute-p brute-prepare brute-intersect brute-any-hit brute-intersect-mesh brute-any-hit-mesh)
+  (import result :as res)
+  (import mesh_core :as mc)
+  (import bvh_build :as bb)
+
+  ;; Re-exported builder types.
+  (type Bvh bb/Bvh)
+  (type BvhConfig bb/BvhConfig)
+
+  ;; True iff x is a Bvh.
+  (def (bvh-p a) ((x a)) -> bool (bb/bvh-p x))
+  ;; Node boxes (6 lanes per node).
+  (def bvh-node-bounds ((b Bvh)) -> f64-vec (bb/bvh-node-bounds b))
+  ;; Node metadata (2 lanes per node).
+  (def bvh-node-meta ((b Bvh)) -> i32-vec (bb/bvh-node-meta b))
+  ;; Leaf-order triangle vertices (9 lanes per triangle).
+  (def bvh-tri-verts ((b Bvh)) -> f64-vec (bb/bvh-tri-verts b))
+  ;; Leaf-order padded triangle boxes (6 lanes per triangle).
+  (def bvh-tri-bounds ((b Bvh)) -> f64-vec (bb/bvh-tri-bounds b))
+  ;; Original triangle id of each leaf-order slot.
+  (def bvh-tri-ids ((b Bvh)) -> i32-vec (bb/bvh-tri-ids b))
+  ;; Number of nodes.
+  (def bvh-node-count ((b Bvh)) -> i64 (bb/bvh-node-count b))
+  ;; Number of triangles.
+  (def bvh-tri-count ((b Bvh)) -> i64 (bb/bvh-tri-count b))
+  ;; Maximum node depth (root = 0).
+  (def bvh-depth ((b Bvh)) -> i64 (bb/bvh-depth b))
+  ;; Box padding used for this mesh.
+  (def bvh-pad ((b Bvh)) -> f64 (bb/bvh-pad b))
+  ;; Normalized SAH cost of the tree (sum of area-weighted node costs over the root area).
+  (def bvh-sah-cost ((b Bvh)) -> f64 (bb/bvh-sah-cost b))
+  ;; Number of leaves.
+  (def bvh-leaf-count ((b Bvh)) -> i64 (bb/bvh-leaf-count b))
+  ;; Per-octant skip links of the stackless traversal (8 x node-count lanes).
+  (def bvh-skips ((b Bvh)) -> i32-vec (bb/bvh-skips b))
+  ;; Default build configuration.
+  (def default-bvh-config () -> BvhConfig (bb/default-bvh-config))
+  ;; Clamped build configuration (bins, max-leaf, max-depth, traversal cost, intersection cost).
+  (def bvh-config ((bins i64) (max-leaf i64) (max-depth i64) (trav f64) (isect f64)) -> BvhConfig
+    (bb/bvh-config bins max-leaf max-depth trav isect))
+  ;; Builds the BVH of a validated mesh (default configuration).
+  (def bvh-build ((m mc/Mesh)) -> (res/Result Bvh str) (bb/bvh-build m))
+  ;; Builds the BVH of a validated mesh with a configuration.
+  (def bvh-build-cfg ((m mc/Mesh) (cfg BvhConfig)) -> (res/Result Bvh str) (bb/bvh-build-cfg m cfg))
+  ;; Structural self-check (node containment, leaf coverage, id permutation).
+  (def bvh-check ((b Bvh)) -> bool (bb/bvh-check b))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Rays and hits
+  ;; ---------------------------------------------------------------------------
+
+  ;; Ray with precomputed reciprocal direction (all-f64 fields, stored unboxed) and the [tmin, tmax] interval.
+  (struct Ray
+    (ox f64) (oy f64) (oz f64)
+    (dx f64) (dy f64) (dz f64)
+    (ix f64) (iy f64) (iz f64)
+    (tmin f64) (tmax f64))
+
+  ;; Closest-hit record: original triangle index (-1 on a miss), t, barycentrics (u, v) of corners 1 and 2, and the
+  ;; unit geometric normal (counter-clockwise winding).
+  (struct Hit
+    (tri i64) (t f64) (u f64) (v f64) (nx f64) (ny f64) (nz f64))
+
+  ;; Ray from origin, direction and interval (a zero direction component gets an infinite reciprocal).
+  (def ray ((ox f64) (oy f64) (oz f64) (dx f64) (dy f64) (dz f64) (tmin f64) (tmax f64)) -> Ray
+    (make-ray ox oy oz dx dy dz (f64/ 1.0 dx) (f64/ 1.0 dy) (f64/ 1.0 dz) tmin tmax))
+
+  ;; True iff origin and direction are finite, the direction is nonzero and tmin <= tmax (neither NaN).
+  (def ray-valid? ((r Ray)) -> bool
+    (and (mc/f64-finite? (ray-ox r)) (mc/f64-finite? (ray-oy r)) (mc/f64-finite? (ray-oz r))
+         (mc/f64-finite? (ray-dx r)) (mc/f64-finite? (ray-dy r)) (mc/f64-finite? (ray-dz r))
+         (not (and (f64= (ray-dx r) 0.0) (f64= (ray-dy r) 0.0) (f64= (ray-dz r) 0.0)))
+         (or (f64< (ray-tmin r) (ray-tmax r)) (f64= (ray-tmin r) (ray-tmax r)))))
+
+  ;; The miss record.
+  (def hit-miss () -> Hit (make-hit -1 0.0 0.0 0.0 0.0 0.0 0.0))
+
+  ;; True iff h records a hit.
+  (def hit? ((h Hit)) -> bool (fx>= (hit-tri h) 0))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Query scratch vector: lanes 0..2 origin, 3..5 direction, 6 tmin, 7 tmax (written by the caller), 8..10 the
+  ;; reciprocal direction (derived), 11 the result t (closest) or 1.0 / 0.0 (any hit), 12 the result leaf-order
+  ;; slot (-1 on a miss; the closest-hit loop keeps its running best t in lane 11 as well). Keeping the ray in a
+  ;; vector (not in loop parameters) keeps the hot loops free of spilled and boxed floats, and the stackless
+  ;; skip-link traversal needs no per-query allocation.
+  ;; ---------------------------------------------------------------------------
+
+  ;; Number of lanes of a query scratch vector.
+  (def- scratch-lanes () -> i64 16)
+
+  ;; Moller-Trumbore against triangle slot k of the 9-lane vertex vector tv for the ray with origin (ox, oy, oz)
+  ;; (symbols or cheap pure expressions) and the direction in scratch rv: binds tvar, uvar and vvar and evaluates
+  ;; on-hit when det != 0 and u, v, u + v lie in [0, 1] (NaN fails every test), else on-miss.
+  (defmacro with-mt (tv k rv ox oy oz tvar uvar vvar on-hit on-miss)
+    `(let* ((o# (fx* ,k 9))
+            (v0x# (f64-vec-ref ,tv o#)) (v0y# (f64-vec-ref ,tv (fx+ o# 1))) (v0z# (f64-vec-ref ,tv (fx+ o# 2)))
+            (e2x# (f64- (f64-vec-ref ,tv (fx+ o# 6)) v0x#)) (e2y# (f64- (f64-vec-ref ,tv (fx+ o# 7)) v0y#))
+            (e2z# (f64- (f64-vec-ref ,tv (fx+ o# 8)) v0z#))
+            (dx# (f64-vec-ref ,rv 3)) (dy# (f64-vec-ref ,rv 4)) (dz# (f64-vec-ref ,rv 5))
+            (px# (f64- (f64* dy# e2z#) (f64* dz# e2y#)))
+            (py# (f64- (f64* dz# e2x#) (f64* dx# e2z#)))
+            (pz# (f64- (f64* dx# e2y#) (f64* dy# e2x#)))
+            (e1x# (f64- (f64-vec-ref ,tv (fx+ o# 3)) v0x#)) (e1y# (f64- (f64-vec-ref ,tv (fx+ o# 4)) v0y#))
+            (e1z# (f64- (f64-vec-ref ,tv (fx+ o# 5)) v0z#))
+            (det# (f64+ (f64+ (f64* e1x# px#) (f64* e1y# py#)) (f64* e1z# pz#))))
+       (if (f64= det# 0.0) ,on-miss
+         (let* ((inv# (f64/ 1.0 det#))
+                (sx# (f64- ,ox v0x#)) (sy# (f64- ,oy v0y#)) (sz# (f64- ,oz v0z#))
+                (,uvar (f64* (f64+ (f64+ (f64* sx# px#) (f64* sy# py#)) (f64* sz# pz#)) inv#)))
+           (if (and (or (f64> ,uvar 0.0) (f64= ,uvar 0.0)) (or (f64< ,uvar 1.0) (f64= ,uvar 1.0)))
+             (let* ((qx# (f64- (f64* sy# e1z#) (f64* sz# e1y#)))
+                    (qy# (f64- (f64* sz# e1x#) (f64* sx# e1z#)))
+                    (qz# (f64- (f64* sx# e1y#) (f64* sy# e1x#)))
+                    (,vvar (f64* (f64+ (f64+ (f64* dx# qx#) (f64* dy# qy#)) (f64* dz# qz#)) inv#))
+                    (w# (f64+ ,uvar ,vvar)))
+               (if (and (or (f64> ,vvar 0.0) (f64= ,vvar 0.0)) (or (f64< w# 1.0) (f64= w# 1.0)))
+                 (let ((,tvar (f64* (f64+ (f64+ (f64* e2x# qx#) (f64* e2y# qy#)) (f64* e2z# qz#)) inv#)))
+                   ,on-hit)
+                 ,on-miss))
+             ,on-miss)))))
+
+  ;; Sign-based slab values of the 6-lane box at lane base of v for the ray in scratch rv with near offsets nxo,
+  ;; nyo, nzo (0 for a non-negative reciprocal, 3 otherwise): binds tnx tny tnz (entries) and tfx tfy tfz (exits)
+  ;; around body.
+  (defmacro with-slab (v base rv nxo nyo nzo body)
+    `(let* ((b# ,base)
+            (ox# (f64-vec-ref ,rv 0)) (oy# (f64-vec-ref ,rv 1)) (oz# (f64-vec-ref ,rv 2))
+            (ix# (f64-vec-ref ,rv 8)) (iy# (f64-vec-ref ,rv 9)) (iz# (f64-vec-ref ,rv 10))
+            (tnx (f64* (f64- (f64-vec-ref ,v (fx+ b# ,nxo)) ox#) ix#))
+            (tfx (f64* (f64- (f64-vec-ref ,v (fx- (fx+ b# 3) ,nxo)) ox#) ix#))
+            (tny (f64* (f64- (f64-vec-ref ,v (fx+ (fx+ b# 1) ,nyo)) oy#) iy#))
+            (tfy (f64* (f64- (f64-vec-ref ,v (fx- (fx+ b# 4) ,nyo)) oy#) iy#))
+            (tnz (f64* (f64- (f64-vec-ref ,v (fx+ (fx+ b# 2) ,nzo)) oz#) iz#))
+            (tfz (f64* (f64- (f64-vec-ref ,v (fx- (fx+ b# 5) ,nzo)) oz#) iz#)))
+       ,body))
+
+  ;; with-slab for a ray held in registers: origin (ox, oy, oz) and reciprocal direction (ix, iy, iz) symbols.
+  (defmacro with-slab-r (v base ox oy oz ix iy iz nxo nyo nzo body)
+    `(let* ((b# ,base)
+            (tnx (f64* (f64- (f64-vec-ref ,v (fx+ b# ,nxo)) ,ox) ,ix))
+            (tfx (f64* (f64- (f64-vec-ref ,v (fx- (fx+ b# 3) ,nxo)) ,ox) ,ix))
+            (tny (f64* (f64- (f64-vec-ref ,v (fx+ (fx+ b# 1) ,nyo)) ,oy) ,iy))
+            (tfy (f64* (f64- (f64-vec-ref ,v (fx- (fx+ b# 4) ,nyo)) ,oy) ,iy))
+            (tnz (f64* (f64- (f64-vec-ref ,v (fx+ (fx+ b# 2) ,nzo)) ,oz) ,iz))
+            (tfz (f64* (f64- (f64-vec-ref ,v (fx- (fx+ b# 5) ,nzo)) ,oz) ,iz)))
+       ,body))
+
+  ;; True iff th lies in the slab interval bound by with-slab (NaN bounds never constrain).
+  (defmacro slab-contains (th)
+    `(not (or (f64> tnx ,th) (f64> tny ,th) (f64> tnz ,th) (f64> ,th tfx) (f64> ,th tfy) (f64> ,th tfz))))
+
+  ;; Comparison x >= y that is false for NaN.
+  (defmacro f64>= (x y) `(or (f64> ,x ,y) (f64= ,x ,y)))
+
+  ;; Comparison x <= y that is false for NaN.
+  (defmacro f64<= (x y) `(or (f64< ,x ,y) (f64= ,x ,y)))
+
+  ;; Near-box offset (0 or 3) for a reciprocal direction component.
+  (defmacro near-off (inv) `(if (f64< ,inv 0.0) 3 0))
+
+  ;; True iff the ray in scratch rv is usable: finite origin and direction, nonzero direction and tmin <= tmax
+  ;; with neither NaN.
+  (defmacro scratch-ray-ok? (rv)
+    `(and (f64= (f64- (f64-vec-ref ,rv 0) (f64-vec-ref ,rv 0)) 0.0) (f64= (f64- (f64-vec-ref ,rv 1) (f64-vec-ref ,rv 1)) 0.0)
+          (f64= (f64- (f64-vec-ref ,rv 2) (f64-vec-ref ,rv 2)) 0.0) (f64= (f64- (f64-vec-ref ,rv 3) (f64-vec-ref ,rv 3)) 0.0)
+          (f64= (f64- (f64-vec-ref ,rv 4) (f64-vec-ref ,rv 4)) 0.0) (f64= (f64- (f64-vec-ref ,rv 5) (f64-vec-ref ,rv 5)) 0.0)
+          (not (and (f64= (f64-vec-ref ,rv 3) 0.0) (f64= (f64-vec-ref ,rv 4) 0.0) (f64= (f64-vec-ref ,rv 5) 0.0)))
+          (or (f64< (f64-vec-ref ,rv 6) (f64-vec-ref ,rv 7)) (f64= (f64-vec-ref ,rv 6) (f64-vec-ref ,rv 7)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Traversal loops
+  ;; ---------------------------------------------------------------------------
+
+  ;; Near offset (0 or 3) of axis bit (0 x, 1 y, 2 z) of the packed octant code (skip base * 8 + sign bits).
+  (defmacro code-near (code bit) `(fx* 3 (fxand (fxshr ,code ,bit) 1)))
+
+  ;; Skip link of node under the packed octant code.
+  (defmacro code-skip (sk code node) `(i32-vec-ref ,sk (fx+ (fxshr ,code 3) ,node)))
+
+  ;; Child to visit first below an interior node with first child a and split meta c (-1 - axis): a, or a + 1 when
+  ;; the ray runs toward the negative side of the split axis (the sign bit of that axis in code), with no branch.
+  (defmacro near-child (code a c) `(fx+ ,a (fxand (fxshr ,code (fx- -1 ,c)) 1)))
+
+  ;; Node box test of the traversal for the ray held in registers (origin ox, oy, oz and reciprocal direction ix,
+  ;; iy, iz symbols): computes all six slab values and rejects iff the largest entry (of tnx, tny, tnz, lo) exceeds
+  ;; the smallest exit (of tfx, tfy, tfz, hi). Each max/min keeps its second operand when the first is NaN, so NaN
+  ;; slab values never constrain, as in the pairwise test. Builder boxes have lo <= hi on every axis and the
+  ;; traversal keeps lo <= hi, so the same-axis and (lo, hi) pairs the pairwise test leaves out can never decide,
+  ;; and this is the same boolean computed without per-axis branches.
+  (defmacro node-overlaps (v base ox oy oz ix iy iz code lo hi)
+    `(let* ((b# ,base) (lo# ,lo) (hi# ,hi) (nxo# (code-near ,code 0)) (nyo# (code-near ,code 1)) (nzo# (code-near ,code 2))
+            (tnx# (f64* (f64- (f64-vec-ref ,v (fx+ b# nxo#)) ,ox) ,ix))
+            (tfx# (f64* (f64- (f64-vec-ref ,v (fx- (fx+ b# 3) nxo#)) ,ox) ,ix))
+            (tny# (f64* (f64- (f64-vec-ref ,v (fx+ (fx+ b# 1) nyo#)) ,oy) ,iy))
+            (tfy# (f64* (f64- (f64-vec-ref ,v (fx- (fx+ b# 4) nyo#)) ,oy) ,iy))
+            (tnz# (f64* (f64- (f64-vec-ref ,v (fx+ (fx+ b# 2) nzo#)) ,oz) ,iz))
+            (tfz# (f64* (f64- (f64-vec-ref ,v (fx- (fx+ b# 5) nzo#)) ,oz) ,iz))
+            (n1# (if (f64> tnz# lo#) tnz# lo#)) (n2# (if (f64> tny# n1#) tny# n1#)) (n3# (if (f64> tnx# n2#) tnx# n2#))
+            (f1# (if (f64< tfz# hi#) tfz# hi#)) (f2# (if (f64< tfy# f1#) tfy# f1#)) (f3# (if (f64< tfx# f2#) tfx# f2#)))
+       (not (f64> n3# f3#))))
+
+  ;; Closest-hit loop over the threaded tree: tests leaf slots [ti, tend), then node (when >= 0), moving to the
+  ;; near child on a box hit and to the octant's skip link on a miss or after a leaf, so nodes are visited in the
+  ;; same near-first order as a stack traversal with no stack. code packs the octant's skip base (times 8) with
+  ;; the direction sign bits. The ray origin and reciprocal direction ride in unboxed parameters; tmin, the
+  ;; direction and the running best t live in st (lane 11), and the best leaf-order slot bk goes to lane 12 at the end.
+  (def- trav-closest ((nb f64-vec) (nm i32-vec) (tv f64-vec) (tb f64-vec) (ids i32-vec) (sk i32-vec) (st !f64-vec)
+                      (code i64) (node i64) (ti i64) (tend i64) (bk i64)
+                      (ox f64) (oy f64) (oz f64) (ix f64) (iy f64) (iz f64)) -> !f64-vec
+    (cond
+      ((fx< ti tend)
+       (with-mt tv ti st ox oy oz th u v
+         (if (and (f64>= th (f64-vec-ref st 6)) (f64<= th (f64-vec-ref st 11))
+                  (or (f64< th (f64-vec-ref st 11)) (fx< bk 0) (fx< (i32-vec-ref ids ti) (i32-vec-ref ids bk)))
+                  (with-slab-r tb (fx* ti 6) ox oy oz ix iy iz (code-near code 0) (code-near code 1) (code-near code 2)
+                    (slab-contains th)))
+           (trav-closest nb nm tv tb ids sk (f64-vec-set st 11 th) code node (fx+ ti 1) tend ti ox oy oz ix iy iz)
+           (trav-closest nb nm tv tb ids sk st code node (fx+ ti 1) tend bk ox oy oz ix iy iz))
+         (trav-closest nb nm tv tb ids sk st code node (fx+ ti 1) tend bk ox oy oz ix iy iz)))
+      ((fx>= node 0)
+       (if (node-overlaps nb (fx* node 6) ox oy oz ix iy iz code (f64-vec-ref st 6) (f64-vec-ref st 11))
+         (let ((a (i32-vec-ref nm (fx* node 2))) (c (i32-vec-ref nm (fx+ (fx* node 2) 1))))
+           (if (fx>= c 0)
+             (trav-closest nb nm tv tb ids sk st code (code-skip sk code node) a (fx+ a c) bk ox oy oz ix iy iz)
+             (trav-closest nb nm tv tb ids sk st code (near-child code a c) ti tend bk ox oy oz ix iy iz)))
+         (trav-closest nb nm tv tb ids sk st code (code-skip sk code node) ti tend bk ox oy oz ix iy iz)))
+      (t (f64-vec-set st 12 (f64 bk)))))
+
+  ;; Any-hit loop with the same node order and register ray (tmin and tmax in lanes 6 and 7 of st): stores 1.0 in
+  ;; lane 11 of st at the first acceptable hit, else 0.0.
+  (def- trav-any ((nb f64-vec) (nm i32-vec) (tv f64-vec) (tb f64-vec) (sk i32-vec) (st !f64-vec)
+                  (code i64) (node i64) (ti i64) (tend i64)
+                  (ox f64) (oy f64) (oz f64) (ix f64) (iy f64) (iz f64)) -> !f64-vec
+    (cond
+      ((fx< ti tend)
+       (with-mt tv ti st ox oy oz th u v
+         (if (and (f64>= th (f64-vec-ref st 6)) (f64<= th (f64-vec-ref st 7))
+                  (with-slab-r tb (fx* ti 6) ox oy oz ix iy iz (code-near code 0) (code-near code 1) (code-near code 2)
+                    (slab-contains th)))
+           (f64-vec-set st 11 1.0)
+           (trav-any nb nm tv tb sk st code node (fx+ ti 1) tend ox oy oz ix iy iz))
+         (trav-any nb nm tv tb sk st code node (fx+ ti 1) tend ox oy oz ix iy iz)))
+      ((fx>= node 0)
+       (if (node-overlaps nb (fx* node 6) ox oy oz ix iy iz code (f64-vec-ref st 6) (f64-vec-ref st 7))
+         (let ((a (i32-vec-ref nm (fx* node 2))) (c (i32-vec-ref nm (fx+ (fx* node 2) 1))))
+           (if (fx>= c 0)
+             (trav-any nb nm tv tb sk st code (code-skip sk code node) a (fx+ a c) ox oy oz ix iy iz)
+             (trav-any nb nm tv tb sk st code (near-child code a c) ti tend ox oy oz ix iy iz)))
+         (trav-any nb nm tv tb sk st code (code-skip sk code node) ti tend ox oy oz ix iy iz)))
+      (t (f64-vec-set st 11 0.0))))
+
+  ;; Packed octant code of the traversal for near offsets nxo, nyo, nzo in a tree of n nodes: the octant's skip-link
+  ;; lane offset (octant * n) times 8 plus the octant's direction sign bits (1 x, 2 y, 4 z).
+  (defmacro octant-code (nxo nyo nzo n)
+    `(let ((o# (fx+ (fx+ (if (fx= ,nxo 3) 1 0) (if (fx= ,nyo 3) 2 0)) (if (fx= ,nzo 3) 4 0))))
+       (fx+ (fx* (fx* o# ,n) 8) o#)))
+
+  ;; A fresh query scratch vector.
+  (def bvh-new-scratch ((b Bvh)) -> !f64-vec
+    (f64-vec-make (scratch-lanes) 0.0))
+
+  ;; Scratch st when it has all 16 lanes, else a fresh one carrying st's ray lanes (a short vector never raises).
+  (def- usable-scratch ((b Bvh) (st !f64-vec)) -> !f64-vec
+    (if (fx>= (f64-vec-len st) (scratch-lanes)) st
+      (let ((n (f64-vec-len st)))
+        (copy-ray st 0 (if (fx< n 8) n 8) (bvh-new-scratch b)))))
+
+  ;; Copies ray lanes [i, n) from src into dst.
+  (def- copy-ray ((src f64-vec) (i i64) (n i64) (dst !f64-vec)) -> !f64-vec
+    (if (fx>= i n) dst (copy-ray src (fx+ i 1) n (f64-vec-set dst i (f64-vec-ref src i)))))
+
+  ;; Derives the reciprocal direction lanes 8..10 of a valid scratch ray.
+  (def- set-recip ((st !f64-vec)) -> !f64-vec
+    (let ((jx (f64/ 1.0 (f64-vec-ref st 3))) (jy (f64/ 1.0 (f64-vec-ref st 4))) (jz (f64/ 1.0 (f64-vec-ref st 5))))
+      (f64-vec-set (f64-vec-set (f64-vec-set st 8 jx) 9 jy) 10 jz)))
+
+  ;; Closest hit of the ray already stored in lanes 0..7 of st: returns st with t in lane 11 and the leaf-order slot
+  ;; (or -1) in lane 12. Invalid rays (NaN/Inf, zero direction, tmin > tmax) report a miss.
+  (def bvh-trace-scratch ((b Bvh) (st !f64-vec)) -> !f64-vec
+    (let (((s0 !f64-vec) (usable-scratch b st)))
+      (if (or (not (scratch-ray-ok? s0)) (fx= (bb/bvh-tri-count b) 0)) (f64-vec-set (f64-vec-set s0 11 0.0) 12 -1.0)
+        (let* (((s1 !f64-vec) (set-recip s0))
+               (ix (f64-vec-ref s1 8)) (iy (f64-vec-ref s1 9)) (iz (f64-vec-ref s1 10))
+               (ox (f64-vec-ref s1 0)) (oy (f64-vec-ref s1 1)) (oz (f64-vec-ref s1 2)) (tmax (f64-vec-ref s1 7)))
+          (trav-closest (bb/bvh-node-bounds b) (bb/bvh-node-meta b) (bb/bvh-tri-verts b) (bb/bvh-tri-bounds b) (bb/bvh-tri-ids b)
+                        (bb/bvh-skips b) (f64-vec-set s1 11 tmax)
+                        (octant-code (near-off ix) (near-off iy) (near-off iz) (bb/bvh-node-count b))
+                        0 0 0 -1 ox oy oz ix iy iz)))))
+
+  ;; Any hit of the ray stored in lanes 0..7 of st within [tmin, tmax]: returns st with 1.0 or 0.0 in lane 11.
+  (def bvh-occluded-scratch ((b Bvh) (st !f64-vec)) -> !f64-vec
+    (let (((s0 !f64-vec) (usable-scratch b st)))
+      (if (or (not (scratch-ray-ok? s0)) (fx= (bb/bvh-tri-count b) 0)) (f64-vec-set s0 11 0.0)
+        (let* (((s1 !f64-vec) (set-recip s0))
+               (ix (f64-vec-ref s1 8)) (iy (f64-vec-ref s1 9)) (iz (f64-vec-ref s1 10))
+               (ox (f64-vec-ref s1 0)) (oy (f64-vec-ref s1 1)) (oz (f64-vec-ref s1 2)))
+          (trav-any (bb/bvh-node-bounds b) (bb/bvh-node-meta b) (bb/bvh-tri-verts b) (bb/bvh-tri-bounds b) (bb/bvh-skips b)
+                    s1 (octant-code (near-off ix) (near-off iy) (near-off iz) (bb/bvh-node-count b)) 0 0 0
+                    ox oy oz ix iy iz)))))
+
+  ;; Stores a ray into lanes 0..7 of a scratch vector.
+  (def scratch-set-ray ((st !f64-vec) (r Ray)) -> !f64-vec
+    (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set st
+      0 (ray-ox r)) 1 (ray-oy r)) 2 (ray-oz r)) 3 (ray-dx r)) 4 (ray-dy r)) 5 (ray-dz r)) 6 (ray-tmin r)) 7 (ray-tmax r)))
+
+  ;; Full hit record for slot k of the 9-lane vertex vector tv whose original id is id, for the ray in scratch st.
+  (def- hit-record ((tv f64-vec) (k i64) (id i64) (st f64-vec)) -> Hit
+    (with-mt tv k st (f64-vec-ref st 0) (f64-vec-ref st 1) (f64-vec-ref st 2) th u v
+      (let* ((o (fx* k 9))
+             (e1x (f64- (f64-vec-ref tv (fx+ o 3)) (f64-vec-ref tv o))) (e1y (f64- (f64-vec-ref tv (fx+ o 4)) (f64-vec-ref tv (fx+ o 1))))
+             (e1z (f64- (f64-vec-ref tv (fx+ o 5)) (f64-vec-ref tv (fx+ o 2))))
+             (e2x (f64- (f64-vec-ref tv (fx+ o 6)) (f64-vec-ref tv o))) (e2y (f64- (f64-vec-ref tv (fx+ o 7)) (f64-vec-ref tv (fx+ o 1))))
+             (e2z (f64- (f64-vec-ref tv (fx+ o 8)) (f64-vec-ref tv (fx+ o 2))))
+             (nx (f64- (f64* e1y e2z) (f64* e1z e2y))) (ny (f64- (f64* e1z e2x) (f64* e1x e2z))) (nz (f64- (f64* e1x e2y) (f64* e1y e2x)))
+             (l (mc/norm3 nx ny nz)))
+        (cond
+          ((and (f64> l 1.0e-300) (f64< l 1.0e300))
+           (let ((inv (f64/ 1.0 l)))
+             (make-hit id th u v (f64* nx inv) (f64* ny inv) (f64* nz inv))))
+          ((and (f64> l 0.0) (mc/f64-finite? l))
+           (let* ((s (if (f64< l 1.0) 1.0715086071862673e301 9.332636185032189e-302))
+                  (sx (f64* nx s)) (sy (f64* ny s)) (sz (f64* nz s))
+                  (si (f64/ 1.0 (f64sqrt (f64+ (f64+ (f64* sx sx) (f64* sy sy)) (f64* sz sz))))))
+             (make-hit id th u v (f64* sx si) (f64* sy si) (f64* sz si))))
+          (t (make-hit id th u v 0.0 0.0 0.0))))
+      (hit-miss)))
+
+  ;; Closest hit of r against b (exactly the brute-force answer).
+  (def bvh-intersect ((b Bvh) (r Ray)) -> Hit
+    (let* ((st (bvh-trace-scratch b (scratch-set-ray (bvh-new-scratch b) r)))
+           (k (f64->int (f64-vec-ref st 12))))
+      (if (fx< k 0) (hit-miss) (hit-record (bb/bvh-tri-verts b) k (i32-vec-ref (bb/bvh-tri-ids b) k) st))))
+
+  ;; True iff some triangle of b is hit within [tmin, tmax].
+  (def bvh-any-hit ((b Bvh) (r Ray)) -> bool
+    (f64= (f64-vec-ref (bvh-occluded-scratch b (scratch-set-ray (bvh-new-scratch b) r)) 11) 1.0))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Brute-force oracle (original triangle order, same acceptance test)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Mesh triangles prepared for brute force: vertices (9 lanes) and padded boxes (6 lanes) in original order.
+  (struct Brute
+    (tv f64-vec)
+    (tb f64-vec)
+    (n i64))
+
+  ;; Prepares a validated mesh for brute-force queries (same padding as bvh-build).
+  (def brute-prepare ((m mc/Mesh)) -> Brute
+    (if (not (mc/mesh-indices-ok? m)) (make-brute (f64-vec-make 0 0.0) (f64-vec-make 0 0.0) 0)
+      (make-brute (bb/mesh-tri-verts m) (bb/mesh-tri-boxes m (bb/mesh-pad m)) (mc/mesh-tri-count m))))
+
+  ;; Brute-force closest loop over triangles [k, n) for the ray in scratch st (reciprocal lanes set): strictly
+  ;; closer hits win, so ties keep the lower index.
+  (def- brute-loop ((tv f64-vec) (tb f64-vec) (k i64) (n i64) (st f64-vec) (nxo i64) (nyo i64) (nzo i64) (best f64) (bk i64)) -> i64
+    (if (fx>= k n) bk
+      (with-mt tv k st (f64-vec-ref st 0) (f64-vec-ref st 1) (f64-vec-ref st 2) th u v
+        (if (and (f64>= th (f64-vec-ref st 6)) (f64<= th best) (or (f64< th best) (fx< bk 0))
+                 (with-slab tb (fx* k 6) st nxo nyo nzo (slab-contains th)))
+          (brute-loop tv tb (fx+ k 1) n st nxo nyo nzo th k)
+          (brute-loop tv tb (fx+ k 1) n st nxo nyo nzo best bk))
+        (brute-loop tv tb (fx+ k 1) n st nxo nyo nzo best bk))))
+
+  ;; Brute-force any-hit loop over triangles [k, n).
+  (def- brute-any-loop ((tv f64-vec) (tb f64-vec) (k i64) (n i64) (st f64-vec) (nxo i64) (nyo i64) (nzo i64)) -> bool
+    (if (fx>= k n) nil
+      (with-mt tv k st (f64-vec-ref st 0) (f64-vec-ref st 1) (f64-vec-ref st 2) th u v
+        (if (and (f64>= th (f64-vec-ref st 6)) (f64<= th (f64-vec-ref st 7)) (with-slab tb (fx* k 6) st nxo nyo nzo (slab-contains th)))
+          t
+          (brute-any-loop tv tb (fx+ k 1) n st nxo nyo nzo))
+        (brute-any-loop tv tb (fx+ k 1) n st nxo nyo nzo))))
+
+  ;; Scratch vector holding r with its reciprocal lanes.
+  (def- brute-scratch ((r Ray)) -> f64-vec
+    (set-recip (scratch-set-ray (f64-vec-make 16 0.0) r)))
+
+  ;; Brute-force closest hit over prepared triangles.
+  (def brute-intersect ((p Brute) (r Ray)) -> Hit
+    (if (not (ray-valid? r)) (hit-miss)
+      (let* ((st (brute-scratch r))
+             (k (brute-loop (brute-tv p) (brute-tb p) 0 (brute-n p) st (near-off (ray-ix r)) (near-off (ray-iy r)) (near-off (ray-iz r))
+                            (ray-tmax r) -1)))
+        (if (fx< k 0) (hit-miss) (hit-record (brute-tv p) k k st)))))
+
+  ;; Brute-force any hit over prepared triangles.
+  (def brute-any-hit ((p Brute) (r Ray)) -> bool
+    (and (ray-valid? r)
+         (brute-any-loop (brute-tv p) (brute-tb p) 0 (brute-n p) (brute-scratch r)
+                         (near-off (ray-ix r)) (near-off (ray-iy r)) (near-off (ray-iz r)))))
+
+  ;; Brute-force closest hit directly over a validated mesh (prepares on every call).
+  (def brute-intersect-mesh ((m mc/Mesh) (r Ray)) -> Hit
+    (brute-intersect (brute-prepare m) r))
+
+  ;; Brute-force any hit directly over a validated mesh.
+  (def brute-any-hit-mesh ((m mc/Mesh) (r Ray)) -> bool
+    (brute-any-hit (brute-prepare m) r)))

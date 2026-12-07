@@ -1,0 +1,333 @@
+;;; Pure local surface estimation and deterministic consensus fitting in packed XYZ clouds.
+(module pcloud_fit
+  (import result :as r)
+  (import pcloud_kdtree :as kd)
+  (import pcloud_icp :as num)
+  (export PcloudFit pcloud-estimate-normals pcloud-ransac-plane pcloud-ransac-sphere)
+
+  ;; The four coefficients are followed by original indices of the refitted consensus.
+  (type PcloudFit (tuple f64-vec i32-vec))
+
+  ;; Reads a validated packed floating-point lane.
+  (defmacro v (a i) `(f64-vec-ref ,a ,i))
+
+  ;; Squaring a scalar evaluates its input once.
+  (defmacro sq (a) `(let ((x# ,a)) (f64* x# x#)))
+
+  ;; Computes absolute residuals without generic integer arithmetic.
+  (def- ab ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+
+  ;; Calculates a dot product in fixed scalar order.
+  (def- dot ((x f64) (y f64) (z f64) (a f64) (b f64) (c f64)) -> f64
+    (f64+ (f64+ (f64* x a) (f64* y b)) (f64* z c)))
+
+  ;; Finds the scale of a triple before multiplication can underflow.
+  (def- max3 ((x f64) (y f64) (z f64)) -> f64
+    (let* ((a (ab x)) (b (ab y)) (c (ab z)) (m (if (f64> a b) a b)))
+      (if (f64> c m) c m)))
+
+  ;; Computes a length without losing the entire norm at subnormal coordinate scales.
+  (def- length3 ((x f64) (y f64) (z f64)) -> f64
+    (let ((s (max3 x y z)))
+      (if (f64= s 0.0) 0.0
+        (f64* s (f64sqrt (f64+ (f64+ (sq (f64/ x s)) (sq (f64/ y s))) (sq (f64/ z s))))))))
+
+  ;; Writes a triple to a fresh or affine row-major buffer.
+  (def- xyz-put ((a !f64-vec) (j i64) (x f64) (y f64) (z f64)) -> !f64-vec
+    (put (put (put a j x) (fx+ j 1) y) (fx+ j 2) z))
+
+  ;; Maps an ordinal or a packed neighbor hit to its XYZ base offset (a macro, so the per-neighbor PCA loops make
+  ;; no call; h and base must be symbols and i a cheap pure expression).
+  (defmacro offset-m (h base i)
+    `(if (fx= (len ,h) 0) (fx* ,i 3)
+       (let ((id# (f64->int (v ,h (fx+ ,base (fx+ (fx* ,i 2) 1)))))) (if (fixnump id#) (fx* id# 3) 0))))
+
+  ;; Maps an ordinal or a packed neighbor hit to its XYZ base offset.
+  (def- offset ((h f64-vec) (base i64) (i i64)) -> i64 (offset-m h base i))
+
+  ;; Accumulates the centroid relative to an anchor point to reduce cancellation.
+  (def- mean ((p f64-vec) (h f64-vec) (base i64) (anchor i64) (i i64) (n i64) (x f64) (y f64) (z f64))
+    -> (values f64 f64 f64)
+    (if (fx= i n) (values (f64+ (v p anchor) (f64/ x (f64 n)))
+      (f64+ (v p (fx+ anchor 1)) (f64/ y (f64 n))) (f64+ (v p (fx+ anchor 2)) (f64/ z (f64 n))))
+      (let ((j (offset-m h base i)))
+        (mean p h base anchor (fx+ i 1) n (f64+ x (f64- (v p j) (v p anchor)))
+          (f64+ y (f64- (v p (fx+ j 1)) (v p (fx+ anchor 1))))
+          (f64+ z (f64- (v p (fx+ j 2)) (v p (fx+ anchor 2))))))))
+
+  ;; Bounds centered neighbor coordinates before covariance accumulation.
+  (def- span ((p f64-vec) (h f64-vec) (base i64) (i i64) (n i64) (x f64) (y f64) (z f64) (mx f64)) -> f64
+    (if (fx= i n) (if (f64> mx 0.0) mx 1.0)
+      (let* ((j (offset-m h base i)) (d (max3 (f64- (v p j) x) (f64- (v p (fx+ j 1)) y) (f64- (v p (fx+ j 2)) z))))
+        (span p h base (fx+ i 1) n x y z (if (f64> d mx) d mx)))))
+
+  ;; Forms symmetric covariance in six accumulators in dimensionless coordinates (packed row-major, no boxing).
+  (def- cov ((p f64-vec) (h f64-vec) (base i64) (i i64) (n i64) (x f64) (y f64) (z f64) (s f64)
+             (xx f64) (xy f64) (xz f64) (yy f64) (yz f64) (zz f64)) -> f64-vec
+    (if (fx= i n)
+      (put (put (put (put (put (put (put (put (put (f64-vec-make 9 0.0) 0 xx) 1 xy) 2 xz) 3 xy) 4 yy) 5 yz) 6 xz) 7 yz) 8 zz)
+      (let* ((j (offset-m h base i)) (a (f64/ (f64- (v p j) x) s)) (b (f64/ (f64- (v p (fx+ j 1)) y) s))
+             (c (f64/ (f64- (v p (fx+ j 2)) z) s)))
+        (cov p h base (fx+ i 1) n x y z s (f64+ xx (sq a)) (f64+ xy (f64* a b)) (f64+ xz (f64* a c))
+          (f64+ yy (sq b)) (f64+ yz (f64* b c)) (f64+ zz (sq c))))))
+
+  ;; The largest normal component chooses a canonical sign in the absence of a viewpoint.
+  (def- canonical ((a f64) (b f64) (c f64)) -> f64
+    (let* ((x (ab a))
+           (y (ab b))
+           (z (ab c))
+           (d
+             (cond
+               ((and (not (f64< x y)) (not (f64< x z))) a)
+               ((not (f64< y z)) b)
+               (t c))))
+      (if (f64< d 0.0) -1.0 1.0)))
+
+  ;; Extracts the least-variance direction; a rank-one or isotropic minimum has no unique normal.
+  (def- pca ((p f64-vec) (h f64-vec) (base i64) (n i64)) -> (values f64 f64 f64 f64 f64)
+    (bind ((x f64) (y f64) (z f64))
+      (mean p h base (offset h base 0) 0 n 0.0 0.0 0.0)
+      (match (num/pcloud-symmetric-3 (cov p h base 0 n x y z (span p h base 0 n x y z 0.0) 0.0 0.0 0.0 0.0 0.0 0.0))
+        ((r/Err _) (values 0.0 0.0 0.0 0.0 -1.0))
+        ((r/Ok a)
+          (let* ((l0 (v a 0))
+                 (l1 (v a 4))
+                 (l2 (v a 8))
+                 (sum (f64+ (f64+ l0 l1) l2))
+                 (k
+                   (cond
+                     ((f64< l1 l0) (if (f64< l2 l1) 2 1))
+                     ((f64< l2 l0) 2)
+                     (t 0)))
+                 (lo (v a (fx* k 4)))
+                 (b (v a (fx* (fxmod (fx+ k 1) 3) 4)))
+                 (c (v a (fx* (fxmod (fx+ k 2) 3) 4)))
+                 (mid (if (f64< b c) b c)))
+            (if (not (and (f64> sum 0.0) (f64> (f64- mid lo) (f64* 1.0e-14 sum))))
+              (values 0.0 0.0 0.0 0.0 -1.0)
+              (let* ((a0 (v a (fx+ k 9))) (b0 (v a (fx+ k 12))) (c0 (v a (fx+ k 15)))
+                     (fac (f64/ (canonical a0 b0 c0) (length3 a0 b0 c0)))
+                     (nx (f64* fac a0)) (ny (f64* fac b0)) (nz (f64* fac c0)))
+                (values nx ny nz (f64- 0.0 (dot nx ny nz x y z))
+                  (if (f64< lo 0.0) 0.0 (f64/ lo sum))))))))))
+
+  ;; Writes [normal X, normal Y, normal Z, curvature] per input point.
+  (def- normals ((p f64-vec) (h f64-vec) (eye f64-vec) (count i64) (i i64) (base i64) (j i64)
+                 (out !f64-vec)) -> (r/Result f64-vec str)
+    (if (fx= i (len p)) (r/Ok out)
+      (bind ((x f64) (y f64) (z f64) (_d f64) (c f64)) (pca p h base count)
+        (if (f64< c 0.0) (r/Err "pcloud: neighborhood has no unique surface normal")
+          (let ((s (if (and (fx= (len eye) 3)
+                            (f64< (dot x y z (f64- (v eye 0) (v p i)) (f64- (v eye 1) (v p (fx+ i 1)))
+                                             (f64- (v eye 2) (v p (fx+ i 2)))) 0.0)) -1.0 1.0)))
+            (normals p h eye count (fx+ i 3) (fx+ base (fx* count 2)) (fx+ j 4)
+              (put (xyz-put out j (f64* s x) (f64* s y) (f64* s z)) (fx+ j 3) c)))))))
+
+  ;; Estimates local PCA normals, optionally oriented toward a single XYZ viewpoint.
+  (def (pcloud-estimate-normals a) ((p f64-vec) (k int) (eye f64-vec) (l a)) -> (r/Result f64-vec str)
+    (let* ((n (fx/ (len p) 3)) (cap (kd/pcloud-lane-limit l)) (k0 (if (fixnump k) k 0)))
+      (if (not (and (fixnump cap) (fx>= cap 18) (fx>= k0 3) (fx<= k0 n) (fx<= n (fx/ cap 4))
+                    (fx<= n (fx/ cap (fx* k0 2))) (or (fx= (len eye) 0)
+                    (and (fx= (len eye) 3) (kd/pcloud-cloud? eye l))))) (r/Err "pcloud: invalid normal options or output exceeds budget")
+        (match (kd/pcloud-kdtree-build p l)
+          ((r/Err e) (r/Err e))
+          ((r/Ok tree) (match (kd/pcloud-kdtree-knn-batch tree p k l)
+            ((r/Err e) (r/Err e))
+            ((r/Ok h) (normals p h eye k0 0 0 0 (f64-vec-make (fx* n 4) 0.0)))))))))
+
+  ;; XORs unsigned 64-bit values using two nonnegative fixnum halves.
+  (def- xor64 ((a int) (b int)) -> int
+    (let* ((x (bytes-u64 a)) (y (bytes-u64 b)))
+      (+ (* (fxxor (bytes-u32-at x 4) (bytes-u32-at y 4)) 4294967296) (fxxor (bytes-u32-at x 0) (bytes-u32-at y 0)))))
+
+  ;; Classic SplitMix64 transition, including exact unsigned wrap and logical right shifts.
+  (def- splitmix ((state int)) -> (values int int)
+    (let* ((s (mod (+ state 11400714819323198485) 18446744073709551616))
+           (a (mod (* (xor64 s (/ s 1073741824)) 13787848793156543929) 18446744073709551616))
+           (b (mod (* (xor64 a (/ a 134217728)) 10723151780598845931) 18446744073709551616)))
+      (values s (xor64 b (/ b 2147483648)))))
+
+  ;; Unranks one sampled point in the complement of a sorted exclusion list.
+  (def- skip ((i i64) (used (list i64))) -> i64
+    (if (or (null used) (fx< i (car used))) i (skip (fx+ i 1) (cdr used))))
+
+  ;; Inserts a sampled index into the short ordered exclusion list.
+  (def- ordered ((i i64) (used (list i64))) -> (list i64)
+    (if (or (null used) (fx< i (car used))) (cons i used) (cons (car used) (ordered i (cdr used)))))
+
+  ;; Samples up to four distinct point ids without an unbounded retry loop.
+  (def- sample ((state int) (n i64) (left i64) (used (list i64))) -> (values int (list i64))
+    (if (fx= left 0) (values state used)
+      (bind ((s int) (draw int)) (splitmix state)
+        (let ((x (/ (* draw (fx- n (len used))) 18446744073709551616)))
+          (sample s n (fx- left 1) (ordered (skip (if (fixnump x) x 0) used) used))))))
+
+  ;; Builds a plane from two independently normalized edges, checking angular degeneracy.
+  (def- plane-from-edges ((x f64) (y f64) (z f64) (u f64) (w f64) (s f64) (e f64) (f f64) (g f64)) -> f64-vec
+    (let* ((nx (f64- (f64* w g) (f64* s f))) (ny (f64- (f64* s e) (f64* u g))) (nz (f64- (f64* u f) (f64* w e)))
+           (len0 (length3 nx ny nz)))
+      (if (not (f64> len0 (f64* 1.0e-14 (f64* (length3 u w s) (length3 e f g))))) (f64-vec-make 0 0.0)
+        (let* ((sgn (canonical nx ny nz)) (a0 (f64* sgn (f64/ nx len0))) (b0 (f64* sgn (f64/ ny len0)))
+               (c0 (f64* sgn (f64/ nz len0))))
+          (f64-vec-from-list (list a0 b0 c0 (f64- 0.0 (dot a0 b0 c0 x y z))))))))
+
+  ;; Scales edges before their cross product so tiny but noncollinear samples remain valid.
+  (def- plane-seed ((p f64-vec) (a i64) (b i64) (c i64)) -> f64-vec
+    (let* ((x (v p a)) (y (v p (fx+ a 1))) (z (v p (fx+ a 2)))
+           (u (f64- (v p b) x)) (w (f64- (v p (fx+ b 1)) y)) (s (f64- (v p (fx+ b 2)) z))
+           (e (f64- (v p c) x)) (f (f64- (v p (fx+ c 1)) y)) (g (f64- (v p (fx+ c 2)) z))
+           (sc (max3 u w s)) (tc (max3 e f g)))
+      (if (and (f64> sc 0.0) (f64> tc 0.0))
+        (plane-from-edges x y z (f64/ u sc) (f64/ w sc) (f64/ s sc) (f64/ e tc) (f64/ f tc) (f64/ g tc))
+        (f64-vec-make 0 0.0))))
+
+  ;; Linearizes the sphere equations in coordinates relative to the first sample.
+  (def- sphere-row ((p f64-vec) (i i64) (a i64) (s f64)) -> (list f64)
+    (let ((x (f64/ (f64- (v p i) (v p a)) s)) (y (f64/ (f64- (v p (fx+ i 1)) (v p (fx+ a 1))) s))
+          (z (f64/ (f64- (v p (fx+ i 2)) (v p (fx+ a 2))) s)))
+      (list x y z (f64* 0.5 (dot x y z x y z)))))
+
+  ;; Length of a sample offset; it also supplies the scale for a well-conditioned minimal solve.
+  (def- dist ((p f64-vec) (i i64) (x f64) (y f64) (z f64)) -> f64
+    (length3 (f64- (v p i) x) (f64- (v p (fx+ i 1)) y) (f64- (v p (fx+ i 2)) z)))
+
+  ;; Creates a model from four affinely independent points.
+  (def- sphere-seed ((p f64-vec) (a i64) (b i64) (c i64) (d i64)) -> f64-vec
+    (let* ((x (v p a)) (y (v p (fx+ a 1))) (z (v p (fx+ a 2)))
+           (size (f64+ (f64+ (dist p b x y z) (dist p c x y z)) (dist p d x y z))))
+      (if (f64= size 0.0) (f64-vec-make 0 0.0)
+        (match (num/pcloud-solve-3 (f64-vec-from-list
+                                  (append (sphere-row p b a size) (append (sphere-row p c a size) (sphere-row p d a size)))))
+          ((r/Err _) (f64-vec-make 0 0.0))
+          ((r/Ok q) (let* ((a0 (f64* size (v q 0))) (b0 (f64* size (v q 1))) (c0 (f64* size (v q 2)))
+                           (rr (length3 a0 b0 c0)))
+                      (f64-vec-from-list (list (f64+ x a0) (f64+ y b0) (f64+ z c0) rr))))))))
+
+  ;; Chooses the appropriate minimal algebraic model from the sample.
+  (def- model ((p f64-vec) (ids (list i64)) (sphere bool)) -> f64-vec
+    (let ((a (fx* 3 (car ids))) (b (fx* 3 (car (cdr ids)))) (c (fx* 3 (car (cdr (cdr ids))))))
+      (if sphere (sphere-seed p a b c (fx* 3 (car (cdr (cdr (cdr ids)))))) (plane-seed p a b c))))
+
+  ;; Measures a geometric residual, not an algebraic equation error.
+  (def- residual ((p f64-vec) (i i64) (m f64-vec) (sphere bool)) -> f64
+    (ab (if sphere (f64- (dist p i (v m 0) (v m 1) (v m 2)) (v m 3))
+      (f64+ (dot (v p i) (v p (fx+ i 1)) (v p (fx+ i 2)) (v m 0) (v m 1) (v m 2)) (v m 3)))))
+
+  ;; Counts inliers and sums squared residuals to break equal-consensus ties.
+  (def- score ((p f64-vec) (m f64-vec) (sphere bool) (tol f64) (i i64) (k i64) (cost f64)) -> (values i64 f64)
+    (if (fx= i (len p)) (values k cost)
+      (let ((e (residual p i m sphere)))
+        (if (or (f64< e tol) (f64= e tol)) (score p m sphere tol (fx+ i 3) (fx+ k 1) (f64+ cost (sq e)))
+          (score p m sphere tol (fx+ i 3) k cost)))))
+
+  ;; Guards all intermediate candidates against unusable model scales.
+  (def- model? ((m f64-vec) (sphere bool)) -> bool
+    (and (fx= (len m) 4) (kd/pcloud-coordinate? (v m 0)) (kd/pcloud-coordinate? (v m 1))
+         (kd/pcloud-coordinate? (v m 2)) (kd/pcloud-finite? (v m 3))
+         (or (not sphere) (and (f64> (v m 3) 0.0) (f64< (v m 3) 1.0e101)))))
+
+  ;; Tries exactly the requested number of models; the first model wins a complete tie.
+  (def- consensus ((p f64-vec) (sphere bool) (tol f64) (n i64) (trials i64) (s int) (best f64-vec)
+                   (k i64) (cost f64)) -> (values f64-vec i64)
+    (if (fx= trials 0) (values best k)
+      (bind ((next int) (ids (list i64))) (sample s n (if sphere 4 3) nil)
+        (let* ((m (model p ids sphere)) (left (fx- trials 1)))
+          (if (not (model? m sphere)) (consensus p sphere tol n left next best k cost)
+            (bind ((cnt i64) (err f64)) (score p m sphere tol 0 0 0.0)
+              (if (or (fx> cnt k) (and (fx= cnt k) (f64< err cost))) (consensus p sphere tol n left next m cnt err)
+                (consensus p sphere tol n left next best k cost))))))))
+
+  ;; Gathers the chosen consensus in input order into two bounded contiguous buffers.
+  (def- gather ((p f64-vec) (m f64-vec) (s bool) (tol f64) (i i64) (k i64) (a !f64-vec) (ids !i32-vec))
+    -> (values f64-vec i32-vec)
+    (if (fx= i (len p)) (values a ids)
+      (let ((e (residual p i m s)))
+        (if (or (f64< e tol) (f64= e tol))
+          (gather p m s tol (fx+ i 3) (fx+ k 1) (xyz-put a (fx* k 3) (v p i) (v p (fx+ i 1)) (v p (fx+ i 2)))
+            (i32-vec-set ids k (fx/ i 3)))
+          (gather p m s tol (fx+ i 3) k a ids)))))
+
+  ;; Eliminates radius from the nonlinear fit: for any center it is the mean point distance.
+  (def- radius-mean ((p f64-vec) (x f64) (y f64) (z f64) (i i64) (sum f64)) -> f64
+    (if (fx= i (len p)) (f64/ sum (f64 (fx/ (len p) 3)))
+      (radius-mean p x y z (fx+ i 3) (f64+ sum (dist p i x y z)))))
+
+  ;; Returns the three radius derivatives; a zero-distance point takes the zero subgradient.
+  (def- gradient ((p f64-vec) (i i64) (x f64) (y f64) (z f64)) -> (values f64 f64 f64 f64)
+    (let* ((a (f64- x (v p i))) (b (f64- y (v p (fx+ i 1)))) (c (f64- z (v p (fx+ i 2)))) (d (length3 a b c)))
+      (if (f64= d 0.0) (values 0.0 0.0 0.0 0.0) (values (f64/ a d) (f64/ b d) (f64/ c d) d))))
+
+  ;; Computes the mean derivative of the optimal radius as the center moves.
+  (def- grad-mean ((p f64-vec) (m f64-vec) (i i64) (x f64) (y f64) (z f64)) -> (values f64 f64 f64)
+    (if (fx= i (len p)) (let ((n (f64 (fx/ (len p) 3)))) (values (f64/ x n) (f64/ y n) (f64/ z n)))
+      (bind ((a f64) (b f64) (c f64) (_d f64)) (gradient p i (v m 0) (v m 1) (v m 2))
+        (grad-mean p m (fx+ i 3) (f64+ x a) (f64+ y b) (f64+ z c)))))
+
+  ;; Adds one row of the Gauss-Newton system for the variable-projection sphere model.
+  (def- s-row ((a !f64-vec) (i i64) (x f64) (y f64) (z f64) (e f64) (w f64)) -> !f64-vec
+    (let* ((a0 (f64+ (v a i) (f64* w x))) (j (fx+ i 1)) (b0 (f64+ (v a j) (f64* w y)))
+           (k (fx+ i 2)) (c0 (f64+ (v a k) (f64* w z))) (h (fx+ i 3)) (e0 (f64+ (v a h) (f64* w e))))
+      (put (xyz-put a i a0 b0 c0) h e0)))
+
+  ;; Accumulates J^T[J|-r] and current geometric loss over all chosen inliers.
+  (def- sphere-system ((p f64-vec) (m f64-vec) (i i64) (ax f64) (ay f64) (az f64) (a !f64-vec) (cost f64))
+    -> (values f64-vec f64)
+    (if (fx= i (len p)) (values a cost)
+      (bind ((x f64) (y f64) (z f64) (d f64)) (gradient p i (v m 0) (v m 1) (v m 2))
+        (let ((u (f64- x ax)) (v0 (f64- y ay)) (w (f64- z az)) (e (f64- (v m 3) d)))
+          (sphere-system p m (fx+ i 3) ax ay az (s-row (s-row (s-row a 0 u v0 w e u) 4 u v0 w e v0) 8 u v0 w e w)
+            (f64+ cost (sq e)))))))
+
+  ;; Computes total, not clipped, geometric loss on a fixed inlier set.
+  (def- sphere-loss ((p f64-vec) (m f64-vec) (i i64) (sum f64)) -> f64
+    (if (fx= i (len p)) sum (sphere-loss p m (fx+ i 3) (f64+ sum (sq (residual p i m t))))))
+
+  ;; Makes the unique least-squares radius at a trial center.
+  (def- sphere-center ((p f64-vec) (x f64) (y f64) (z f64)) -> f64-vec
+    (f64-vec-from-list (list x y z (radius-mean p x y z 0 0.0))))
+
+  ;; Backtracks a Gauss-Newton step if the geometric objective increases.
+  (def- descent ((p f64-vec) (m f64-vec) (dx f64) (dy f64) (dz f64) (cost f64) (s f64) (fuel i64)) -> f64-vec
+    (if (fx= fuel 0) m
+      (let ((q (sphere-center p (f64+ (v m 0) (f64* s dx)) (f64+ (v m 1) (f64* s dy)) (f64+ (v m 2) (f64* s dz)))))
+        (if (and (model? q t) (f64< (sphere-loss p q 0 0.0) cost)) q
+          (descent p m dx dy dz cost (f64* s 0.5) (fx- fuel 1))))))
+
+  ;; Minimizes geometric radial residuals with deterministic bounded convergence.
+  (def- sphere-refit ((p f64-vec) (m f64-vec) (n i64)) -> f64-vec
+    (if (fx= n 0) m
+      (bind ((x f64) (y f64) (z f64)) (grad-mean p m 0 0.0 0.0 0.0)
+        (bind ((a f64-vec) (cost f64)) (sphere-system p m 0 x y z (f64-vec-make 12 0.0) 0.0)
+          (if (f64= cost 0.0) m
+            (match (num/pcloud-solve-3 a)
+              ((r/Err _) (f64-vec-make 0 0.0))
+              ((r/Ok u) (let ((q (descent p m (v u 0) (v u 1) (v u 2) cost 1.0 20)))
+                (if (and (f64= (v m 0) (v q 0)) (f64= (v m 1) (v q 1)) (f64= (v m 2) (v q 2))) q
+                  (sphere-refit p q (fx- n 1)))))))))))
+
+  ;; Refits precisely the consensus used to select the initial hypothesis.
+  (def- refit ((p f64-vec) (m f64-vec) (sphere bool) (n i64)) -> f64-vec
+    (if sphere (sphere-refit p (sphere-center p (v m 0) (v m 1) (v m 2)) 32)
+      (bind ((x f64) (y f64) (z f64) (d f64) (c f64)) (pca p (f64-vec-make 0 0.0) 0 n)
+        (if (f64< c 0.0) (f64-vec-make 0 0.0) (f64-vec-from-list (list x y z d))))))
+
+  ;; Rejects malformed budgets, wide seeds and insufficient support before solver allocation.
+  (def- (ransac a) ((p f64-vec) (tol f64) (trials int) (seed int) (sphere bool) (l a)) -> (r/Result PcloudFit str)
+    (let ((n (fx/ (len p) 3)) (need (if sphere 4 3)) (it (if (fixnump trials) trials 0)))
+      (if (not (and (kd/pcloud-int? it 1 (kd/pcloud-step-limit l)) (fixnump seed) (kd/pcloud-int? (kd/pcloud-lane-limit l) 18 33554432)
+                    (fx>= n need) (kd/pcloud-cloud? p l) (f64> tol 0.0) (kd/pcloud-coordinate? tol)))
+        (r/Err "pcloud: invalid RANSAC input")
+        (bind ((m f64-vec) (k i64)) (consensus p sphere tol n it seed (f64-vec-make 0 0.0) 0 1.0e208)
+          (if (fx< k need) (r/Err "pcloud: no nondegenerate consensus")
+            (bind ((points f64-vec) (ids i32-vec))
+              (gather p m sphere tol 0 0 (f64-vec-make (fx* k 3) 0.0) (i32-vec-make k 0))
+              (let ((fit (refit points m sphere k)))
+                (if (model? fit sphere) (r/Ok (vec fit ids)) (r/Err "pcloud: consensus refit is degenerate")))))))))
+
+  ;; Fits a plane [nx, ny, nz, offset] and refines it by total least squares.
+  (def (pcloud-ransac-plane a) ((p f64-vec) (tol f64) (trials int) (seed int) (l a)) -> (r/Result PcloudFit str)
+    (ransac p tol trials seed nil l))
+
+  ;; Fits a sphere [cx, cy, cz, radius] and refines it by nonlinear geometric least squares.
+  (def (pcloud-ransac-sphere a) ((p f64-vec) (tol f64) (trials int) (seed int) (l a)) -> (r/Result PcloudFit str)
+    (ransac p tol trials seed t l)))

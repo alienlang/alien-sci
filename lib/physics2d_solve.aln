@@ -1,0 +1,464 @@
+;;; Internal sequential-impulse constraints for physics2d.
+;;; A world step solves in place on one packed f64-vec, so warm starting and every velocity and position iteration
+;;; allocate nothing. Body i owns lanes 8i..8i+7: x, y, angle, vx, vy, omega, inverse mass and inverse inertia (zero
+;;; for fixtures). Contact group g follows the bodies at nb + 29g: normal x/y and friction, then two 13-lane points
+;;; (local anchor a x/y, local anchor b x/y, arm a x/y, arm b x/y, normal mass, tangent mass, bounce, jn, jt).
+;;; Group metadata is an i32-vec of (body a, body b, point count) triples. Every scalar expression keeps the operand
+;;; order of the vector formulation, so world states stay bit-identical.
+(module physics2d_solve
+  (import gjk :as g)
+  (import raster_math :as m)
+  (export Body make-body Body-shape Body-position Body-angle Body-velocity Body-omega
+          Body-inv-mass Body-inv-inertia Body-restitution Body-friction body-valid? dynamic?
+          kick drift Joint DistanceJoint RevoluteJoint joint-valid? build-group
+          warm-groups solve-velocities solve-positions cache-groups)
+
+  ;; Body positions are center-of-mass coordinates. Use zero inverse mass for fixed fixtures.
+  (struct Body (shape g/Shape) (position g/Vec2) (angle f64) (velocity g/Vec2) (omega f64)
+    (inv-mass f64) (inv-inertia f64) (restitution f64) (friction f64))
+
+  ;; Positive inverse mass is the only way to opt into dynamics.
+  (def dynamic? ((b Body)) -> bool (f64> (Body-inv-mass b) 0.0))
+
+  ;; Bound numerical inputs and normalize the meaning of a static fixture at world admission.
+  (def body-valid? ((b Body)) -> bool
+    (and (g/shape-valid? (Body-shape b)) (g/point-valid? (Body-position b))
+      (g/point-valid? (Body-velocity b)) (g/bounded? (Body-angle b) 1.0e9) (g/bounded? (Body-omega b) 1.0e9)
+      (m/f64-ge (Body-inv-mass b) 0.0) (m/f64-le (Body-inv-mass b) 1.0e9)
+      (m/f64-ge (Body-inv-inertia b) 0.0) (m/f64-le (Body-inv-inertia b) 1.0e9)
+      (m/f64-ge (Body-restitution b) 0.0) (m/f64-le (Body-restitution b) 1.0)
+      (m/f64-ge (Body-friction b) 0.0) (m/f64-le (Body-friction b) 16.0)))
+
+  ;; Preserve material and pose when applying a velocity change.
+  (def- with-motion ((b Body) (u g/Vec2) (w f64)) -> Body
+    (make-body (Body-shape b) (Body-position b) (Body-angle b) u w
+      (Body-inv-mass b) (Body-inv-inertia b) (Body-restitution b) (Body-friction b)))
+
+  ;; Preserve material and motion when applying a position change.
+  (def- with-pose ((b Body) (p g/Vec2) (a f64)) -> Body
+    (make-body (Body-shape b) p a (Body-velocity b) (Body-omega b)
+      (Body-inv-mass b) (Body-inv-inertia b) (Body-restitution b) (Body-friction b)))
+
+  ;; Kick before drift for symplectic Euler. Fixed fixtures never carry residual velocity.
+  (def kick ((b Body) (dv g/Vec2)) -> Body
+    (cond
+      ((dynamic? b)
+       (with-motion b (g/v+ (Body-velocity b) dv) (Body-omega b)))
+      ((and (f64= (g/norm2 (Body-velocity b)) 0.0) (f64= (Body-omega b) 0.0))
+       b)
+      (t (with-motion b (g/make-vec2 0.0 0.0) 0.0))))
+
+  ;; The post-constraint velocities are the ones integrated into the new pose.
+  (def drift ((b Body) (dt f64)) -> Body
+    (if (dynamic? b)
+      (with-pose b (g/v+ (Body-position b) (g/scale (Body-velocity b) dt))
+        (f64+ (Body-angle b) (f64* (Body-omega b) dt))) b))
+
+  ;; Local anchors define either a rod or a free-turning two-axis pin between bodies.
+  (data Joint
+    (DistanceJoint (a i64) (b i64) (local-a g/Vec2) (local-b g/Vec2) (rest f64))
+    (RevoluteJoint (a i64) (b i64) (local-a g/Vec2) (local-b g/Vec2)))
+
+  ;; Reject indices and unsafe local coordinates before any constraint accesses a body.
+  (def- anchors-valid? ((a i64) (b i64) (pa g/Vec2) (pb g/Vec2) (n i64)) -> bool
+    (and (fx>= a 0) (fx>= b 0) (fx< a n) (fx< b n) (not (fx= a b))
+         (g/point-valid? pa) (g/point-valid? pb)))
+
+  ;; A zero-length rod is modeled as a pin so its zero separation is not a singular axis.
+  (def joint-valid? ((j Joint) (n i64)) -> bool
+    (match j
+      ((DistanceJoint a b pa pb d) (and (anchors-valid? a b pa pb n) (m/f64-ge d 0.0) (m/f64-le d 1.0e9)))
+      ((RevoluteJoint a b pa pb) (anchors-valid? a b pa pb n))))
+
+  ;; Larger of two values, returning b on a NaN comparison exactly like m/f64-max; expanded inline.
+  (defmacro fmax-m (a b) `(let ((_ma ,a) (_mb ,b)) (if (f64> _ma _mb) _ma _mb)))
+
+  ;; Clamp into [lo, hi] with m/f64-clamp's non-finite handling (NaN maps to lo); expanded inline.
+  (defmacro fclamp-m (x lo hi)
+    `(let ((_cx ,x) (_cl ,lo) (_ch ,hi))
+       (cond ((not (f64= (f64- _cx _cx) 0.0)) (if (f64> _cx 0.0) _ch _cl)) ((f64< _cx _cl) _cl) ((f64> _cx _ch) _ch) (t _cx))))
+
+  ;; Avoid a singular solve for static-static or numerically unresolvable constraints; expanded inline.
+  (defmacro recip-m (x) `(let ((_rx ,x)) (if (f64> _rx 1.0e-20) (f64/ 1.0 _rx) 0.0)))
+
+  ;; Body pair keys stay injective because body counts stay under 65536.
+  (def- pair-key ((a i64) (b i64)) -> i64 (fx+ (fx* a 65536) b))
+
+  ;; Relative anchor velocity (B minus A) projected on the axis (ax, ay); a fixture contributes zero velocity.
+  ;; The x and y components are those of the vector formulation; expanded inline over the lanes of st.
+  (defmacro rel-dot-m (st ia ib rax ray rbx rby ax ay)
+    `(f64+ (f64* (f64- (if (f64> (f64-vec-ref ,st (fx+ ,ib 6)) 0.0)
+                         (f64+ (f64-vec-ref ,st (fx+ ,ib 3)) (f64* (f64- 0.0 ,rby) (f64-vec-ref ,st (fx+ ,ib 5)))) 0.0)
+                       (if (f64> (f64-vec-ref ,st (fx+ ,ia 6)) 0.0)
+                         (f64+ (f64-vec-ref ,st (fx+ ,ia 3)) (f64* (f64- 0.0 ,ray) (f64-vec-ref ,st (fx+ ,ia 5)))) 0.0))
+                 ,ax)
+           (f64* (f64- (if (f64> (f64-vec-ref ,st (fx+ ,ib 6)) 0.0)
+                         (f64+ (f64-vec-ref ,st (fx+ ,ib 4)) (f64* ,rbx (f64-vec-ref ,st (fx+ ,ib 5)))) 0.0)
+                       (if (f64> (f64-vec-ref ,st (fx+ ,ia 6)) 0.0)
+                         (f64+ (f64-vec-ref ,st (fx+ ,ia 4)) (f64* ,rax (f64-vec-ref ,st (fx+ ,ia 5)))) 0.0))
+                 ,ay)))
+
+  ;; X component of the relative anchor velocity, B minus A; a fixture contributes zero velocity.
+  (def- rel-x ((st &f64-vec) (ia i64) (ib i64) (ray f64) (rby f64)) -> f64
+    (let ((ax (if (f64> (f64-vec-ref st (fx+ ia 6)) 0.0)
+                (f64+ (f64-vec-ref st (fx+ ia 3)) (f64* (f64- 0.0 ray) (f64-vec-ref st (fx+ ia 5)))) 0.0))
+          (bx (if (f64> (f64-vec-ref st (fx+ ib 6)) 0.0)
+                (f64+ (f64-vec-ref st (fx+ ib 3)) (f64* (f64- 0.0 rby) (f64-vec-ref st (fx+ ib 5)))) 0.0)))
+      (f64- bx ax)))
+
+  ;; Y component of the relative anchor velocity, B minus A.
+  (def- rel-y ((st &f64-vec) (ia i64) (ib i64) (rax f64) (rbx f64)) -> f64
+    (let ((ay (if (f64> (f64-vec-ref st (fx+ ia 6)) 0.0)
+                (f64+ (f64-vec-ref st (fx+ ia 4)) (f64* rax (f64-vec-ref st (fx+ ia 5)))) 0.0))
+          (by (if (f64> (f64-vec-ref st (fx+ ib 6)) 0.0)
+                (f64+ (f64-vec-ref st (fx+ ib 4)) (f64* rbx (f64-vec-ref st (fx+ ib 5)))) 0.0)))
+      (f64- by ay)))
+
+  ;; Inverse effective mass along an axis, including both lever arms; expanded inline over the lanes of st.
+  (defmacro stiff-m (st ia ib rax ray rbx rby ax ay)
+    `(let ((_xa (f64- (f64* ,rax ,ay) (f64* ,ray ,ax))) (_xb (f64- (f64* ,rbx ,ay) (f64* ,rby ,ax))))
+       (f64+ (f64+ (f64-vec-ref ,st (fx+ ,ia 6)) (f64-vec-ref ,st (fx+ ,ib 6)))
+         (f64+ (f64* (f64-vec-ref ,st (fx+ ,ia 7)) (f64* _xa _xa)) (f64* (f64-vec-ref ,st (fx+ ,ib 7)) (f64* _xb _xb))))))
+
+  ;; Apply -p at arm a and +p at arm b to lanes o..o+2 (o = 3 velocity impulse, o = 0 split position move).
+  (def- pair-update ((st !f64-vec) (ia i64) (ib i64) (o i64) (rax f64) (ray f64) (rbx f64) (rby f64) (px f64) (py f64)) -> !f64-vec
+    (let* ((qx (f64* px -1.0)) (qy (f64* py -1.0)) (ma (f64-vec-ref st (fx+ ia 6))) (mb (f64-vec-ref st (fx+ ib 6)))
+           (i0 (fx+ ia o)) (j0 (fx+ ib o))
+           ((s1 !f64-vec)
+            (if (f64> ma 0.0)
+              (let ((x (f64-vec-ref st i0)) (y (f64-vec-ref st (fx+ i0 1))) (w (f64-vec-ref st (fx+ i0 2)))
+                    (k (f64-vec-ref st (fx+ ia 7))))
+                (f64-vec-set (f64-vec-set (f64-vec-set st i0 (f64+ x (f64* qx ma))) (fx+ i0 1) (f64+ y (f64* qy ma)))
+                  (fx+ i0 2) (f64+ w (f64* k (f64- (f64* rax qy) (f64* ray qx))))))
+              st)))
+      (if (f64> mb 0.0)
+        (let ((x (f64-vec-ref s1 j0)) (y (f64-vec-ref s1 (fx+ j0 1))) (w (f64-vec-ref s1 (fx+ j0 2)))
+              (k (f64-vec-ref s1 (fx+ ib 7))))
+          (f64-vec-set (f64-vec-set (f64-vec-set s1 j0 (f64+ x (f64* px mb))) (fx+ j0 1) (f64+ y (f64* py mb)))
+            (fx+ j0 2) (f64+ w (f64* k (f64- (f64* rbx py) (f64* rby px))))))
+        s1)))
+
+  ;; Rotation flag of a body-local anchor: unrotated bodies and zero anchors reuse the anchor itself; inline.
+  (defmacro turns-m (ang lx ly) `(not (or (f64= ,ang 0.0) (and (f64= ,lx 0.0) (f64= ,ly 0.0)))))
+
+  ;; World-relative x of a body-local anchor under cosine c and sine s; expanded inline.
+  (defmacro rot-x-m (c s lx ly) `(f64- (f64* ,c ,lx) (f64* ,s ,ly)))
+
+  ;; World-relative y of a body-local anchor under cosine c and sine s; expanded inline.
+  (defmacro rot-y-m (c s lx ly) `(f64+ (f64* ,s ,lx) (f64* ,c ,ly)))
+
+  ;; Unit-axis x component, rescaling far from unit length exactly like g/unit.
+  (def- unit-x ((sx f64) (sy f64) (d2 f64)) -> f64
+    (if (and (f64> d2 1.0e-280) (f64< d2 1.0e280)) (f64* sx (f64/ 1.0 (f64sqrt d2)))
+      (g/Vec2-x (g/unit (g/make-vec2 sx sy)))))
+
+  ;; Unit-axis y component, matching unit-x.
+  (def- unit-y ((sx f64) (sy f64) (d2 f64)) -> f64
+    (if (and (f64> d2 1.0e-280) (f64< d2 1.0e280)) (f64* sy (f64/ 1.0 (f64sqrt d2)))
+      (g/Vec2-y (g/unit (g/make-vec2 sx sy)))))
+
+  ;; Friction inside the Coulomb cone of the new normal load; records the point's accepted jn and jt.
+  (def- friction ((st !f64-vec) (ia i64) (ib i64) (p i64) (nx f64) (ny f64) (mu f64) (jn f64)) -> !f64-vec
+    (let* ((rax (f64-vec-ref st (fx+ p 4))) (ray (f64-vec-ref st (fx+ p 5)))
+           (rbx (f64-vec-ref st (fx+ p 6))) (rby (f64-vec-ref st (fx+ p 7)))
+           (jt (f64-vec-ref st (fx+ p 12))) (ux (f64- 0.0 ny))
+           (v (rel-dot-m st ia ib rax ray rbx rby ux nx)) (limit (f64* mu jn))
+           (jt2 (fclamp-m (f64- jt (f64* v (f64-vec-ref st (fx+ p 9)))) (f64- 0.0 limit) limit))
+           (d (f64- jt2 jt))
+           ((s1 !f64-vec) (pair-update st ia ib 3 rax ray rbx rby (f64* ux d) (f64* nx d))))
+      (f64-vec-set (f64-vec-set s1 (fx+ p 11) jn) (fx+ p 12) jt2)))
+
+  ;; Unilateral normal load of one point, clamped on the accumulated value.
+  (def- normal-load ((st &f64-vec) (ia i64) (ib i64) (p i64) (nx f64) (ny f64)) -> f64
+    (let ((v (rel-dot-m st ia ib (f64-vec-ref st (fx+ p 4)) (f64-vec-ref st (fx+ p 5))
+               (f64-vec-ref st (fx+ p 6)) (f64-vec-ref st (fx+ p 7)) nx ny)))
+      (fmax-m 0.0 (f64+ (f64-vec-ref st (fx+ p 11)) (f64* (f64-vec-ref st (fx+ p 8)) (f64- (f64-vec-ref st (fx+ p 10)) v))))))
+
+  ;; Apply only the change from the point's previously accumulated normal load x.
+  (def- normal-apply ((st !f64-vec) (ia i64) (ib i64) (p i64) (nx f64) (ny f64) (x f64)) -> !f64-vec
+    (let ((d (f64- x (f64-vec-ref st (fx+ p 11)))) (rax (f64-vec-ref st (fx+ p 4))) (ray (f64-vec-ref st (fx+ p 5)))
+          (rbx (f64-vec-ref st (fx+ p 6))) (rby (f64-vec-ref st (fx+ p 7))))
+      (pair-update st ia ib 3 rax ray rbx rby (f64* nx d) (f64* ny d))))
+
+  ;; Single-point group: normal load, then friction against the updated velocities.
+  (def- vel-point1 ((st !f64-vec) (ia i64) (ib i64) (cb i64)) -> !f64-vec
+    (let* ((nx (f64-vec-ref st cb)) (ny (f64-vec-ref st (fx+ cb 1))) (mu (f64-vec-ref st (fx+ cb 2))) (p (fx+ cb 3))
+           (x (normal-load st ia ib p nx ny)))
+      (friction (normal-apply st ia ib p nx ny x) ia ib p nx ny mu x)))
+
+  ;; Off-diagonal effective mass shared by the two normal Jacobians.
+  (def- coupling ((st &f64-vec) (ia i64) (ib i64) (p i64) (q i64) (nx f64) (ny f64)) -> f64
+    (let ((pa (f64- (f64* (f64-vec-ref st (fx+ p 4)) ny) (f64* (f64-vec-ref st (fx+ p 5)) nx)))
+          (qa (f64- (f64* (f64-vec-ref st (fx+ q 4)) ny) (f64* (f64-vec-ref st (fx+ q 5)) nx)))
+          (pb (f64- (f64* (f64-vec-ref st (fx+ p 6)) ny) (f64* (f64-vec-ref st (fx+ p 7)) nx)))
+          (qb (f64- (f64* (f64-vec-ref st (fx+ q 6)) ny) (f64* (f64-vec-ref st (fx+ q 7)) nx))))
+      (f64+ (f64+ (f64-vec-ref st (fx+ ia 6)) (f64-vec-ref st (fx+ ib 6)))
+        (f64+ (f64* (f64-vec-ref st (fx+ ia 7)) (f64* pa qa)) (f64* (f64-vec-ref st (fx+ ib 7)) (f64* pb qb))))))
+
+  ;; Active set of the two-contact complementarity problem: 0 both, 1 first only, 2 second only, 3 none.
+  (def- block-case ((k1 f64) (k2 f64) (k12 f64) (det f64) (b1 f64) (b2 f64)) -> i64
+    (let ((x (f64/ (f64- (f64* k12 b2) (f64* k2 b1)) det)) (y (f64/ (f64- (f64* k12 b1) (f64* k1 b2)) det))
+          (x1 (f64/ (f64- 0.0 b1) k1)) (y2 (f64/ (f64- 0.0 b2) k2)))
+      (cond ((and (m/f64-ge x 0.0) (m/f64-ge y 0.0)) 0)
+        ((and (m/f64-ge x1 0.0) (m/f64-ge (f64+ (f64* k12 x1) b2) 0.0)) 1)
+        ((and (m/f64-ge y2 0.0) (m/f64-ge (f64+ (f64* k12 y2) b1) 0.0)) 2)
+        (t 3))))
+
+  ;; Apply both normal loads from the pre-solve velocities, then the two friction updates in order.
+  (def- vel-finish2 ((st !f64-vec) (ia i64) (ib i64) (cb i64) (x f64) (y f64)) -> !f64-vec
+    (let* ((nx (f64-vec-ref st cb)) (ny (f64-vec-ref st (fx+ cb 1))) (mu (f64-vec-ref st (fx+ cb 2)))
+           (p (fx+ cb 3)) (q (fx+ cb 16))
+           ((s1 !f64-vec) (normal-apply (normal-apply st ia ib p nx ny x) ia ib q nx ny y)))
+      (friction (friction s1 ia ib p nx ny mu x) ia ib q nx ny mu y)))
+
+  ;; Block update of a well-conditioned two-point face pair.
+  (def- vel-block ((st !f64-vec) (ia i64) (ib i64) (cb i64) (k1 f64) (k2 f64) (k12 f64) (det f64)) -> !f64-vec
+    (let* ((nx (f64-vec-ref st cb)) (ny (f64-vec-ref st (fx+ cb 1))) (p (fx+ cb 3)) (q (fx+ cb 16))
+           (jp (f64-vec-ref st (fx+ p 11))) (jq (f64-vec-ref st (fx+ q 11)))
+           (v1 (f64- (rel-dot-m st ia ib (f64-vec-ref st (fx+ p 4)) (f64-vec-ref st (fx+ p 5))
+                       (f64-vec-ref st (fx+ p 6)) (f64-vec-ref st (fx+ p 7)) nx ny) (f64-vec-ref st (fx+ p 10))))
+           (v2 (f64- (rel-dot-m st ia ib (f64-vec-ref st (fx+ q 4)) (f64-vec-ref st (fx+ q 5))
+                       (f64-vec-ref st (fx+ q 6)) (f64-vec-ref st (fx+ q 7)) nx ny) (f64-vec-ref st (fx+ q 10))))
+           (b1 (f64- v1 (f64+ (f64* k1 jp) (f64* k12 jq))))
+           (b2 (f64- v2 (f64+ (f64* k12 jp) (f64* k2 jq))))
+           (c (block-case k1 k2 k12 det b1 b2))
+           (x (cond ((fx= c 0) (f64/ (f64- (f64* k12 b2) (f64* k2 b1)) det)) ((fx= c 1) (f64/ (f64- 0.0 b1) k1)) (t 0.0)))
+           (y (cond ((fx= c 0) (f64/ (f64- (f64* k12 b1) (f64* k1 b2)) det)) ((fx= c 2) (f64/ (f64- 0.0 b2) k2)) (t 0.0))))
+      (vel-finish2 st ia ib cb x y)))
+
+  ;; Two-point group: block solve when well conditioned, otherwise sequential scalar normal loads.
+  (def- vel-point2 ((st !f64-vec) (ia i64) (ib i64) (cb i64)) -> !f64-vec
+    (let* ((nx (f64-vec-ref st cb)) (ny (f64-vec-ref st (fx+ cb 1))) (p (fx+ cb 3)) (q (fx+ cb 16))
+           (k1 (recip-m (f64-vec-ref st (fx+ p 8)))) (k2 (recip-m (f64-vec-ref st (fx+ q 8))))
+           (k12 (coupling st ia ib p q nx ny)) (k (f64* k1 k2)) (det (f64- k (f64* k12 k12))))
+      (if (and (f64> k 0.0) (f64> det (f64* 0.001 k)))
+        (vel-block st ia ib cb k1 k2 k12 det)
+        (let* ((mu (f64-vec-ref st (fx+ cb 2))) (x (normal-load st ia ib p nx ny))
+               ((s1 !f64-vec) (normal-apply st ia ib p nx ny x))
+               (y (normal-load s1 ia ib q nx ny))
+               ((s2 !f64-vec) (normal-apply s1 ia ib q nx ny y)))
+          (friction (friction s2 ia ib p nx ny mu x) ia ib q nx ny mu y)))))
+
+  ;; One full contact pass in group order; accepted loads stay in the point lanes for later passes and frames.
+  (def- vel-groups ((st !f64-vec) (meta i32-vec) (g i64) (ng i64) (nb i64)) -> !f64-vec
+    (if (fx>= g ng) st
+      (let* ((m3 (fx* 3 g)) (ia (fx* 8 (i32-vec-ref meta m3))) (ib (fx* 8 (i32-vec-ref meta (fx+ m3 1))))
+             (cb (fx+ nb (fx* 29 g))))
+        (vel-groups (if (fx= (i32-vec-ref meta (fx+ m3 2)) 1) (vel-point1 st ia ib cb) (vel-point2 st ia ib cb))
+          meta (fx+ g 1) ng nb))))
+
+  ;; Two-axis pin load, normalizing the determinant against its scale; err is the velocity or half the gap.
+  (def- pin-step ((st !f64-vec) (ia i64) (ib i64) (o i64) (rax f64) (ray f64) (rbx f64) (rby f64) (x f64) (y f64)) -> !f64-vec
+    (let* ((ix (f64-vec-ref st (fx+ ia 7))) (iy (f64-vec-ref st (fx+ ib 7)))
+           (xx (stiff-m st ia ib rax ray rbx rby 1.0 0.0)) (yy (stiff-m st ia ib rax ray rbx rby 0.0 1.0))
+           (xy (f64- 0.0 (f64+ (f64* ix (f64* rax ray)) (f64* iy (f64* rbx rby)))))
+           (prod (f64* xx yy)) (det (f64- prod (f64* xy xy)))
+           (ok (and (f64> prod 0.0) (f64> det (f64* prod 1.0e-12)))))
+      (pair-update st ia ib o rax ray rbx rby (if ok (f64/ (f64- (f64* xy y) (f64* yy x)) det) 0.0)
+        (if ok (f64/ (f64- (f64* xy x) (f64* xx y)) det) 0.0))))
+
+  ;; Rod load along the unit separation; position mode removes half of the length error.
+  (def- rod-step ((st !f64-vec) (ia i64) (ib i64) (position bool) (rax f64) (ray f64) (rbx f64) (rby f64) (sx f64) (sy f64) (rest f64)) -> !f64-vec
+    (let* ((d2 (f64+ (f64* sx sx) (f64* sy sy))) (nx (unit-x sx sy d2)) (ny (unit-y sx sy d2))
+           (v (if position (f64* 0.5 (f64- (f64sqrt d2) rest)) (rel-dot-m st ia ib rax ray rbx rby nx ny)))
+           (s (f64* (f64- 0.0 v) (recip-m (stiff-m st ia ib rax ray rbx rby nx ny)))))
+      (pair-update st ia ib (if position 0 3) rax ray rbx rby (f64* nx s) (f64* ny s))))
+
+  ;; Rotated anchors (rax, ray, rbx, rby) and anchor separation (sx, sy) of joint lanes j5 at the current pose,
+  ;; bound for body; expanded inline.
+  (defmacro joint-geo-m (st jd ia ib j5 body)
+    `(let* ((lax (f64-vec-ref ,jd ,j5)) (lay (f64-vec-ref ,jd (fx+ ,j5 1)))
+            (lbx (f64-vec-ref ,jd (fx+ ,j5 2))) (lby (f64-vec-ref ,jd (fx+ ,j5 3)))
+            (aa (f64-vec-ref ,st (fx+ ,ia 2))) (ab (f64-vec-ref ,st (fx+ ,ib 2)))
+            (ta (turns-m aa lax lay)) (tb (turns-m ab lbx lby))
+            (ca (if ta (m/f64-cos aa) 1.0)) (sa (if ta (m/f64-sin aa) 0.0))
+            (cb (if tb (m/f64-cos ab) 1.0)) (sb (if tb (m/f64-sin ab) 0.0))
+            (rax (if ta (rot-x-m ca sa lax lay) lax)) (ray (if ta (rot-y-m ca sa lax lay) lay))
+            (rbx (if tb (rot-x-m cb sb lbx lby) lbx)) (rby (if tb (rot-y-m cb sb lbx lby) lby))
+            (sx (f64+ (f64- (f64-vec-ref ,st ,ib) (f64-vec-ref ,st ,ia)) (f64- rbx rax)))
+            (sy (f64+ (f64- (f64-vec-ref ,st (fx+ ,ib 1)) (f64-vec-ref ,st (fx+ ,ia 1))) (f64- rby ray))))
+       ,body))
+
+  ;; One rod or pin update from the joint geometry; joints push or pull without Coulomb limits in both phases.
+  (def- joint-apply ((st !f64-vec) (ia i64) (ib i64) (position bool) (rest f64)
+                     (rax f64) (ray f64) (rbx f64) (rby f64) (sx f64) (sy f64)) -> !f64-vec
+    (cond
+      ((not (f64= rest 0.0)) (rod-step st ia ib position rax ray rbx rby sx sy rest))
+      (position (pin-step st ia ib 0 rax ray rbx rby (f64* sx 0.5) (f64* sy 0.5)))
+      (t (let ((ex (rel-x st ia ib ray rby)) (ey (rel-y st ia ib rax rbx)))
+           (pin-step st ia ib 3 rax ray rbx rby ex ey)))))
+
+  ;; One positional rod or pin update at the current pose.
+  (def- joint-step ((st !f64-vec) (jd f64-vec) (ia i64) (ib i64) (j5 i64)) -> !f64-vec
+    (joint-geo-m st jd ia ib j5 (joint-apply st ia ib t (f64-vec-ref jd (fx+ j5 4)) rax ray rbx rby sx sy)))
+
+  ;; Positional joint pass in insertion order; jd holds five lanes per joint (local anchors and rest), jm the pairs.
+  (def- joint-pass ((st !f64-vec) (jd f64-vec) (jm i32-vec) (j i64) (nj i64)) -> !f64-vec
+    (if (fx>= j nj) st
+      (let ((j2 (fx* 2 j)))
+        (joint-pass (joint-step st jd (fx* 8 (i32-vec-ref jm j2)) (fx* 8 (i32-vec-ref jm (fx+ j2 1))) (fx* 5 j))
+          jd jm (fx+ j 1) nj))))
+
+  ;; Joint geometry of the velocity phase (six lanes per joint): poses stay fixed until the drift, so every
+  ;; velocity iteration reuses the anchors and separations that joint-geo-m would recompute.
+  (def- joint-cache ((st &f64-vec) (jd f64-vec) (jm i32-vec) (j i64) (nj i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= j nj) out
+      (let* ((j2 (fx* 2 j)) (ia (fx* 8 (i32-vec-ref jm j2))) (ib (fx* 8 (i32-vec-ref jm (fx+ j2 1)))) (c (fx* 6 j)))
+        (joint-geo-m st jd ia ib (fx* 5 j)
+          (joint-cache st jd jm (fx+ j 1) nj
+            (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set out c rax) (fx+ c 1) ray)
+              (fx+ c 2) rbx) (fx+ c 3) rby) (fx+ c 4) sx) (fx+ c 5) sy))))))
+
+  ;; Velocity joint pass in insertion order from the cached geometry jc.
+  (def- joint-pass-v ((st !f64-vec) (jd f64-vec) (jm i32-vec) (jc f64-vec) (j i64) (nj i64)) -> !f64-vec
+    (if (fx>= j nj) st
+      (let ((j2 (fx* 2 j)) (c (fx* 6 j)))
+        (joint-pass-v (joint-apply st (fx* 8 (i32-vec-ref jm j2)) (fx* 8 (i32-vec-ref jm (fx+ j2 1))) nil (f64-vec-ref jd (fx+ (fx* 5 j) 4))
+                        (f64-vec-ref jc c) (f64-vec-ref jc (fx+ c 1)) (f64-vec-ref jc (fx+ c 2)) (f64-vec-ref jc (fx+ c 3))
+                        (f64-vec-ref jc (fx+ c 4)) (f64-vec-ref jc (fx+ c 5)))
+          jd jm jc (fx+ j 1) nj))))
+
+  ;; Limited Baumgarte correction of one point; recomputes both material anchors from the current angles.
+  (def- pos-point ((st !f64-vec) (ia i64) (ib i64) (p i64) (nx f64) (ny f64)) -> !f64-vec
+    (let* ((lax (f64-vec-ref st p)) (lay (f64-vec-ref st (fx+ p 1)))
+           (lbx (f64-vec-ref st (fx+ p 2))) (lby (f64-vec-ref st (fx+ p 3)))
+           (aa (f64-vec-ref st (fx+ ia 2))) (ab (f64-vec-ref st (fx+ ib 2)))
+           (ta (turns-m aa lax lay)) (tb (turns-m ab lbx lby))
+           (ca (if ta (m/f64-cos aa) 1.0)) (sa (if ta (m/f64-sin aa) 0.0))
+           (cb (if tb (m/f64-cos ab) 1.0)) (sb (if tb (m/f64-sin ab) 0.0))
+           (rax (if ta (rot-x-m ca sa lax lay) lax)) (ray (if ta (rot-y-m ca sa lax lay) lay))
+           (rbx (if tb (rot-x-m cb sb lbx lby) lbx)) (rby (if tb (rot-y-m cb sb lbx lby) lby))
+           (sx (f64+ (f64- (f64-vec-ref st ib) (f64-vec-ref st ia)) (f64- rbx rax)))
+           (sy (f64+ (f64- (f64-vec-ref st (fx+ ib 1)) (f64-vec-ref st (fx+ ia 1))) (f64- rby ray)))
+           (bias (fclamp-m (f64* -0.35 (f64+ (f64+ (f64* sx nx) (f64* sy ny)) 0.002)) 0.0 0.2)))
+      (if (f64> bias 0.0)
+        (let ((k (f64* bias (recip-m (stiff-m st ia ib rax ray rbx rby nx ny)))))
+          (pair-update st ia ib 0 rax ray rbx rby (f64* nx k) (f64* ny k)))
+        st)))
+
+  ;; Position slop tolerates small penetrations; correction never changes velocity.
+  (def- pos-groups ((st !f64-vec) (meta i32-vec) (g i64) (ng i64) (nb i64)) -> !f64-vec
+    (if (fx>= g ng) st
+      (let* ((m3 (fx* 3 g)) (ia (fx* 8 (i32-vec-ref meta m3))) (ib (fx* 8 (i32-vec-ref meta (fx+ m3 1))))
+             (cb (fx+ nb (fx* 29 g))) (nx (f64-vec-ref st cb)) (ny (f64-vec-ref st (fx+ cb 1)))
+             ((s1 !f64-vec) (pos-point st ia ib (fx+ cb 3) nx ny)))
+        (pos-groups (if (fx= (i32-vec-ref meta (fx+ m3 2)) 1) s1 (pos-point s1 ia ib (fx+ cb 16) nx ny))
+          meta (fx+ g 1) ng nb))))
+
+  ;; Reapply one point's accepted impulses along the new normal and tangent.
+  (def- warm-point ((st !f64-vec) (ia i64) (ib i64) (p i64) (nx f64) (ny f64)) -> !f64-vec
+    (let ((jn (f64-vec-ref st (fx+ p 11))) (jt (f64-vec-ref st (fx+ p 12))) (rax (f64-vec-ref st (fx+ p 4)))
+          (ray (f64-vec-ref st (fx+ p 5))) (rbx (f64-vec-ref st (fx+ p 6))) (rby (f64-vec-ref st (fx+ p 7))))
+      (pair-update st ia ib 3 rax ray rbx rby (f64+ (f64* nx jn) (f64* (f64- 0.0 ny) jt)) (f64+ (f64* ny jn) (f64* nx jt)))))
+
+  ;; Reapply last step's accepted impulses before solving the new velocity error.
+  (def warm-groups ((st !f64-vec) (meta i32-vec) (g i64) (ng i64) (nb i64)) -> !f64-vec
+    (if (fx>= g ng) st
+      (let* ((m3 (fx* 3 g)) (ia (fx* 8 (i32-vec-ref meta m3))) (ib (fx* 8 (i32-vec-ref meta (fx+ m3 1))))
+             (cb (fx+ nb (fx* 29 g))) (nx (f64-vec-ref st cb)) (ny (f64-vec-ref st (fx+ cb 1)))
+             ((s1 !f64-vec) (warm-point st ia ib (fx+ cb 3) nx ny)))
+        (warm-groups (if (fx= (i32-vec-ref meta (fx+ m3 2)) 1) s1 (warm-point s1 ia ib (fx+ cb 16) nx ny))
+          meta (fx+ g 1) ng nb))))
+
+  ;; Projected Gauss-Seidel: each iteration is one contact pass then one joint pass; joint geometry is taken once,
+  ;; since velocity iterations move no body.
+  (def solve-velocities ((st !f64-vec) (meta i32-vec) (ng i64) (nb i64) (jd f64-vec) (jm i32-vec) (iterations i64)) -> !f64-vec
+    (let* ((nj (fxshr (len jm) 1)) (jc (joint-cache st jd jm 0 nj (f64-vec-make (fx* 6 nj) 0.0))))
+      (vel-iters st meta ng nb jd jm jc iterations)))
+
+  ;; Velocity iterations: every contact group, then every joint from its cached geometry.
+  (def- vel-iters ((st !f64-vec) (meta i32-vec) (ng i64) (nb i64) (jd f64-vec) (jm i32-vec) (jc f64-vec) (iterations i64)) -> !f64-vec
+    (if (fx<= iterations 0) st
+      (vel-iters (joint-pass-v (vel-groups st meta 0 ng nb) jd jm jc 0 (fxshr (len jm) 1))
+        meta ng nb jd jm jc (fx- iterations 1))))
+
+  ;; Correct post-integration penetration and joint error without altering solved velocities.
+  (def solve-positions ((st !f64-vec) (meta i32-vec) (ng i64) (nb i64) (jd f64-vec) (jm i32-vec) (iterations i64)) -> !f64-vec
+    (if (fx<= iterations 0) st
+      (solve-positions (joint-pass (pos-groups st meta 0 ng nb) jd jm 0 (fxshr (len jm) 1))
+        meta ng nb jd jm (fx- iterations 1))))
+
+  ;; Exact +0.0 test: an unrotated body's angle stays +0.0, where m/f64-cos is 1.0 and m/f64-sin is +0.0.
+  (def- zero+? ((a f64)) -> bool (and (f64= a 0.0) (f64> (f64/ 1.0 a) 0.0)))
+
+  ;; Body-local material point of a world contact witness (the inverse rotation of its arm).
+  (def- local-x ((d f64) (e f64) (c f64) (s f64)) -> f64 (f64- (f64* c d) (f64* (f64- 0.0 s) e)))
+
+  ;; Second component of the inverse-rotated contact witness.
+  (def- local-y ((d f64) (e f64) (c f64) (s f64)) -> f64 (f64+ (f64* (f64- 0.0 s) d) (f64* c e)))
+
+  ;; Prepare one clipped point (witnesses a and b at lanes c..c+3 of the hit buffer hs) from the pre-kick state:
+  ;; anchors, arms, masses and restitution target, with zero loads.
+  (def- prep-point ((st !f64-vec) (st0 &f64-vec) (ia i64) (ib i64) (p i64) (hs &f64-vec) (c i64) (nx f64) (ny f64) (e f64)) -> !f64-vec
+    (let* ((pax (f64-vec-ref hs c)) (pay (f64-vec-ref hs (fx+ c 1))) (pbx (f64-vec-ref hs (fx+ c 2))) (pby (f64-vec-ref hs (fx+ c 3)))
+           (cx (f64+ pax (f64* (f64- pbx pax) 0.5))) (cy (f64+ pay (f64* (f64- pby pay) 0.5)))
+           (xa (f64-vec-ref st0 ia)) (ya (f64-vec-ref st0 (fx+ ia 1)))
+           (xb (f64-vec-ref st0 ib)) (yb (f64-vec-ref st0 (fx+ ib 1)))
+           (rax (f64- cx xa)) (ray (f64- cy ya)) (rbx (f64- cx xb)) (rby (f64- cy yb))
+           (vn (rel-dot-m st0 ia ib rax ray rbx rby nx ny))
+           (bounce (if (f64< vn (if (f64= e 1.0) 0.0 -0.5)) (f64* (f64- 0.0 vn) e) 0.0))
+           (aa (f64-vec-ref st0 (fx+ ia 2))) (ab (f64-vec-ref st0 (fx+ ib 2)))
+           (za (zero+? aa)) (zb (zero+? ab))
+           (ca (if za 1.0 (m/f64-cos aa))) (sa (if za 0.0 (m/f64-sin aa)))
+           (cb (if zb 1.0 (m/f64-cos ab))) (sb (if zb 0.0 (m/f64-sin ab)))
+           (dax (f64- pax xa)) (day (f64- pay ya)) (dbx (f64- pbx xb)) (dby (f64- pby yb))
+           (mn (recip-m (stiff-m st0 ia ib rax ray rbx rby nx ny)))
+           (mt (recip-m (stiff-m st0 ia ib rax ray rbx rby (f64- 0.0 ny) nx)))
+           ((s1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set st p (local-x dax day ca sa))
+                            (fx+ p 1) (local-y dax day ca sa)) (fx+ p 2) (local-x dbx dby cb sb)) (fx+ p 3) (local-y dbx dby cb sb)))
+           ((s2 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set s1 (fx+ p 4) rax) (fx+ p 5) ray)
+                            (fx+ p 6) rbx) (fx+ p 7) rby)))
+      (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set s2 (fx+ p 8) mn) (fx+ p 9) mt) (fx+ p 10) bounce)
+        (fx+ p 11) 0.0) (fx+ p 12) 0.0)))
+
+  ;; Compare both local features of a new point with a cached point of the previous frame.
+  (def- same-point? ((st &f64-vec) (st0 &f64-vec) (p i64) (q i64)) -> bool
+    (let ((ax (f64- (f64-vec-ref st p) (f64-vec-ref st0 q))) (ay (f64- (f64-vec-ref st (fx+ p 1)) (f64-vec-ref st0 (fx+ q 1))))
+          (bx (f64- (f64-vec-ref st (fx+ p 2)) (f64-vec-ref st0 (fx+ q 2))))
+          (by (f64- (f64-vec-ref st (fx+ p 3)) (f64-vec-ref st0 (fx+ q 3)))))
+      (and (f64< (f64+ (f64* ax ax) (f64* ay ay)) 0.0025) (f64< (f64+ (f64* bx bx) (f64* by by)) 0.0025))))
+
+  ;; Copy a cached point's accepted loads into a new point.
+  (def- take-loads ((st !f64-vec) (st0 &f64-vec) (p i64) (q i64)) -> !f64-vec
+    (let ((jn (f64-vec-ref st0 (fx+ q 11))) (jt (f64-vec-ref st0 (fx+ q 12))))
+      (f64-vec-set (f64-vec-set st (fx+ p 11) jn) (fx+ p 12) jt)))
+
+  ;; Which remaining cached point warm-starts point p: 0 first, 1 second, -1 none (each is used at most once).
+  (def- hydrate-pick ((st &f64-vec) (st0 &f64-vec) (p i64) (r0 i64) (r1 i64)) -> i64
+    (cond ((fx< r0 0) -1)
+      ((same-point? st st0 p r0) 0)
+      ((and (fx>= r1 0) (same-point? st st0 p r1)) 1)
+      (t -1)))
+
+  ;; Prepare and warm-start the second point of a group from the cached points left by the first.
+  (def- second-point ((st !f64-vec) (st0 &f64-vec) (ia i64) (ib i64) (p i64) (hs &f64-vec) (c i64) (nx f64) (ny f64) (e f64)
+                      (r0 i64) (r1 i64)) -> !f64-vec
+    (let* (((s1 !f64-vec) (prep-point st st0 ia ib p hs c nx ny e)) (k (hydrate-pick s1 st0 p r0 r1)))
+      (cond ((fx= k 0) (take-loads s1 st0 p r0)) ((fx= k 1) (take-loads s1 st0 p r1)) (t s1))))
+
+  ;; Prepare one collision group from pre-kick state st0 with restitution e (the larger coefficient), friction mu
+  ;; (the geometric mean) and an optional warm start from the previous frame's group of the same pair (cache maps
+  ;; pair keys to group indices of st0 and meta0). The manifold is hit h of hs: point count at h+2, normal at h+3,
+  ;; then one or two (a, b) witness pairs at h+5 and h+9.
+  (def build-group ((st !f64-vec) (st0 f64-vec) (meta0 i32-vec) (cache (map i64 i64)) (e f64) (mu f64)
+                    (ia i64) (ib i64) (hs f64-vec) (h i64) (cb i64) (nb i64)) -> !f64-vec
+    (let* ((nx (f64-vec-ref hs (fx+ h 3))) (ny (f64-vec-ref hs (fx+ h 4))) (two (f64= (f64-vec-ref hs (fx+ h 2)) 2.0))
+           (oa (fx* 8 ia)) (ob (fx* 8 ib))
+           (idx (get-or cache (pair-key ia ib) -1)) (pc (if (fx< idx 0) -1 (fx+ nb (fx* 29 idx))))
+           (warm (and (fx>= pc 0) (f64> (f64+ (f64* nx (f64-vec-ref st0 pc)) (f64* ny (f64-vec-ref st0 (fx+ pc 1)))) 0.99)))
+           (r0 (if warm (fx+ pc 3) -1)) (r1 (if (and warm (fx= (i32-vec-ref meta0 (fx+ (fx* 3 idx) 2)) 2)) (fx+ pc 16) -1))
+           ((s0 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set st cb nx) (fx+ cb 1) ny) (fx+ cb 2) mu))
+           ((s1 !f64-vec) (prep-point s0 st0 oa ob (fx+ cb 3) hs (fx+ h 5) nx ny e))
+           (k (hydrate-pick s1 st0 (fx+ cb 3) r0 r1))
+           ((s2 !f64-vec) (cond ((fx= k 0) (take-loads s1 st0 (fx+ cb 3) r0)) ((fx= k 1) (take-loads s1 st0 (fx+ cb 3) r1)) (t s1))))
+      (cond
+        ((not two) s2)
+        ((fx= k 0) (second-point s2 st0 oa ob (fx+ cb 16) hs (fx+ h 9) nx ny e r1 -1))
+        ((fx= k 1) (second-point s2 st0 oa ob (fx+ cb 16) hs (fx+ h 9) nx ny e r0 -1))
+        (t (second-point s2 st0 oa ob (fx+ cb 16) hs (fx+ h 9) nx ny e r0 r1)))))
+
+  ;; Cache only live pairs, mapping each pair key to its group index for the next frame's warm start.
+  (def cache-groups ((meta i32-vec) (g i64) (ng i64) (out (map i64 i64))) -> (map i64 i64)
+    (if (fx>= g ng) out
+      (cache-groups meta (fx+ g 1) ng
+        (put out (pair-key (i32-vec-ref meta (fx* 3 g)) (i32-vec-ref meta (fx+ (fx* 3 g) 1))) g)))))

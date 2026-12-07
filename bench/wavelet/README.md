@@ -1,6 +1,6 @@
 # Pure Wavelet Analysis Benchmark (6 Languages)
 
-Head-to-head comparison of Alien's zero-C-dependency pure wavelet engine (`exp.wavelet_filters`, `exp.wavelet_dwt`, `exp.wavelet_2d`) against C (`-O3 -march=native`), Rust (`-C opt-level=3 -C target-cpu=native`), Go, Node.js V8, and Python/NumPy on identical binary inputs and exact quantized checksums.
+Head-to-head comparison of Alien's zero-C-dependency pure wavelet engine (`wavelet_filters`, `wavelet_dwt`, `wavelet_2d`) against C (`-O3 -march=native`), Rust (`-C opt-level=3 -C target-cpu=native`), Go, Node.js V8, and Python/NumPy on identical binary inputs and exact quantized checksums.
 
 ## Workloads
 

@@ -1,7 +1,7 @@
 // bench/sat/cdcl.go -- MiniSat-class CDCL comparator for bench/sat (Go, built with `go build`).
 //
 // A line-for-line port of bench/sat/cdcl.c implementing the exact search of bench/sat/README.md, so conflict,
-// decision and propagation counts match the C, Node.js, Python and Alien (lib/exp/sat_cdcl_kernel.aln) solvers.
+// decision and propagation counts match the C, Node.js, Python and Alien (lib/sat_cdcl_kernel.aln) solvers.
 //
 // Usage: cdcl FILE.cnf [PROOF.drat]
 package main

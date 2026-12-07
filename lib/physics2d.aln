@@ -1,0 +1,743 @@
+;;; Deterministic, pure 2D rigid-body worlds, with bounded sweep-and-prune and spatial queries.
+(module physics2d
+  (import result :as r)
+  (import gjk :as g)
+  (import raster_math :as m)
+  (import physics2d_solve :as s)
+  (export Body make-body body-position body-angle body-velocity body-omega body-shape body-inv-mass body-inv-inertia
+          body-restitution body-friction Joint distance-joint revolute-joint PhysicsLimits make-physicslimits default-limits
+          World world-new world-bodies world-step world-broadphase world-query-point world-raycast
+          Aabb Aabb-min Aabb-max body-aabb overlap? RayHit RayHit-body RayHit-fraction RayHit-point RayHit-normal)
+
+  ;; Public input/output record for rigid-body state.
+  (type Body s/Body)
+
+  ;; Public constraint descriptor. Use distance-joint or revolute-joint to construct it.
+  (type Joint s/Joint)
+
+  ;; Construct a body descriptor. world-new validates it and normalizes static velocity.
+  (def make-body ((shape g/Shape) (p g/Vec2) (angle f64) (v g/Vec2) (omega f64)
+                  (im f64) (ii f64) (restitution f64) (friction f64)) -> s/Body
+    (s/make-body shape p angle v omega im ii restitution friction))
+
+  ;; Position of the center of mass in world coordinates.
+  (def body-position ((b s/Body)) -> g/Vec2 (s/Body-position b))
+
+  ;; Counterclockwise angle in radians.
+  (def body-angle ((b s/Body)) -> f64 (s/Body-angle b))
+
+  ;; World-space linear velocity of the center of mass.
+  (def body-velocity ((b s/Body)) -> g/Vec2 (s/Body-velocity b))
+
+  ;; Counterclockwise angular velocity in radians per second.
+  (def body-omega ((b s/Body)) -> f64 (s/Body-omega b))
+
+  ;; Original local collision descriptor.
+  (def body-shape ((b s/Body)) -> g/Shape (s/Body-shape b))
+
+  ;; Zero denotes a fixed fixture.
+  (def body-inv-mass ((b s/Body)) -> f64 (s/Body-inv-mass b))
+
+  ;; Zero locks the angular velocity against constraint torques.
+  (def body-inv-inertia ((b s/Body)) -> f64 (s/Body-inv-inertia b))
+
+  ;; Elasticity coefficient used to set the normal rebound speed.
+  (def body-restitution ((b s/Body)) -> f64 (s/Body-restitution b))
+
+  ;; Coulomb friction material coefficient before pairwise mixing.
+  (def body-friction ((b s/Body)) -> f64 (s/Body-friction b))
+
+  ;; Constrain separation of local anchors; rest zero is equivalent to a pin.
+  (def distance-joint ((a i64) (b i64) (pa g/Vec2) (pb g/Vec2) (rest f64)) -> s/Joint
+    (s/DistanceJoint a b pa pb rest))
+
+  ;; Pin both local anchors at a common point while allowing free relative rotation.
+  (def revolute-joint ((a i64) (b i64) (pa g/Vec2) (pb g/Vec2)) -> s/Joint
+    (s/RevoluteJoint a b pa pb))
+
+  ;; Independent budgets bound even scenes with all x intervals overlapping.
+  (struct PhysicsLimits (bodies i64) (joints i64) (pairs i64) (checks i64) (velocity i64) (position i64))
+
+  ;; Defaults for up to 4096 bodies, with eight velocity and four position passes.
+  (def default-limits () -> PhysicsLimits (make-physicslimits 4096 4096 65536 1048576 8 4))
+
+  ;; Each allocation and loop budget is checked before admission or expansion.
+  (def- limits-valid? ((l PhysicsLimits)) -> bool
+    (and (fx>= (PhysicsLimits-bodies l) 0) (fx<= (PhysicsLimits-bodies l) 65536)
+         (fx>= (PhysicsLimits-joints l) 0) (fx<= (PhysicsLimits-joints l) 65536)
+         (fx>= (PhysicsLimits-pairs l) 0) (fx<= (PhysicsLimits-pairs l) 262144)
+         (fx>= (PhysicsLimits-checks l) 0) (fx<= (PhysicsLimits-checks l) 4194304)
+         (fx>= (PhysicsLimits-velocity l) 1) (fx<= (PhysicsLimits-velocity l) 64)
+         (fx>= (PhysicsLimits-position l) 0) (fx<= (PhysicsLimits-position l) 64)))
+
+  ;; Admission establishes body and joint counts and safe numeric domains. No public raw constructor.
+  ;; state holds the solver lanes of physics2d_solve: eight per body, then the previous step's contact groups,
+  ;; which cmeta describes and ckeys indexes by body pair for warm starting. mats keeps each body's restitution and
+  ;; friction; joints are pre-flattened to lanes. admitted holds the frozen admission records: shapes and materials
+  ;; never change, and fixtures never move, so a step rebuilds only dynamic records.
+  (struct World (bodies (pvec s/Body)) (state f64-vec) (mats f64-vec) (cmeta i32-vec) (ckeys (map i64 i64))
+    (jdata f64-vec) (jmeta i32-vec) (gravity g/Vec2) (limits PhysicsLimits) (previous-dt f64) (admitted (vec s/Body)))
+
+  ;; Validate all input descriptors without allocating a second body vector.
+  (def- bodies-valid? ((bs (vec s/Body)) (i i64)) -> bool
+    (or (fx= i (len bs)) (and (s/body-valid? (at bs i)) (bodies-valid? bs (fx+ i 1)))))
+
+  ;; Prove indices safe before constructing the world.
+  (def- joints-valid? ((js (vec s/Joint)) (i i64) (n i64)) -> bool
+    (or (fx= i (len js)) (and (s/joint-valid? (at js i) n) (joints-valid? js (fx+ i 1) n))))
+
+  ;; Normalize fixture velocities and construct the persistent indexed state.
+  (def- freeze-bodies ((bs (vec s/Body)) (i i64) (acc (pvec s/Body))) -> (pvec s/Body)
+    (if (fx= i (len bs)) acc
+      (freeze-bodies bs (fx+ i 1) (pvec-push acc (s/kick (at bs i) (g/make-vec2 0.0 0.0))))))
+
+  ;; Pack admitted bodies into solver lanes: pose, motion, inverse mass and fixture-suppressed inverse inertia.
+  (def- pack-bodies ((bs (pvec s/Body)) (i i64) (out !f64-vec)) -> !f64-vec
+    (if (fx= i (pvec-len bs)) out
+      (let* ((b (pvec-ref bs i)) (o (fx* 8 i)) (p (s/Body-position b)) (v (s/Body-velocity b))
+             (ii (if (s/dynamic? b) (s/Body-inv-inertia b) 0.0))
+             ((o1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set out o (g/Vec2-x p)) (fx+ o 1) (g/Vec2-y p))
+                              (fx+ o 2) (s/Body-angle b)) (fx+ o 3) (g/Vec2-x v))))
+        (pack-bodies bs (fx+ i 1)
+          (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set o1 (fx+ o 4) (g/Vec2-y v)) (fx+ o 5) (s/Body-omega b))
+            (fx+ o 6) (s/Body-inv-mass b)) (fx+ o 7) ii)))))
+
+  ;; Copy the frozen admission records into a flat vector for constant-time shape and fixture lookups.
+  (def- admit-vec ((fs (pvec s/Body)) (i i64) (out (!vec s/Body))) -> (vec s/Body)
+    (if (fx= i (pvec-len fs)) out (admit-vec fs (fx+ i 1) (vec-set out i (pvec-ref fs i)))))
+
+  ;; Two material lanes per body: restitution, then friction.
+  (def- pack-mats ((bs (pvec s/Body)) (i i64) (out !f64-vec)) -> !f64-vec
+    (if (fx= i (pvec-len bs)) out
+      (let ((b (pvec-ref bs i)))
+        (pack-mats bs (fx+ i 1) (f64-vec-set (f64-vec-set out (fx* 2 i) (s/Body-restitution b)) (fx+ (fx* 2 i) 1) (s/Body-friction b))))))
+
+  ;; Write one joint's local anchors and rest length; a revolute pin is a zero-length rod.
+  (def- joint-lane ((out !f64-vec) (o i64) (pa g/Vec2) (pb g/Vec2) (rest f64)) -> !f64-vec
+    (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set out o (g/Vec2-x pa)) (fx+ o 1) (g/Vec2-y pa))
+      (fx+ o 2) (g/Vec2-x pb)) (fx+ o 3) (g/Vec2-y pb)) (fx+ o 4) rest))
+
+  ;; Flatten validated joints to five lanes each, in insertion order.
+  (def- joint-lanes ((js (vec s/Joint)) (i i64) (out !f64-vec)) -> !f64-vec
+    (if (fx= i (len js)) out
+      (joint-lanes js (fx+ i 1)
+        (match (at js i)
+          ((s/DistanceJoint _a _b pa pb d) (joint-lane out (fx* 5 i) pa pb d))
+          ((s/RevoluteJoint _a _b pa pb) (joint-lane out (fx* 5 i) pa pb 0.0))))))
+
+  ;; Flatten each joint's body pair, in insertion order.
+  (def- joint-pairs ((js (vec s/Joint)) (i i64) (out !i32-vec)) -> !i32-vec
+    (if (fx= i (len js)) out
+      (let ((o (fx* 2 i)))
+        (joint-pairs js (fx+ i 1)
+          (match (at js i)
+            ((s/DistanceJoint a b _pa _pb _d) (i32-vec-set (i32-vec-set out o a) (fx+ o 1) b))
+            ((s/RevoluteJoint a b _pa _pb) (i32-vec-set (i32-vec-set out o a) (fx+ o 1) b)))))))
+
+  ;; Reject invalid input as data; count checks precede all scene-sized allocations.
+  (def world-new ((bs (vec s/Body)) (js (vec s/Joint)) (gravity g/Vec2) (limits PhysicsLimits)) -> (r/Result World str)
+    (cond ((not (limits-valid? limits)) (r/Err "invalid physics limits"))
+      ((or (fx> (len bs) (PhysicsLimits-bodies limits)) (fx> (len js) (PhysicsLimits-joints limits)))
+       (r/Err "world count limit"))
+      ((not (g/point-valid? gravity)) (r/Err "invalid gravity"))
+      ((not (bodies-valid? bs 0)) (r/Err "invalid body"))
+      ((not (joints-valid? js 0 (len bs))) (r/Err "invalid joint"))
+      (t (let ((fs (freeze-bodies bs 0 (pvec-empty))) (nj (len js)))
+           (r/Ok (make-world fs (pack-bodies fs 0 (f64-vec-make (fx* 8 (len bs)) 0.0)) (pack-mats fs 0 (f64-vec-make (fx* 2 (len bs)) 0.0))
+                   (i32-vec-make 0 0) (map)
+                   (joint-lanes js 0 (f64-vec-make (fx* 5 nj) 0.0)) (joint-pairs js 0 (i32-vec-make (fx* 2 nj) 0))
+                   gravity limits 0.0 (admit-vec fs 0 (vec-make (len bs) (s/make-body (g/Circle 1.0) gravity 0.0 gravity 0.0 0.0 0.0 0.0 0.0)))))))))
+
+  ;; Inclusive bounds are shared by sweep-and-prune and brute-force callers.
+  (struct Aabb (min g/Vec2) (max g/Vec2))
+
+  ;; Update the bounding box from unrounded core vertices.
+  (def- bounds-loop ((vs (vec g/Vec2)) (i i64) (lo g/Vec2) (hi g/Vec2) (radius f64)) -> Aabb
+    (if (fx= i (len vs))
+      (let ((pad (g/make-vec2 radius radius))) (make-aabb (g/v- lo pad) (g/v+ hi pad)))
+      (let* ((p (at vs i)) (x (g/Vec2-x p)) (y (g/Vec2-y p)))
+        (bounds-loop vs (fx+ i 1)
+          (g/make-vec2 (m/f64-min (g/Vec2-x lo) x) (m/f64-min (g/Vec2-y lo) y))
+          (g/make-vec2 (m/f64-max (g/Vec2-x hi) x) (m/f64-max (g/Vec2-y hi) y)) radius))))
+
+  ;; Round outward by the shape's disk offset, if any.
+  (def- bounds ((p g/Core)) -> Aabb
+    (let* ((vs (g/core-verts p)) (v (at vs 0))) (bounds-loop vs 1 v v (g/core-radius p))))
+
+  ;; Independent checked bound query for a body descriptor.
+  (def body-aabb ((b s/Body)) -> (r/Option Aabb)
+    (match (g/place (s/Body-shape b) (s/Body-position b) (s/Body-angle b))
+      ((r/None) (r/None)) ((r/Some p) (r/Some (bounds p)))))
+
+  ;; Boxes touching at an edge or a vertex count as overlapping.
+  (def overlap? ((a Aabb) (b Aabb)) -> bool
+    (and (m/f64-le (g/Vec2-x (Aabb-min a)) (g/Vec2-x (Aabb-max b)))
+         (m/f64-le (g/Vec2-x (Aabb-min b)) (g/Vec2-x (Aabb-max a)))
+         (m/f64-le (g/Vec2-y (Aabb-min a)) (g/Vec2-y (Aabb-max b)))
+         (m/f64-le (g/Vec2-y (Aabb-min b)) (g/Vec2-y (Aabb-max a)))))
+
+  ;; Stage one placed core per body and reuse it for every candidate touching that body.
+  (struct Proxy (id i64) (core g/Core) (box Aabb) (dynamic bool))
+
+  ;; Build proxies only for checked poses, failing atomically on integration overflow.
+  (def- proxies ((bs (pvec s/Body)) (i i64) (out (list Proxy))) -> (r/Result (list Proxy) str)
+    (if (fx< i 0) (r/Ok out)
+      (let ((b (pvec-ref bs i)))
+        (match (g/place (s/Body-shape b) (s/Body-position b) (s/Body-angle b))
+          ((r/None) (r/Err "body escaped numeric domain"))
+          ((r/Some p) (proxies bs (fx- i 1) (cons (make-proxy i p (bounds p) (s/dynamic? b)) out)))))))
+
+  ;; Inclusive public-domain bound used for poses and motion (NaN never passes), expanded inline.
+  (defmacro inb-m (x) `(let ((_ib ,x)) (and (or (f64> _ib -1.0e9) (f64= _ib -1.0e9)) (or (f64< _ib 1.0e9) (f64= _ib 1.0e9)))))
+
+  ;; Smaller value, returning b on a NaN comparison exactly like m/f64-min.
+  (def- fmin ((a f64) (b f64)) -> f64 (if (f64< a b) a b))
+
+  ;; Larger value, returning b on a NaN comparison exactly like m/f64-max.
+  (def- fmax ((a f64) (b f64)) -> f64 (if (f64> a b) a b))
+
+  ;; Ordered non-strict comparison of m/f64-le (nil on NaN), expanded inline.
+  (defmacro fle-m (a b) `(let ((_la ,a) (_lb ,b)) (or (f64< _la _lb) (f64= _la _lb))))
+
+  ;; Every pose places: a checked position and angle (shapes were validated at admission).
+  (def- poses-valid? ((st &f64-vec) (i i64) (n i64)) -> bool
+    (or (fx>= i n)
+        (let ((o (fx* 8 i)))
+          (and (inb-m (f64-vec-ref st o)) (inb-m (f64-vec-ref st (fx+ o 1))) (inb-m (f64-vec-ref st (fx+ o 2)))
+               (poses-valid? st (fx+ i 1) n)))))
+
+  ;; Refuse numerical escape rather than admitting a partial or nonfinite next world.
+  (def- lanes-valid? ((st &f64-vec) (i i64) (n i64)) -> bool
+    (or (fx>= i n)
+        (let ((o (fx* 8 i)))
+          (and (inb-m (f64-vec-ref st o)) (inb-m (f64-vec-ref st (fx+ o 1))) (inb-m (f64-vec-ref st (fx+ o 3)))
+               (inb-m (f64-vec-ref st (fx+ o 4))) (inb-m (f64-vec-ref st (fx+ o 2))) (inb-m (f64-vec-ref st (fx+ o 5)))
+               (lanes-valid? st (fx+ i 1) n)))))
+
+  ;; Store one body's bounds lanes: min x, min y, max x, max y.
+  (def- put-box ((out !f64-vec) (o i64) (lx f64) (ly f64) (hx f64) (hy f64)) -> !f64-vec
+    (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set out o lx) (fx+ o 1) ly) (fx+ o 2) hx) (fx+ o 3) hy))
+
+  ;; Bounds of a placed box core: corners (-hx,-hy), (hx,-hy), (hx,hy), (-hx,hy), folded in order, zero radius.
+  (def- box-bounds ((out !f64-vec) (o i64) (x f64) (y f64) (c f64) (s f64) (hx f64) (hy f64)) -> !f64-vec
+    (let* ((x0 (f64- 0.0 hx)) (y0 (f64- 0.0 hy))
+           (ax (f64+ x (f64- (f64* c x0) (f64* s y0)))) (ay (f64+ y (f64+ (f64* s x0) (f64* c y0))))
+           (bx (f64+ x (f64- (f64* c hx) (f64* s y0)))) (by (f64+ y (f64+ (f64* s hx) (f64* c y0))))
+           (cx (f64+ x (f64- (f64* c hx) (f64* s hy)))) (cy (f64+ y (f64+ (f64* s hx) (f64* c hy))))
+           (dx (f64+ x (f64- (f64* c x0) (f64* s hy)))) (dy (f64+ y (f64+ (f64* s x0) (f64* c hy)))))
+      (put-box out o (f64- (fmin (fmin (fmin ax bx) cx) dx) 0.0) (f64- (fmin (fmin (fmin ay by) cy) dy) 0.0)
+        (f64+ (fmax (fmax (fmax ax bx) cx) dx) 0.0) (f64+ (fmax (fmax (fmax ay by) cy) dy) 0.0))))
+
+  ;; Bounds of every body from the same placed core as the narrowphase; disks and boxes stay in registers.
+  (def- fill-boxes ((bs (vec s/Body)) (st &f64-vec) (i i64) (n i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= i n) out
+      (let* ((o (fx* 8 i)) (x (f64-vec-ref st o)) (y (f64-vec-ref st (fx+ o 1))) (ang (f64-vec-ref st (fx+ o 2)))
+             (shape (s/Body-shape (at bs i))) (q (fx* 4 i)))
+        (fill-boxes bs st (fx+ i 1) n
+          (match shape
+            ((g/Circle r) (put-box out q (f64- x r) (f64- y r) (f64+ x r) (f64+ y r)))
+            ((g/Box hx hy)
+             (if (f64= ang 0.0) (box-bounds out q x y 1.0 0.0 hx hy)
+               (box-bounds out q x y (m/f64-cos ang) (m/f64-sin ang) hx hy)))
+            (_ (match (g/place shape (g/make-vec2 x y) ang)
+                 ((r/None) out)
+                 ((r/Some p)
+                  (let ((bb (bounds p)))
+                    (put-box out q (g/Vec2-x (Aabb-min bb)) (g/Vec2-y (Aabb-min bb))
+                      (g/Vec2-x (Aabb-max bb)) (g/Vec2-y (Aabb-max bb))))))))))))
+
+  ;; Identity body order in the first half of a two-half merge buffer.
+  (def- init-ids ((i i64) (n i64) (out !i32-vec)) -> !i32-vec
+    (if (fx>= i n) out (init-ids (fx+ i 1) n (i32-vec-set out i i))))
+
+  ;; Merge runs [i, mid) and [j, hi) of one half into the other from lane k, the left run first on equal keys.
+  (def- merge-runs ((bx &f64-vec) (w !i32-vec) (i i64) (mid i64) (j i64) (hi i64) (k i64)) -> !i32-vec
+    (cond
+      ((and (fx< i mid) (or (fx>= j hi) (fle-m (f64-vec-ref bx (fx* 4 (i32-vec-ref w i))) (f64-vec-ref bx (fx* 4 (i32-vec-ref w j))))))
+       (let ((v (i32-vec-ref w i))) (merge-runs bx (i32-vec-set w k v) (fx+ i 1) mid j hi (fx+ k 1))))
+      ((fx< j hi) (let ((v (i32-vec-ref w j))) (merge-runs bx (i32-vec-set w k v) i mid (fx+ j 1) hi (fx+ k 1))))
+      (t w)))
+
+  ;; One bottom-up pass merging runs of width wd from the half at src into the half at dst.
+  (def- merge-pass ((bx &f64-vec) (w !i32-vec) (src i64) (dst i64) (lo i64) (n i64) (wd i64)) -> !i32-vec
+    (if (fx>= lo n) w
+      (let* ((m0 (fx+ lo wd)) (mid (if (fx< m0 n) m0 n)) (h0 (fx+ mid wd)) (hi (if (fx< h0 n) h0 n)))
+        (merge-pass bx (merge-runs bx w (fx+ src lo) (fx+ src mid) (fx+ src mid) (fx+ src hi) (fx+ dst lo)) src dst hi n wd))))
+
+  ;; Stable sort of body ids by min x (the same order as a stable merge of (min-x, id) proxies).
+  (def- sort-ids ((bx &f64-vec) (w !i32-vec) (src i64) (n i64) (wd i64)) -> !i32-vec
+    (if (fx>= wd n) w (sort-ids bx (merge-pass bx w src (fx- n src) 0 n wd) (fx- n src) n (fx* 2 wd))))
+
+  ;; Shift strictly larger keys right and drop id at its stable slot j, then continue with lane i + 1; when the
+  ;; move budget runs out, lane 2n is set to -1 so the caller falls back to the merge sort.
+  (def- isort-ins ((bx &f64-vec) (w !i32-vec) (i i64) (j i64) (id i64) (key f64) (n i64) (budget i64)) -> !i32-vec
+    (cond
+      ((and (fx> j 0) (f64> (f64-vec-ref bx (fx* 4 (i32-vec-ref w (fx- j 1)))) key))
+       (if (fx<= budget 0) (i32-vec-set w (fx* 2 n) -1)
+         (let ((v (i32-vec-ref w (fx- j 1)))) (isort-ins bx (i32-vec-set w j v) i (fx- j 1) id key n (fx- budget 1)))))
+      ((fx>= (fx+ i 1) n) (i32-vec-set w j id))
+      (t (let* (((w1 !i32-vec) (i32-vec-set w j id)) (nid (i32-vec-ref w1 (fx+ i 1))))
+           (isort-ins bx w1 (fx+ i 1) (fx+ i 1) nid (f64-vec-ref bx (fx* 4 nid)) n budget)))))
+
+  ;; Stable insertion sort of ids by min x: linear on the nearly sorted orders of laid-out scenes.
+  (def- isort ((bx &f64-vec) (w !i32-vec) (n i64)) -> !i32-vec
+    (if (fx< n 2) w (let ((id (i32-vec-ref w 1))) (isort-ins bx w 1 1 id (f64-vec-ref bx (fx* 4 id)) n (fx+ 64 (fx* 8 n))))))
+
+  ;; Half of the merge buffer that holds the sorted ids after sort-ids.
+  (def- sorted-half ((n i64) (wd i64) (src i64)) -> i64
+    (if (fx>= wd n) src (sorted-half n (fx* 2 wd) (fx- n src))))
+
+  ;; Read-only sweep context: bounds, solver lanes, sorted ids and the pair budget.
+  (struct SweepCtx (boxes f64-vec) (st f64-vec) (ids i32-vec) (base i64) (n i64) (pairs i64) (dynamic-only bool))
+
+  ;; Copy the pair-buffer header and the first k pairs into a doubled buffer.
+  (def- copy-pairs ((src &i32-vec) (dst !i32-vec) (i i64) (n i64)) -> !i32-vec
+    (if (fx>= i n) dst (copy-pairs src (i32-vec-set dst i (i32-vec-ref src i)) (fx+ i 1) n)))
+
+  ;; Overlap of two inclusive bounds (touching edges count) under the sweep's dynamic-only filter.
+  (def- sweep-hit? ((c SweepCtx) (a i64) (b i64)) -> bool
+    (let ((bx (SweepCtx-boxes c)) (st (SweepCtx-st c)) (a4 (fx* 4 a)) (b4 (fx* 4 b)))
+      (and (or (not (SweepCtx-dynamic-only c)) (f64> (f64-vec-ref st (fx+ (fx* 8 a) 6)) 0.0)
+               (f64> (f64-vec-ref st (fx+ (fx* 8 b) 6)) 0.0))
+           (fle-m (f64-vec-ref bx a4) (f64-vec-ref bx (fx+ b4 2))) (fle-m (f64-vec-ref bx b4) (f64-vec-ref bx (fx+ a4 2)))
+           (fle-m (f64-vec-ref bx (fx+ a4 1)) (f64-vec-ref bx (fx+ b4 3))) (fle-m (f64-vec-ref bx (fx+ b4 1)) (f64-vec-ref bx (fx+ a4 3))))))
+
+  ;; Visit sorted row r against later rows s whose min x is within row r's max x, charging one check each.
+  ;; Lane 0 of out receives the pair count, or -1 / -2 when the check / pair budget runs out; pairs follow.
+  (def- sweep-rows ((c SweepCtx) (r i64) (s i64) (checks i64) (k i64) (out !i32-vec)) -> !i32-vec
+    (let ((n (SweepCtx-n c)) (ids (SweepCtx-ids c)) (base (SweepCtx-base c)))
+      (if (fx>= r n) (i32-vec-set out 0 k)
+        (let ((a (i32-vec-ref ids (fx+ base r))))
+          (cond
+            ((or (fx>= s n)
+                 (f64> (f64-vec-ref (SweepCtx-boxes c) (fx* 4 (i32-vec-ref ids (fx+ base s)))) (f64-vec-ref (SweepCtx-boxes c) (fx+ (fx* 4 a) 2))))
+             (sweep-rows c (fx+ r 1) (fx+ r 2) checks k out))
+            ((fx= checks 0) (i32-vec-set out 0 -1))
+            (t
+             (let ((b (i32-vec-ref ids (fx+ base s))))
+               (cond
+                 ((not (sweep-hit? c a b)) (sweep-rows c r (fx+ s 1) (fx- checks 1) k out))
+                 ((fx= k (SweepCtx-pairs c)) (i32-vec-set out 0 -2))
+                 (t
+                  (let* ((o (fx+ 1 (fx* 2 k)))
+                         ((o1 !i32-vec) (if (fx< (fx+ o 1) (len out)) out (copy-pairs out (i32-vec-make (fx* 2 (len out)) 0) 0 o))))
+                    (sweep-rows c r (fx+ s 1) (fx- checks 1) (fx+ k 1)
+                      (i32-vec-set (i32-vec-set o1 o (if (fx< a b) a b)) (fx+ o 1) (if (fx< a b) b a)))))))))))))
+
+  ;; Sorted x intervals make separated scenes subquadratic; dense projections consume a hard budget.
+  ;; Ok holds the pair count in lane 0 and canonical (lower, higher) body pairs from lane 1 in sweep order.
+  (def- candidate-pairs ((bs (vec s/Body)) (st f64-vec) (limits PhysicsLimits) (dynamic-only bool)) -> (r/Result i32-vec str)
+    (let ((n (len bs)))
+      (if (not (poses-valid? st 0 n)) (r/Err "body escaped numeric domain")
+        (let* ((bx (fill-boxes bs st 0 n (f64-vec-make (fx* 4 n) 0.0)))
+               ((w0 !i32-vec) (isort bx (init-ids 0 n (i32-vec-make (fx+ 1 (fx* 2 n)) 0)) n))
+               (fast (not (fx= (i32-vec-ref w0 (fx* 2 n)) -1)))
+               (ids (if fast w0 (sort-ids bx (init-ids 0 n w0) 0 n 1)))
+               (out (sweep-rows (make-sweepctx bx st ids (if fast 0 (sorted-half n 1 0)) n (PhysicsLimits-pairs limits) dynamic-only)
+                      0 1 (PhysicsLimits-checks limits) 0 (i32-vec-make (fx+ 1 (fx* 2 (if (fx< n 16) 16 n))) 0)))
+               (k (i32-vec-ref out 0)))
+          (cond ((fx= k -1) (r/Err "broadphase check limit"))
+                ((fx= k -2) (r/Err "broadphase pair limit"))
+                (t (r/Ok out)))))))
+
+  ;; Project candidate pairs for public broadphase inspection.
+  (def- pair-ids ((cs i32-vec) (k i64) (out (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (if (fx< k 0) out
+      (pair-ids cs (fx- k 1) (cons (cons (i32-vec-ref cs (fx+ 1 (fx* 2 k))) (i32-vec-ref cs (fx+ 2 (fx* 2 k)))) out))))
+
+  ;; Return all inclusive AABB pairs, including fixed fixtures, or the budget error.
+  (def world-broadphase ((w World)) -> (r/Result (list (pair i64 i64)) str)
+    (match (candidate-pairs (World-admitted w) (World-state w) (World-limits w) nil)
+      ((r/Err e) (r/Err e)) ((r/Ok cs) (r/Ok (pair-ids cs (fx- (i32-vec-ref cs 0) 1) nil)))))
+
+  ;; Place a body's collision core from its current lanes.
+  (def- place-at ((bs (vec s/Body)) (st f64-vec) (i i64)) -> (r/Option g/Core)
+    (let ((o (fx* 8 i)))
+      (g/place (s/Body-shape (at bs i)) (g/make-vec2 (f64-vec-ref st o) (f64-vec-ref st (fx+ o 1))) (f64-vec-ref st (fx+ o 2)))))
+
+  ;; Allocation-free replica of gjk's closest-feature GJK for disk and box cores, ending in the separated-core
+  ;; branch of its epa-manifold; every scalar keeps gjk's operation order, so manifolds are bit-identical.
+  ;; Scratch lanes: 0..7 core A corners (x, y), 8..15 core B, 16 and 17 radii, 18 and 19 corner counts, vertices
+  ;; u (20), t (28), v (36) and edge staging (52, 60) as (a.x a.y b.x b.y w.x w.y ia ib), simplex witnesses a, b, w
+  ;; at 44..49 and the active vertex count at 50.
+
+  ;; Store eight consecutive scratch lanes from lane o.
+  (def- put8 ((sx !f64-vec) (o i64) (a0 f64) (a1 f64) (a2 f64) (a3 f64) (a4 f64) (a5 f64) (a6 f64) (a7 f64)) -> !f64-vec
+    (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set sx o a0)
+      (fx+ o 1) a1) (fx+ o 2) a2) (fx+ o 3) a3) (fx+ o 4) a4) (fx+ o 5) a5) (fx+ o 6) a6) (fx+ o 7) a7))
+
+  ;; Copy one eight-lane vertex record between scratch slots.
+  (def- copy8 ((sx !f64-vec) (from i64) (to i64)) -> !f64-vec
+    (let ((a0 (f64-vec-ref sx from)) (a1 (f64-vec-ref sx (fx+ from 1))) (a2 (f64-vec-ref sx (fx+ from 2)))
+          (a3 (f64-vec-ref sx (fx+ from 3))) (a4 (f64-vec-ref sx (fx+ from 4))) (a5 (f64-vec-ref sx (fx+ from 5)))
+          (a6 (f64-vec-ref sx (fx+ from 6))) (a7 (f64-vec-ref sx (fx+ from 7))))
+      (put8 sx to a0 a1 a2 a3 a4 a5 a6 a7)))
+
+  ;; Store the simplex witnesses a, b and w.
+  (def- put-wit ((sx !f64-vec) (ax f64) (ay f64) (bx f64) (by f64) (wx f64) (wy f64)) -> !f64-vec
+    (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set sx 44 ax) 45 ay) 46 bx) 47 by) 48 wx) 49 wy))
+
+  ;; x component of g/unit: the reciprocal-length scale in range, g/unit's own rescaling otherwise.
+  (def- unit-x ((x f64) (y f64)) -> f64
+    (let ((d2 (f64+ (f64* x x) (f64* y y))))
+      (if (and (f64> d2 1.0e-280) (f64< d2 1.0e280)) (f64* x (f64/ 1.0 (f64sqrt d2))) (g/Vec2-x (g/unit (g/make-vec2 x y))))))
+
+  ;; y component of g/unit, matching unit-x.
+  (def- unit-y ((x f64) (y f64)) -> f64
+    (let ((d2 (f64+ (f64* x x) (f64* y y))))
+      (if (and (f64> d2 1.0e-280) (f64< d2 1.0e280)) (f64* y (f64/ 1.0 (f64sqrt d2))) (g/Vec2-y (g/unit (g/make-vec2 x y))))))
+
+  ;; x component of gjk's edge-direction from a to b: the unit left normal, turned to the origin side.
+  (def- edge-dx ((ax f64) (ay f64) (bx f64) (by f64)) -> f64
+    (let ((n (unit-x (f64- 0.0 (f64- by ay)) (f64- bx ax))))
+      (if (f64< (f64- (f64* ax by) (f64* ay bx)) 0.0) (f64* n -1.0) n)))
+
+  ;; y component of gjk's edge-direction, matching edge-dx.
+  (def- edge-dy ((ax f64) (ay f64) (bx f64) (by f64)) -> f64
+    (let ((n (unit-y (f64- 0.0 (f64- by ay)) (f64- bx ax))))
+      (if (f64< (f64- (f64* ax by) (f64* ay bx)) 0.0) (f64* n -1.0) n)))
+
+  ;; gjk's segment-t of the origin on a..b: the clamped projection parameter, 0 for a collapsed segment.
+  (def- seg-t ((ax f64) (ay f64) (bx f64) (by f64)) -> f64
+    (let* ((dx (f64- bx ax)) (dy (f64- by ay)) (dd (f64+ (f64* dx dx) (f64* dy dy))))
+      (if (f64> dd 0.0)
+        (let* ((q (f64/ (f64+ (f64* (f64- 0.0 ax) dx) (f64* (f64- 0.0 ay) dy)) dd)) (lo (if (f64< 1.0 q) 1.0 q)))
+          (if (f64> 0.0 lo) 0.0 lo))
+        0.0)))
+
+  ;; x component of gjk's edge-offset: the origin's perpendicular foot on line a..b (a when collapsed).
+  (def- eoff-x ((ax f64) (ay f64) (bx f64) (by f64)) -> f64
+    (let* ((dx (f64- bx ax)) (dy (f64- by ay)) (len0 (f64sqrt (f64+ (f64* dx dx) (f64* dy dy)))))
+      (if (f64> len0 0.0) (f64* (unit-x (f64- 0.0 dy) dx) (f64/ (f64- 0.0 (f64- (f64* ax by) (f64* ay bx))) len0)) ax)))
+
+  ;; y component of gjk's edge-offset, matching eoff-x.
+  (def- eoff-y ((ax f64) (ay f64) (bx f64) (by f64)) -> f64
+    (let* ((dx (f64- bx ax)) (dy (f64- by ay)) (len0 (f64sqrt (f64+ (f64* dx dx) (f64* dy dy)))))
+      (if (f64> len0 0.0) (f64* (unit-y (f64- 0.0 dy) dx) (f64/ (f64- 0.0 (f64- (f64* ax by) (f64* ay bx))) len0)) ay)))
+
+  ;; Squared distance of gjk's edge-simplex of support points a and b: corner a, corner b or the edge offset.
+  (def- edge-n2 ((ax f64) (ay f64) (bx f64) (by f64)) -> f64
+    (let ((t0 (seg-t ax ay bx by)))
+      (cond ((fle-m t0 0.0) (f64+ (f64* ax ax) (f64* ay ay)))
+            ((or (f64> t0 1.0) (f64= t0 1.0)) (f64+ (f64* bx bx) (f64* by by)))
+            (t (let ((wx (eoff-x ax ay bx by)) (wy (eoff-y ax ay bx by))) (f64+ (f64* wx wx) (f64* wy wy)))))))
+
+  ;; First strict maximum of the dot product with (dx, dy) over the n scratch corners from lane base.
+  (def- gx-sidx ((sx &f64-vec) (base i64) (n i64) (dx f64) (dy f64) (i i64) (best i64) (proj f64)) -> i64
+    (if (fx>= i n) best
+      (let* ((o (fx+ base (fx* 2 i))) (c (f64+ (f64* (f64-vec-ref sx o) dx) (f64* (f64-vec-ref sx (fx+ o 1)) dy))))
+        (if (f64> c proj) (gx-sidx sx base n dx dy (fx+ i 1) i c) (gx-sidx sx base n dx dy (fx+ i 1) best proj)))))
+
+  ;; gjk's support vertex of A minus B along (dx, dy), stored as vertex v.
+  (def- gx-support ((sx !f64-vec) (dx f64) (dy f64)) -> !f64-vec
+    (let* ((ndx (f64* dx -1.0)) (ndy (f64* dy -1.0))
+           (ia (gx-sidx sx 0 (f64->int (f64-vec-ref sx 18)) dx dy 1 0 (f64+ (f64* (f64-vec-ref sx 0) dx) (f64* (f64-vec-ref sx 1) dy))))
+           (ib (gx-sidx sx 8 (f64->int (f64-vec-ref sx 19)) ndx ndy 1 0
+                 (f64+ (f64* (f64-vec-ref sx 8) ndx) (f64* (f64-vec-ref sx 9) ndy))))
+           (ax (f64-vec-ref sx (fx* 2 ia))) (ay (f64-vec-ref sx (fx+ (fx* 2 ia) 1)))
+           (bx (f64-vec-ref sx (fx+ 8 (fx* 2 ib)))) (by (f64-vec-ref sx (fx+ 9 (fx* 2 ib)))))
+      (put8 sx 36 ax ay bx by (f64- ax bx) (f64- ay by) (f64 ia) (f64 ib))))
+
+  ;; gjk's corner simplex of the vertex at lane o: it becomes u and supplies the witnesses.
+  (def- gx-corner ((sx !f64-vec) (o i64)) -> !f64-vec
+    (let* ((a0 (f64-vec-ref sx o)) (a1 (f64-vec-ref sx (fx+ o 1))) (a2 (f64-vec-ref sx (fx+ o 2)))
+           (a3 (f64-vec-ref sx (fx+ o 3))) (a4 (f64-vec-ref sx (fx+ o 4))) (a5 (f64-vec-ref sx (fx+ o 5))))
+      (f64-vec-set (put-wit (copy8 sx o 20) a0 a1 a2 a3 a4 a5) 50 1.0)))
+
+  ;; gjk's edge-simplex of vertices X (lane ox) and Y (lane oy), staged so either may be u or t: a corner when
+  ;; the origin projects past an end, else the edge (X, Y) with interpolated witnesses and its offset.
+  (def- gx-edge ((sx !f64-vec) (ox i64) (oy i64)) -> !f64-vec
+    (let* (((s1 !f64-vec) (copy8 (copy8 sx ox 52) oy 60))
+           (uwx (f64-vec-ref s1 56)) (uwy (f64-vec-ref s1 57)) (vwx (f64-vec-ref s1 64)) (vwy (f64-vec-ref s1 65))
+           (t0 (seg-t uwx uwy vwx vwy)))
+      (cond
+        ((fle-m t0 0.0) (gx-corner s1 52))
+        ((or (f64> t0 1.0) (f64= t0 1.0)) (gx-corner s1 60))
+        (t (let* ((ax (f64-vec-ref s1 52)) (ay (f64-vec-ref s1 53)) (bx (f64-vec-ref s1 54)) (by (f64-vec-ref s1 55))
+                  (pax (f64+ ax (f64* (f64- (f64-vec-ref s1 60) ax) t0))) (pay (f64+ ay (f64* (f64- (f64-vec-ref s1 61) ay) t0)))
+                  (pbx (f64+ bx (f64* (f64- (f64-vec-ref s1 62) bx) t0))) (pby (f64+ by (f64* (f64- (f64-vec-ref s1 63) by) t0)))
+                  (wx (eoff-x uwx uwy vwx vwy)) (wy (eoff-y uwx uwy vwx vwy)))
+             (f64-vec-set (put-wit (copy8 (copy8 s1 52 20) 60 28) pax pay pbx pby wx wy) 50 2.0))))))
+
+  ;; gjk's triangle-ccw on the vertices at lanes oa, ob and oc: an enclosed origin leaves the zero-distance full
+  ;; simplex (count 3, settled by gjk), otherwise the nearest of the three edge simplices.
+  (def- gx-tri-ccw ((sx !f64-vec) (oa i64) (ob i64) (oc i64)) -> !f64-vec
+    (let* ((ax (f64-vec-ref sx (fx+ oa 4))) (ay (f64-vec-ref sx (fx+ oa 5))) (bx (f64-vec-ref sx (fx+ ob 4)))
+           (by (f64-vec-ref sx (fx+ ob 5))) (cx (f64-vec-ref sx (fx+ oc 4))) (cy (f64-vec-ref sx (fx+ oc 5)))
+           (ab (f64- (f64* ax by) (f64* ay bx))) (bc (f64- (f64* bx cy) (f64* by cx))) (ca (f64- (f64* cx ay) (f64* cy ax)))
+           (area (f64+ ab (f64+ bc ca))))
+      (if (and (f64> area 0.0) (fle-m 0.0 ab) (fle-m 0.0 bc) (fle-m 0.0 ca))
+        (f64-vec-set (f64-vec-set (f64-vec-set sx 48 0.0) 49 0.0) 50 3.0)
+        (let* ((nab (edge-n2 ax ay bx by)) (nbc (edge-n2 bx by cx cy)) (nca (edge-n2 cx cy ax ay))
+               (bc-first (fle-m nbc nca)))
+          (cond ((fle-m nab (if bc-first nbc nca)) (gx-edge sx oa ob))
+                (bc-first (gx-edge sx ob oc))
+                (t (gx-edge sx oc oa)))))))
+
+  ;; gjk's gjk-loop: step toward the origin until the support stops advancing, a feature repeats, the simplex
+  ;; reaches the origin or the 63-step budget runs out; a two-vertex simplex grows through its oriented triangle.
+  (def- gx-loop ((sx !f64-vec) (fuel i64)) -> !f64-vec
+    (let ((wx (f64-vec-ref sx 48)) (wy (f64-vec-ref sx 49)))
+      (if (or (fx= fuel 0) (and (f64= wx 0.0) (f64= wy 0.0))) sx
+        (let* ((one (f64= (f64-vec-ref sx 50) 1.0)) (uwx (f64-vec-ref sx 24)) (uwy (f64-vec-ref sx 25))
+               (twx (f64-vec-ref sx 32)) (twy (f64-vec-ref sx 33))
+               (dx (if one (unit-x (f64* wx -1.0) (f64* wy -1.0)) (edge-dx uwx uwy twx twy)))
+               (dy (if one (unit-y (f64* wx -1.0) (f64* wy -1.0)) (edge-dy uwx uwy twx twy)))
+               ((s1 !f64-vec) (gx-support sx dx dy))
+               (via (f64-vec-ref s1 42)) (vib (f64-vec-ref s1 43)) (vwx (f64-vec-ref s1 40)) (vwy (f64-vec-ref s1 41))
+               (seen (or (and (f64= via (f64-vec-ref s1 26)) (f64= vib (f64-vec-ref s1 27)))
+                         (and (not one) (f64= via (f64-vec-ref s1 34)) (f64= vib (f64-vec-ref s1 35))))))
+          (cond ((or seen (fle-m (f64+ (f64* dx (f64- vwx uwx)) (f64* dy (f64- vwy uwy))) 0.0)) s1)
+                (one (gx-loop (gx-edge s1 20 36) (fx- fuel 1)))
+                ((f64< (f64- (f64* (f64- twx uwx) (f64- vwy uwy)) (f64* (f64- twy uwy) (f64- vwx uwx))) 0.0)
+                 (gx-loop (gx-tri-ccw s1 28 20 36) (fx- fuel 1)))
+                (t (gx-loop (gx-tri-ccw s1 20 28 36) (fx- fuel 1))))))))
+
+  ;; gjk's simplex on the scratch cores: the centerward start axis, its corner, then the closest-feature loop.
+  (def- gx-run ((sx !f64-vec)) -> !f64-vec
+    (let ((dx0 (f64- (f64-vec-ref sx 8) (f64-vec-ref sx 0))) (dy0 (f64- (f64-vec-ref sx 9) (f64-vec-ref sx 1))))
+      (gx-loop (gx-corner (gx-support sx (unit-x dx0 dy0) (unit-y dx0 dy0)) 36) 63)))
+
+  ;; Store a box core's corners in g/place order at lane base, with zero radius.
+  (def- gx-box ((sx !f64-vec) (base i64) (x f64) (y f64) (c f64) (s f64) (hx f64) (hy f64)) -> !f64-vec
+    (let* ((x0 (f64- 0.0 hx)) (y0 (f64- 0.0 hy)) (half (fx/ base 8))
+           ((s1 !f64-vec) (put8 sx base (f64+ x (f64- (f64* c x0) (f64* s y0))) (f64+ y (f64+ (f64* s x0) (f64* c y0)))
+                            (f64+ x (f64- (f64* c hx) (f64* s y0))) (f64+ y (f64+ (f64* s hx) (f64* c y0)))
+                            (f64+ x (f64- (f64* c hx) (f64* s hy))) (f64+ y (f64+ (f64* s hx) (f64* c hy)))
+                            (f64+ x (f64- (f64* c x0) (f64* s hy))) (f64+ y (f64+ (f64* s x0) (f64* c hy))))))
+      (f64-vec-set (f64-vec-set s1 (fx+ 16 half) 0.0) (fx+ 18 half) 4.0)))
+
+  ;; Load a disk or box core into scratch half base (0 for A, 8 for B) exactly as g/place builds it.
+  (def- gx-load ((sx !f64-vec) (base i64) (shape g/Shape) (x f64) (y f64) (ang f64)) -> !f64-vec
+    (match shape
+      ((g/Circle r)
+       (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set sx base x) (fx+ base 1) y) (fx+ 16 (fx/ base 8)) r) (fx+ 18 (fx/ base 8)) 1.0))
+      ((g/Box hx hy)
+       (if (f64= ang 0.0) (gx-box sx base x y 1.0 0.0 hx hy) (gx-box sx base x y (m/f64-cos ang) (m/f64-sin ang) hx hy)))
+      (_ sx)))
+
+  ;; 0 for a disk, 1 for a box, 2 for shapes that keep gjk's general placement.
+  (def- core-kind ((shape g/Shape)) -> i64 (match shape ((g/Circle r) 0) ((g/Box hx hy) 1) (_ 2)))
+
+  ;; Hit h of the narrowphase lanes (13 per hit): bodies a and b, point count, normal, then witness pairs.
+  (def- put-hit ((hs !f64-vec) (h i64) (a i64) (b i64) (np f64) (nx f64) (ny f64) (pax f64) (pay f64) (pbx f64) (pby f64)) -> !f64-vec
+    (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set hs h (f64 a))
+      (fx+ h 1) (f64 b)) (fx+ h 2) np) (fx+ h 3) nx) (fx+ h 4) ny) (fx+ h 5) pax) (fx+ h 6) pay) (fx+ h 7) pbx) (fx+ h 8) pby))
+
+  ;; Hit lanes of an gjk manifold with one or two points.
+  (def- put-manifold ((hs !f64-vec) (h i64) (a i64) (b i64) (m0 g/Manifold)) -> !f64-vec
+    (let* ((n (g/Manifold-normal m0)) (ps (g/Manifold-points m0)) (pa (g/Contact-a (car ps))) (pb (g/Contact-b (car ps)))
+           ((h1 !f64-vec) (put-hit hs h a b (if (null (cdr ps)) 1.0 2.0) (g/Vec2-x n) (g/Vec2-y n)
+                            (g/Vec2-x pa) (g/Vec2-y pa) (g/Vec2-x pb) (g/Vec2-y pb))))
+      (if (null (cdr ps)) h1
+        (let ((qa (g/Contact-a (car (cdr ps)))) (qb (g/Contact-b (car (cdr ps)))))
+          (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set h1 (fx+ h 9) (g/Vec2-x qa)) (fx+ h 10) (g/Vec2-y qa))
+            (fx+ h 11) (g/Vec2-x qb)) (fx+ h 12) (g/Vec2-y qb))))))
+
+  ;; Generate manifolds in candidate order as hit lanes, keeping pairs with contact points; the hit count (or -1
+  ;; for a failed placement) lands in lane 13 * nc. Disk and box pairs with separated cores take the GJK replica.
+  (def- narrow ((bs (vec s/Body)) (st f64-vec) (cs i32-vec) (k i64) (nc i64) (ma i64) (ca (r/Option g/Core))
+                (sx !f64-vec) (hs !f64-vec) (nh i64)) -> !f64-vec
+    (if (fx>= k nc) (f64-vec-set hs (fx* 13 nc) (f64 nh))
+      (let* ((a (i32-vec-ref cs (fx+ 1 (fx* 2 k)))) (b (i32-vec-ref cs (fx+ 2 (fx* 2 k))))
+             (sa (s/Body-shape (at bs a))) (sb (s/Body-shape (at bs b))) (ka (core-kind sa)) (kb (core-kind sb)))
+        (if (not (and (fx< ka 2) (fx< kb 2) (fx< (fx+ ka kb) 2))) (narrow-gjk bs st cs k nc ma ca sx hs nh)
+          (let* ((oa (fx* 8 a)) (ob (fx* 8 b))
+                 ((s1 !f64-vec) (gx-run (gx-load (gx-load sx 0 sa (f64-vec-ref st oa) (f64-vec-ref st (fx+ oa 1)) (f64-vec-ref st (fx+ oa 2)))
+                                          8 sb (f64-vec-ref st ob) (f64-vec-ref st (fx+ ob 1)) (f64-vec-ref st (fx+ ob 2)))))
+                 (wx (f64-vec-ref s1 48)) (wy (f64-vec-ref s1 49)) (d2 (f64+ (f64* wx wx) (f64* wy wy))))
+            (if (not (f64> d2 0.0)) (narrow-gjk bs st cs k nc ma ca s1 hs nh)
+              (let* ((one (f64= (f64-vec-ref s1 50) 1.0))
+                     (uwx (f64-vec-ref s1 24)) (uwy (f64-vec-ref s1 25)) (twx (f64-vec-ref s1 32)) (twy (f64-vec-ref s1 33))
+                     (nx (if one (unit-x (f64* wx -1.0) (f64* wy -1.0)) (edge-dx uwx uwy twx twy)))
+                     (ny (if one (unit-y (f64* wx -1.0) (f64* wy -1.0)) (edge-dy uwx uwy twx twy)))
+                     (ra (f64-vec-ref s1 16)) (rb (f64-vec-ref s1 17)))
+                (if (f64< (f64+ (f64+ (f64- 0.0 (f64sqrt d2)) ra) rb) 0.0) (narrow bs st cs (fx+ k 1) nc ma ca s1 hs nh)
+                  (let ((pax (f64+ (f64-vec-ref s1 44) (f64* nx ra))) (pay (f64+ (f64-vec-ref s1 45) (f64* ny ra)))
+                        (pbx (f64- (f64-vec-ref s1 46) (f64* nx rb))) (pby (f64- (f64-vec-ref s1 47) (f64* ny rb))))
+                    (narrow bs st cs (fx+ k 1) nc ma ca s1 (put-hit hs (fx* 13 nh) a b 1.0 nx ny pax pay pbx pby) (fx+ nh 1)))))))))))
+
+  ;; gjk manifold of candidate k, reusing the first body's placed core (ma, ca) along one sweep row.
+  (def- narrow-gjk ((bs (vec s/Body)) (st f64-vec) (cs i32-vec) (k i64) (nc i64) (ma i64) (ca (r/Option g/Core))
+                    (sx !f64-vec) (hs !f64-vec) (nh i64)) -> !f64-vec
+    (let* ((a (i32-vec-ref cs (fx+ 1 (fx* 2 k)))) (b (i32-vec-ref cs (fx+ 2 (fx* 2 k))))
+           (pa (if (fx= a ma) ca (place-at bs st a))))
+      (match pa
+        ((r/None) (f64-vec-set hs (fx* 13 nc) -1.0))
+        ((r/Some ka)
+         (match (place-at bs st b)
+           ((r/None) (f64-vec-set hs (fx* 13 nc) -1.0))
+           ((r/Some kb)
+            (let ((m0 (g/manifold-placed ka kb)))
+              (if (null (g/Manifold-points m0)) (narrow bs st cs (fx+ k 1) nc a pa sx hs nh)
+                (narrow bs st cs (fx+ k 1) nc a pa sx (put-manifold hs (fx* 13 nh) a b m0) (fx+ nh 1))))))))))
+
+  ;; Group metadata triples (body a, body b, point count) in hit order.
+  (def- fill-meta ((hs &f64-vec) (g i64) (ng i64) (out !i32-vec)) -> !i32-vec
+    (if (fx>= g ng) out
+      (let ((h (fx* 13 g)) (o (fx* 3 g)))
+        (fill-meta hs (fx+ g 1) ng (i32-vec-set (i32-vec-set (i32-vec-set out o (f64->int (f64-vec-ref hs h)))
+          (fx+ o 1) (f64->int (f64-vec-ref hs (fx+ h 1)))) (fx+ o 2) (f64->int (f64-vec-ref hs (fx+ h 2))))))))
+
+  ;; Prepare every contact group from pre-kick state st0 and the previous frame's cached loads.
+  (def- fill-groups ((st !f64-vec) (st0 f64-vec) (meta0 i32-vec) (cache (map i64 i64)) (mats f64-vec)
+                     (hs f64-vec) (g i64) (ng i64) (nb i64)) -> !f64-vec
+    (if (fx>= g ng) st
+      (let* ((h (fx* 13 g)) (a (f64->int (f64-vec-ref hs h))) (b (f64->int (f64-vec-ref hs (fx+ h 1))))
+             (ea (f64-vec-ref mats (fx* 2 a))) (eb (f64-vec-ref mats (fx* 2 b)))
+             (mu (f64sqrt (f64* (f64-vec-ref mats (fx+ (fx* 2 a) 1)) (f64-vec-ref mats (fx+ (fx* 2 b) 1))))))
+        (fill-groups (s/build-group st st0 meta0 cache (fmax ea eb) mu a b hs h (fx+ nb (fx* 29 g)) nb)
+          st0 meta0 cache mats hs (fx+ g 1) ng nb))))
+
+  ;; Copy the body lanes with this step's gravity kick; fixtures shed any residual motion.
+  (def- kick-lanes ((st0 &f64-vec) (i i64) (n i64) (dvx f64) (dvy f64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= i n) out
+      (let* ((o (fx* 8 i)) (vx (f64-vec-ref st0 (fx+ o 3))) (vy (f64-vec-ref st0 (fx+ o 4))) (w (f64-vec-ref st0 (fx+ o 5)))
+             (im (f64-vec-ref st0 (fx+ o 6))) (dyn (f64> im 0.0))
+             (still (and (f64= (f64+ (f64* vx vx) (f64* vy vy)) 0.0) (f64= w 0.0)))
+             ((o1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set out o (f64-vec-ref st0 o))
+                              (fx+ o 1) (f64-vec-ref st0 (fx+ o 1))) (fx+ o 2) (f64-vec-ref st0 (fx+ o 2)))
+                              (fx+ o 3) (cond (dyn (f64+ vx dvx)) (still vx) (t 0.0)))))
+        (kick-lanes st0 (fx+ i 1) n dvx dvy
+          (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set o1 (fx+ o 4) (cond (dyn (f64+ vy dvy)) (still vy) (t 0.0)))
+            (fx+ o 5) (if (or dyn still) w 0.0)) (fx+ o 6) im) (fx+ o 7) (f64-vec-ref st0 (fx+ o 7)))))))
+
+  ;; Drift dynamic bodies with their solved velocities.
+  (def- drift-lanes ((st !f64-vec) (i i64) (n i64) (dt f64)) -> !f64-vec
+    (if (fx>= i n) st
+      (let ((o (fx* 8 i)))
+        (if (f64> (f64-vec-ref st (fx+ o 6)) 0.0)
+          (let ((x (f64-vec-ref st o)) (y (f64-vec-ref st (fx+ o 1))) (a (f64-vec-ref st (fx+ o 2)))
+                (vx (f64-vec-ref st (fx+ o 3))) (vy (f64-vec-ref st (fx+ o 4))) (w (f64-vec-ref st (fx+ o 5))))
+            (drift-lanes (f64-vec-set (f64-vec-set (f64-vec-set st o (f64+ x (f64* vx dt))) (fx+ o 1) (f64+ y (f64* vy dt)))
+                           (fx+ o 2) (f64+ a (f64* w dt))) (fx+ i 1) n dt))
+          (drift-lanes st (fx+ i 1) n dt)))))
+
+  ;; Materialize public bodies from the lanes (a dynamic body's inertia lane is its inverse inertia); a fixture keeps
+  ;; its admitted record, which stays motionless, or sheds residual motion exactly as s/kick does.
+  (def- rebuild ((bs (vec s/Body)) (st f64-vec) (st0 f64-vec) (mats f64-vec) (i i64) (n i64) (out (pvec s/Body))) -> (pvec s/Body)
+    (if (fx>= i n) out
+      (let* ((b (at bs i)) (o (fx* 8 i)) (vx (f64-vec-ref st0 (fx+ o 3))) (vy (f64-vec-ref st0 (fx+ o 4))))
+        (rebuild bs st st0 mats (fx+ i 1) n
+          (pvec-push out
+            (cond
+              ((f64> (f64-vec-ref st (fx+ o 6)) 0.0)
+               (s/make-body (s/Body-shape b) (g/make-vec2 (f64-vec-ref st o) (f64-vec-ref st (fx+ o 1))) (f64-vec-ref st (fx+ o 2))
+                 (g/make-vec2 (f64-vec-ref st (fx+ o 3)) (f64-vec-ref st (fx+ o 4))) (f64-vec-ref st (fx+ o 5))
+                 (f64-vec-ref st (fx+ o 6)) (f64-vec-ref st (fx+ o 7)) (f64-vec-ref mats (fx* 2 i)) (f64-vec-ref mats (fx+ (fx* 2 i) 1))))
+              ((and (f64= (f64+ (f64* vx vx) (f64* vy vy)) 0.0) (f64= (f64-vec-ref st0 (fx+ o 5)) 0.0)) b)
+              (t (s/kick b (g/make-vec2 0.0 0.0)))))))))
+
+  ;; Kick, warm start, solve velocities, drift, then apply split positional corrections, all on one lane vector.
+  (def- finish-step ((w World) (dt f64) (hs f64-vec) (ng i64)) -> (r/Result World str)
+    (let* ((bs (World-bodies w)) (st0 (World-state w)) (limits (World-limits w)) (n (pvec-len bs))
+           (nb (fx* 8 n)) (gv (World-gravity w)) (jd (World-jdata w)) (jm (World-jmeta w))
+           (meta (fill-meta hs 0 ng (i32-vec-make (fx* 3 ng) 0)))
+           (cache (if (f64= dt (World-previous-dt w)) (World-ckeys w) (map)))
+           ((s0 !f64-vec) (kick-lanes st0 0 n (f64* (g/Vec2-x gv) dt) (f64* (g/Vec2-y gv) dt)
+                            (f64-vec-make (fx+ nb (fx* 29 ng)) 0.0)))
+           ((s1 !f64-vec) (fill-groups s0 st0 (World-cmeta w) cache (World-mats w) hs 0 ng nb))
+           ((s2 !f64-vec) (s/solve-velocities (s/warm-groups s1 meta 0 ng nb) meta ng nb jd jm (PhysicsLimits-velocity limits)))
+           ((s3 !f64-vec) (s/solve-positions (drift-lanes s2 0 n dt) meta ng nb jd jm (PhysicsLimits-position limits))))
+      (if (lanes-valid? s3 0 n)
+        (let ((fin s3))
+          (r/Ok (make-world (rebuild (World-admitted w) fin st0 (World-mats w) 0 n (pvec-empty)) fin (World-mats w) meta
+                  (s/cache-groups meta 0 ng (map)) jd jm gv limits dt (World-admitted w))))
+        (r/Err "body escaped numeric domain"))))
+
+  ;; Discrete symplectic step. Reuse contact impulses only at the same timestep.
+  (def world-step ((w World) (dt f64)) -> (r/Result World str)
+    (if (not (and (f64> dt 0.0) (m/f64-le dt 1.0))) (r/Err "invalid timestep")
+      (let ((bs (World-admitted w)) (st0 (World-state w)))
+        (match (candidate-pairs bs st0 (World-limits w) t)
+          ((r/Err e) (r/Err e))
+          ((r/Ok cs)
+           (let* ((nc (i32-vec-ref cs 0))
+                  (hs (narrow bs st0 cs 0 nc -1 (r/None) (f64-vec-make 72 0.0) (f64-vec-make (fx+ 1 (fx* 13 nc)) 0.0) 0))
+                  (ng (f64->int (f64-vec-ref hs (fx* 13 nc)))))
+             (if (fx< ng 0) (r/Err "body escaped numeric domain") (finish-step w dt hs ng))))))))
+
+  ;; Entry/exit interval and outward entry normal for a closed shape.
+  (struct Interval (lo f64) (hi f64) (normal g/Vec2))
+
+  ;; Empty ray interval sentinel stays outside [0,1].
+  (def- miss () -> Interval (make-interval 2.0 -1.0 (g/make-vec2 0.0 0.0)))
+
+  ;; Clip a ray interval against one outward-facing half-space.
+  (def- plane ((iv Interval) (origin g/Vec2) (d g/Vec2) (p g/Vec2) (n g/Vec2)) -> Interval
+    (let* ((gap (g/dot (g/v- origin p) n)) (v (g/dot d n)) (lo (Interval-lo iv)) (hi (Interval-hi iv)))
+      (cond ((f64< v 0.0)
+             (let ((t0 (f64/ (f64- 0.0 gap) v)))
+               (if (f64> t0 lo) (make-interval t0 hi n) iv)))
+        ((f64> v 0.0) (make-interval lo (m/f64-min hi (f64/ (f64- 0.0 gap) v)) (Interval-normal iv)))
+        ((f64> gap 0.0) (miss)) (t iv))))
+
+  ;; Clip against every convex polygon face (a zero-length ray is a point query).
+  (def- ray-poly ((vs (vec g/Vec2)) (i i64) (o g/Vec2) (d g/Vec2) (iv Interval)) -> Interval
+    (if (or (fx= i (len vs)) (f64> (Interval-lo iv) (Interval-hi iv))) iv
+      (let* ((a (at vs i)) (b (at vs (fxmod (fx+ i 1) (len vs)))) (n (g/unit (g/left (g/v- a b)))))
+        (ray-poly vs (fx+ i 1) o d (plane iv o d a n)))))
+
+  ;; Ray-circle root via the perpendicular distance to the ray line.
+  (def- ray-disk ((c g/Vec2) (r0 f64) (o g/Vec2) (d g/Vec2)) -> Interval
+    (let* ((q (g/v- o c)) (rr (f64* r0 r0)) (dd (g/norm2 d)))
+      (cond ((m/f64-le (g/norm2 q) rr) (make-interval 0.0 0.0 (g/make-vec2 0.0 0.0)))
+        ((f64= dd 0.0) (miss))
+        (t (let* ((h (g/cross q d)) (disc (f64- (f64* dd rr) (f64* h h))))
+             (if (f64< disc 0.0) (miss)
+               (let ((t0 (f64/ (f64- (f64- 0.0 (g/dot q d)) (f64sqrt disc)) dd)))
+                 (if (and (m/f64-ge t0 0.0) (m/f64-le t0 1.0))
+                   (make-interval t0 t0 (g/unit (g/v+ q (g/scale d t0)))) (miss)))))))))
+
+  ;; Among valid entries use the earliest; keep stable ties.
+  (def- first-entry ((a Interval) (b Interval)) -> Interval
+    (if (and (m/f64-le (Interval-lo b) (Interval-hi b))
+             (or (f64> (Interval-lo a) (Interval-hi a)) (f64< (Interval-lo b) (Interval-lo a)))) b a))
+
+  ;; A capsule is the exact union of its rectangular strip and two end disks.
+  (def- ray-capsule ((a g/Vec2) (b g/Vec2) (r0 f64) (o g/Vec2) (d g/Vec2) (iv Interval)) -> Interval
+    (let* ((u (g/unit (g/v- b a))) (n (g/left u))
+           (strip (plane (plane (plane (plane iv o d a (g/scale u -1.0)) o d b u)
+                           o d (g/v+ a (g/scale n r0)) n)
+                    o d (g/v- a (g/scale n r0)) (g/scale n -1.0))))
+      (first-entry (first-entry strip (ray-disk a r0 o d)) (ray-disk b r0 o d))))
+
+  ;; Dispatch by the number of vertices of the placed core (point, segment, convex polygon).
+  (def- ray-core ((c g/Core) (o g/Vec2) (d g/Vec2)) -> Interval
+    (let* ((vs (g/core-verts c)) (n (len vs)) (r0 (g/core-radius c))
+           (iv (make-interval 0.0 1.0 (g/make-vec2 0.0 0.0))))
+      (cond ((fx= n 1) (ray-disk (at vs 0) r0 o d))
+        ((fx= n 2) (ray-capsule (at vs 0) (at vs 1) r0 o d iv))
+        (t (ray-poly vs 0 o d iv)))))
+
+  ;; Nearest segment hit; a ray starting on or inside a shape hits at zero with a zero normal.
+  (struct RayHit (body i64) (fraction f64) (point g/Vec2) (normal g/Vec2))
+
+  ;; Test nearest hit first by fraction, then by stable body ID.
+  (def- rays ((ps (list Proxy)) (o g/Vec2) (d g/Vec2) (best Interval) (id i64)) -> (r/Option RayHit)
+    (if (null ps)
+      (if (fx< id 0) (r/None)
+        (r/Some (make-rayhit id (Interval-lo best) (g/v+ o (g/scale d (Interval-lo best))) (Interval-normal best))))
+      (let* ((p (car ps)) (iv (ray-core (Proxy-core p) o d)))
+        (if (and (m/f64-le (Interval-lo iv) (Interval-hi iv)) (f64< (Interval-lo iv) (Interval-lo best)))
+          (rays (cdr ps) o d iv (Proxy-id p)) (rays (cdr ps) o d best id)))))
+
+  ;; Cast a finite segment; invalid endpoints or no hit yield None.
+  (def world-raycast ((w World) (start g/Vec2) (end g/Vec2)) -> (r/Option RayHit)
+    (if (and (g/point-valid? start) (g/point-valid? end))
+      (let ((bs (World-bodies w)))
+        (match (proxies bs (fx- (pvec-len bs) 1) nil)
+          ((r/Err _) (r/None)) ((r/Ok ps) (rays ps start (g/v- end start) (miss) -1)))) (r/None)))
+
+  ;; Closed point membership follows the same exact shape tests as ray casting.
+  (def- points ((ps (list Proxy)) (p g/Vec2) (out (list i64))) -> (list i64)
+    (if (null ps) (reverse out)
+      (let* ((a (car ps)) (iv (ray-core (Proxy-core a) p (g/make-vec2 0.0 0.0))))
+        (points (cdr ps) p (if (m/f64-le (Interval-lo iv) (Interval-hi iv)) (cons (Proxy-id a) out) out)))))
+
+  ;; Return matching body IDs in insertion order, or an empty list for an invalid point.
+  (def world-query-point ((w World) (p g/Vec2)) -> (list i64)
+    (if (g/point-valid? p)
+      (let ((bs (World-bodies w)))
+        (match (proxies bs (fx- (pvec-len bs) 1) nil)
+          ((r/Err _) nil) ((r/Ok ps) (points ps p nil)))) nil)))

@@ -1,0 +1,1972 @@
+;;; Pure modified nodal analysis for DC, small-signal AC, and real transient companions.
+(module spice_dc
+  (import result :as r)
+  (import spice_netlist :as nl)
+  (import ml.math_pure :as math)
+  (import ml.num :as num)
+  (export SpiceOp make-spiceop spiceop-solution spiceop-max-kcl spiceop-max-residual spice-dc-op spice-dc-sweep
+    SpiceAC spiceac-hz spiceac-real spiceac-imag spiceac-db spiceac-phase spice-ac-sweep
+    SpiceStep make-spicestep spice-step spice-step-with-layout spice-transient-bias spice-cap-conductance)
+
+  ;; Solution order is nodes (including ground) followed by device-order branch currents.
+  (struct SpiceOp (solution f64-vec) (max-kcl f64) (max-residual f64))
+
+  ;; The AC probe is a complex differential voltage, not implicitly divided by a source.
+  (struct SpiceAC (hz f64) (real f64) (imag f64) (db f64) (phase f64))
+
+  ;; Previous electrical state and trapezoidal capacitor-current history, indexed by device.
+  (struct SpiceStep (time f64) (dt f64) (method sym) (previous f64-vec) (capacitors f64-vec))
+
+  ;; A DC sweep overrides exactly one source; -1 means no override.
+  (struct Drive (device int) (value f64))
+
+  ;; Symmetric BFS/RCM equation ordering reducing sparse circuit matrix bandwidth before banded LU.
+  (struct RcmOrder (perm i32-vec) (bw i64))
+
+  ;; A real solve shares its layout, external conditions, source cache, and optional banded RCM permutation.
+  (struct RealSystem (c nl/SpiceCircuit) (layout nl/SpiceLayout) (step (? SpiceStep))
+    (drive Drive) (wave-bias bool) (src-cache (? f64-vec)) (perm (? i32-vec)) (bw i64))
+
+  ;; Body-only inline absolute value avoiding cross-module boxing in hot inner loops.
+  (defmacro fabs-v (x) `(let ((v# ,x)) (if (f64< v# 0.0) (f64- 0.0 v#) (f64+ v# 0.0))))
+  ;; Inline IEEE-754 finiteness test keeping parameter occurrences in direct f64 builtin context.
+  (defmacro fin-v (x) `(let ((v# ,x)) (f64= (f64- v# v#) 0.0)))
+  ;; Inline ordered f64 <= comparison keeping parameters in direct f64 builtin context.
+  (defmacro fle-v (a b) `(let ((a# ,a) (b# ,b)) (or (f64< a# b#) (f64= a# b#))))
+  ;; Inline ordered f64 >= comparison keeping parameters in direct f64 builtin context.
+  (defmacro fge-v (a b) `(let ((a# ,a) (b# ,b)) (or (f64> a# b#) (f64= a# b#))))
+  ;; Inline 1e-11 relative residual tolerance term keeping x in direct f64 context.
+  (defmacro rel-v (x) `(f64* 1e-11 (fabs-v ,x)))
+  ;; Inline differential node voltage v(p) - v(n) at offset base inside a flat vector.
+  (defmacro volt-off-m (x off p n) `(f64- (f64-vec-ref ,x (fx+ ,off ,p)) (f64-vec-ref ,x (fx+ ,off ,n))))
+  ;; Inline differential node voltage v(p) - v(n) avoiding function call overhead.
+  (defmacro volt-m (x p n) `(f64- (f64-vec-ref ,x ,p) (f64-vec-ref ,x ,n)))
+  ;; Inline augmented-matrix accumulation into unique flat MNA vector.
+  (defmacro add-m (m w row col x)
+    `(let* (((am-m# !f64-vec) ,m) (am-k# (fx+ (fx* ,row (fx+ ,w 1)) ,col))
+            (am-v# (f64+ (f64-vec-ref am-m# am-k#) ,x)))
+       (f64-vec-set am-m# am-k# am-v#)))
+  ;; Inline guarded Jacobian stamp skipping ground rows, ground columns, and exact zeros.
+  (defmacro jac-m (m w row col x)
+    `(let (((jm-m# !f64-vec) ,m) (jm-w# ,w) (jm-r# ,row) (jm-c# ,col) (jm-x# ,x))
+       (if (or (fx= jm-r# 0) (fx= jm-c# 0) (f64= jm-x# 0.0)) jm-m#
+         (add-m jm-m# jm-w# jm-r# jm-c# jm-x#))))
+  ;; Inline differential column Jacobian stamp for controlling voltage pairs.
+  (defmacro jdiff-m (m w row p n x)
+    `(let (((jd-m# !f64-vec) ,m) (jd-w# ,w) (jd-r# ,row) (jd-p# ,p) (jd-n# ,n) (jd-x# ,x))
+       (if (fx= jd-p# jd-n#) jd-m#
+         (jac-m (jac-m jd-m# jd-w# jd-r# jd-p# jd-x#) jd-w# jd-r# jd-n# (f64- 0.0 jd-x#)))))
+  ;; Inline Jacobian-pass RHS accumulation skipping ground row 0.
+  (defmacro jrhs-m (m w row x)
+    `(let (((jr-m# !f64-vec) ,m) (jr-w# ,w) (jr-r# ,row) (jr-x# ,x))
+       (if (fx= jr-r# 0) jr-m# (add-m jr-m# jr-w# jr-r# jr-w# jr-x#))))
+  ;; Inline residual+scale accumulation into flat aux buffer at base 0 (rr=[0..n), sc=[n..2n)).
+  (defmacro rscaled-m (aux n row x sc)
+    `(let* (((rs-m# !f64-vec) ,aux) (rs-r# ,row) (rs-s# (fx+ rs-r# ,n))
+            (rs-v0# (f64+ (f64-vec-ref rs-m# rs-r#) ,x))
+            (rs-v1# (f64+ (f64-vec-ref rs-m# rs-s#) ,sc)))
+       (f64-vec-set (f64-vec-set rs-m# rs-r# rs-v0#) rs-s# rs-v1#)))
+  ;; Inline uncancelled residual contribution updating both residual and 1e-11 magnitude scale.
+  (defmacro rrhs-m (aux n row x)
+    `(let ((rr-x# ,x)) (rscaled-m ,aux ,n ,row rr-x# (rel-v rr-x#))))
+  ;; Inline difference residual contribution preserving magnitudes of both operands.
+  (defmacro rdiff-m (aux n row a b)
+    `(let ((rd-a# ,a) (rd-b# ,b))
+       (rscaled-m ,aux ,n ,row (f64- rd-a# rd-b#) (f64+ (rel-v rd-a#) (rel-v rd-b#)))))
+
+  ;; A validated fixnum is narrowed before indexing. -1 is the out-of-range sentinel.
+  (def- lane ((x int)) -> i64 (if (fixnump x) x -1))
+
+  ;; Zeroes lanes [i..end) of a unique f64-vec in place with multi-affine loop-BCE.
+  (def- zero-f64 ((v !f64-vec) (i i64) (end i64)) -> !f64-vec
+    (if (fx>= i end) v (zero-f64 (f64-vec-set v i 0.0) (fx+ i 1) end)))
+
+  ;; Copies lanes [0..n) from src[src-off+i] to dst[dst-off+i] in place with multi-affine loop-BCE.
+  (def- copy-f64 ((src &f64-vec) (src-off i64) (dst !f64-vec) (dst-off i64) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) dst
+      (copy-f64 src src-off (f64-vec-set dst (fx+ dst-off i) (f64-vec-ref src (fx+ src-off i))) dst-off (fx+ i 1) n)))
+
+  ;; Copies lanes [0..n) from src[src-off+i] to dst[dst-off+i] in place for i32-vec (#505 BCE).
+  (def- copy-i32 ((src &i32-vec) (src-off i64) (dst !i32-vec) (dst-off i64) (i i64) (n i64)) -> !i32-vec
+    (if (fx>= i n) dst
+      (copy-i32 src src-off (i32-vec-set dst (fx+ dst-off i) (i32-vec-ref src (fx+ src-off i))) dst-off (fx+ i 1) n)))
+
+  ;; Copies lanes [0..n) within one unique f64-vec from src-off to dst-off in place.
+  (def- copy-f64-self ((v !f64-vec) (src-off i64) (dst-off i64) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) v
+      (let ((x (f64-vec-ref v (fx+ src-off i))))
+        (copy-f64-self (f64-vec-set v (fx+ dst-off i) x) src-off dst-off (fx+ i 1) n))))
+
+  ;; Extracts lanes [off..off+n) of a workspace into a fresh immutable f64-vec.
+  (def- clone-slice ((src &f64-vec) (off i64) (n i64)) -> f64-vec
+    (copy-f64 src off (f64-vec-make n 0.0) 0 0 n))
+
+  ;; Evaluates Is*expm1(v/nVt) and its derivative, with a cancellation-free expansion near zero.
+  (def- shockley ((a f64-vec) (v f64)) -> (values f64 f64)
+    (let* ((is (f64-vec-ref a 0)) (nv (f64* (f64-vec-ref a 1) (f64-vec-ref a 2)))
+           (z (f64/ v nv)) (e (math/exp z))
+           (i (if (f64< (fabs-v z) 1e-5)
+                (f64* (f64* is z) (f64+ 1.0 (f64* z (f64+ 0.5 (f64/ z 6.0)))))
+                (f64* is (f64- e 1.0)))))
+      (values i (f64/ (f64* is e) nv))))
+
+  ;; Computes level-1 current and analytic gm/gds with channel-length modulation in both on regions.
+  (def- channel ((a f64-vec) (pol f64) (vgs f64) (vds f64)) -> (values f64 f64 f64)
+    (let ((u (f64- (f64* pol vgs) (f64* pol (f64-vec-ref a 0)))) (v (f64* pol vds)))
+      (if (not (f64> u 0.0)) (values 0.0 0.0 0.0)
+        (let* ((k (f64* (f64-vec-ref a 1) (f64/ (f64-vec-ref a 3) (f64-vec-ref a 4))))
+               (l (f64-vec-ref a 2)) (modulation (f64+ 1.0 (f64* l v)))
+               (tri (f64< v u)) (w (if tri v u))
+               (i (f64* (f64* k w) (f64- u (f64* 0.5 w))))
+               (gm (f64* (f64* k w) modulation))
+               (gd (f64+ (f64* i l) (if tri (f64* (f64* k (f64- u v)) modulation) 0.0))))
+          (values (f64* pol (f64* i modulation)) gm gd)))))
+
+  ;; Uses the same conductance in stamping and history updates.
+  (def spice-cap-conductance ((c f64) (dt f64) (trap bool)) -> f64
+    (f64/ (f64* (if trap 2.0 1.0) c) dt))
+
+  ;; Checks whether any V/I device has a time-varying waveform worth caching across Newton iterations.
+  (def- has-waveform? ((ds (vec nl/SpiceDevice)) (i i64)) -> bool
+    (and (fx< i (len ds))
+      (let* ((d (at ds i)) (k (nl/spicedevice-kind d)))
+        (or (and (or (eq k 'v) (eq k 'i)) (fx> (f64-vec-len (nl/spicedevice-params d)) 3))
+            (has-waveform? ds (fx+ i 1))))))
+
+  ;; Pre-evaluates all independent source excitations once per real solve so Newton never repeats sin/exp.
+  (def- fill-src-cache ((ds (vec nl/SpiceDevice)) (step (? SpiceStep)) (drive Drive) (wave-bias bool)
+                        (i i64) (out !f64-vec)) -> f64-vec
+    (if (fx>= i (len ds)) out
+      (let* ((d (at ds i)) (k (nl/spicedevice-kind d)))
+        (if (or (eq k 'v) (eq k 'i))
+          (let ((val (cond (step (nl/spice-source-value d (spicestep-time step) t))
+                       ((fx= i (lane (drive-device drive))) (drive-value drive))
+                       (t (nl/spice-source-value d 0.0 wave-bias)))))
+            (fill-src-cache ds step drive wave-bias (fx+ i 1) (f64-vec-set out i val)))
+          (fill-src-cache ds step drive wave-bias (fx+ i 1) out)))))
+
+  ;; Builds a RealSystem, caching waveform excitations and computing banded RCM permutation when n > 128.
+  (def- build-real-system ((c nl/SpiceCircuit) (l nl/SpiceLayout) (step (? SpiceStep))
+                           (drive Drive) (wave-bias bool)) -> RealSystem
+    (let* ((ds (nl/spicecircuit-devices c)) (n (lane (nl/spicelayout-size l)))
+           (cache (if (and (or step wave-bias) (has-waveform? ds 0))
+                    (fill-src-cache ds step drive wave-bias 0 (f64-vec-make (len ds) 0.0)) nil))
+           (rcm (if (fx> n 128) (compute-rcm c l) nil)))
+      (if (and rcm (fx<= (fx+ (fx* 3 (rcmorder-bw rcm)) 2) (fxshr n 1)))
+        (make-realsystem c l step drive wave-bias cache (rcmorder-perm rcm) (rcmorder-bw rcm))
+        (make-realsystem c l step drive wave-bias cache nil -1))))
+
+  ;; Selects a cached waveform excitation or the requested DC excitation.
+  (def- excitation ((sys RealSystem) (d nl/SpiceDevice) (i i64)) -> f64
+    (let ((cache (realsystem-src-cache sys)))
+      (if cache (f64-vec-ref cache i)
+        (let ((step (realsystem-step sys)) (drive (realsystem-drive sys)))
+          (cond (step (nl/spice-source-value d (spicestep-time step) t))
+            ((fx= i (lane (drive-device drive))) (drive-value drive))
+            (t (nl/spice-source-value d 0.0 (realsystem-wave-bias sys))))))))
+
+  ;; Stamps a two-terminal current and conductance directly into Jacobian+RHS matrix m.
+  (def- j-current ((m !f64-vec) (w i64) (p i64) (n i64) (cp i64) (cn i64) (i f64) (g f64)) -> !f64-vec
+    (if (fx= p n) m
+      (let (((a !f64-vec) (jrhs-m (jrhs-m m w p (f64- 0.0 i)) w n i)))
+        (jdiff-m (jdiff-m a w p cp cn g) w n cp cn (f64- 0.0 g)))))
+
+  ;; Stamps a branch current and branch equation directly into Jacobian+RHS matrix m.
+  (def- j-branch-row ((m !f64-vec) (w i64) (p i64) (n i64) (b i64) (i f64) (z f64) (target f64) (actual f64)) -> !f64-vec
+    (let (((a !f64-vec) (if (fx= p n) m
+                          (jac-m (jac-m (jrhs-m (jrhs-m m w p (f64- 0.0 i)) w n i) w p b 1.0) w n b -1.0))))
+      (jdiff-m (jac-m (jrhs-m a w b (f64- target actual)) w b b (f64- 0.0 z)) w b p n 1.0)))
+
+  ;; Stamps a diode directly into Jacobian+RHS matrix m, reusing cached (ii, g) from accepted backtrack when dc-off >= 0.
+  (def- j-diode ((m !f64-vec) (w i64) (a f64-vec) (x &f64-vec) (xo i64) (dc-off i64)
+                 (p i64) (n i64) (b i64) (idx i64)) -> !f64-vec
+    (let* ((i (f64-vec-ref x (fx+ xo b))) (rs (f64-vec-ref a 3))
+           ((x0 !f64-vec) (if (fx= p n) m
+                            (jac-m (jac-m (jrhs-m (jrhs-m m w p (f64- 0.0 i)) w n i) w p b 1.0) w n b -1.0))))
+      (if (fx>= dc-off 0)
+        (let* ((ck (fx+ dc-off (fxshl idx 1))) (ii (f64-vec-ref x ck)) (g (f64-vec-ref x (fx+ ck 1))))
+          (jac-m (jdiff-m (jrhs-m x0 w b (f64- ii i)) w b p n (f64- 0.0 g)) w b b (f64+ 1.0 (f64* rs g))))
+        (let* ((v (f64- (volt-off-m x xo p n) (f64* i rs)))
+               (is (f64-vec-ref a 0)) (nv (f64* (f64-vec-ref a 1) (f64-vec-ref a 2)))
+               (z (f64/ v nv)) (e (math/exp z))
+               (ii (if (f64< (fabs-v z) 1e-5)
+                     (f64* (f64* is z) (f64+ 1.0 (f64* z (f64+ 0.5 (f64/ z 6.0)))))
+                     (f64* is (f64- e 1.0))))
+               (g (f64/ (f64* is e) nv)))
+          (jac-m (jdiff-m (jrhs-m x0 w b (f64- ii i)) w b p n (f64- 0.0 g)) w b b (f64+ 1.0 (f64* rs g)))))))
+
+  ;; Stamps rare nonlinear/controlled/reactive Jacobian devices (L, E, G, NMOS, PMOS) out of line to keep fast path small.
+  (def- j-other ((m !f64-vec) (w i64) (sys RealSystem) (x &f64-vec) (xo i64)
+                 (d nl/SpiceDevice) (b i64)) -> !f64-vec
+    (let* ((a (nl/spicedevice-params d)) (v (f64-vec-ref a 0)) (k (nl/spicedevice-kind d))
+           (p (lane (nl/spicedevice-p d))) (n (lane (nl/spicedevice-n d))))
+      (case k
+        ((l) (let ((ib (f64-vec-ref x (fx+ xo b))) (vv (volt-off-m x xo p n)) (step (realsystem-step sys)))
+               (if (and step (f64> v 0.0))
+                 (let* ((trap (eq (spicestep-method step) 'trap)) (old (spicestep-previous step))
+                        (z (f64/ (f64* (if trap 2.0 1.0) v) (spicestep-dt step)))
+                        (di (f64- ib (f64-vec-ref old b))) (pv (if trap (volt-m old p n) 0.0)))
+                   (j-branch-row m w p n b ib z (f64* z di) (f64+ vv pv)))
+                 (j-branch-row m w p n b ib 0.0 0.0 vv))))
+        ((g) (let ((cp (lane (nl/spicedevice-cp d))) (cn (lane (nl/spicedevice-cn d))))
+               (j-current m w p n cp cn (f64* v (volt-off-m x xo cp cn)) v)))
+        ((e) (let* ((cp (lane (nl/spicedevice-cp d))) (cn (lane (nl/spicedevice-cn d)))
+                    (ag (fabs-v v)) (sc (if (f64> ag 1.0) ag 1.0)) (iv (f64/ 1.0 sc)) (gg (f64/ v sc))
+                    (ib (f64-vec-ref x (fx+ xo b)))
+                    (tgt (f64* gg (volt-off-m x xo cp cn))) (act (f64* iv (volt-off-m x xo p n)))
+                    ((x0 !f64-vec) (if (fx= p n) m
+                                     (jac-m (jac-m (jrhs-m (jrhs-m m w p (f64- 0.0 ib)) w n ib) w p b 1.0) w n b -1.0))))
+               (jdiff-m (jdiff-m (jrhs-m x0 w b (f64- tgt act)) w b p n iv) w b cp cn (f64- 0.0 gg))))
+        ((nmos pmos)
+         (let* ((pol (if (eq k 'nmos) 1.0 -1.0)) (g (lane (nl/spicedevice-cp d)))
+                (rev (f64< (f64* pol (volt-off-m x xo p n)) 0.0)) (dd (if rev n p)) (ss (if rev p n)))
+           (bind (i gm gd) (channel a pol (volt-off-m x xo g ss) (volt-off-m x xo dd ss))
+             (j-current (j-current m w dd ss dd ss i gd) w dd ss g ss 0.0 gm))))
+        (else m))))
+
+  ;; Stamps one device into the Jacobian+RHS matrix m (lean fast path for R, C, D, V, I).
+  (def- stamp-jac-one ((m !f64-vec) (w i64) (sys RealSystem) (x &f64-vec) (xo i64) (dc-off i64)
+                       (d nl/SpiceDevice) (i i64) (b i64)) -> !f64-vec
+    (let ((k (nl/spicedevice-kind d)))
+      (case k
+        ((r) (let* ((p (lane (nl/spicedevice-p d))) (n (lane (nl/spicedevice-n d)))
+                    (g (f64/ 1.0 (f64-vec-ref (nl/spicedevice-params d) 0))))
+               (j-current m w p n p n (f64* g (volt-off-m x xo p n)) g)))
+        ((d) (j-diode m w (nl/spicedevice-params d) x xo dc-off (lane (nl/spicedevice-p d)) (lane (nl/spicedevice-n d)) b i))
+        ((v) (let ((p (lane (nl/spicedevice-p d))) (n (lane (nl/spicedevice-n d))))
+               (j-branch-row m w p n b (f64-vec-ref x (fx+ xo b)) 0.0 (excitation sys d i) (volt-off-m x xo p n))))
+        ((c) (let ((step (realsystem-step sys)) (v (f64-vec-ref (nl/spicedevice-params d) 0)))
+               (if (and step (f64> v 0.0))
+                 (let* ((p (lane (nl/spicedevice-p d))) (n (lane (nl/spicedevice-n d)))
+                        (trap (eq (spicestep-method step) 'trap)) (g (f64/ (f64* (if trap 2.0 1.0) v) (spicestep-dt step)))
+                        (old-i (if trap (f64-vec-ref (spicestep-capacitors step) i) 0.0))
+                        (dv (f64- (volt-off-m x xo p n) (volt-m (spicestep-previous step) p n))))
+                   (j-current m w p n p n (f64- (f64* g dv) old-i) g)) m)))
+        ((i) (j-current m w (lane (nl/spicedevice-p d)) (lane (nl/spicedevice-n d)) 0 0 (excitation sys d i) 0.0))
+        (else (j-other m w sys x xo d b)))))
+
+  ;; Traverses devices in insertion order to build the Jacobian+RHS matrix in place.
+  (def- stamp-jac-all ((m !f64-vec) (w i64) (sys RealSystem) (x &f64-vec) (xo i64) (dc-off i64)
+                       (ds (vec nl/SpiceDevice)) (bs i64-vec) (i i64)) -> !f64-vec
+    (if (fx>= i (len ds)) m
+      (stamp-jac-all (stamp-jac-one m w sys x xo dc-off (at ds i) i (i64-vec-ref bs i)) w sys x xo dc-off ds bs (fx+ i 1))))
+
+  ;; Adds temporary diagonal Gmin shunts into the Jacobian+RHS matrix.
+  (def- shunts-jac ((m !f64-vec) (w i64) (x &f64-vec) (xo i64) (g f64) (i i64) (nodes i64)) -> !f64-vec
+    (if (or (f64= g 0.0) (fx>= i nodes)) m
+      (let ((i0 (f64* g (f64-vec-ref x (fx+ xo i)))))
+        (shunts-jac (jac-m (jrhs-m m w i (f64- 0.0 i0)) w i i g) w x xo g (fx+ i 1) nodes))))
+
+  ;; Stamps residual+scale for rare devices (L, E, G, NMOS, PMOS) out of line so stamp-res-one stays compact.
+  (def- r-other ((aux !f64-vec) (w i64) (sys RealSystem) (xo i64) (d nl/SpiceDevice) (b i64)) -> !f64-vec
+    (let* ((a (nl/spicedevice-params d)) (v (f64-vec-ref a 0)) (k (nl/spicedevice-kind d))
+           (p (lane (nl/spicedevice-p d))) (n (lane (nl/spicedevice-n d))))
+      (case k
+        ((l) (let* ((ib (f64-vec-ref aux (fx+ xo b))) (vv (volt-off-m aux xo p n)) (step (realsystem-step sys))
+                    ((a1 !f64-vec) (if (fx= p n) aux (rrhs-m (rrhs-m aux w p (f64- 0.0 ib)) w n ib))))
+               (if (and step (f64> v 0.0))
+                 (let* ((trap (eq (spicestep-method step) 'trap)) (old (spicestep-previous step))
+                        (z (f64/ (f64* (if trap 2.0 1.0) v) (spicestep-dt step)))
+                        (di (f64- ib (f64-vec-ref old b))) (pv (if trap (volt-m old p n) 0.0)))
+                   (rdiff-m a1 w b (f64* z di) (f64+ vv pv)))
+                 (rdiff-m a1 w b 0.0 vv))))
+        ((g) (if (fx= p n) aux
+               (let* ((cp (lane (nl/spicedevice-cp d))) (cn (lane (nl/spicedevice-cn d)))
+                      (cur (f64* v (volt-off-m aux xo cp cn))))
+                 (rrhs-m (rrhs-m aux w p (f64- 0.0 cur)) w n cur))))
+        ((e) (let* ((cp (lane (nl/spicedevice-cp d))) (cn (lane (nl/spicedevice-cn d)))
+                    (ag (fabs-v v)) (sc (if (f64> ag 1.0) ag 1.0)) (iv (f64/ 1.0 sc)) (gg (f64/ v sc))
+                    (ib (f64-vec-ref aux (fx+ xo b)))
+                    (tgt (f64* gg (volt-off-m aux xo cp cn))) (act (f64* iv (volt-off-m aux xo p n)))
+                    ((a1 !f64-vec) (if (fx= p n) aux (rrhs-m (rrhs-m aux w p (f64- 0.0 ib)) w n ib))))
+               (rdiff-m a1 w b tgt act)))
+        ((nmos pmos)
+         (let* ((pol (if (eq k 'nmos) 1.0 -1.0)) (cp (lane (nl/spicedevice-cp d)))
+                (rev (f64< (f64* pol (volt-off-m aux xo p n)) 0.0)) (dd (if rev n p)) (ss (if rev p n)))
+           (if (fx= dd ss) aux
+             (bind (cur _gm _gd) (channel a pol (volt-off-m aux xo cp ss) (volt-off-m aux xo dd ss))
+               (rrhs-m (rrhs-m aux w dd (f64- 0.0 cur)) w ss cur)))))
+        (else aux))))
+
+  ;; Stamps a diode's residual+scale into aux[0..2w) and caches (ii, g) into aux[dc-off+2*idx..] when dc-off >= 0.
+  (def- r-diode ((aux !f64-vec) (w i64) (a f64-vec) (xo i64) (dc-off i64)
+                 (p i64) (n i64) (b i64) (idx i64)) -> !f64-vec
+    (let* ((ib (f64-vec-ref aux (fx+ xo b))) (rs (f64-vec-ref a 3))
+           (vj (f64- (volt-off-m aux xo p n) (f64* ib rs)))
+           (is (f64-vec-ref a 0)) (nv (f64* (f64-vec-ref a 1) (f64-vec-ref a 2)))
+           (z (f64/ vj nv)) (e (math/exp z))
+           (ii (if (f64< (fabs-v z) 1e-5)
+                 (f64* (f64* is z) (f64+ 1.0 (f64* z (f64+ 0.5 (f64/ z 6.0)))))
+                 (f64* is (f64- e 1.0))))
+           ((a0 !f64-vec) (if (fx>= dc-off 0)
+                            (let ((ck (fx+ dc-off (fxshl idx 1))))
+                              (f64-vec-set (f64-vec-set aux ck ii) (fx+ ck 1) (f64/ (f64* is e) nv)))
+                            aux))
+           ((a1 !f64-vec) (if (fx= p n) a0 (rrhs-m (rrhs-m a0 w p (f64- 0.0 ib)) w n ib))))
+      (rdiff-m a1 w b ii ib)))
+
+  ;; Stamps one device's residuals and 1e-11 magnitude scales into aux[0..2w).
+  (def- stamp-res-one ((aux !f64-vec) (w i64) (sys RealSystem) (xo i64) (dc-off i64)
+                       (d nl/SpiceDevice) (i i64) (b i64)) -> !f64-vec
+    (let ((k (nl/spicedevice-kind d)))
+      (case k
+        ((r) (let ((p (lane (nl/spicedevice-p d))) (n (lane (nl/spicedevice-n d))))
+               (if (fx= p n) aux
+                 (let ((cur (f64* (f64/ 1.0 (f64-vec-ref (nl/spicedevice-params d) 0)) (volt-off-m aux xo p n))))
+                   (rrhs-m (rrhs-m aux w p (f64- 0.0 cur)) w n cur)))))
+        ((d) (r-diode aux w (nl/spicedevice-params d) xo dc-off (lane (nl/spicedevice-p d)) (lane (nl/spicedevice-n d)) b i))
+        ((v) (let* ((p (lane (nl/spicedevice-p d))) (n (lane (nl/spicedevice-n d)))
+                    (ib (f64-vec-ref aux (fx+ xo b))) (vv (volt-off-m aux xo p n))
+                    ((a1 !f64-vec) (if (fx= p n) aux (rrhs-m (rrhs-m aux w p (f64- 0.0 ib)) w n ib))))
+               (rdiff-m a1 w b (excitation sys d i) vv)))
+        ((c) (let ((step (realsystem-step sys)) (v (f64-vec-ref (nl/spicedevice-params d) 0)))
+               (if (and step (f64> v 0.0))
+                 (let ((p (lane (nl/spicedevice-p d))) (n (lane (nl/spicedevice-n d))))
+                   (if (fx= p n) aux
+                     (let* ((trap (eq (spicestep-method step) 'trap)) (g (f64/ (f64* (if trap 2.0 1.0) v) (spicestep-dt step)))
+                            (old-i (if trap (f64-vec-ref (spicestep-capacitors step) i) 0.0))
+                            (dv (f64- (volt-off-m aux xo p n) (volt-m (spicestep-previous step) p n)))
+                            (cur (f64- (f64* g dv) old-i)))
+                       (rrhs-m (rrhs-m aux w p (f64- 0.0 cur)) w n cur)))) aux)))
+        ((i) (let ((p (lane (nl/spicedevice-p d))) (n (lane (nl/spicedevice-n d))))
+               (if (fx= p n) aux
+                 (let ((cur (excitation sys d i)))
+                   (rrhs-m (rrhs-m aux w p (f64- 0.0 cur)) w n cur)))))
+        (else (r-other aux w sys xo d b)))))
+
+  ;; Traverses devices in insertion order to accumulate residual+scale vectors in place into aux[0..2w).
+  (def- stamp-res-all ((aux !f64-vec) (w i64) (sys RealSystem) (xo i64) (dc-off i64)
+                       (ds (vec nl/SpiceDevice)) (bs i64-vec) (i i64)) -> !f64-vec
+    (if (fx>= i (len ds)) aux
+      (stamp-res-all (stamp-res-one aux w sys xo dc-off (at ds i) i (i64-vec-ref bs i)) w sys xo dc-off ds bs (fx+ i 1))))
+
+  ;; Adds temporary Gmin shunts to residuals and ground KCL in place.
+  (def- shunts-res ((aux !f64-vec) (w i64) (xo i64) (g f64) (i i64) (nodes i64)) -> !f64-vec
+    (if (or (f64= g 0.0) (fx>= i nodes)) aux
+      (let ((i0 (f64* g (f64-vec-ref aux (fx+ xo i)))))
+        (shunts-res (rrhs-m (rrhs-m aux w i (f64- 0.0 i0)) w 0 i0) w xo g (fx+ i 1) nodes))))
+
+  ;; Stamps the Jacobian+RHS into reused matrix a for solution aux[xo..xo+n), optionally reusing diode cache at dc-off.
+  (def- fill-jacobian ((a !f64-vec) (sys RealSystem) (aux &f64-vec) (xo i64) (dc-off i64)
+                       (g f64) (need-zero bool)) -> !f64-vec
+    (let* ((l (realsystem-layout sys)) (n (lane (nl/spicelayout-size l))) (c (realsystem-c sys))
+           ((a0 !f64-vec) (if need-zero (zero-f64 a 0 (fx* n (fx+ n 1))) a))
+           ((a1 !f64-vec) (f64-vec-set a0 0 1.0))
+           ((a2 !f64-vec) (stamp-jac-all a1 n sys aux xo dc-off (nl/spicecircuit-devices c) (nl/spicelayout-branches l) 0)))
+      (shunts-jac a2 n aux xo g 1 (len (nl/spicecircuit-names c)))))
+
+  ;; Evaluates true residual+scale into aux[0..2n) for aux[xo..xo+n), optionally filling diode cache at dc-off.
+  (def- fill-residuals ((aux !f64-vec) (sys RealSystem) (xo i64) (dc-off i64) (g f64)) -> !f64-vec
+    (let* ((l (realsystem-layout sys)) (n (lane (nl/spicelayout-size l))) (c (realsystem-c sys))
+           ((a0 !f64-vec) (zero-f64 aux 0 (fxshl n 1)))
+           ((a1 !f64-vec) (stamp-res-all a0 n sys xo dc-off (nl/spicecircuit-devices c) (nl/spicelayout-branches l) 0)))
+      (shunts-res a1 n xo g 1 (len (nl/spicecircuit-names c)))))
+
+  ;; Returns the largest absolute lane on [off+i .. off+end); NaN/Inf become +inf sentinels.
+  (def- norm-slice ((a &f64-vec) (off i64) (i i64) (end i64) (mx f64)) -> f64
+    (if (fx>= i end) mx
+      (let* ((x (f64-vec-ref a (fx+ off i))) (v (fabs-v x)))
+        (if (fin-v v) (norm-slice a off (fx+ i 1) end (if (f64> v mx) v mx)) (f64/ 1.0 0.0)))))
+
+  ;; ============================================================================
+  ;; Standalone Zero-Spill Real MNA Linear Solver (writes dx[i] into a[i*s + n] & status into a[0])
+  ;; ============================================================================
+
+  ;; Contiguous unit-stride non-FMA AXPY: a[dst+j] -= f * a[src+j] for j in [j..end) (#505 multi-affine loop-BCE).
+  (def- axpy-band ((a !f64-vec) (dst i64) (src i64) (j i64) (end i64) (f f64)) -> !f64-vec
+    (if (fx>= j end) a
+      (let* ((di (fx+ dst j)) (v (f64- (f64-vec-ref a di) (f64* f (f64-vec-ref a (fx+ src j))))))
+        (axpy-band (f64-vec-set a di v) dst src (fx+ j 1) end f))))
+
+  ;; Zero-skipping unit-stride AXPY for small sparse circuits (n <= 16), avoiding muls/stores on zero pivot entries.
+  (def- daxpy-nz ((a !f64-vec) (dst i64) (src i64) (j i64) (end i64) (f f64)) -> !f64-vec
+    (if (fx>= j end) a
+      (let ((sv (f64-vec-ref a (fx+ src j))))
+        (if (f64= sv 0.0) (daxpy-nz a dst src (fx+ j 1) end f)
+          (let* ((di (fx+ dst j)) (v (f64- (f64-vec-ref a di) (f64* f sv))))
+            (daxpy-nz (f64-vec-set a di v) dst src (fx+ j 1) end f))))))
+
+  ;; Swaps contiguous row range [j..end) between rows at offsets r1 and r2 (#505 multi-affine loop-BCE).
+  (def- swap-range ((a !f64-vec) (r1 i64) (r2 i64) (j i64) (end i64)) -> !f64-vec
+    (if (fx>= j end) a
+      (let* ((p (fx+ r1 j)) (q (fx+ r2 j)) (u (f64-vec-ref a p)) (v (f64-vec-ref a q)))
+        (swap-range (f64-vec-set (f64-vec-set a p v) q u) r1 r2 (fx+ j 1) end))))
+
+  ;; Inline finiteness check for pivot row suffix [j..end), skipping zeros without helper call overhead.
+  (def- drow-finite? ((a &f64-vec) (base i64) (j i64) (end i64)) -> bool
+    (or (fx>= j end)
+      (let ((v (f64-vec-ref a (fx+ base j))))
+        (and (or (f64= v 0.0) (fin-v v)) (drow-finite? a base (fx+ j 1) end)))))
+
+  ;; Partial pivot search on column k across rows [i..n) for small dense n <= 16 advancing idx by +s.
+  (def- dpivot-scan ((a &f64-vec) (idx i64) (s i64) (i i64) (n i64) (best i64) (mag f64)) -> i64
+    (if (fx>= i n) best
+      (let ((val (f64-vec-ref a idx)))
+        (if (f64= val 0.0)
+          (dpivot-scan a (fx+ idx s) s (fx+ i 1) n best mag)
+          (let ((v (fabs-v val)))
+            (cond ((not (fin-v v)) -2)
+              ((f64> v mag) (dpivot-scan a (fx+ idx s) s (fx+ i 1) n i v))
+              (t (dpivot-scan a (fx+ idx s) s (fx+ i 1) n best mag))))))))
+
+  ;; Small dense solver (n <= 16): fused row infinity-norm scan advancing idx by +1 into a[sc-off..sc-off+n).
+  (def- drow-scales-idx ((a !f64-vec) (sc-off i64) (idx i64) (row-end i64) (row i64) (n i64) (mx f64)) -> !f64-vec
+    (cond
+      ((fx>= row n) (dfactor-loop a sc-off n (fx+ n 1) 0))
+      ((fx>= idx row-end)
+       (let ((nxt (fx+ row-end 1)))
+         (drow-scales-idx (f64-vec-set a (fx+ sc-off row) mx) sc-off nxt (fx+ nxt n) (fx+ row 1) n 0.0)))
+      (t (let ((val (f64-vec-ref a idx)))
+           (if (f64= val 0.0) (drow-scales-idx a sc-off (fx+ idx 1) row-end row n mx)
+             (let ((v (fabs-v val)))
+               (if (fin-v v) (drow-scales-idx a sc-off (fx+ idx 1) row-end row n (if (f64> v mx) v mx))
+                 (f64-vec-set a 0 2.0))))))))
+
+  ;; Small dense solver entry (n <= 16): initializes row-scale scan.
+  (def- drow-scales ((a !f64-vec) (sc-off i64) (row i64) (j i64) (n i64) (mx f64)) -> !f64-vec
+    (drow-scales-idx a sc-off 0 n 0 n 0.0))
+
+  ;; Small dense solver (n <= 16): eliminates column k across rows [i..n) advancing row-i by +s.
+  (def- delim-rows ((a !f64-vec) (k i64) (s i64) (row-i i64) (end-i i64) (row-k i64) (piv f64)) -> !f64-vec
+    (if (fx>= row-i end-i) a
+      (let ((f (f64-vec-ref a (fx+ row-i k))))
+        (if (f64= f 0.0) (delim-rows a k s (fx+ row-i s) end-i row-k piv)
+          (delim-rows (daxpy-nz a row-i row-k (fx+ k 1) s (f64/ f piv)) k s (fx+ row-i s) end-i row-k piv)))))
+
+  ;; Small dense solver (n <= 16): fused back-substitution passing row base and advancing j-rhs by +s.
+  (def- dback-step ((a !f64-vec) (base i64) (n i64) (s i64) (i i64) (j i64) (j-rhs i64) (v f64)) -> !f64-vec
+    (cond
+      ((fx< i 0) (f64-vec-set a 0 0.0))
+      ((fx>= j n)
+       (let ((z (f64/ v (f64-vec-ref a (fx+ base i)))))
+         (if (fin-v z)
+           (let* (((a1 !f64-vec) (f64-vec-set a (fx+ base n) z)) (ni (fx- i 1)))
+             (if (fx< ni 0) (f64-vec-set a1 0 0.0)
+               (let* ((nb (fx- base s)) (nv (f64-vec-ref a1 (fx+ nb n))))
+                 (dback-step a1 nb n s ni (fx+ ni 1) (fx+ base n) nv))))
+           (f64-vec-set a 0 4.0))))
+      (t (let* ((c (f64-vec-ref a (fx+ base j)))
+                (nv (if (f64= c 0.0) v (f64- v (f64* c (f64-vec-ref a j-rhs))))))
+           (dback-step a base n s i (fx+ j 1) (fx+ j-rhs s) nv)))))
+
+  ;; Small dense solver (n <= 16): forward elimination reusing a[sc-off..sc-off+n) for scales (zero extra allocs).
+  (def- dfactor-loop ((a !f64-vec) (sc-off i64) (n i64) (s i64) (k i64)) -> !f64-vec
+    (if (fx>= k n)
+      (let* ((last (fx- n 1)) (lb (fx* last s)) (v0 (f64-vec-ref a (fx+ lb n))))
+        (dback-step a lb n s last n (fx+ lb n) v0))
+      (let* ((rk (fx* k s)) (best (dpivot-scan a (fx+ rk k) s k n -1 0.0)))
+        (cond
+          ((fx= best -2) (f64-vec-set a 0 2.0))
+          ((or (fx< best 0)
+               (fle-v (fabs-v (f64-vec-ref a (fx+ (fx* best s) k))) (f64* 1e-13 (f64-vec-ref a (fx+ sc-off best)))))
+           (f64-vec-set a 0 1.0))
+          (t (let* ((rb (fx* best s))
+                    ((a1 !f64-vec) (if (fx= k best) a
+                                     (let* (((aa !f64-vec) (swap-range a rk rb k s))
+                                            (pa (fx+ sc-off k)) (pb (fx+ sc-off best))
+                                            (u (f64-vec-ref aa pa)) (v (f64-vec-ref aa pb)))
+                                       (f64-vec-set (f64-vec-set aa pa v) pb u)))))
+               (if (not (drow-finite? a1 rk (fx+ k 1) s))
+                 (f64-vec-set a1 0 3.0)
+                 (let ((piv (f64-vec-ref a1 (fx+ rk k))))
+                   (dfactor-loop (delim-rows a1 k s (fx+ rk s) sc-off rk piv) sc-off n s (fx+ k 1))))))))))
+
+  ;; ============================================================================
+  ;; General-Purpose Graph RCM Bandwidth Reduction & LAPACK-Style Banded Real LU
+  ;; ============================================================================
+
+  ;; Increments undirected degree counters for an edge (u, v) among non-ground equations.
+  (defmacro rcm-cnt-m (deg u v)
+    `(let (((dg# !i32-vec) ,deg) (eu# ,u) (ev# ,v))
+       (if (or (fx<= eu# 0) (fx<= ev# 0) (fx= eu# ev#)) dg#
+         (let ((du# (fx+ (i32-vec-ref dg# eu#) 1)) (dv# (fx+ (i32-vec-ref dg# ev#) 1)))
+           (i32-vec-set (i32-vec-set dg# eu# du#) ev# dv#)))))
+
+  ;; Counts undirected graph degrees for all device couplings in O(devices).
+  (def- rcm-count-deg ((deg !i32-vec) (ds (vec nl/SpiceDevice)) (bs i64-vec) (i i64)) -> !i32-vec
+    (if (fx>= i (len ds)) deg
+      (let* ((d (at ds i)) (k (nl/spicedevice-kind d)) (p (lane (nl/spicedevice-p d))) (m (lane (nl/spicedevice-n d)))
+             ((d1 !i32-vec)
+              (case k
+                ((r c) (rcm-cnt-m deg p m))
+                ((v l d) (let ((b (i64-vec-ref bs i))) (rcm-cnt-m (rcm-cnt-m deg p b) m b)))
+                ((e) (let ((b (i64-vec-ref bs i)))
+                       (rcm-cnt-m (rcm-cnt-m (rcm-cnt-m (rcm-cnt-m deg p b) m b) b (lane (nl/spicedevice-cp d)))
+                         b (lane (nl/spicedevice-cn d)))))
+                ((g) (let ((cp (lane (nl/spicedevice-cp d))) (cn (lane (nl/spicedevice-cn d))))
+                       (rcm-cnt-m (rcm-cnt-m (rcm-cnt-m (rcm-cnt-m deg p cp) p cn) m cp) m cn)))
+                ((nmos pmos) (let ((gp (lane (nl/spicedevice-cp d))))
+                               (rcm-cnt-m (rcm-cnt-m (rcm-cnt-m deg p m) p gp) m gp)))
+                (else deg))))
+        (rcm-count-deg d1 ds bs (fx+ i 1)))))
+
+  ;; Converts degree array into CSR head offsets head[0..n] and returns total directed half-edges.
+  (def- rcm-prefix ((deg &i32-vec) (head !i32-vec) (i i64) (n i64) (acc i64)) -> !i32-vec
+    (if (fx>= i n) (i32-vec-set head n acc)
+      (rcm-prefix deg (i32-vec-set head i acc) (fx+ i 1) n (fx+ acc (i32-vec-ref deg i)))))
+
+  ;; Collects undirected edges from devices into CSR adj using head/cur cursors.
+  (def- rcm-fill-adj ((adj !i32-vec) (cur !i32-vec) (ds (vec nl/SpiceDevice)) (bs i64-vec) (i i64)) -> !i32-vec
+    (if (fx>= i (len ds)) adj
+      (let* ((d (at ds i)) (k (nl/spicedevice-kind d)) (p (lane (nl/spicedevice-p d))) (m (lane (nl/spicedevice-n d)))
+             (es (case k
+                   ((r c) (list p m))
+                   ((v l d) (let ((b (i64-vec-ref bs i))) (list p b m b)))
+                   ((e) (let ((b (i64-vec-ref bs i)))
+                          (list p b m b b (lane (nl/spicedevice-cp d)) b (lane (nl/spicedevice-cn d)))))
+                   ((g) (let ((cp (lane (nl/spicedevice-cp d))) (cn (lane (nl/spicedevice-cn d))))
+                          (list p cp p cn m cp m cn)))
+                   ((nmos pmos) (let ((gp (lane (nl/spicedevice-cp d)))) (list p m p gp m gp)))
+                   (else nil))))
+        (rcm-fill-adj-step adj cur es ds bs (fx+ i 1)))))
+
+  ;; Inserts edge pairs for one device then continues rcm-fill-adj cleanly keeping both adj and cur affine.
+  (def- rcm-fill-adj-step ((adj !i32-vec) (cur !i32-vec) (es (list i64))
+                           (ds (vec nl/SpiceDevice)) (bs i64-vec) (ni i64)) -> !i32-vec
+    (if (null es) (rcm-fill-adj adj cur ds bs ni)
+      (let ((u (car es)) (v (cadr es)))
+        (if (or (fx<= u 0) (fx<= v 0) (fx= u v))
+          (rcm-fill-adj-step adj cur (cddr es) ds bs ni)
+          (let ((pu (i32-vec-ref cur u)) (pv (i32-vec-ref cur v)))
+            (rcm-fill-adj-step (i32-vec-set (i32-vec-set adj pu v) pv u)
+              (i32-vec-set (i32-vec-set cur u (fx+ pu 1)) v (fx+ pv 1)) (cddr es) ds bs ni))))))
+
+  ;; Finds the minimum-degree unvisited node in [i..n) (visited indicated by vis[u] >= 0).
+  (def- rcm-pick-start ((vis &i32-vec) (deg &i32-vec) (i i64) (n i64) (best i64) (bdeg i64)) -> i64
+    (cond
+      ((fx>= i n) best)
+      ((fx>= (i32-vec-ref vis i) 0)
+       (rcm-pick-start vis deg (fx+ i 1) n best bdeg))
+      (t
+       (let ((d (i32-vec-ref deg i)))
+         (if (or (fx< best 0) (fx< d bdeg))
+           (rcm-pick-start vis deg (fx+ i 1) n i d)
+           (rcm-pick-start vis deg (fx+ i 1) n best bdeg))))))
+
+  ;; Enqueues unvisited neighbors adj[p..end) of the current BFS vertex into q[tail..], marking perm/vis.
+  (def- rcm-bfs-nbrs ((adj &i32-vec) (p i64) (end i64) (q !i32-vec) (vis !i32-vec)
+                      (head-i i64) (tail i64) (head &i32-vec) (deg &i32-vec) (n i64)) -> !i32-vec
+    (if (fx>= p end)
+      (rcm-bfs-pop adj head deg q vis (fx+ head-i 1) tail n)
+      (let ((v (i32-vec-ref adj p)))
+        (if (fx>= (i32-vec-ref vis v) 0)
+          (rcm-bfs-nbrs adj (fx+ p 1) end q vis head-i tail head deg n)
+          (rcm-bfs-nbrs adj (fx+ p 1) end (i32-vec-set q tail v) (i32-vec-set vis v tail)
+            head-i (fx+ tail 1) head deg n)))))
+
+  ;; Pops vertices from BFS queue q[head-i..tail) and restarts on any disconnected component until all n nodes are ordered.
+  (def- rcm-bfs-pop ((adj &i32-vec) (head &i32-vec) (deg &i32-vec) (q !i32-vec) (vis !i32-vec)
+                     (head-i i64) (tail i64) (n i64)) -> !i32-vec
+    (cond
+      ((fx< head-i tail)
+       (let ((u (i32-vec-ref q head-i)))
+         (rcm-bfs-nbrs adj (i32-vec-ref head u) (i32-vec-ref head (fx+ u 1)) q vis head-i tail head deg n)))
+      ((fx>= tail n) vis)
+      (t (let ((st (rcm-pick-start vis deg 1 n -1 1000000000)))
+           (if (fx< st 0) vis
+             (rcm-bfs-pop adj head deg (i32-vec-set q tail st) (i32-vec-set vis st tail) head-i (fx+ tail 1) n))))))
+
+  ;; Runs BFS from start vertex st into queue q to find a pseudo-peripheral endpoint (returns last popped node).
+  (def- rcm-far-nbrs ((adj &i32-vec) (p i64) (end i64) (q !i32-vec) (vis !i32-vec)
+                      (head-i i64) (tail i64) (head &i32-vec)) -> i64
+    (if (fx>= p end) (rcm-far-pop adj head q vis (fx+ head-i 1) tail)
+      (let ((v (i32-vec-ref adj p)))
+        (if (fx>= (i32-vec-ref vis v) 0)
+          (rcm-far-nbrs adj (fx+ p 1) end q vis head-i tail head)
+          (rcm-far-nbrs adj (fx+ p 1) end (i32-vec-set q tail v) (i32-vec-set vis v 1) head-i (fx+ tail 1) head)))))
+
+  ;; Pops vertices during pass-1 pseudo-peripheral search and returns the farthest visited vertex.
+  (def- rcm-far-pop ((adj &i32-vec) (head &i32-vec) (q !i32-vec) (vis !i32-vec) (head-i i64) (tail i64)) -> i64
+    (if (fx>= head-i tail) (i32-vec-ref q (fx- tail 1))
+      (let ((u (i32-vec-ref q head-i)))
+        (rcm-far-nbrs adj (i32-vec-ref head u) (i32-vec-ref head (fx+ u 1)) q vis head-i tail head))))
+
+  ;; Computes exact symmetric half-bandwidth max_{(u,v)} |perm[u] - perm[v]| over CSR adjacency.
+  (def- rcm-bw-inner ((adj &i32-vec) (perm &i32-vec) (pu i64) (p i64) (end i64) (bw i64)) -> i64
+    (if (fx>= p end) bw
+      (let* ((d0 (fx- pu (i32-vec-ref perm (i32-vec-ref adj p)))) (d (if (fx< d0 0) (fx- 0 d0) d0)))
+        (rcm-bw-inner adj perm pu (fx+ p 1) end (if (fx> d bw) d bw)))))
+
+  ;; Scans all nodes u=1..n-1 to find exact symmetric half-bandwidth under perm.
+  (def- rcm-calc-bw ((adj &i32-vec) (head &i32-vec) (perm &i32-vec) (u i64) (n i64) (bw i64)) -> i64
+    (if (fx>= u n) (if (fx< bw 1) 1 bw)
+      (rcm-calc-bw adj head perm (fx+ u 1) n
+        (rcm-bw-inner adj perm (i32-vec-ref perm u) (i32-vec-ref head u) (i32-vec-ref head (fx+ u 1)) bw))))
+
+  ;; Computes a 2-pass pseudo-peripheral BFS equation ordering perm[orig] -> new (perm[0] = 0), preferring node roots.
+  (def- compute-rcm ((c nl/SpiceCircuit) (l nl/SpiceLayout)) -> RcmOrder
+    (let* ((n (lane (nl/spicelayout-size l))) (nodes (len (nl/spicecircuit-names c)))
+           (ds (nl/spicecircuit-devices c)) (bs (nl/spicelayout-branches l))
+           (deg (rcm-count-deg (i32-vec-make n 0) ds bs 0))
+           (head (rcm-prefix deg (i32-vec-make (fx+ n 1) 0) 0 n 0))
+           (m2 (i32-vec-ref head n))
+           (adj (rcm-fill-adj (i32-vec-make m2 0) (copy-i32 head 0 (i32-vec-make n 0) 0 0 n) ds bs 0))
+           (v0 (i32-vec-set (i32-vec-make n -1) 0 0))
+           (s0 (rcm-pick-start v0 deg 1 n -1 1000000000))
+           (f1 (if (fx< s0 0) 1
+                 (rcm-far-pop adj head (i32-vec-set (i32-vec-make n 0) 0 s0)
+                   (i32-vec-set (i32-vec-set (i32-vec-make n -1) 0 0) s0 1) 0 1)))
+           (s1 (if (and (fx>= s0 1) (fx< s0 nodes) (fx>= f1 nodes) (fx<= (i32-vec-ref deg s0) (i32-vec-ref deg f1))) s0 f1))
+           (perm (rcm-bfs-pop adj head deg (i32-vec-set (i32-vec-make n 0) 1 s1)
+                   (i32-vec-set (i32-vec-set (i32-vec-make n -1) 0 0) s1 1) 1 2 n)))
+      (make-rcmorder perm (rcm-calc-bw adj head perm 1 n 1))))
+
+  ;; Inline banded matrix accumulation at original (row, col) mapped through perm into band[r*sb + (c-r+bw)].
+  (defmacro badd-m (m perm bw sb row col x)
+    `(let* (((bm# !f64-vec) ,m) (br# (i32-vec-ref ,perm ,row)) (bc# (i32-vec-ref ,perm ,col))
+            (bk# (fx+ (fx* br# ,sb) (fx+ (fx- bc# br#) ,bw))) (bv# (f64+ (f64-vec-ref bm# bk#) ,x)))
+       (f64-vec-set bm# bk# bv#)))
+
+  ;; Inline guarded banded Jacobian stamp skipping ground row/col 0 and exact zeros.
+  (defmacro bjac-m (m perm bw sb row col x)
+    `(let (((bm# !f64-vec) ,m) (br# ,row) (bc# ,col) (bx# ,x))
+       (if (or (fx= br# 0) (fx= bc# 0) (f64= bx# 0.0)) bm# (badd-m bm# ,perm ,bw ,sb br# bc# bx#))))
+
+  ;; Inline guarded banded RHS accumulation at original row mapped through perm into band[r*sb + sb - 1].
+  (defmacro bjrhs-m (m perm sb row x)
+    `(let (((bm# !f64-vec) ,m) (br0# ,row) (bx# ,x))
+       (if (fx= br0# 0) bm#
+         (let* ((br# (i32-vec-ref ,perm br0#)) (bk# (fx+ (fx* br# ,sb) (fx- ,sb 1)))
+                (bv# (f64+ (f64-vec-ref bm# bk#) bx#)))
+           (f64-vec-set bm# bk# bv#)))))
+
+  ;; Inline differential column banded Jacobian stamp for controlling voltage pairs.
+  (defmacro bjdiff-m (m perm bw sb row p n x)
+    `(let (((bm# !f64-vec) ,m) (br# ,row) (bp# ,p) (bn# ,n) (bx# ,x))
+       (if (fx= bp# bn#) bm#
+         (bjac-m (bjac-m bm# ,perm ,bw ,sb br# bp# bx#) ,perm ,bw ,sb br# bn# (f64- 0.0 bx#)))))
+
+  ;; Stamps a two-terminal current and conductance into the banded matrix.
+  (def- b-current ((m !f64-vec) (perm &i32-vec) (bw i64) (sb i64) (p i64) (n i64)
+                    (cp i64) (cn i64) (i f64) (g f64)) -> !f64-vec
+    (if (fx= p n) m
+      (let (((a !f64-vec) (bjrhs-m (bjrhs-m m perm sb p (f64- 0.0 i)) perm sb n i)))
+        (bjdiff-m (bjdiff-m a perm bw sb p cp cn g) perm bw sb n cp cn (f64- 0.0 g)))))
+
+  ;; Stamps a branch current and branch equation into the banded matrix.
+  (def- b-branch-row ((m !f64-vec) (perm &i32-vec) (bw i64) (sb i64) (p i64) (n i64) (b i64)
+                       (i f64) (z f64) (target f64) (actual f64)) -> !f64-vec
+    (let (((a !f64-vec) (if (fx= p n) m
+                          (bjac-m (bjac-m (bjrhs-m (bjrhs-m m perm sb p (f64- 0.0 i)) perm sb n i) perm bw sb p b 1.0)
+                            perm bw sb n b -1.0))))
+      (bjdiff-m (bjac-m (bjrhs-m a perm sb b (f64- target actual)) perm bw sb b b (f64- 0.0 z)) perm bw sb b p n 1.0)))
+
+  ;; Stamps one device into the permuted banded Jacobian+RHS matrix (all 10 device types).
+  (def- b-stamp-one ((m !f64-vec) (perm &i32-vec) (bw i64) (sb i64) (sys RealSystem) (x &f64-vec) (xo i64)
+                     (dc-off i64) (d nl/SpiceDevice) (i i64) (b i64)) -> !f64-vec
+    (let* ((k (nl/spicedevice-kind d)) (p (lane (nl/spicedevice-p d))) (n (lane (nl/spicedevice-n d)))
+           (a (nl/spicedevice-params d)) (v (f64-vec-ref a 0)))
+      (case k
+        ((r) (let ((g (f64/ 1.0 v))) (b-current m perm bw sb p n p n (f64* g (volt-off-m x xo p n)) g)))
+        ((v) (b-branch-row m perm bw sb p n b (f64-vec-ref x (fx+ xo b)) 0.0 (excitation sys d i) (volt-off-m x xo p n)))
+        ((c) (let ((step (realsystem-step sys)))
+               (if (and step (f64> v 0.0))
+                 (let* ((trap (eq (spicestep-method step) 'trap)) (g (f64/ (f64* (if trap 2.0 1.0) v) (spicestep-dt step)))
+                        (old-i (if trap (f64-vec-ref (spicestep-capacitors step) i) 0.0))
+                        (dv (f64- (volt-off-m x xo p n) (volt-m (spicestep-previous step) p n))))
+                   (b-current m perm bw sb p n p n (f64- (f64* g dv) old-i) g)) m)))
+        ((l) (let ((ib (f64-vec-ref x (fx+ xo b))) (vv (volt-off-m x xo p n)) (step (realsystem-step sys)))
+               (if (and step (f64> v 0.0))
+                 (let* ((trap (eq (spicestep-method step) 'trap)) (old (spicestep-previous step))
+                        (z (f64/ (f64* (if trap 2.0 1.0) v) (spicestep-dt step)))
+                        (di (f64- ib (f64-vec-ref old b))) (pv (if trap (volt-m old p n) 0.0)))
+                   (b-branch-row m perm bw sb p n b ib z (f64* z di) (f64+ vv pv)))
+                 (b-branch-row m perm bw sb p n b ib 0.0 0.0 vv))))
+        ((d) (let* ((ib (f64-vec-ref x (fx+ xo b))) (rs (f64-vec-ref a 3))
+                    ((x0 !f64-vec) (if (fx= p n) m
+                                     (bjac-m (bjac-m (bjrhs-m (bjrhs-m m perm sb p (f64- 0.0 ib)) perm sb n ib)
+                                               perm bw sb p b 1.0) perm bw sb n b -1.0))))
+               (if (fx>= dc-off 0)
+                 (let* ((ck (fx+ dc-off (fxshl i 1))) (ii (f64-vec-ref x ck)) (g (f64-vec-ref x (fx+ ck 1))))
+                   (bjac-m (bjdiff-m (bjrhs-m x0 perm sb b (f64- ii ib)) perm bw sb b p n (f64- 0.0 g))
+                     perm bw sb b b (f64+ 1.0 (f64* rs g))))
+                 (bind (ii g) (shockley a (f64- (volt-off-m x xo p n) (f64* ib rs)))
+                   (bjac-m (bjdiff-m (bjrhs-m x0 perm sb b (f64- ii ib)) perm bw sb b p n (f64- 0.0 g))
+                     perm bw sb b b (f64+ 1.0 (f64* rs g)))))))
+        ((i) (b-current m perm bw sb p n 0 0 (excitation sys d i) 0.0))
+        ((g) (let ((cp (lane (nl/spicedevice-cp d))) (cn (lane (nl/spicedevice-cn d))))
+               (b-current m perm bw sb p n cp cn (f64* v (volt-off-m x xo cp cn)) v)))
+        ((e) (let* ((cp (lane (nl/spicedevice-cp d))) (cn (lane (nl/spicedevice-cn d)))
+                    (ag (fabs-v v)) (sc (if (f64> ag 1.0) ag 1.0)) (iv (f64/ 1.0 sc)) (gg (f64/ v sc))
+                    (ib (f64-vec-ref x (fx+ xo b)))
+                    ((x0 !f64-vec) (if (fx= p n) m
+                                     (bjac-m (bjac-m (bjrhs-m (bjrhs-m m perm sb p (f64- 0.0 ib)) perm sb n ib)
+                                               perm bw sb p b 1.0) perm bw sb n b -1.0))))
+               (bjdiff-m (bjdiff-m (bjrhs-m x0 perm sb b (f64- (f64* gg (volt-off-m x xo cp cn)) (f64* iv (volt-off-m x xo p n))))
+                           perm bw sb b p n iv) perm bw sb b cp cn (f64- 0.0 gg))))
+        ((nmos pmos)
+         (let* ((pol (if (eq k 'nmos) 1.0 -1.0)) (gp (lane (nl/spicedevice-cp d)))
+                (rev (f64< (f64* pol (volt-off-m x xo p n)) 0.0)) (dd (if rev n p)) (ss (if rev p n)))
+           (bind (ii gm gd) (channel a pol (volt-off-m x xo gp ss) (volt-off-m x xo dd ss))
+             (b-current (b-current m perm bw sb dd ss dd ss ii gd) perm bw sb dd ss gp ss 0.0 gm))))
+        (else m))))
+
+  ;; Stamps all devices + optional Gmin shunts into banded matrix m (length n * (3*bw + 2)).
+  (def- b-stamp-all ((m !f64-vec) (perm &i32-vec) (bw i64) (sb i64) (sys RealSystem) (x &f64-vec) (xo i64)
+                     (dc-off i64) (ds (vec nl/SpiceDevice)) (bs i64-vec) (i i64)) -> !f64-vec
+    (if (fx>= i (len ds)) m
+      (b-stamp-all (b-stamp-one m perm bw sb sys x xo dc-off (at ds i) i (i64-vec-ref bs i))
+        perm bw sb sys x xo dc-off ds bs (fx+ i 1))))
+
+  ;; Adds temporary diagonal Gmin shunts into the banded matrix.
+  (def- b-shunts ((m !f64-vec) (perm &i32-vec) (bw i64) (sb i64) (x &f64-vec) (xo i64)
+                  (g f64) (i i64) (nodes i64)) -> !f64-vec
+    (if (or (f64= g 0.0) (fx>= i nodes)) m
+      (let ((i0 (f64* g (f64-vec-ref x (fx+ xo i)))))
+        (b-shunts (bjac-m (bjrhs-m m perm sb i (f64- 0.0 i0)) perm bw sb i i g) perm bw sb x xo g (fx+ i 1) nodes))))
+
+  ;; Banded row infinity-norm scan across [0..2*bw] for row r, filling tail a[sc-off..sc-off+n) then calling b-factor.
+  (def- b-row-scales ((a !f64-vec) (sc-off i64) (n i64) (bw i64) (sb i64) (row i64) (j i64) (mx f64)) -> !f64-vec
+    (let ((w2 (fx+ (fxshl bw 1) 1)))
+      (cond
+        ((fx>= row n) (b-factor a sc-off n bw sb 0))
+        ((fx>= j w2) (b-row-scales (f64-vec-set a (fx+ sc-off row) mx) sc-off n bw sb (fx+ row 1) 0 0.0))
+        (t (let ((val (f64-vec-ref a (fx+ (fx* row sb) j))))
+             (if (f64= val 0.0) (b-row-scales a sc-off n bw sb row (fx+ j 1) mx)
+               (let ((v (fabs-v val)))
+                 (if (fin-v v) (b-row-scales a sc-off n bw sb row (fx+ j 1) (if (f64> v mx) v mx))
+                   (f64-vec-set a 0 2.0)))))))))
+
+  ;; Banded partial pivot scan over ONLY i in [k..min(n-1, k+bw)] where col k sits at i*sb + bw - (i - k).
+  (def- b-pivot-scan ((a &f64-vec) (k i64) (bw i64) (sb i64) (i i64) (end i64) (best i64) (mag f64)) -> i64
+    (if (fx>= i end) best
+      (let ((val (f64-vec-ref a (fx+ (fx* i sb) (fx- bw (fx- i k))))))
+        (if (f64= val 0.0) (b-pivot-scan a k bw sb (fx+ i 1) end best mag)
+          (let ((v (fabs-v val)))
+            (cond ((not (fin-v v)) -2)
+              ((f64> v mag) (b-pivot-scan a k bw sb (fx+ i 1) end i v))
+              (t (b-pivot-scan a k bw sb (fx+ i 1) end best mag))))))))
+
+  ;; Banded elimination over ONLY i in [k+1..min(n-1, k+bw)] using unit-stride #505-BCE axpy-band over <= 2*bw cols.
+  (def- b-elim-rows ((a !f64-vec) (k i64) (bw i64) (sb i64) (i i64) (end i64) (len-k i64)
+                     (piv f64) (rhs-v f64)) -> !f64-vec
+    (if (fx>= i end) a
+      (let* ((ri (fx* i sb)) (ci (fx- bw (fx- i k))) (f (f64-vec-ref a (fx+ ri ci))))
+        (if (f64= f 0.0) (b-elim-rows a k bw sb (fx+ i 1) end len-k piv rhs-v)
+          (let* ((q (f64/ f piv)) (rk-d (fx+ (fx* k sb) bw)) (ri-d (fx+ ri ci))
+                 ((a1 !f64-vec) (axpy-band a ri-d rk-d 1 (fx+ len-k 1) q))
+                 ((a2 !f64-vec) (if (f64= rhs-v 0.0) a1
+                                  (let* ((rp (fx+ ri (fx- sb 1))) (nv (f64- (f64-vec-ref a1 rp) (f64* q rhs-v))))
+                                    (f64-vec-set a1 rp nv)))))
+            (b-elim-rows a2 k bw sb (fx+ i 1) end len-k piv rhs-v))))))
+
+  ;; Banded back-substitution dot product over ONLY t in [1..min(n-1-i, 2*bw)] (#505 BCE).
+  (def- b-back-dot ((a &f64-vec) (base i64) (i i64) (sb i64) (t0 i64) (t-end i64) (v f64)) -> f64
+    (if (fx>= t0 t-end) v
+      (let ((c (f64-vec-ref a (fx+ base t0))))
+        (b-back-dot a base i sb (fx+ t0 1) t-end
+          (if (f64= c 0.0) v (f64- v (f64* c (f64-vec-ref a (fx+ (fx* (fx+ i t0) sb) (fx- sb 1))))))))))
+
+  ;; Banded back-substitution writing permuted dx[i] into a[i*sb + sb - 1] and status into a[0].
+  (def- b-backsolve ((a !f64-vec) (n i64) (bw i64) (sb i64) (i i64)) -> !f64-vec
+    (if (fx< i 0) (f64-vec-set a 0 0.0)
+      (let* ((ri (fx* i sb)) (base (fx+ ri bw)) (rem (fx- (fx- n 1) i)) (w2 (fxshl bw 1))
+             (tlen (if (fx< rem w2) rem w2))
+             (v (b-back-dot a base i sb 1 (fx+ tlen 1) (f64-vec-ref a (fx+ ri (fx- sb 1)))))
+             (z (f64/ v (f64-vec-ref a base))))
+        (if (fin-v z) (b-backsolve (f64-vec-set a (fx+ ri (fx- sb 1)) z) n bw sb (fx- i 1))
+          (f64-vec-set a 0 4.0)))))
+
+  ;; LAPACK-style banded partial-pivoting forward elimination over k=0..n-1 (zero fill-in outside 2*bw).
+  (def- b-factor ((a !f64-vec) (sc-off i64) (n i64) (bw i64) (sb i64) (k i64)) -> !f64-vec
+    (if (fx>= k n) (b-backsolve a n bw sb (fx- n 1))
+      (let* ((rend0 (fx+ (fx+ k bw) 1)) (rend (if (fx< rend0 n) rend0 n))
+             (best (b-pivot-scan a k bw sb k rend -1 0.0)))
+        (cond
+          ((fx= best -2) (f64-vec-set a 0 2.0))
+          ((or (fx< best 0)
+               (fle-v (fabs-v (f64-vec-ref a (fx+ (fx* best sb) (fx- bw (fx- best k)))))
+                 (f64* 1e-13 (f64-vec-ref a (fx+ sc-off best)))))
+           (f64-vec-set a 0 1.0))
+          (t (let* ((rem (fx- (fx- n 1) k)) (w2 (fxshl bw 1)) (len-k (if (fx< rem w2) rem w2))
+                    (rk (fx* k sb)) (rb (fx* best sb)) (rk-d (fx+ rk bw)) (rb-d (fx+ rb (fx- bw (fx- best k))))
+                    ((a1 !f64-vec) (if (fx= k best) a
+                                     (let* (((aa !f64-vec) (swap-range a rk-d rb-d 0 (fx+ len-k 1)))
+                                            (p (fx+ rk (fx- sb 1))) (q (fx+ rb (fx- sb 1)))
+                                            (u (f64-vec-ref aa p)) (v (f64-vec-ref aa q))
+                                            ((aa1 !f64-vec) (f64-vec-set (f64-vec-set aa p v) q u))
+                                            (pa (fx+ sc-off k)) (pb (fx+ sc-off best))
+                                            (su (f64-vec-ref aa1 pa)) (sv (f64-vec-ref aa1 pb)))
+                                       (f64-vec-set (f64-vec-set aa1 pa sv) pb su))))
+                    (rhs-v (f64-vec-ref a1 (fx+ rk (fx- sb 1)))))
+               (if (not (and (fin-v rhs-v) (drow-finite? a1 rk-d 1 (fx+ len-k 1))))
+                 (f64-vec-set a1 0 3.0)
+                 (let ((piv (f64-vec-ref a1 rk-d)))
+                   (b-factor (b-elim-rows a1 k bw sb (fx+ k 1) rend len-k piv rhs-v) sc-off n bw sb (fx+ k 1))))))))))
+
+  ;; Unpermutes solved banded dx from a[perm[i]*sb + sb - 1] into aux[dx-off + i].
+  (def- copy-banded-rhs-out ((a &f64-vec) (perm &i32-vec) (aux !f64-vec) (dx-off i64)
+                             (sb i64) (n i64) (i i64)) -> !f64-vec
+    (if (fx>= i n) aux
+      (let ((pr (i32-vec-ref perm i)))
+        (copy-banded-rhs-out a perm (f64-vec-set aux (fx+ dx-off i) (f64-vec-ref a (fx+ (fx* pr sb) (fx- sb 1))))
+          dx-off sb n (fx+ i 1)))))
+
+  ;; ============================================================================
+  ;; Natural-Order Sparse-Envelope Real LU (n > 16 non-banded & exact fallback)
+  ;; ============================================================================
+  ;; Metadata meta (!i32-vec, len 4n+4): [0..n-1] rhi, [n..2n-1] chi, [2n..3n-1] cols,
+  ;; [3n..4n-1] nzrows, [4n] cnt, [4n+1] nz-cnt, [4n+2] best. Row r's scale lives in its own ground-column
+  ;; lane a[r*(n+1)], structurally zero below the ground identity row (whose scale is a[0] = 1), so the
+  ;; workspace is exactly n*(n+1) lanes and fits the vector cap for every layout-accepted size.
+
+  ;; Scans coefficient rows with 4x zero-skip to fill each row's ground-column scale lane and initial rhi/chi.
+  (def- srow-scales-scan ((a !f64-vec) (meta !i32-vec) (n i64) (row i64) (j i64) (p i64) (rhi i64) (mx f64)) -> !f64-vec
+    (cond
+      ((fx>= row n) (sfactor-loop a meta n (fx+ n 1) 0))
+      ((and (fx<= (fx+ j 4) n)
+            (f64= (f64-vec-ref a p) 0.0) (f64= (f64-vec-ref a (fx+ p 1)) 0.0)
+            (f64= (f64-vec-ref a (fx+ p 2)) 0.0) (f64= (f64-vec-ref a (fx+ p 3)) 0.0))
+       (srow-scales-scan a meta n row (fx+ j 4) (fx+ p 4) rhi mx))
+      ((fx< j n)
+       (let ((a0 (f64-vec-ref a p)))
+         (if (f64= a0 0.0)
+           (srow-scales-scan a meta n row (fx+ j 1) (fx+ p 1) rhi mx)
+           (let ((v0 (fabs-v a0)))
+             (if (fin-v v0)
+               (srow-scales-scan a (i32-vec-set meta (fx+ n j) row) n row (fx+ j 1) (fx+ p 1) j
+                 (if (f64> v0 mx) v0 mx))
+               (f64-vec-set a 0 2.0))))))
+      (t (srow-scales-scan (f64-vec-set a (fx- p n) mx) (i32-vec-set meta row rhi)
+           n (fx+ row 1) 0 (fx+ p 1) -1 0.0))))
+
+  ;; Scans column k across [i..end) stepping idx by +s to find pivot best and record nonzero rows > k.
+  (def- spivot-scan-nz ((a &f64-vec) (meta !i32-vec) (n i64) (k i64) (idx i64) (i i64) (end i64)
+                        (nz-out i64) (best i64) (mag f64)) -> !i32-vec
+    (if (fx>= i end)
+      (let ((base4 (fxshl n 2)))
+        (i32-vec-set (i32-vec-set meta (fx+ base4 1) (fx- nz-out (fx* 3 n))) (fx+ base4 2) best))
+      (let ((s (fx+ n 1)) (val (f64-vec-ref a idx)))
+        (if (f64= val 0.0)
+          (spivot-scan-nz a meta n k (fx+ idx s) (fx+ i 1) end nz-out best mag)
+          (let ((v (fabs-v val)))
+            (if (not (fin-v v))
+              (i32-vec-set meta (fx+ (fxshl n 2) 2) -2)
+              (let (((m1 !i32-vec) (if (fx> i k) (i32-vec-set meta nz-out i) meta))
+                    (no1 (if (fx> i k) (fx+ nz-out 1) nz-out)))
+                (if (f64> v mag)
+                  (spivot-scan-nz a m1 n k (fx+ idx s) (fx+ i 1) end no1 i v)
+                  (spivot-scan-nz a m1 n k (fx+ idx s) (fx+ i 1) end no1 best mag)))))))))
+
+  ;; Collects nonzero column indices of pivot row [j..end) into meta[out..]; stores count or -1 at meta[4n].
+  (def- collect-cols ((a &f64-vec) (meta !i32-vec) (row-k i64) (j i64) (end i64)
+                      (out i64) (cnt-idx i64) (cols-off i64)) -> !i32-vec
+    (if (fx>= j end) (i32-vec-set meta cnt-idx (fx- out cols-off))
+      (let ((v (f64-vec-ref a (fx+ row-k j))))
+        (cond ((f64= v 0.0) (collect-cols a meta row-k (fx+ j 1) end out cnt-idx cols-off))
+          ((fin-v v) (collect-cols a (i32-vec-set meta out j) row-k (fx+ j 1) end (fx+ out 1) cnt-idx cols-off))
+          (t (i32-vec-set meta cnt-idx -1))))))
+
+  ;; Raises chi[c] to at least best only where swapped row best is nonzero.
+  (def- bump-chi-row-nz ((a &f64-vec) (meta !i32-vec) (n i64) (best i64) (c i64) (end i64)) -> !i32-vec
+    (cond
+      ((fx>= c end) meta)
+      ((f64= (f64-vec-ref a (fx+ (fx* best (fx+ n 1)) c)) 0.0)
+       (bump-chi-row-nz a meta n best (fx+ c 1) end))
+      (t
+       (let* ((idx (fx+ n c)) (cur (i32-vec-ref meta idx)))
+         (bump-chi-row-nz a (if (fx< cur best) (i32-vec-set meta idx best) meta) n best (fx+ c 1) end)))))
+
+  ;; Raises chi[c] to at least val for collected nonzero pivot columns in meta[j..end) (#505 BCE).
+  (def- bump-chi-sparse ((meta !i32-vec) (n i64) (j i64) (end i64) (val i64)) -> !i32-vec
+    (if (fx>= j end) meta
+      (let* ((c (i32-vec-ref meta j)) (idx (fx+ n c)) (cur (i32-vec-ref meta idx)))
+        (bump-chi-sparse (if (fx< cur val) (i32-vec-set meta idx val) meta) n (fx+ j 1) end val))))
+
+  ;; Updates rhi[i1] for active nonzero rows meta[ridx..rend) and bumps chi once.
+  (def- update-rhi-and-chi ((a &f64-vec) (meta !i32-vec) (n i64) (k i64) (ridx i64) (rend i64)
+                            (col-end i64) (last-i i64)) -> !i32-vec
+    (if (fx>= ridx rend)
+      (let ((cols-off (fxshl n 1)) (cnt (i32-vec-ref meta (fxshl n 2))))
+        (if (and (fx> last-i k) (fx> cnt 0)) (bump-chi-sparse meta n cols-off (fx+ cols-off cnt) last-i) meta))
+      (let* ((i1 (i32-vec-ref meta ridx)) (f (f64-vec-ref a (fx+ (fx* i1 (fx+ n 1)) k))))
+        (if (f64= f 0.0)
+          (update-rhi-and-chi a meta n k (fx+ ridx 1) rend col-end last-i)
+          (let (((m1 !i32-vec) (if (fx< (i32-vec-ref meta i1) col-end) (i32-vec-set meta i1 col-end) meta)))
+            (update-rhi-and-chi a m1 n k (fx+ ridx 1) rend col-end i1))))))
+
+  ;; Sparse column elimination over meta[j..end) (#505 BCE on meta).
+  (def- axpy-sparse ((a !f64-vec) (meta &i32-vec) (row-i i64) (row-k i64) (j i64) (end i64) (f f64)) -> !f64-vec
+    (if (fx>= j end) a
+      (let* ((c (i32-vec-ref meta j)) (di (fx+ row-i c)) (sk (fx+ row-k c))
+             (v (f64- (f64-vec-ref a di) (f64* f (f64-vec-ref a sk)))))
+        (axpy-sparse (f64-vec-set a di v) meta row-i row-k (fx+ j 1) end f))))
+
+  ;; Eliminates recorded nonzero rows meta[ridx..rend) via contiguous axpy-band or sparse axpy-sparse.
+  (def- elim-nz-rows ((a !f64-vec) (meta &i32-vec) (n i64) (k i64) (ridx i64) (rend i64)
+                      (dense? bool) (piv f64) (rhs-v f64)) -> !f64-vec
+    (if (fx>= ridx rend) a
+      (let* ((s (fx+ n 1)) (i1 (i32-vec-ref meta ridx)) (row-i (fx* i1 s)) (f (f64-vec-ref a (fx+ row-i k))))
+        (if (f64= f 0.0)
+          (elim-nz-rows a meta n k (fx+ ridx 1) rend dense? piv rhs-v)
+          (let* ((q (f64/ f piv)) (row-k (fx* k s)) (cols-off (fxshl n 1)) (cnt (i32-vec-ref meta (fxshl n 2)))
+                 ((a1 !f64-vec)
+                  (cond ((fx= cnt 0) a)
+                    (dense? (let* ((rk-hi (i32-vec-ref meta k)) (ce (if (fx> rk-hi k) rk-hi k)))
+                              (axpy-band a row-i row-k (fx+ k 1) (fx+ ce 1) q)))
+                    (t (axpy-sparse a meta row-i row-k cols-off (fx+ cols-off cnt) q))))
+                 ((a2 !f64-vec) (if (f64= rhs-v 0.0) a1
+                                  (let* ((ri-rhs (fx+ row-i n)) (nv (f64- (f64-vec-ref a1 ri-rhs) (f64* q rhs-v))))
+                                    (f64-vec-set a1 ri-rhs nv)))))
+            (elim-nz-rows a2 meta n k (fx+ ridx 1) rend dense? piv rhs-v))))))
+
+  ;; Back-substitution dot product over [j..end) advancing j-rhs by +s.
+  (def- sback-dot ((a &f64-vec) (base i64) (s i64) (j i64) (end i64) (j-rhs i64) (v f64)) -> f64
+    (if (fx>= j end) v
+      (let ((c (f64-vec-ref a (fx+ base j))))
+        (sback-dot a base s (fx+ j 1) end (fx+ j-rhs s)
+          (if (f64= c 0.0) v (f64- v (f64* c (f64-vec-ref a j-rhs))))))))
+
+  ;; Sparse-envelope back-substitution bounded by rhi[i], writing dx[i] into a[i*s+n] and status into a[0].
+  (def- sbacksolve ((a !f64-vec) (meta &i32-vec) (n i64) (s i64) (i i64)) -> !f64-vec
+    (if (fx< i 0) (f64-vec-set a 0 0.0)
+      (let* ((base (fx* i s)) (rhi-i (i32-vec-ref meta i)) (rhs (f64-vec-ref a (fx+ base n)))
+             (j0 (fx+ i 1)) (v (sback-dot a base s j0 (fx+ rhi-i 1) (fx+ (fx* j0 s) n) rhs))
+             (z (f64/ v (f64-vec-ref a (fx+ base i)))))
+        (if (fin-v z) (sbacksolve (f64-vec-set a (fx+ base n) z) meta n s (fx- i 1))
+          (f64-vec-set a 0 4.0)))))
+
+  ;; Natural-order sparse-envelope LU loop for n > 16 (bit-exact with full partial-pivoting elimination).
+  (def- sfactor-loop ((a !f64-vec) (meta !i32-vec) (n i64) (s i64) (k i64)) -> !f64-vec
+    (if (fx>= k n)
+      (sbacksolve a meta n s (fx- n 1))
+      (let* ((chi-k (i32-vec-ref meta (fx+ n k)))
+             (row-end (if (fx> chi-k k) chi-k k))
+             (nz-off (fx* 3 n))
+             (base4 (fxshl n 2))
+             (rk (fx* k s))
+             ((meta0 !i32-vec) (spivot-scan-nz a meta n k (fx+ rk k) k (fx+ row-end 1) nz-off -1 0.0))
+             (best (i32-vec-ref meta0 (fx+ base4 2)))
+             (nz-cnt (i32-vec-ref meta0 (fx+ base4 1))))
+        (cond
+          ((fx= best -2) (f64-vec-set a 0 2.0))
+          ((or (fx< best 0)
+               (fle-v (fabs-v (f64-vec-ref a (fx+ (fx* best s) k))) (f64* 1e-13 (f64-vec-ref a (fx* best s)))))
+           (f64-vec-set a 0 1.0))
+          (t
+           (let* ((rk-hi (i32-vec-ref meta0 k))
+                  (rb-hi (i32-vec-ref meta0 best))
+                  (swap-hi (if (fx> rk-hi rb-hi) rk-hi rb-hi))
+                  (rb (fx* best s))
+                  ((a1 !f64-vec) (if (fx= k best) a
+                                   (let* (((aa !f64-vec) (swap-range a rk rb k (fx+ swap-hi 1)))
+                                          (p (fx+ rk n)) (q (fx+ rb n)) (u (f64-vec-ref aa p)) (v (f64-vec-ref aa q))
+                                          ((aa1 !f64-vec) (f64-vec-set (f64-vec-set aa p v) q u))
+                                          (su (f64-vec-ref aa1 rk)) (sv (f64-vec-ref aa1 rb)))
+                                     (f64-vec-set (f64-vec-set aa1 rk sv) rb su))))
+                  ((meta1 !i32-vec)
+                   (if (fx= k best) meta0
+                     (bump-chi-row-nz a1 (i32-vec-set (i32-vec-set meta0 k rb-hi) best rk-hi) n best (fx+ k 1) (fx+ rk-hi 1))))
+                  (col-end (if (fx> rb-hi k) rb-hi k))
+                  (rhs-v (f64-vec-ref a1 (fx+ rk n))))
+             (if (not (fin-v rhs-v))
+               (f64-vec-set a1 0 3.0)
+               (let* ((cols-off (fxshl n 1))
+                      ((meta2 !i32-vec) (collect-cols a1 meta1 rk (fx+ k 1) (fx+ col-end 1) cols-off base4 cols-off))
+                      (cnt (i32-vec-ref meta2 base4)))
+                 (cond
+                   ((fx< cnt 0) (f64-vec-set a1 0 3.0))
+                   ((or (fx= nz-cnt 0) (and (fx= cnt 0) (f64= rhs-v 0.0)))
+                    (sfactor-loop a1 meta2 n s (fx+ k 1)))
+                   (t
+                    (let* ((piv (f64-vec-ref a1 (fx+ rk k))) (rend (fx+ nz-off nz-cnt))
+                           (dense? (and (fx>= cnt 8) (fx<= (fx- col-end k) (fxshl cnt 1))))
+                           ((meta3 !i32-vec) (if (fx> cnt 0) (update-rhi-and-chi a1 meta2 n k nz-off rend col-end k) meta2)))
+                      (sfactor-loop (elim-nz-rows a1 meta3 n k nz-off rend dense? piv rhs-v) meta3 n s (fx+ k 1)))))))))))))
+
+  ;; Solves augmented system a in place (n <= 16 small dense, n > 128 narrow RCM banded, else sparse-envelope).
+  (def- solve-inplace ((a !f64-vec) (sys RealSystem) (n i64)) -> !f64-vec
+    (let ((bw (realsystem-bw sys)))
+      (cond
+        ((fx<= n 16) (drow-scales a (fx* n (fx+ n 1)) 0 0 n 0.0))
+        ((fx>= bw 0) (let ((sb (fx+ (fx* 3 bw) 2))) (b-row-scales a (fx* n sb) n bw sb 0 0 0.0)))
+        (t (srow-scales-scan a (i32-vec-make (fx+ (fxshl n 2) 4) -1) n 0 0 0 -1 0.0)))))
+
+  ;; Maps solver status code stored in a[0] to its standard SPICE error diagnostic.
+  (def- status-err ((st f64)) -> str
+    (cond
+      ((f64= st 1.0) "spice: singular or ill-conditioned MNA matrix")
+      ((f64= st 2.0) "spice: non-finite MNA matrix")
+      ((f64= st 3.0) "spice: non-finite MNA row")
+      (t "spice: non-finite MNA solution")))
+
+  ;; Extracts solved dx[i] = a[i*(n+1) + n] into contiguous aux[dx-off..dx-off+n) (#505 BCE + LSR).
+  (def- copy-rhs-out ((a &f64-vec) (aux !f64-vec) (dx-off i64) (s i64) (n i64) (i i64)) -> !f64-vec
+    (if (fx>= i n) aux
+      (copy-rhs-out a (f64-vec-set aux (fx+ dx-off i) (f64-vec-ref a (fx+ (fx* i s) n))) dx-off s n (fx+ i 1))))
+
+  ;; Converts a forward-junction PNJ limiting proposal into a global Newton step length (called only when dv > 2*nv).
+  (def- pnj-factor ((a f64-vec) (nv f64) (v0 f64) (dv f64)) -> f64
+    (let* ((v1 (f64+ v0 dv)) (vc (f64* nv (f64- (math/log nv) (f64+ 0.34657359027997265 (math/log (f64-vec-ref a 0)))))))
+      (if (not (f64> v1 vc)) 1.0
+        (let* ((z (if (f64> v0 0.0) (f64+ 1.0 (f64/ dv nv)) (f64/ v1 nv)))
+               (v (if (f64> z 0.0) (f64+ (if (f64> v0 0.0) v0 0.0) (f64* nv (math/log z))) v1))
+               (q (f64/ (f64- v v0) dv)))
+          (if (and (f64> q 0.0) (f64< q 1.0)) q 1.0)))))
+
+  ;; Applies PNJ limiting to physical junction voltages with inline dv <= 2*nv fast skip.
+  (def- limit-step-ws ((ds (vec nl/SpiceDevice)) (bs i64-vec) (aux &f64-vec) (x-off i64) (dx-off i64)
+                       (i i64) (alpha f64)) -> f64
+    (if (fx>= i (len ds)) alpha
+      (let* ((d (at ds i))
+             (q (if (eq (nl/spicedevice-kind d) 'd)
+                  (let* ((p (lane (nl/spicedevice-p d))) (n (lane (nl/spicedevice-n d)))
+                         (b (i64-vec-ref bs i)) (a0 (nl/spicedevice-params d)) (rs (f64-vec-ref a0 3))
+                         (nv (f64* (f64-vec-ref a0 1) (f64-vec-ref a0 2)))
+                         (dv (f64- (volt-off-m aux dx-off p n) (f64* rs (f64-vec-ref aux (fx+ dx-off b))))))
+                    (if (not (f64> dv (f64* 2.0 nv))) 1.0
+                      (pnj-factor a0 nv (f64- (volt-off-m aux x-off p n) (f64* rs (f64-vec-ref aux (fx+ x-off b)))) dv)))
+                  1.0)))
+        (limit-step-ws ds bs aux x-off dx-off (fx+ i 1) (if (f64< q alpha) q alpha)))))
+
+  ;; Forms aux[v-off+i] = aux[x-off+i] + alpha * aux[dx-off+i] in place (#505 BCE, exact non-FMA rounding).
+  (def- advance-ws ((aux !f64-vec) (x-off i64) (dx-off i64) (v-off i64) (a f64) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) aux
+      (let ((val (f64+ (f64-vec-ref aux (fx+ x-off i)) (f64* a (f64-vec-ref aux (fx+ dx-off i))))))
+        (advance-ws (f64-vec-set aux (fx+ v-off i) val) x-off dx-off v-off a (fx+ i 1) n))))
+
+  ;; Compares each residual aux[i] against 5e-13 + aux[n+i] (#505 BCE).
+  (def- merit-ws ((aux &f64-vec) (n i64) (i i64) (worst f64)) -> f64
+    (if (fx>= i n) worst
+      (let* ((r0 (f64-vec-ref aux i)) (v (fabs-v r0))
+             (tol (f64+ 5e-13 (f64-vec-ref aux (fx+ n i)))) (q (f64/ v tol)))
+        (if (and (fin-v tol) (fin-v q))
+          (merit-ws aux n (fx+ i 1) (if (f64> q worst) q worst))
+          (f64/ 1.0 0.0)))))
+
+  ;; Keeps the unmoved start point once every damped step is rejected, if that point already meets the same
+  ;; residual certificate (and, when nonlinear, the Newton step-size test); otherwise backtracking failed.
+  (def- keep-start ((sys RealSystem) (aux !f64-vec) (g f64) (old f64)) -> (r/Result SpiceOp str)
+    (let* ((layout (realsystem-layout sys)) (n (lane (nl/spicelayout-size layout))) (x-off (fx* 3 n))
+           (vn (norm-slice aux x-off 0 n 0.0)) (tol (f64+ 1e-12 (f64* 1e-9 vn))))
+      (if (and (fge-v old 0.0) (fle-v old 1.0) (fin-v vn)
+               (or (not (nl/spicelayout-nonlinear layout)) (fle-v (norm-slice aux (fxshl n 1) 0 n 0.0) tol)))
+        (let* (((aux1 !f64-vec) (fill-residuals aux sys x-off -1 g))
+               (nodes (len (nl/spicecircuit-names (realsystem-c sys))))
+               (mk (norm-slice aux1 0 0 nodes 0.0)) (mr (norm-slice aux1 0 nodes n mk)))
+          (r/Ok (make-spiceop (clone-slice aux1 x-off n) mk mr)))
+        (r/Err "spice: Newton backtracking failed"))))
+
+  ;; Backtracks in place on aux: rr=[0..2n), dx=[2n..3n), x=[3n..4n), v=[4n..5n), dcache=[5n..5n+2*nd) for nonlinear.
+  (def- backtrack-ws ((sys RealSystem) (a !f64-vec) (aux !f64-vec) (g f64)
+                      (iter i64) (old f64) (alpha f64) (tries i64)) -> (r/Result SpiceOp str)
+    (if (fx<= tries 0) (keep-start sys aux g old)
+      (let* ((layout (realsystem-layout sys)) (n (lane (nl/spicelayout-size layout))) (nlp (nl/spicelayout-nonlinear layout))
+             (dx-off (fxshl n 1)) (x-off (fx* 3 n)) (v-off (fxshl n 2)) (dc-off (if nlp (fx* 5 n) -1))
+             ((aux1 !f64-vec) (advance-ws (f64-vec-set aux v-off 0.0) x-off dx-off v-off alpha 1 n))
+             ((aux2 !f64-vec) (fill-residuals aux1 sys v-off dc-off g))
+             (q (merit-ws aux2 n 0 0.0)) (vn (norm-slice aux2 v-off 0 n 0.0)))
+        (if (fin-v vn)
+          (if (fle-v q 1.0)
+            (let ((tol (f64+ 1e-12 (f64* 1e-9 vn))))
+              (if (or (not nlp) (fle-v (norm-slice aux2 dx-off 0 n 0.0) tol))
+                (let* ((nodes (len (nl/spicecircuit-names (realsystem-c sys))))
+                       (mk (norm-slice aux2 0 0 nodes 0.0)) (mr (norm-slice aux2 0 nodes n mk)))
+                  (r/Ok (make-spiceop (clone-slice aux2 v-off n) mk mr)))
+                (newton-ws sys a (copy-f64-self aux2 v-off x-off 0 n) g (fx- iter 1) q t dc-off)))
+            (let* (((aux3 !f64-vec) (if (fge-v old 0.0) aux2 (fill-residuals aux2 sys x-off -1 g)))
+                   (old1 (if (fge-v old 0.0) old (merit-ws aux3 n 0 0.0))))
+              (if (f64< q old1)
+                (newton-ws sys a (copy-f64-self aux3 v-off x-off 0 n) g (fx- iter 1) q t dc-off)
+                (backtrack-ws sys a aux3 g iter old1 (f64* alpha 0.5) (fx- tries 1)))))
+          (backtrack-ws sys a aux2 g iter old (f64* alpha 0.5) (fx- tries 1))))))
+
+  ;; Stamps Jacobian into either dense/sparse or RCM-banded matrix a.
+  (def- fill-jac-any ((a !f64-vec) (sys RealSystem) (aux &f64-vec) (xo i64) (dc-off i64)
+                      (g f64) (need-zero bool)) -> !f64-vec
+    (let ((perm (realsystem-perm sys)) (bw (realsystem-bw sys)))
+      (if (and perm (fx>= bw 0))
+        (let* ((l (realsystem-layout sys)) (n (lane (nl/spicelayout-size l))) (c (realsystem-c sys))
+               (sb (fx+ (fx* 3 bw) 2))
+               ((a0 !f64-vec) (if need-zero (zero-f64 a 0 (fx* n sb)) a))
+               ((a1 !f64-vec) (f64-vec-set a0 bw 1.0))
+               ((a2 !f64-vec) (b-stamp-all a1 perm bw sb sys aux xo dc-off
+                                (nl/spicecircuit-devices c) (nl/spicelayout-branches l) 0)))
+          (b-shunts a2 perm bw sb aux xo g 1 (len (nl/spicecircuit-names c))))
+        (fill-jacobian a sys aux xo dc-off g need-zero))))
+
+  ;; Bounded damped Newton reusing flat workspace (a, aux); falls back to natural-order LU if banded hits st=1.
+  (def- newton-ws ((sys RealSystem) (a !f64-vec) (aux !f64-vec) (g f64)
+                   (iter i64) (cached-old f64) (need-zero bool) (dc-off i64)) -> (r/Result SpiceOp str)
+    (let* ((layout (realsystem-layout sys)) (n (lane (nl/spicelayout-size layout))) (nlp (nl/spicelayout-nonlinear layout)))
+      (if (fx<= iter 0) (r/Err "spice: Newton iteration limit")
+        (let* ((dx-off (fxshl n 1)) (x-off (fx* 3 n)) (perm (realsystem-perm sys)) (bw (realsystem-bw sys))
+               ((a1 !f64-vec) (solve-inplace (fill-jac-any a sys aux x-off dc-off g need-zero) sys n))
+               (st (f64-vec-ref a1 0)))
+          (cond
+            ((f64= st 0.0)
+             (let* (((aux1 !f64-vec) (if (and perm (fx>= bw 0))
+                                       (copy-banded-rhs-out a1 perm aux dx-off (fx+ (fx* 3 bw) 2) n 0)
+                                       (copy-rhs-out a1 aux dx-off (fx+ n 1) n 0)))
+                    (alpha (if nlp (limit-step-ws (nl/spicecircuit-devices (realsystem-c sys))
+                                     (nl/spicelayout-branches layout) aux1 x-off dx-off 0 1.0) 1.0)))
+               (backtrack-ws sys a1 aux1 g iter cached-old alpha (if nlp 24 1))))
+            ((and perm (fx>= bw 0) (f64= st 1.0) (fx<= (fx* n (fx+ n 1)) 33554432))
+             (let* (((af !f64-vec) (fill-jacobian (f64-vec-make (fx* n (fx+ n 1)) 0.0) sys aux x-off dc-off g nil))
+                    ((af1 !f64-vec) (srow-scales-scan af (i32-vec-make (fx+ (fxshl n 2) 4) -1) n 0 0 0 -1 0.0))
+                    (st2 (f64-vec-ref af1 0)))
+               (if (not (f64= st2 0.0)) (r/Err (status-err st2))
+                 (let* (((aux1 !f64-vec) (copy-rhs-out af1 aux dx-off (fx+ n 1) n 0))
+                        (alpha (if nlp (limit-step-ws (nl/spicecircuit-devices (realsystem-c sys))
+                                         (nl/spicelayout-branches layout) aux1 x-off dx-off 0 1.0) 1.0)))
+                   (backtrack-ws sys a1 aux1 g iter cached-old alpha (if nlp 24 1))))))
+            (t (r/Err (status-err st))))))))
+
+  ;; Runs damped Newton from initial guess x using reused flat workspace (banded RCM when narrow, else dense).
+  (def- run-newton ((sys RealSystem) (x f64-vec) (g f64) (iter i64)) -> (r/Result SpiceOp str)
+    (let* ((l (realsystem-layout sys)) (n (lane (nl/spicelayout-size l))) (bw (realsystem-bw sys))
+           (dc-sz (if (nl/spicelayout-nonlinear l) (fxshl (len (nl/spicecircuit-devices (realsystem-c sys))) 1) 0))
+           (alen (cond ((fx<= n 16) (fx+ (fx* n (fx+ n 1)) n))
+                   ((fx>= bw 0) (fx+ (fx* n (fx+ (fx* 3 bw) 2)) n))
+                   (t (fx* n (fx+ n 1)))))
+           ((a !f64-vec) (f64-vec-make alen 0.0))
+           ((aux !f64-vec) (copy-f64 x 0 (f64-vec-make (fx+ (fx* 5 n) dc-sz) 0.0) (fx* 3 n) 0 n)))
+      (newton-ws sys a aux g iter -1.0 nil -1)))
+
+  ;; Gmin steps from millisiemens to zero, gating the result on an unmodified MNA solve.
+  (def- gmin-steps ((sys RealSystem) (x f64-vec) (g f64) (left i64)) -> (r/Result SpiceOp str)
+    (if (fx<= left 0) (run-newton sys x 0.0 80)
+      (match (run-newton sys x g 80)
+        ((r/Err e) (r/Err e))
+        ((r/Ok op) (gmin-steps sys (spiceop-solution op) (f64* g 0.1) (fx- left 1))))))
+
+  ;; Linear circuits cannot benefit from Gmin; nonlinear circuits get one bounded continuation attempt.
+  (def- real-solve ((sys RealSystem) (x f64-vec)) -> (r/Result SpiceOp str)
+    (match (run-newton sys x 0.0 80)
+      ((r/Ok op) (r/Ok op))
+      ((r/Err e) (if (nl/spicelayout-nonlinear (realsystem-layout sys)) (gmin-steps sys x 1e-3 10) (r/Err e)))))
+
+  ;; Combines allocation limits and structural DC checks before Newton can mask a topology error with Gmin.
+  (def- dc-layout ((c nl/SpiceCircuit) (limits nl/SpiceLimits)) -> (r/Result nl/SpiceLayout str)
+    (match (nl/spice-layout c limits nil)
+      ((r/Err e) (r/Err e))
+      ((r/Ok l)
+       (match (nl/spice-check-dc-topology c)
+         ((r/Err e) (r/Err e)) ((r/Ok _) (r/Ok l))))))
+
+  ;; Bias analyses share the DC topology but can select the waveform at time zero.
+  (def- bias-op ((c nl/SpiceCircuit) (limits nl/SpiceLimits) (wave bool)) -> (r/Result SpiceOp str)
+    (match (dc-layout c limits)
+      ((r/Err e) (r/Err e))
+      ((r/Ok l) (real-solve (build-real-system c l nil (make-drive -1 0.0) wave)
+                  (f64-vec-make (lane (nl/spicelayout-size l)) 0.0)))))
+
+  ;; Solves a validated circuit using its DC source values, with C open and L shorted.
+  (def spice-dc-op ((c nl/SpiceCircuit) (limits nl/SpiceLimits)) -> (r/Result SpiceOp str)
+    (bias-op c limits nil))
+
+  ;; Computes the non-UIC transient bias at the waveform values at time zero.
+  (def spice-transient-bias ((c nl/SpiceCircuit) (limits nl/SpiceLimits)) -> (r/Result SpiceOp str)
+    (bias-op c limits t))
+
+  ;; Applies the public sample budget before output allocation or frequency-grid division.
+  (def- sweep-count-ok ((count int) (limits nl/SpiceLimits)) -> bool
+    (and (nl/spice-check-limits limits) (fixnump count) (> count 0) (<= count (nl/spicelimits-samples limits))))
+
+  ;; Includes exact endpoints and avoids overflowing a subtraction of opposite-sign endpoints.
+  (def- lerp ((start f64) (stop f64) (i i64) (n i64)) -> f64
+    (cond ((fx= i 0) start) ((fx= i (fx- n 1)) stop)
+      (t (let ((a (f64/ (f64 i) (f64 (fx- n 1)))))
+           (f64+ (f64* (f64- 1.0 a) start) (f64* a stop))))))
+
+  ;; Each sweep point warm-starts from its neighbor without modifying the input circuit.
+  (def- dc-loop ((c nl/SpiceCircuit) (l nl/SpiceLayout) (src i64) (start f64) (stop f64) (i i64) (n i64)
+                 (x f64-vec) (out (!vec SpiceOp))) -> (r/Result (vec SpiceOp) str)
+    (if (fx>= i n) (r/Ok out)
+      (match (real-solve (build-real-system c l nil (make-drive src (lerp start stop i n)) nil) x)
+        ((r/Err e) (r/Err e))
+        ((r/Ok op) (dc-loop c l src start stop (fx+ i 1) n (spiceop-solution op) (put out i op))))))
+
+  ;; Sweeps a V/I device by index on a linear grid with a checked total retained-state budget.
+  (def spice-dc-sweep ((c nl/SpiceCircuit) (limits nl/SpiceLimits) (source int) (start f64) (stop f64) (count int))
+      -> (r/Result (vec SpiceOp) str)
+    (let ((a (nl/spicecircuit-devices c)))
+      (cond ((not (and (sweep-count-ok count limits) (fixnump source) (>= source 0) (< source (len a))
+                    (fin-v start) (fin-v stop))) (r/Err "spice: bad DC sweep bounds"))
+        ((not (case (nl/spicedevice-kind (at a (lane source))) ((v i) t) (else nil))) (r/Err "spice: not an independent source"))
+        (t (match (dc-layout c limits)
+             ((r/Err e) (r/Err e))
+             ((r/Ok l)
+              (let ((s (lane (nl/spicelayout-size l))) (n (lane count)))
+                (if (fx> n (fx/ (lane (nl/spicelimits-cells limits)) s)) (r/Err "spice: DC sweep storage exceeds limit")
+                  (let ((x (f64-vec-make s 0.0)))
+                    (dc-loop c l (lane source) start stop 0 n x (vec-make n (make-spiceop x 0.0 0.0))))))))))))
+
+  ;; Verifies a caller-supplied SpiceLayout matches circuit c's exact branch map, matrix size, and nonlinearity flag.
+  (def- layout-match-loop ((ds (vec nl/SpiceDevice)) (bs i64-vec) (i i64) (j i64) (nl-seen bool)
+                           (want-size i64) (want-nl bool)) -> bool
+    (if (fx>= i (len ds))
+      (and (fx= j want-size) (eq nl-seen want-nl))
+      (let* ((k (nl/spicedevice-kind (at ds i)))
+             (br (case k ((v e l d) t) (else nil)))
+             (bi (i64-vec-ref bs i))
+             (is-nl (or nl-seen (case k ((d nmos pmos) t) (else nil)))))
+        (and (if br (fx= bi j) (fx= bi -1))
+             (layout-match-loop ds bs (fx+ i 1) (if br (fx+ j 1) j) is-nl want-size want-nl)))))
+
+  ;; Checks that layout l is structurally valid for circuit c and fits packed matrix bounds before solving.
+  (def- layout-valid-for? ((c nl/SpiceCircuit) (l nl/SpiceLayout)) -> bool
+    (let* ((ds (nl/spicecircuit-devices c)) (bs (nl/spicelayout-branches l))
+           (nodes (len (nl/spicecircuit-names c))) (sz-raw (nl/spicelayout-size l)))
+      (and (fixnump sz-raw) (fx>= nodes 1) (fx= (i64-vec-len bs) (len ds))
+           (let ((sz (fx+ sz-raw 0)))
+             (and (fx>= sz nodes) (fx<= sz (fx/ 33554432 (fx+ sz 1)))
+                  (layout-match-loop ds bs 0 nodes nil sz (nl/spicelayout-nonlinear l)))))))
+
+  ;; Solves one transient companion step using a validated precomputed layout, rejecting mismatched layouts cleanly.
+  (def spice-step-with-layout ((c nl/SpiceCircuit) (l nl/SpiceLayout) (step SpiceStep)) -> (r/Result SpiceOp str)
+    (let* ((x (spicestep-previous step)) (h (spicestep-capacitors step))
+           (tm (spicestep-time step)) (dt (spicestep-dt step))
+           (nx (norm-slice x 0 0 (f64-vec-len x) 0.0))
+           (nh (norm-slice h 0 0 (f64-vec-len h) 0.0)))
+      (cond
+        ((not (and (fin-v tm) (fge-v tm 0.0) (fin-v dt) (f64> dt 0.0)
+                (case (spicestep-method step) ((be trap) t) (else nil))
+                (fx= (f64-vec-len h) (len (nl/spicecircuit-devices c)))))
+         (r/Err "spice: invalid transient step"))
+        ((not (layout-valid-for? c l))
+         (r/Err "spice: layout does not match circuit"))
+        ((and (fx= (f64-vec-len x) (lane (nl/spicelayout-size l))) (f64= (f64-vec-ref x 0) 0.0)
+           (fin-v nx) (fin-v nh))
+         (real-solve (build-real-system c l step (make-drive -1 0.0) nil) x))
+        (t (r/Err "spice: invalid transient history")))))
+
+  ;; Checks externally supplied history before building any real companion system.
+  (def spice-step ((c nl/SpiceCircuit) (limits nl/SpiceLimits) (step SpiceStep)) -> (r/Result SpiceOp str)
+    (let ((tm (spicestep-time step)) (dt (spicestep-dt step)) (h (spicestep-capacitors step)))
+      (if (not (and (fin-v tm) (fge-v tm 0.0) (fin-v dt) (f64> dt 0.0)
+                 (case (spicestep-method step) ((be trap) t) (else nil))
+                 (fx= (f64-vec-len h) (len (nl/spicecircuit-devices c))))) (r/Err "spice: invalid transient step")
+        (match (nl/spice-layout c limits nil)
+          ((r/Err e) (r/Err e))
+          ((r/Ok l) (spice-step-with-layout c l step))))))
+
+  ;; ============================================================================
+  ;; Zero-Alloc Complex N x N Small-Signal AC MNA Solver (RCM Banded & Dense) & Verification
+  ;; ============================================================================
+  ;; Packed complex AC workspace cws (!f64-vec) of length 2*sz + 7*m + 1 (sz = m*sb; sb = 3*bw+2 banded or m+1 dense):
+  ;;   [0 .. sz-1]            = ar     (real matrix+RHS), [sz .. 2*sz-1] = ai (imag matrix+RHS)
+  ;;   [2*sz .. 2*sz+m-1]     = scales, [2*sz+m .. 2*sz+2m-1] = zr, [2*sz+2m .. 2*sz+3m-1] = zi
+  ;;   [2*sz+3m .. 2*sz+7m-1] = verify buffers (rr-re, rr-im, sc-re, sc-im), [2*sz+7m] = status (0..4)
+
+  ;; Precomputed static complex AC base (banded permuted or dense), base scales, reactive table, and static nonzeros.
+  (struct AcPrep (m i64) (bw i64) (sb i64) (perm (? i32-vec)) (base f64-vec) (bscales f64-vec) (base-ok bool)
+    (rk i32-vec) (rp i32-vec) (rn i32-vec) (rv f64-vec)
+    (sr i32-vec) (sc i32-vec) (sre f64-vec) (sim f64-vec))
+
+  ;; Inline complex base-matrix accumulation into packed [ar | ai] buffer of length 2*m*(m+1).
+  (defmacro cadd-m (buf sz s r c xr xi)
+    `(let* (((cm# !f64-vec) ,buf) (ck# (fx+ (fx* ,r ,s) ,c)) (ci-k# (fx+ ,sz ck#)) (cr# ,xr) (ci# ,xi)
+            (vr# (if (f64= cr# 0.0) 0.0 (f64+ (f64-vec-ref cm# ck#) cr#)))
+            (vi# (if (f64= ci# 0.0) 0.0 (f64+ (f64-vec-ref cm# ci-k#) ci#)))
+            ((cm1# !f64-vec) (if (f64= cr# 0.0) cm# (f64-vec-set cm# ck# vr#))))
+       (if (f64= ci# 0.0) cm1# (f64-vec-set cm1# ci-k# vi#))))
+
+  ;; Inline guarded complex MNA coefficient stamp skipping ground row/col 0.
+  (defmacro ccoef-m (buf sz s r c xr xi)
+    `(let (((cc-m# !f64-vec) ,buf) (cc-r# ,r) (cc-c# ,c))
+       (if (or (fx= cc-r# 0) (fx= cc-c# 0)) cc-m# (cadd-m cc-m# ,sz ,s cc-r# cc-c# ,xr ,xi))))
+
+  ;; Inline overflow-safe Smith complex division binding (qr, qi) = (ar+i*ai)/(br+i*bi) with zero heap boxing.
+  (defmacro with-cdiv (qr qi ar ai br bi body)
+    `(let* ((cd-ar# ,ar) (cd-ai# ,ai) (cd-br# ,br) (cd-bi# ,bi) (cd-ge# (fge-v (fabs-v cd-br#) (fabs-v cd-bi#)))
+            (cd-t# (if cd-ge# (f64/ cd-bi# cd-br#) (f64/ cd-br# cd-bi#)))
+            (cd-d# (if cd-ge# (f64+ cd-br# (f64* cd-bi# cd-t#)) (f64+ cd-bi# (f64* cd-br# cd-t#))))
+            (,qr (f64/ (if cd-ge# (f64+ cd-ar# (f64* cd-ai# cd-t#)) (f64+ (f64* cd-ar# cd-t#) cd-ai#)) cd-d#))
+            (,qi (f64/ (if cd-ge# (f64- cd-ai# (f64* cd-ar# cd-t#)) (f64- (f64* cd-ai# cd-t#) cd-ar#)) cd-d#)))
+       ,body))
+
+  ;; Stamps a real coefficient into complex base matrix [ar | ai] across differential columns (p, n).
+  (def- c-diff ((buf !f64-vec) (sz i64) (s i64) (row i64) (p i64) (n i64) (xr f64)) -> !f64-vec
+    (if (fx= p n) buf
+      (ccoef-m (ccoef-m buf sz s row p xr 0.0) sz s row n (f64- 0.0 xr) 0.0)))
+
+  ;; Stamps a real transconductance across differential rows (p, n) and columns (cp, cn).
+  (def- c-current ((buf !f64-vec) (sz i64) (s i64) (p i64) (n i64) (cp i64) (cn i64) (xr f64)) -> !f64-vec
+    (if (fx= p n) buf
+      (c-diff (c-diff buf sz s p cp cn xr) sz s n cp cn (f64- 0.0 xr))))
+
+  ;; Stamps voltage-branch incidence (+1 at p,b and b,p; -1 at n,b and b,n).
+  (def- c-branch ((buf !f64-vec) (sz i64) (s i64) (p i64) (n i64) (b i64)) -> !f64-vec
+    (c-diff (ccoef-m (ccoef-m buf sz s p b 1.0 0.0) sz s n b -1.0 0.0) sz s b p n 1.0))
+
+  ;; Stamps an independent AC source phasor into the complex augmented matrix RHS column m.
+  (def- c-source ((buf !f64-vec) (sz i64) (m i64) (s i64) (a f64-vec) (p i64) (n i64) (b i64)) -> !f64-vec
+    (let* ((mag (f64-vec-ref a 1)) (deg (f64-vec-ref a 2))
+           (phase (f64* 0.017453292519943295 (if (f64< (fabs-v deg) 1e15)
+                     (f64- deg (f64* 360.0 (num/f64-trunc (f64/ deg 360.0)))) (f64/ 0.0 0.0))))
+           (xr (f64* mag (math/cos phase))) (xi (f64* mag (math/sin phase))))
+      (cond ((f64= mag 0.0) buf)
+        ((fx>= b 0)
+         (let (((b1 !f64-vec) (c-branch buf sz s p n b)))
+           (if (fx= b 0) b1 (cadd-m b1 sz s b m xr xi))))
+        ((fx= p n) buf)
+        (t (let (((b1 !f64-vec) (if (fx= p 0) buf (cadd-m buf sz s p m (f64- 0.0 xr) (f64- 0.0 xi)))))
+             (if (fx= n 0) b1 (cadd-m b1 sz s n m xr xi)))))))
+
+  ;; Stamps all frequency-independent complex MNA coefficients once per AC sweep.
+  (def- c-stamp-static ((buf !f64-vec) (sz i64) (m i64) (s i64) (x f64-vec)
+                        (ds (vec nl/SpiceDevice)) (bs i64-vec) (i i64)) -> f64-vec
+    (if (fx>= i (len ds)) buf
+      (let* ((d (at ds i)) (b (i64-vec-ref bs i)) (k (nl/spicedevice-kind d))
+             (a (nl/spicedevice-params d)) (v (f64-vec-ref a 0))
+             (p (lane (nl/spicedevice-p d))) (n (lane (nl/spicedevice-n d)))
+             (cp (lane (nl/spicedevice-cp d))) (cn (lane (nl/spicedevice-cn d)))
+             ((b1 !f64-vec)
+              (case k
+                ((r) (c-current buf sz s p n p n (f64/ 1.0 v)))
+                ((l) (c-branch buf sz s p n b))
+                ((e) (c-diff (c-branch buf sz s p n b) sz s b cp cn (f64- 0.0 v)))
+                ((g) (c-current buf sz s p n cp cn v))
+                ((v) (if (f64= (f64-vec-ref a 1) 0.0) (c-branch buf sz s p n b) (c-source buf sz m s a p n b)))
+                ((i) (c-source buf sz m s a p n -1))
+                ((d) (let* ((rs (f64-vec-ref a 3)) (vj (f64- (volt-m x p n) (f64* rs (f64-vec-ref x b)))))
+                       (bind (_ gd) (shockley a vj)
+                         (let (((y !f64-vec) (ccoef-m (ccoef-m buf sz s p b 1.0 0.0) sz s n b -1.0 0.0)))
+                           (ccoef-m (c-diff y sz s b p n (f64- 0.0 gd)) sz s b b (f64+ 1.0 (f64* rs gd)) 0.0)))))
+                ((nmos) (let* ((rev (f64< (volt-m x p n) 0.0)) (dd (if rev n p)) (ss (if rev p n)))
+                          (bind (_ gm gd) (channel a 1.0 (volt-m x cp ss) (volt-m x dd ss))
+                            (c-current (c-current buf sz s dd ss dd ss gd) sz s dd ss cp ss gm))))
+                ((pmos) (let* ((rev (f64< (f64- 0.0 (volt-m x p n)) 0.0)) (dd (if rev n p)) (ss (if rev p n)))
+                          (bind (_ gm gd) (channel a -1.0 (volt-m x cp ss) (volt-m x dd ss))
+                            (c-current (c-current buf sz s dd ss dd ss gd) sz s dd ss cp ss gm))))
+                (else buf))))
+        (c-stamp-static b1 sz m s x ds bs (fx+ i 1)))))
+
+  ;; Counts reactive C/L devices to allocate compact reactive arrays.
+  (def- count-reactive ((ds (vec nl/SpiceDevice)) (i i64) (cnt i64)) -> i64
+    (if (fx>= i (len ds)) cnt
+      (let* ((d (at ds i)) (k (nl/spicedevice-kind d))
+             (hit (and (or (eq k 'c) (eq k 'l)) (not (f64= (f64-vec-ref (nl/spicedevice-params d) 0) 0.0)))))
+        (count-reactive ds (fx+ i 1) (if hit (fx+ cnt 1) cnt)))))
+
+  ;; Maps original equation index through perm when banded, else identity.
+  (def- map-eq ((perm (? i32-vec)) (u i64)) -> i64
+    (if perm (i32-vec-ref perm u) u))
+
+  ;; Packs dense static base0 into final dense or RCM-banded base, computing base scales and finiteness flag.
+  (def- prep-pack-base ((base0 f64-vec) (m i64) (bw i64) (sb i64) (perm (? i32-vec))
+                        (r i64) (c i64) (out !f64-vec) (bscales !f64-vec) (ok bool)
+                        (sr i32-vec) (sc i32-vec) (sre f64-vec) (sim f64-vec)
+                        (rk i32-vec) (rp i32-vec) (rn i32-vec) (rv f64-vec)) -> AcPrep
+    (let* ((s0 (fx+ m 1))
+           (sz0 (fx* m s0))
+           (sz (fx* m sb)))
+      (cond
+        ((fx>= r m) (make-acprep m bw sb perm out bscales ok rk rp rn rv sr sc sre sim))
+        ((fx>= c s0) (prep-pack-base base0 m bw sb perm (fx+ r 1) 0 out bscales ok sr sc sre sim rk rp rn rv))
+        (t
+         (let* ((k0 (fx+ (fx* r s0) c))
+                (re (f64-vec-ref base0 k0))
+                (im (f64-vec-ref base0 (fx+ sz0 k0))))
+           (if (and (f64= re 0.0) (f64= im 0.0))
+             (prep-pack-base base0 m bw sb perm r (fx+ c 1) out bscales ok sr sc sre sim rk rp rn rv)
+             (let* ((pr (map-eq perm r))
+                    (pc (if (fx= c m) m (map-eq perm c)))
+                    (dst
+                      (cond
+                        ((fx= c m) (fx+ (fx* pr sb) (fx- sb 1)))
+                        ((fx>= bw 0) (fx+ (fx* pr sb) (fx+ (fx- pc pr) bw)))
+                        (t (fx+ (fx* pr sb) pc))))
+                    ((out1 !f64-vec) (f64-vec-set (f64-vec-set out dst re) (fx+ sz dst) im))
+                    (ar (fabs-v re))
+                    (ai (fabs-v im))
+                    (v (if (f64> ar ai) ar ai))
+                    (ok1 (and ok (or (fx= c m) (and (fin-v ar) (fin-v ai)))))
+                    ((bs1 !f64-vec) (if (and (fx< c m) (f64> v (f64-vec-ref bscales pr)))
+                                      (f64-vec-set bscales pr v) bscales)))
+               (prep-pack-base base0 m bw sb perm r (fx+ c 1) out1 bs1 ok1 sr sc sre sim rk rp rn rv))))))))
+
+  ;; Packs reactive C/L entries (mapped through perm when banded) into flat arrays for O(nr) per-frequency stamping.
+  (def- pack-reactive ((ds (vec nl/SpiceDevice)) (bs i64-vec) (perm (? i32-vec)) (i i64) (j i64)
+                       (rk !i32-vec) (rp !i32-vec) (rn !i32-vec) (rv !f64-vec)
+                       (m i64) (bw i64) (sb i64) (base0 f64-vec)) -> AcPrep
+    (if (fx>= i (len ds))
+      (pack-static-nz m bw sb perm base0 rk rp rn rv)
+      (let* ((d (at ds i)) (k (nl/spicedevice-kind d)) (v (f64-vec-ref (nl/spicedevice-params d) 0)))
+        (cond
+          ((and (eq k 'c) (not (f64= v 0.0)))
+           (pack-reactive ds bs perm (fx+ i 1) (fx+ j 1) (i32-vec-set rk j 0)
+             (i32-vec-set rp j (map-eq perm (lane (nl/spicedevice-p d))))
+             (i32-vec-set rn j (map-eq perm (lane (nl/spicedevice-n d))))
+             (f64-vec-set rv j v) m bw sb base0))
+          ((and (eq k 'l) (not (f64= v 0.0)))
+           (pack-reactive ds bs perm (fx+ i 1) (fx+ j 1) (i32-vec-set rk j 1)
+             (i32-vec-set rp j (map-eq perm (i64-vec-ref bs i))) (i32-vec-set rn j 0)
+             (f64-vec-set rv j v) m bw sb base0))
+          (t (pack-reactive ds bs perm (fx+ i 1) j rk rp rn rv m bw sb base0))))))
+
+  ;; Counts nonzero complex entries in base0 [ar | ai] of size sz0 = m*(m+1) for fast sparse AC verification.
+  (def- count-base-nz ((base f64-vec) (sz i64) (k i64) (cnt i64)) -> i64
+    (if (fx>= k sz) cnt
+      (let ((hit (or (not (f64= (f64-vec-ref base k) 0.0)) (not (f64= (f64-vec-ref base (fx+ sz k)) 0.0)))))
+        (count-base-nz base sz (fx+ k 1) (if hit (fx+ cnt 1) cnt)))))
+
+  ;; Packs nonzero static entries (mapped through perm when banded) into flat arrays and finishes AcPrep.
+  (def- fill-base-nz ((base0 f64-vec) (m i64) (bw i64) (sb i64) (perm (? i32-vec)) (r i64) (c i64) (idx i64)
+                      (sr !i32-vec) (sc !i32-vec) (sre !f64-vec) (sim !f64-vec)
+                      (rk i32-vec) (rp i32-vec) (rn i32-vec) (rv f64-vec)) -> AcPrep
+    (let* ((s0 (fx+ m 1)) (sz0 (fx* m s0)))
+      (cond
+        ((fx>= r m)
+         (prep-pack-base base0 m bw sb perm 0 0 (f64-vec-make (fxshl (fx* m sb) 1) 0.0) (f64-vec-make m 0.0) t
+           sr sc sre sim rk rp rn rv))
+        ((fx>= c s0) (fill-base-nz base0 m bw sb perm (fx+ r 1) 0 idx sr sc sre sim rk rp rn rv))
+        (t (let* ((k (fx+ (fx* r s0) c)) (re (f64-vec-ref base0 k)) (im (f64-vec-ref base0 (fx+ sz0 k))))
+             (if (and (f64= re 0.0) (f64= im 0.0))
+               (fill-base-nz base0 m bw sb perm r (fx+ c 1) idx sr sc sre sim rk rp rn rv)
+               (fill-base-nz base0 m bw sb perm r (fx+ c 1) (fx+ idx 1)
+                 (i32-vec-set sr idx (map-eq perm r))
+                 (i32-vec-set sc idx (if (fx= c m) m (map-eq perm c)))
+                 (f64-vec-set sre idx re) (f64-vec-set sim idx im) rk rp rn rv)))))))
+
+  ;; Allocates and fills static nonzero verification arrays for AcPrep.
+  (def- pack-static-nz ((m i64) (bw i64) (sb i64) (perm (? i32-vec)) (base0 f64-vec)
+                        (rk i32-vec) (rp i32-vec) (rn i32-vec) (rv f64-vec)) -> AcPrep
+    (let* ((sz0 (fx* m (fx+ m 1))) (nz (count-base-nz base0 sz0 0 0)))
+      (fill-base-nz base0 m bw sb perm 0 0 0 (i32-vec-make nz 0) (i32-vec-make nz 0)
+        (f64-vec-make nz 0.0) (f64-vec-make nz 0.0) rk rp rn rv)))
+
+  ;; Precomputes static complex AC base (using RCM banded layout when 3*bw+2 <= m/2), reactive table, and nonzeros.
+  (def- prepare-ac ((c nl/SpiceCircuit) (l nl/SpiceLayout) (x f64-vec)) -> AcPrep
+    (let* ((m (lane (nl/spicelayout-size l))) (s0 (fx+ m 1)) (sz0 (fx* m s0))
+           (ds (nl/spicecircuit-devices c)) (bs (nl/spicelayout-branches l))
+           ((buf0 !f64-vec) (f64-vec-set (f64-vec-make (fxshl sz0 1) 0.0) 0 1.0))
+           (base0 (c-stamp-static buf0 sz0 m s0 x ds bs 0))
+           (nr (count-reactive ds 0 0))
+           (rcm (if (fx> m 8) (compute-rcm c l) nil)))
+      (if (and rcm (fx<= (fx+ (fx* 3 (rcmorder-bw rcm)) 2) (fxshr m 1)))
+        (let* ((bw (rcmorder-bw rcm)) (sb (fx+ (fx* 3 bw) 2)))
+          (pack-reactive ds bs (rcmorder-perm rcm) 0 0 (i32-vec-make nr 0) (i32-vec-make nr 0) (i32-vec-make nr 0)
+            (f64-vec-make nr 0.0) m bw sb base0))
+        (pack-reactive ds bs nil 0 0 (i32-vec-make nr 0) (i32-vec-make nr 0) (i32-vec-make nr 0)
+          (f64-vec-make nr 0.0) m -1 s0 base0))))
+
+  ;; Inline update of imaginary cell cws[sz + off] += delta AND scales[r] = max(scales[r], |new_im|).
+  (defmacro c-im-at-bump (cws sz sc-off r off delta)
+    `(let* (((cb# !f64-vec) ,cws) (idx# (fx+ ,sz ,off))
+            (nv# (f64+ (f64-vec-ref cb# idx#) ,delta)) (av# (fabs-v nv#))
+            (si# (fx+ ,sc-off ,r)) (cur# (f64-vec-ref cb# si#))
+            ((cb1# !f64-vec) (f64-vec-set cb# idx# nv#)))
+       (if (f64> av# cur#) (f64-vec-set cb1# si# av#) cb1#)))
+
+  ;; Stamps reactive C/L entries into banded or dense cws[sz..2sz), updating scales in O(nr).
+  (def- c-stamp-reactive ((cws !f64-vec) (m i64) (bw i64) (sb i64) (sz i64) (omega f64)
+                          (rk i32-vec) (rp i32-vec) (rn i32-vec) (rv f64-vec) (i i64) (nr i64)) -> !f64-vec
+    (let ((sc-off (fxshl sz 1))
+          (st-off (fx+ (fxshl sz 1) (fx* 7 m))))
+      (if (fx>= i nr)
+        cws
+        (let ((k (i32-vec-ref rk i))
+              (v (f64* omega (f64-vec-ref rv i))))
+          (cond
+            ((not (fin-v v)) (f64-vec-set cws st-off 2.0))
+            ((fx= k 1)
+             (let* ((b (i32-vec-ref rp i)) (off (if (fx>= bw 0) (fx+ (fx* b sb) bw) (fx+ (fx* b sb) b))))
+               (c-stamp-reactive (c-im-at-bump cws sz sc-off b off (f64- 0.0 v))
+                 m bw sb sz omega rk rp rn rv (fx+ i 1) nr)))
+            (t
+             (let ((p (i32-vec-ref rp i)) (n (i32-vec-ref rn i)))
+               (if (fx= p n)
+                 (c-stamp-reactive cws m bw sb sz omega rk rp rn rv (fx+ i 1) nr)
+                 (let* ((op (if (fx>= bw 0) (fx+ (fx* p sb) bw) (fx+ (fx* p sb) p)))
+                        (on (if (fx>= bw 0) (fx+ (fx* n sb) bw) (fx+ (fx* n sb) n)))
+                        ((w1 !f64-vec) (if (fx= p 0) cws (c-im-at-bump cws sz sc-off p op v)))
+                        ((w2 !f64-vec) (if (fx= n 0) w1 (c-im-at-bump w1 sz sc-off n on v)))
+                        ((w3 !f64-vec)
+                         (if (or (fx= p 0) (fx= n 0)) w2
+                           (let ((opn (if (fx>= bw 0) (fx+ (fx* p sb) (fx+ (fx- n p) bw)) (fx+ (fx* p sb) n)))
+                                 (onp (if (fx>= bw 0) (fx+ (fx* n sb) (fx+ (fx- p n) bw)) (fx+ (fx* n sb) p))))
+                             (c-im-at-bump (c-im-at-bump w2 sz sc-off p opn (f64- 0.0 v)) sz sc-off n onp (f64- 0.0 v))))))
+                   (c-stamp-reactive w3 m bw sb sz omega rk rp rn rv (fx+ i 1) nr))))))))))
+
+  ;; Complex contiguous zero-skipping band AXPY inside packed cws [ar | ai] (#505 BCE).
+  (def- caxpy-band ((cws !f64-vec) (sz i64) (dst i64) (src i64) (j i64) (end i64) (qr f64) (qi f64)) -> !f64-vec
+    (if (fx>= j end) cws
+      (let* ((sr (fx+ src j)) (si (fx+ sz sr)) (kr (f64-vec-ref cws sr)) (ki (f64-vec-ref cws si)))
+        (if (and (f64= kr 0.0) (f64= ki 0.0))
+          (caxpy-band cws sz dst src (fx+ j 1) end qr qi)
+          (let* ((pr (fx+ dst j)) (pi (fx+ sz pr))
+                 (nr (f64- (f64-vec-ref cws pr) (f64- (f64* qr kr) (f64* qi ki))))
+                 (ni (f64- (f64-vec-ref cws pi) (f64+ (f64* qr ki) (f64* qi kr)))))
+            (caxpy-band (f64-vec-set (f64-vec-set cws pr nr) pi ni) sz dst src (fx+ j 1) end qr qi))))))
+
+  ;; Swaps complex row range [j..end) in both ar and ai blocks of cws (#505 BCE).
+  (def- cswap-range ((cws !f64-vec) (sz i64) (r1 i64) (r2 i64) (j i64) (end i64)) -> !f64-vec
+    (if (fx>= j end) cws
+      (let* ((p1 (fx+ r1 j)) (p2 (fx+ r2 j)) (q1 (fx+ sz p1)) (q2 (fx+ sz p2))
+             (u1 (f64-vec-ref cws p1)) (v1 (f64-vec-ref cws p2))
+             (u2 (f64-vec-ref cws q1)) (v2 (f64-vec-ref cws q2)))
+        (cswap-range (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set cws p1 v1) p2 u1) q1 v2) q2 u2)
+          sz r1 r2 (fx+ j 1) end))))
+
+  ;; Swaps two scale entries at offsets (sc-off + a) and (sc-off + b) inside cws.
+  (def- cswap-scales ((cws !f64-vec) (sc-off i64) (a i64) (b i64)) -> !f64-vec
+    (if (fx= a b) cws
+      (let* ((pa (fx+ sc-off a)) (pb (fx+ sc-off b)) (x (f64-vec-ref cws pa)) (y (f64-vec-ref cws pb)))
+        (f64-vec-set (f64-vec-set cws pa y) pb x))))
+
+  ;; Inline finiteness check for complex row suffix [j..end) in both ar and ai blocks.
+  (def- crow-finite? ((cws &f64-vec) (sz i64) (base i64) (j i64) (end i64)) -> bool
+    (or (fx>= j end)
+      (let* ((p (fx+ base j)) (re (f64-vec-ref cws p)) (im (f64-vec-ref cws (fx+ sz p))))
+        (and (or (f64= re 0.0) (fin-v re)) (or (f64= im 0.0) (fin-v im))
+             (crow-finite? cws sz base (fx+ j 1) end)))))
+
+  ;; Complex banded partial pivot scan over ONLY i in [k..min(m-1, k+bw)]. Returns -2 non-finite, -1 zero.
+  (def- cb-pivot-scan ((cws &f64-vec) (sz i64) (k i64) (bw i64) (sb i64) (i i64) (end i64) (best i64) (mag f64)) -> i64
+    (if (fx>= i end) best
+      (let* ((p (fx+ (fx* i sb) (fx- bw (fx- i k)))) (re (f64-vec-ref cws p)) (im (f64-vec-ref cws (fx+ sz p))))
+        (if (and (f64= re 0.0) (f64= im 0.0))
+          (cb-pivot-scan cws sz k bw sb (fx+ i 1) end best mag)
+          (let* ((ar (fabs-v re)) (ai (fabs-v im)) (v (if (f64> ar ai) ar ai)))
+            (cond ((or (not (fin-v ar)) (not (fin-v ai))) -2)
+              ((f64> v mag) (cb-pivot-scan cws sz k bw sb (fx+ i 1) end i v))
+              (t (cb-pivot-scan cws sz k bw sb (fx+ i 1) end best mag))))))))
+
+  ;; Complex banded row eliminator over ONLY i in [k+1..min(m-1, k+bw)] with zero-alloc inv-pivot or Smith division.
+  (def- cb-elim-rows ((cws !f64-vec) (sz i64) (k i64) (bw i64) (sb i64) (i i64) (end i64) (len-k i64)
+                      (pr f64) (pi f64) (ir f64) (ii f64) (inv-ok bool) (rrhs f64) (irhs f64)) -> !f64-vec
+    (if (fx>= i end)
+      cws
+      (let* ((ri (fx* i sb))
+             (ci (fx- bw (fx- i k)))
+             (fp (fx+ ri ci))
+             (fr (f64-vec-ref cws fp))
+             (fi (f64-vec-ref cws (fx+ sz fp))))
+        (cond
+          ((and (f64= fr 0.0) (f64= fi 0.0))
+           (cb-elim-rows cws sz k bw sb (fx+ i 1) end len-k pr pi ir ii inv-ok rrhs irhs))
+          (inv-ok
+           (let* ((qr (f64- (f64* fr ir) (f64* fi ii))) (qi (f64+ (f64* fr ii) (f64* fi ir)))
+                  (rk-d (fx+ (fx* k sb) bw))
+                  ((w1 !f64-vec) (caxpy-band cws sz fp rk-d 1 (fx+ len-k 1) qr qi))
+                  ((w2 !f64-vec) (if (and (f64= rrhs 0.0) (f64= irhs 0.0)) w1
+                                   (let* ((rp (fx+ ri (fx- sb 1))) (ip (fx+ sz rp))
+                                          (vr (f64- (f64-vec-ref w1 rp) (f64- (f64* qr rrhs) (f64* qi irhs))))
+                                          (vi (f64- (f64-vec-ref w1 ip) (f64+ (f64* qr irhs) (f64* qi rrhs)))))
+                                     (f64-vec-set (f64-vec-set w1 rp vr) ip vi)))))
+             (cb-elim-rows w2 sz k bw sb (fx+ i 1) end len-k pr pi ir ii inv-ok rrhs irhs)))
+          (t
+           (with-cdiv qr qi fr fi pr pi
+             (let* ((rk-d (fx+ (fx* k sb) bw))
+                    ((w1 !f64-vec) (caxpy-band cws sz fp rk-d 1 (fx+ len-k 1) qr qi))
+                    ((w2 !f64-vec) (if (and (f64= rrhs 0.0) (f64= irhs 0.0)) w1
+                                     (let* ((rp (fx+ ri (fx- sb 1))) (ip (fx+ sz rp))
+                                            (vr (f64- (f64-vec-ref w1 rp) (f64- (f64* qr rrhs) (f64* qi irhs))))
+                                            (vi (f64- (f64-vec-ref w1 ip) (f64+ (f64* qr irhs) (f64* qi rrhs)))))
+                                       (f64-vec-set (f64-vec-set w1 rp vr) ip vi)))))
+               (cb-elim-rows w2 sz k bw sb (fx+ i 1) end len-k pr pi ir ii inv-ok rrhs irhs))))))))
+
+  ;; Zero-alloc complex banded back-substitution inner dot over ONLY t in [1..min(m-1-i, 2*bw)].
+  (def- cb-back-inner ((cws !f64-vec) (m i64) (bw i64) (sb i64) (sz i64) (i i64)
+                       (base i64) (t0 i64) (t-end i64) (vr f64) (vi f64)) -> !f64-vec
+    (if (fx>= t0 t-end)
+      (let ((zr-off (fx+ (fxshl sz 1) m)) (zi-off (fx+ (fxshl sz 1) (fxshl m 1))))
+        (with-cdiv xr xi vr vi (f64-vec-ref cws base) (f64-vec-ref cws (fx+ sz base))
+          (if (and (fin-v xr) (fin-v xi))
+            (cb-backsolve (f64-vec-set (f64-vec-set cws (fx+ zr-off i) xr) (fx+ zi-off i) xi) m bw sb sz (fx- i 1))
+            (f64-vec-set cws (fx+ (fxshl sz 1) (fx* 7 m)) 4.0))))
+      (let* ((p (fx+ base t0)) (ar (f64-vec-ref cws p)) (ai (f64-vec-ref cws (fx+ sz p))))
+        (if (and (f64= ar 0.0) (f64= ai 0.0))
+          (cb-back-inner cws m bw sb sz i base (fx+ t0 1) t-end vr vi)
+          (let* ((zr-off (fx+ (fxshl sz 1) m)) (zi-off (fx+ zr-off m)) (j (fx+ i t0))
+                 (xr (f64-vec-ref cws (fx+ zr-off j))) (xi (f64-vec-ref cws (fx+ zi-off j))))
+            (cb-back-inner cws m bw sb sz i base (fx+ t0 1) t-end
+              (f64- vr (f64- (f64* ar xr) (f64* ai xi)))
+              (f64- vi (f64+ (f64* ar xi) (f64* ai xr)))))))))
+
+  ;; Complex banded back-substitution writing (zr, zi) into cws[2sz+m..2sz+3m) and status 0.0/4.0 into cws[2sz+7m].
+  (def- cb-backsolve ((cws !f64-vec) (m i64) (bw i64) (sb i64) (sz i64) (i i64)) -> !f64-vec
+    (if (fx< i 0) (f64-vec-set cws (fx+ (fxshl sz 1) (fx* 7 m)) 0.0)
+      (let* ((ri (fx* i sb)) (base (fx+ ri bw)) (rem (fx- (fx- m 1) i)) (w2 (fxshl bw 1))
+             (tlen (if (fx< rem w2) rem w2)) (rp (fx+ ri (fx- sb 1)))
+             (vr0 (f64-vec-ref cws rp)) (vi0 (f64-vec-ref cws (fx+ sz rp))))
+        (cb-back-inner cws m bw sb sz i base 1 (fx+ tlen 1) vr0 vi0))))
+
+  ;; Zero-alloc LAPACK-style banded complex partial-pivoting LU over k=0..m-1 (zero meta array, zero heap allocs).
+  (def- cb-factor ((cws !f64-vec) (m i64) (bw i64) (sb i64) (sz i64) (k i64)) -> !f64-vec
+    (let ((sc-off (fxshl sz 1)) (st-off (fx+ (fxshl sz 1) (fx* 7 m))))
+      (if (fx>= k m) (cb-backsolve cws m bw sb sz (fx- m 1))
+        (let* ((rend0 (fx+ (fx+ k bw) 1)) (rend (if (fx< rend0 m) rend0 m))
+               (best (cb-pivot-scan cws sz k bw sb k rend -1 0.0)))
+          (cond
+            ((fx= best -2) (f64-vec-set cws st-off 2.0))
+            ((or (fx< best 0)
+                 (let* ((bp (fx+ (fx* best sb) (fx- bw (fx- best k))))
+                        (ar (fabs-v (f64-vec-ref cws bp))) (ai (fabs-v (f64-vec-ref cws (fx+ sz bp))))
+                        (vm (if (f64> ar ai) ar ai)))
+                   (fle-v vm (f64* 1e-13 (f64-vec-ref cws (fx+ sc-off best))))))
+             (f64-vec-set cws st-off 1.0))
+            (t (let* ((rem (fx- (fx- m 1) k)) (w2 (fxshl bw 1)) (len-k (if (fx< rem w2) rem w2))
+                      (rk (fx* k sb)) (rb (fx* best sb)) (rk-d (fx+ rk bw)) (rb-d (fx+ rb (fx- bw (fx- best k))))
+                      ((w1 !f64-vec)
+                       (if (fx= k best) cws
+                         (let* (((aa !f64-vec) (cswap-range cws sz rk-d rb-d 0 (fx+ len-k 1)))
+                                (p1 (fx+ rk (fx- sb 1))) (p2 (fx+ rb (fx- sb 1))) (q1 (fx+ sz p1)) (q2 (fx+ sz p2))
+                                (u1 (f64-vec-ref aa p1)) (v1 (f64-vec-ref aa p2))
+                                (u2 (f64-vec-ref aa q1)) (v2 (f64-vec-ref aa q2)))
+                           (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set aa p1 v1) p2 u1) q1 v2) q2 u2))))
+                      ((w2 !f64-vec) (cswap-scales w1 sc-off k best))
+                      (rp (fx+ rk (fx- sb 1))) (rrhs (f64-vec-ref w2 rp)) (irhs (f64-vec-ref w2 (fx+ sz rp))))
+                 (if (not (and (fin-v rrhs) (fin-v irhs) (crow-finite? w2 sz rk-d 1 (fx+ len-k 1))))
+                   (f64-vec-set w2 st-off 3.0)
+                   (let ((pr (f64-vec-ref w2 rk-d)) (pi (f64-vec-ref w2 (fx+ sz rk-d))))
+                     (with-cdiv ir ii 1.0 0.0 pr pi
+                       (let ((inv-ok (and (fin-v ir) (fin-v ii) (not (and (f64= ir 0.0) (f64= ii 0.0))))))
+                         (cb-factor (cb-elim-rows w2 sz k bw sb (fx+ k 1) rend len-k pr pi ir ii inv-ok rrhs irhs)
+                           m bw sb sz (fx+ k 1)))))))))))))
+
+  ;; Inline complex residual + scale accumulation into cws verify slices (rr-re, rr-im, sc-re, sc-im).
+  (defmacro cres-add-m (cws r-off s-off row term)
+    `(let* (((cm# !f64-vec) ,cws) (r# (fx+ ,r-off ,row)) (s# (fx+ ,s-off ,row)) (t# ,term)
+            (v0# (f64+ (f64-vec-ref cm# r#) t#))
+            (v1# (f64+ (f64-vec-ref cm# s#) (rel-v t#))))
+       (f64-vec-set (f64-vec-set cm# r# v0#) s# v1#)))
+
+  ;; Accumulates static sparse nonzeros A_static * z - b into cws verify slices (zero struct reads in loop).
+  (def- cverify-static ((cws !f64-vec) (sr i32-vec) (sc i32-vec) (sre f64-vec) (sim f64-vec)
+                        (m i64) (sz2 i64) (i i64) (nz i64)) -> !f64-vec
+    (if (fx>= i nz) cws
+      (let* ((zr-off (fx+ sz2 m)) (zi-off (fx+ zr-off m))
+             (rr-off (fx+ zi-off m)) (ri-off (fx+ rr-off m))
+             (sr-off (fx+ ri-off m)) (si-off (fx+ sr-off m))
+             (r (i32-vec-ref sr i)) (c (i32-vec-ref sc i))
+             (ar (f64-vec-ref sre i)) (ai (f64-vec-ref sim i)))
+        (if (fx= c m)
+          (let* (((w1 !f64-vec) (if (f64= ar 0.0) cws (cres-add-m cws rr-off sr-off r (f64- 0.0 ar))))
+                 ((w2 !f64-vec) (if (f64= ai 0.0) w1 (cres-add-m w1 ri-off si-off r (f64- 0.0 ai)))))
+            (cverify-static w2 sr sc sre sim m sz2 (fx+ i 1) nz))
+          (let* ((zr (f64-vec-ref cws (fx+ zr-off c))) (zi (f64-vec-ref cws (fx+ zi-off c)))
+                 ((w1 !f64-vec) (if (f64= ar 0.0) cws
+                                  (cres-add-m (cres-add-m cws rr-off sr-off r (f64* ar zr)) ri-off si-off r (f64* ar zi))))
+                 ((w2 !f64-vec) (if (f64= ai 0.0) w1
+                                  (cres-add-m (cres-add-m w1 rr-off sr-off r (f64* (f64- 0.0 ai) zi))
+                                    ri-off si-off r (f64* ai zr)))))
+            (cverify-static w2 sr sc sre sim m sz2 (fx+ i 1) nz))))))
+
+  ;; Accumulates reactive C/L terms j*omega*C*(Vp-Vn) and -j*omega*L*Ib into cws verify slices (zero struct reads).
+  (def- cverify-reactive ((cws !f64-vec) (rk i32-vec) (rp i32-vec) (rn i32-vec) (rv f64-vec)
+                          (m i64) (sz2 i64) (i i64) (nr i64) (omega f64)) -> !f64-vec
+    (if (fx>= i nr) cws
+      (let* ((zr-off (fx+ sz2 m)) (zi-off (fx+ zr-off m))
+             (rr-off (fx+ zi-off m)) (ri-off (fx+ rr-off m))
+             (sr-off (fx+ ri-off m)) (si-off (fx+ sr-off m))
+             (k (i32-vec-ref rk i)) (v (f64* omega (f64-vec-ref rv i))))
+        (if (fx= k 1)
+          (let* ((b (i32-vec-ref rp i)) (zr (f64-vec-ref cws (fx+ zr-off b))) (zi (f64-vec-ref cws (fx+ zi-off b)))
+                 ((w1 !f64-vec) (cres-add-m (cres-add-m cws rr-off sr-off b (f64* v zi))
+                                  ri-off si-off b (f64* (f64- 0.0 v) zr))))
+            (cverify-reactive w1 rk rp rn rv m sz2 (fx+ i 1) nr omega))
+          (let* ((p (i32-vec-ref rp i)) (n (i32-vec-ref rn i)))
+            (if (fx= p n)
+              (cverify-reactive cws rk rp rn rv m sz2 (fx+ i 1) nr omega)
+              (let* ((pr (f64-vec-ref cws (fx+ zr-off p))) (pi (f64-vec-ref cws (fx+ zi-off p)))
+                     (nr0 (f64-vec-ref cws (fx+ zr-off n))) (ni0 (f64-vec-ref cws (fx+ zi-off n)))
+                     ((w1 !f64-vec) (if (fx= p 0) cws
+                                      (let* (((t1 !f64-vec) (cres-add-m (cres-add-m cws rr-off sr-off p (f64* (f64- 0.0 v) pi))
+                                                              ri-off si-off p (f64* v pr))))
+                                        (if (fx= n 0) t1
+                                          (cres-add-m (cres-add-m t1 rr-off sr-off p (f64* v ni0))
+                                            ri-off si-off p (f64* (f64- 0.0 v) nr0))))))
+                     ((w2 !f64-vec) (if (fx= n 0) w1
+                                      (let* (((t1 !f64-vec) (if (fx= p 0) w1
+                                                              (cres-add-m (cres-add-m w1 rr-off sr-off n (f64* v pi))
+                                                                ri-off si-off n (f64* (f64- 0.0 v) pr)))))
+                                        (cres-add-m (cres-add-m t1 rr-off sr-off n (f64* (f64- 0.0 v) ni0))
+                                          ri-off si-off n (f64* v nr0))))))
+                (cverify-reactive w2 rk rp rn rv m sz2 (fx+ i 1) nr omega))))))))
+
+  ;; Verifies every complex residual row (both real and imag) against 5e-13 + scale tolerance (#505 BCE).
+  (def- cverify-ok? ((cws &f64-vec) (rr-off i64) (ri-off i64) (sr-off i64) (si-off i64) (i i64) (m i64)) -> bool
+    (or (fx>= i m)
+      (let ((vr (f64-vec-ref cws (fx+ rr-off i))) (sr (f64-vec-ref cws (fx+ sr-off i)))
+            (vi (f64-vec-ref cws (fx+ ri-off i))) (si (f64-vec-ref cws (fx+ si-off i))))
+        (and (fin-v vr) (fin-v sr) (fle-v (fabs-v vr) (f64+ 5e-13 sr))
+             (fin-v vi) (fin-v si) (fle-v (fabs-v vi) (f64+ 5e-13 si))
+             (cverify-ok? cws rr-off ri-off sr-off si-off (fx+ i 1) m)))))
+
+  ;; Body-only inline residual+scale accumulation for device-level AC fallback verification.
+  (defmacro ac-res-add-m (rr w row term)
+    `(let* (((ar-m# !f64-vec) ,rr) (ar-r# ,row) (ar-sr# (fx+ ,w ar-r#)) (ar-t# ,term)
+            (ar-v0# (f64+ (f64-vec-ref ar-m# ar-r#) ar-t#))
+            (ar-v1# (f64+ (f64-vec-ref ar-m# ar-sr#) (rel-v ar-t#))))
+       (f64-vec-set (f64-vec-set ar-m# ar-r# ar-v0#) ar-sr# ar-v1#)))
+
+  ;; Evaluates one complex MNA coefficient's contribution to A*z into compact 2*w residual vector rr.
+  (def- ac-res-coeff ((rr !f64-vec) (z f64-vec) (w i64) (r0 i64) (c0 i64) (xr f64) (xi f64)) -> !f64-vec
+    (if (or (fx= r0 0) (fx= c0 0)) rr
+      (let* ((r (fxshl r0 1)) (c (fxshl c0 1)) (r1 (fx+ r 1))
+             (zr (f64-vec-ref z c)) (zi (f64-vec-ref z (fx+ c 1)))
+             ((rr1 !f64-vec) (if (f64= xr 0.0) rr (ac-res-add-m (ac-res-add-m rr w r (f64* xr zr)) w r1 (f64* xr zi)))))
+        (if (f64= xi 0.0) rr1 (ac-res-add-m (ac-res-add-m rr1 w r (f64* (f64- 0.0 xi) zi)) w r1 (f64* xi zr))))))
+
+  ;; Subtracts complex RHS phasor (xr, xi) from residual rows (2*r0, 2*r0+1) with magnitude scale.
+  (def- ac-res-rhs ((rr !f64-vec) (w i64) (r0 i64) (xr f64) (xi f64)) -> !f64-vec
+    (if (fx= r0 0) rr
+      (let ((r (fxshl r0 1)))
+        (ac-res-add-m (ac-res-add-m rr w r (f64- 0.0 xr)) w (fx+ r 1) (f64- 0.0 xi)))))
+
+  ;; Evaluates differential column contribution into residual vector rr.
+  (def- ac-res-diff ((rr !f64-vec) (z f64-vec) (w i64) (row i64) (p i64) (n i64) (xr f64) (xi f64)) -> !f64-vec
+    (if (fx= p n) rr
+      (ac-res-coeff (ac-res-coeff rr z w row p xr xi) z w row n (f64- 0.0 xr) (f64- 0.0 xi))))
+
+  ;; Evaluates differential current contribution into residual vector rr.
+  (def- ac-res-curr ((rr !f64-vec) (z f64-vec) (w i64) (p i64) (n i64) (cp i64) (cn i64) (xr f64) (xi f64)) -> !f64-vec
+    (if (fx= p n) rr
+      (ac-res-diff (ac-res-diff rr z w p cp cn xr xi) z w n cp cn (f64- 0.0 xr) (f64- 0.0 xi))))
+
+  ;; Evaluates voltage-branch residual terms into rr.
+  (def- ac-res-branch ((rr !f64-vec) (z f64-vec) (w i64) (p i64) (n i64) (b i64)) -> !f64-vec
+    (ac-res-diff (ac-res-coeff (ac-res-coeff rr z w p b 1.0 0.0) z w n b -1.0 0.0) z w b p n 1.0 0.0))
+
+  ;; Evaluates AC source residual terms into rr.
+  (def- ac-res-source ((rr !f64-vec) (z f64-vec) (w i64) (a f64-vec) (p i64) (n i64) (b i64)) -> !f64-vec
+    (let* ((mag (f64-vec-ref a 1)) (deg (f64-vec-ref a 2))
+           (phase (f64* 0.017453292519943295 (if (f64< (fabs-v deg) 1e15)
+                     (f64- deg (f64* 360.0 (num/f64-trunc (f64/ deg 360.0)))) (f64/ 0.0 0.0))))
+           (xr (f64* mag (math/cos phase))) (xi (f64* mag (math/sin phase))))
+      (cond ((f64= mag 0.0) rr)
+        ((fx>= b 0) (ac-res-rhs (ac-res-branch rr z w p n b) w b xr xi))
+        ((fx= p n) rr)
+        (t (ac-res-rhs (ac-res-rhs rr w p (f64- 0.0 xr) (f64- 0.0 xi)) w n xr xi)))))
+
+  ;; Evaluates one device's exact A*z - b residual directly (fallback when stricter static-matrix check fails).
+  (def- ac-res-device ((rr !f64-vec) (z f64-vec) (w i64) (x f64-vec) (omega f64) (d nl/SpiceDevice) (b i64)) -> !f64-vec
+    (let* ((a (nl/spicedevice-params d)) (v (f64-vec-ref a 0)) (p (lane (nl/spicedevice-p d))) (n (lane (nl/spicedevice-n d)))
+           (cp (lane (nl/spicedevice-cp d))) (cn (lane (nl/spicedevice-cn d))))
+      (case (nl/spicedevice-kind d)
+        ((r) (ac-res-curr rr z w p n p n (f64/ 1.0 v) 0.0))
+        ((c) (ac-res-curr rr z w p n p n 0.0 (f64* omega v)))
+        ((l) (ac-res-coeff (ac-res-branch rr z w p n b) z w b b 0.0 (f64- 0.0 (f64* omega v))))
+        ((e) (ac-res-diff (ac-res-branch rr z w p n b) z w b cp cn (f64- 0.0 v) 0.0))
+        ((g) (ac-res-curr rr z w p n cp cn v 0.0))
+        ((v) (if (f64= (f64-vec-ref a 1) 0.0) (ac-res-branch rr z w p n b) (ac-res-source rr z w a p n b)))
+        ((i) (ac-res-source rr z w a p n -1))
+        ((d) (let* ((rs (f64-vec-ref a 3)) (vj (f64- (volt-m x p n) (f64* rs (f64-vec-ref x b)))))
+               (bind (_ gd) (shockley a vj)
+                 (let (((y !f64-vec) (ac-res-coeff (ac-res-coeff rr z w p b 1.0 0.0) z w n b -1.0 0.0)))
+                   (ac-res-coeff (ac-res-diff y z w b p n (f64- 0.0 gd) 0.0) z w b b (f64+ 1.0 (f64* rs gd)) 0.0)))))
+        ((nmos) (let* ((rev (f64< (volt-m x p n) 0.0)) (dd (if rev n p)) (ss (if rev p n)))
+                  (bind (_ gm gd) (channel a 1.0 (volt-m x cp ss) (volt-m x dd ss))
+                    (ac-res-curr (ac-res-curr rr z w dd ss dd ss gd 0.0) z w dd ss cp ss gm 0.0))))
+        ((pmos) (let* ((rev (f64< (f64- 0.0 (volt-m x p n)) 0.0)) (dd (if rev n p)) (ss (if rev p n)))
+                  (bind (_ gm gd) (channel a -1.0 (volt-m x cp ss) (volt-m x dd ss))
+                    (ac-res-curr (ac-res-curr rr z w dd ss dd ss gd 0.0) z w dd ss cp ss gm 0.0))))
+        (else rr))))
+
+  ;; Accumulates A*z - b over all devices into rr[0..w-1] and scales into rr[w..2w-1].
+  (def- ac-res-all ((rr !f64-vec) (z f64-vec) (w i64) (x f64-vec) (omega f64)
+                    (ds (vec nl/SpiceDevice)) (bs i64-vec) (i i64)) -> f64-vec
+    (if (fx>= i (len ds)) rr
+      (ac-res-all (ac-res-device rr z w x omega (at ds i) (i64-vec-ref bs i)) z w x omega ds bs (fx+ i 1))))
+
+  ;; Verifies every complex AC residual row against its 5e-13 + scale tolerance.
+  (def- ac-res-ok? ((rr f64-vec) (w i64) (row i64)) -> bool
+    (or (fx>= row w)
+      (let ((s (f64-vec-ref rr row)) (sc (f64-vec-ref rr (fx+ w row))))
+        (and (fin-v s) (fin-v sc) (fle-v (fabs-v s) (f64+ 5e-13 sc)) (ac-res-ok? rr w (fx+ row 1))))))
+
+  ;; Interleaves split (zr, zi) solution from cws (unpermuting via perm if banded) into a 2*m vector for fallback verify.
+  (def- interleave-z ((cws &f64-vec) (perm (? i32-vec)) (zr-off i64) (zi-off i64)
+                      (out !f64-vec) (i i64) (m i64)) -> f64-vec
+    (if (fx>= i m) out
+      (let ((k (fxshl i 1)) (pi (map-eq perm i)))
+        (interleave-z cws perm zr-off zi-off
+          (f64-vec-set (f64-vec-set out k (f64-vec-ref cws (fx+ zr-off pi)))
+            (fx+ k 1) (f64-vec-ref cws (fx+ zi-off pi))) (fx+ i 1) m))))
+
+  ;; Device-level AC residual fallback check (runs only if the stricter matrix-level check fails).
+  (def- ac-verify-fallback ((c nl/SpiceCircuit) (l nl/SpiceLayout) (x f64-vec) (cws &f64-vec)
+                            (perm (? i32-vec)) (zr-off i64) (zi-off i64) (omega f64) (m i64)) -> bool
+    (let* ((w (fxshl m 1)) (z (interleave-z cws perm zr-off zi-off (f64-vec-make w 0.0) 0 m))
+           (z0 (f64-vec-ref z 0)) (z1 (f64-vec-ref z 1))
+           ((rr0 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make (fxshl w 1) 0.0) 0 z0)
+                             1 z1) w (rel-v z0)) (fx+ w 1) (rel-v z1)))
+           (rr (ac-res-all rr0 z w x omega (nl/spicecircuit-devices c) (nl/spicelayout-branches l) 0)))
+      (ac-res-ok? rr w 0)))
+
+  ;; Builds inverse permutation invp[perm[i]] = i for rare natural-order 2m x 2m AC fallback.
+  (def- invert-perm ((perm &i32-vec) (out !i32-vec) (i i64) (m i64)) -> i32-vec
+    (if (fx>= i m) out (invert-perm perm (i32-vec-set out (i32-vec-ref perm i) i) (fx+ i 1) m)))
+
+  ;; Stamps one complex entry (re + j*im) at natural (r, c) into 2m x (2m+1) real matrix mat.
+  (def- stamp-2m-cell ((mat !f64-vec) (w i64) (ws i64) (r i64) (c i64) (re f64) (im f64)) -> !f64-vec
+    (let ((r0 (fx* (fxshl r 1) ws)) (r1 (fx+ (fx* (fxshl r 1) ws) ws)))
+      (if (fx= c (fxshr w 1))
+        (let* ((k0 (fx+ r0 w)) (k1 (fx+ r1 w)) (v0 (f64+ (f64-vec-ref mat k0) re)) (v1 (f64+ (f64-vec-ref mat k1) im)))
+          (f64-vec-set (f64-vec-set mat k0 v0) k1 v1))
+        (let* ((c0 (fxshl c 1)) (c1 (fx+ c0 1)) (p00 (fx+ r0 c0)) (p01 (fx+ r0 c1)) (p10 (fx+ r1 c0)) (p11 (fx+ r1 c1))
+               (v00 (f64+ (f64-vec-ref mat p00) re)) (v01 (f64- (f64-vec-ref mat p01) im))
+               (v10 (f64+ (f64-vec-ref mat p10) im)) (v11 (f64+ (f64-vec-ref mat p11) re)))
+          (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set mat p00 v00) p01 v01) p10 v10) p11 v11)))))
+
+  ;; Stamps precomputed static nonzeros (unpermuted via invp) into natural-order 2m x (2m+1) real matrix.
+  (def- fill-2m-static ((mat !f64-vec) (invp (? i32-vec)) (sr i32-vec) (sc i32-vec) (sre f64-vec) (sim f64-vec)
+                        (m i64) (w i64) (ws i64) (i i64) (nz i64)) -> !f64-vec
+    (if (fx>= i nz) mat
+      (let* ((r (map-eq invp (i32-vec-ref sr i))) (c0 (i32-vec-ref sc i))
+             (c (if (fx= c0 m) m (map-eq invp c0))))
+        (fill-2m-static (stamp-2m-cell mat w ws r c (f64-vec-ref sre i) (f64-vec-ref sim i))
+          invp sr sc sre sim m w ws (fx+ i 1) nz))))
+
+  ;; Stamps reactive C/L entries (unpermuted via invp) into natural-order 2m x (2m+1) real matrix.
+  (def- fill-2m-reactive ((mat !f64-vec) (invp (? i32-vec)) (rk i32-vec) (rp i32-vec) (rn i32-vec) (rv f64-vec)
+                          (w i64) (ws i64) (i i64) (nr i64) (omega f64)) -> !f64-vec
+    (if (fx>= i nr) mat
+      (let ((k (i32-vec-ref rk i)) (v (f64* omega (f64-vec-ref rv i))))
+        (if (fx= k 1)
+          (let ((b (map-eq invp (i32-vec-ref rp i))))
+            (fill-2m-reactive (stamp-2m-cell mat w ws b b 0.0 (f64- 0.0 v)) invp rk rp rn rv w ws (fx+ i 1) nr omega))
+          (let ((p (map-eq invp (i32-vec-ref rp i))) (n (map-eq invp (i32-vec-ref rn i))))
+            (if (fx= p n)
+              (fill-2m-reactive mat invp rk rp rn rv w ws (fx+ i 1) nr omega)
+              (let* (((m1 !f64-vec) (if (fx= p 0) mat (stamp-2m-cell mat w ws p p 0.0 v)))
+                     ((m2 !f64-vec) (if (fx= n 0) m1 (stamp-2m-cell m1 w ws n n 0.0 v)))
+                     ((m3 !f64-vec) (if (or (fx= p 0) (fx= n 0)) m2
+                                      (stamp-2m-cell (stamp-2m-cell m2 w ws p n 0.0 (f64- 0.0 v))
+                                        w ws n p 0.0 (f64- 0.0 v)))))
+                (fill-2m-reactive m3 invp rk rp rn rv w ws (fx+ i 1) nr omega))))))))
+
+  ;; Copies natural-order 2m real solution into cws[zr-off..zi-off+m) mapped through perm.
+  (def- copy-2m-perm ((mat &f64-vec) (perm (? i32-vec)) (cws !f64-vec) (m i64) (sz i64) (i i64)) -> !f64-vec
+    (if (fx>= i m) (f64-vec-set cws (fx+ (fxshl sz 1) (fx* 7 m)) 0.0)
+      (let* ((w (fxshl m 1)) (ws (fx+ w 1)) (zr-off (fx+ (fxshl sz 1) m)) (zi-off (fx+ zr-off m))
+             (pi (map-eq perm i)) (re (f64-vec-ref mat (fx+ (fx* (fxshl i 1) ws) w)))
+             (im (f64-vec-ref mat (fx+ (fx* (fx+ (fxshl i 1) 1) ws) w))))
+        (copy-2m-perm mat perm (f64-vec-set (f64-vec-set cws (fx+ zr-off pi) re) (fx+ zi-off pi) im) m sz (fx+ i 1)))))
+
+  ;; Exact natural-order 2m x 2m real AC fallback when banded/complex LU hits singularity or residual drift.
+  (def- ac-solve-real-2m-fb ((prep AcPrep) (cws !f64-vec) (sz i64) (omega f64)) -> !f64-vec
+    (let* ((m (acprep-m prep)) (w (fxshl m 1)) (ws (fx+ w 1)) (st-off (fx+ (fxshl sz 1) (fx* 7 m)))
+           (alen (if (fx<= w 16) (fx+ (fx* w ws) w) (fx* w ws))))
+      (if (fx> alen 33554432) (f64-vec-set cws st-off 1.0)
+        (let* ((perm (acprep-perm prep))
+               (invp (if perm (invert-perm perm (i32-vec-make m 0) 0 m) nil))
+               ((m0 !f64-vec) (fill-2m-static (f64-vec-make alen 0.0) invp (acprep-sr prep) (acprep-sc prep)
+                                (acprep-sre prep) (acprep-sim prep) m w ws 0 (i32-vec-len (acprep-sr prep))))
+               ((m1 !f64-vec) (fill-2m-reactive m0 invp (acprep-rk prep) (acprep-rp prep) (acprep-rn prep)
+                                (acprep-rv prep) w ws 0 (i32-vec-len (acprep-rk prep)) omega))
+               ((m2 !f64-vec) (if (fx<= w 16) (drow-scales m1 (fx* w ws) 0 0 w 0.0)
+                                (srow-scales-scan m1 (i32-vec-make (fx+ (fxshl w 2) 4) -1) w 0 0 0 -1 0.0)))
+               (st (f64-vec-ref m2 0)))
+          (if (not (f64= st 0.0)) (f64-vec-set cws st-off st) (copy-2m-perm m2 perm cws m sz 0))))))
+
+  ;; Division-free 24-term Horner atan(x)/x on |x| <= sqrt(2)-1 matching the exact 24-term Taylor series.
+  (def- atan-unit ((z f64)) -> f64
+    (let* ((rotate (f64> z 0.41421356237309503)) (x (if rotate (f64/ (f64- z 1.0) (f64+ z 1.0)) z))
+           (xx (f64* x x))
+           (p1 (f64+ 0.047619047619047616 (f64* xx (f64+ -0.043478260869565216 (f64* xx (f64+ 0.04
+                 (f64* xx (f64+ -0.037037037037037035 (f64* xx (f64+ 0.034482758620689655 (f64* xx (f64+ -0.03225806451612903
+                 (f64* xx (f64+ 0.030303030303030304 (f64* xx (f64+ -0.02857142857142857 (f64* xx (f64+ 0.02702702702702703
+                 (f64* xx (f64+ -0.02564102564102564 (f64* xx (f64+ 0.024390243902439025 (f64* xx (f64+ -0.023255813953488372
+                 (f64* xx (f64+ 0.022222222222222223 (f64* xx -0.02127659574468085)))))))))))))))))))))))))))
+           (p (f64+ 1.0 (f64* xx (f64+ -0.3333333333333333 (f64* xx (f64+ 0.2 (f64* xx (f64+ -0.14285714285714285
+                (f64* xx (f64+ 0.1111111111111111 (f64* xx (f64+ -0.09090909090909091 (f64* xx (f64+ 0.07692307692307693
+                (f64* xx (f64+ -0.06666666666666667 (f64* xx (f64+ 0.058823529411764705 (f64* xx (f64+ -0.05263157894736842
+                (f64* xx p1))))))))))))))))))))))
+      (f64+ (if rotate 0.7853981633974483 0.0) (f64* x p))))
+
+  ;; Computes atan2 in degrees; phase of a zero transfer is reported as zero by convention.
+  (def- phase-deg ((x f64) (y f64)) -> f64
+    (if (and (f64= x 0.0) (f64= y 0.0)) 0.0
+      (let* ((a (fabs-v x)) (b (fabs-v y))
+             (p (if (f64> b a) (f64- 1.5707963267948966 (atan-unit (f64/ a b))) (atan-unit (f64/ b a))))
+             (q (if (f64< x 0.0) (f64- 3.141592653589793 p) p)))
+        (f64* 57.29577951308232 (if (f64< y 0.0) (f64- 0.0 q) q)))))
+
+  ;; Uses a scaled norm in log space; even a subnormal probe is measured without squaring it directly.
+  (def- decibels ((x f64) (y f64)) -> f64
+    (let* ((a (fabs-v x)) (b (fabs-v y)) (hi (if (f64> a b) a b)) (lo (if (f64> a b) b a)))
+      (if (f64= hi 0.0) (f64/ -1.0 0.0)
+        (let ((q (f64/ lo hi)))
+          (f64* 8.685889638065037 (f64+ (math/log hi) (f64* 0.5 (math/log (f64+ 1.0 (f64* q q))))))))))
+
+  ;; Stores logarithmic grid endpoints in the original frequency space for exact inclusion.
+  (struct Sweep (start f64) (stop f64) (log-start f64) (log-stop f64) (logarithmic bool))
+
+  ;; Bundles immutable AC sweep parameters cleanly for ac-loop.
+  (struct AcCtx (c nl/SpiceCircuit) (l nl/SpiceLayout) (x f64-vec) (prep AcPrep) (s Sweep) (p i64) (n i64) (count i64))
+
+  ;; Evaluates the grid lazily to avoid an extra vector allocation.
+  (def- frequency ((s Sweep) (i i64) (n i64)) -> f64
+    (cond ((fx= i 0) (sweep-start s)) ((fx= i (fx- n 1)) (sweep-stop s))
+      ((sweep-logarithmic s) (math/exp (lerp (sweep-log-start s) (sweep-log-stop s) i n)))
+      (t (lerp (sweep-start s) (sweep-stop s) i n))))
+
+  ;; Sweeps all frequencies reusing one packed complex workspace cws (zero per-point matrix or meta allocations).
+  (def- ac-loop ((ctx AcCtx) (cws !f64-vec) (i i64) (out (!vec SpiceAC))) -> (r/Result (vec SpiceAC) str)
+    (let ((count (acctx-count ctx)))
+      (if (fx>= i count) (r/Ok out)
+        (let* ((hz (frequency (acctx-s ctx) i count)) (omega (f64* 6.283185307179586 hz)))
+          (if (not (and (fin-v omega) (f64> omega 0.0)))
+            (r/Err "spice: unusable angular frequency")
+            (let* ((prep (acctx-prep ctx)) (m (acprep-m prep)) (bw (acprep-bw prep)) (sb (acprep-sb prep))
+                   (sz (fx* m sb)) (sz2 (fxshl sz 1))
+                   (zr-off (fx+ sz2 m)) (zi-off (fx+ zr-off m))
+                   (rr-off (fx+ zi-off m)) (ri-off (fx+ rr-off m))
+                   (sr-off (fx+ ri-off m)) (si-off (fx+ sr-off m)) (st-off (fx+ si-off m))
+                   (rk (acprep-rk prep)) (rp (acprep-rp prep)) (rn (acprep-rn prep)) (rv (acprep-rv prep))
+                   (nr (i32-vec-len rk)))
+              (if (not (acprep-base-ok prep))
+                (r/Err "spice: non-finite MNA matrix")
+                (let* (((w0 !f64-vec) (copy-f64 (acprep-bscales prep) 0
+                                        (copy-f64 (acprep-base prep) 0 (f64-vec-set cws st-off 0.0) 0 0 sz2) sz2 0 m))
+                       ((w1 !f64-vec) (c-stamp-reactive w0 m bw sb sz omega rk rp rn rv 0 nr)))
+                  (if (or (not (f64= (f64-vec-ref w1 st-off) 0.0)) (not (fin-v (norm-slice w1 sz2 0 m 0.0))))
+                    (r/Err "spice: non-finite MNA matrix")
+                    (let* (((w2a !f64-vec) (if (fx>= bw 0) (cb-factor w1 m bw sb sz 0) (ac-solve-real-2m-fb prep w1 sz omega)))
+                           (st0 (f64-vec-ref w2a st-off))
+                           ((w2 !f64-vec) (if (and (fx>= bw 0) (f64= st0 1.0)) (ac-solve-real-2m-fb prep w2a sz omega) w2a))
+                           (st (f64-vec-ref w2 st-off)))
+                      (if (not (f64= st 0.0))
+                        (r/Err (status-err st))
+                        (let* (((w3 !f64-vec) (zero-f64 w2 rr-off st-off))
+                               ((w4 !f64-vec) (cverify-static w3 (acprep-sr prep) (acprep-sc prep) (acprep-sre prep)
+                                                (acprep-sim prep) m sz2 0 (i32-vec-len (acprep-sr prep))))
+                               ((w5 !f64-vec) (cverify-reactive w4 rk rp rn rv m sz2 0 nr omega))
+                               (perm (acprep-perm prep))
+                               (ok0 (or (cverify-ok? w5 rr-off ri-off sr-off si-off 0 m)
+                                        (ac-verify-fallback (acctx-c ctx) (acctx-l ctx) (acctx-x ctx) w5 perm zr-off zi-off omega m)))
+                               ((w6 !f64-vec) (if (and (not ok0) (fx>= bw 0) (f64= st0 0.0))
+                                                (ac-solve-real-2m-fb prep w5 sz omega) w5))
+                               (ok (or ok0 (and (f64= (f64-vec-ref w6 st-off) 0.0)
+                                             (ac-verify-fallback (acctx-c ctx) (acctx-l ctx) (acctx-x ctx) w6 perm zr-off zi-off omega m)))))
+                          (if (not ok)
+                            (r/Err "spice: AC residual exceeds tolerance")
+                            (let* ((pp (map-eq perm (acctx-p ctx))) (pn (map-eq perm (acctx-n ctx)))
+                                   (re (f64- (f64-vec-ref w6 (fx+ zr-off pp)) (f64-vec-ref w6 (fx+ zr-off pn))))
+                                   (im (f64- (f64-vec-ref w6 (fx+ zi-off pp)) (f64-vec-ref w6 (fx+ zi-off pn)))))
+                              (if (and (fin-v re) (fin-v im))
+                                (ac-loop ctx w6 (fx+ i 1) (put out i (make-spiceac hz re im (decibels re im) (phase-deg re im))))
+                                (r/Err "spice: non-finite differential AC voltage"))))))))))))))))
+
+  ;; Only nonlinear AC needs a DC reference; linear capacitor-only networks can still have a valid AC solution.
+  (def- ac-bias ((c nl/SpiceCircuit) (limits nl/SpiceLimits) (l nl/SpiceLayout)) -> (r/Result f64-vec str)
+    (if (not (nl/spicelayout-nonlinear l)) (r/Ok (f64-vec-make 0 0.0))
+      (match (spice-dc-op c limits)
+        ((r/Err e) (r/Err e)) ((r/Ok op) (r/Ok (spiceop-solution op))))))
+
+  ;; Returns a linear or logarithmic Bode sweep of V(p)-V(n) with independent AC source phasors.
+  (def spice-ac-sweep ((c nl/SpiceCircuit) (limits nl/SpiceLimits) (start f64) (stop f64) (count int)
+                      (logarithmic bool) (p int) (n int)) -> (r/Result (vec SpiceAC) str)
+    (let ((nodes (len (nl/spicecircuit-names c))))
+      (cond
+        ((not (and (sweep-count-ok count limits) (fin-v start) (fin-v stop)
+                (f64> start 0.0) (fge-v stop start) (fixnump p) (fixnump n) (>= p 0) (>= n 0) (< p nodes) (< n nodes)))
+         (r/Err "spice: bad AC sweep bounds or probe"))
+        ((> count (fx/ (lane (nl/spicelimits-cells limits)) 5))
+         (r/Err "spice: AC sweep storage exceeds limit"))
+        (t
+         (match (nl/spice-layout c limits t)
+           ((r/Err e) (r/Err e))
+           ((r/Ok l)
+            (match (ac-bias c limits l)
+              ((r/Err e) (r/Err e))
+              ((r/Ok x)
+               (let* ((prep (prepare-ac c l x)) (m (acprep-m prep)) (sz (fx* m (acprep-sb prep)))
+                      (sw (make-sweep start stop (math/log start) (math/log stop) logarithmic))
+                      (ctx (make-acctx c l x prep sw (lane p) (lane n) (lane count)))
+                      ((cws !f64-vec) (f64-vec-make (fx+ (fx+ (fxshl sz 1) (fx* 7 m)) 1) 0.0)))
+                 (ac-loop ctx cws 0 (vec-make (lane count) (make-spiceac 0.0 0.0 0.0 0.0 0.0)))))))))))))

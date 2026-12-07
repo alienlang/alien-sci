@@ -1,0 +1,578 @@
+;;; Closed-contour linear-vorticity aerodynamics, with an independent conformal-flow oracle.
+(module aero_panel
+  (import result :as r)
+  (import ml.math_pure :as m)
+  (import geo_ellipsoid :as geo)
+  (import linalg_core :as lc)
+  (export AeroLimits aero-limits aero-default-limits aero-workspace?
+          aero-dense-solve aero-naca4 aero-joukowski aero-joukowski-exact
+          AeroPanel aeropanel-strength aeropanel-cp aeropanel-tangent aeropanel-cl aeropanel-cl-gamma aeropanel-cm
+          aero-panel-solve aero-panel-velocity)
+
+  ;; Cap the largest contiguous workspace, including the columns appended to a dense system.
+  (struct AeroLimits (lanes int))
+  ;; Vertices and the two-sided endpoint vortex strengths back the off-body field evaluator.
+  (struct AeroPanel (vertices f64-vec) (strength f64-vec) (alpha f64)
+                    (cp f64-vec) (tangent f64-vec) (cl f64) (cl-gamma f64) (cm f64))
+
+  ;; Refine a type only after the physical representation has been checked.
+  (def- (narrow a b) ((x a)) -> b (let ((i 1)) (vec-ref (vec 0 x) i)))
+
+  ;; Reject boxed wide integers before any fixnum operation, including on reader-built records.
+  (def- (lane-count a) ((x a)) -> i64
+    (if (fixnump x)
+      (let (((n i64) (narrow x))) (if (and (fx> n 0) (fx<= n 33554432)) n 0)) 0))
+
+  ;; Offer a custom allocation policy without exposing the unchecked constructor.
+  (def aero-limits ((lanes int)) -> (r/Result AeroLimits str)
+    (if (fx> (lane-count lanes) 0) (r/Ok (make-aerolimits lanes)) (r/Err "aero: invalid workspace limit")))
+
+  ;; The default allows one million f64 lanes in any contiguous work array.
+  (def aero-default-limits () -> AeroLimits (make-aerolimits 1048576))
+
+  ;; Require an exact tag and size before inspecting a possibly forged policy slot.
+  (def- (budget a) ((lim a)) -> i64
+    (if (aerolimits-p lim)
+      (let (((xs (vec a)) (narrow lim))) (lane-count (at xs 1))) 0))
+
+  ;; Divide before multiplying, even if either dimension is attacker-controlled.
+  (def (aero-workspace? a) ((rows int) (cols int) (lim a)) -> bool
+    (let ((i (lane-count rows)) (j (lane-count cols)) (b (budget lim)))
+      (and (fx> i 0) (fx> j 0) (fx<= i (fx/ b j)))))
+
+  ;; Scalar f64 lane, used in the fixed layout of the work arrays.
+  (defmacro v (a i) `(f64-vec-ref ,a ,i))
+
+  ;; Evaluate an operand once when squaring it.
+  (defmacro sq (x) `(let ((v# ,x)) (f64* v# v#)))
+
+  ;; Dot product in a fixed evaluation order; do not contract across architectures.
+  (defmacro dot (x y a b) `(f64+ (f64* ,x ,a) (f64* ,y ,b)))
+
+  ;; Ordered absolute value leaves NaN invalid in bounds checks.
+  (defmacro abs (x) `(let ((v# ,x)) (if (f64< v# 0.0) (f64- 0.0 v#) v#)))
+
+  ;; Pack f64 literals into a read-only little-endian byte table at expansion time for 1-insn movsd loads.
+  (defmacro pack-f64 (&rest ws)
+    (let ((go (lambda (self xs acc)
+                (if (null xs) (bytes-concat (reverse acc))
+                  (self self (cdr xs) (cons (bytes-u64 (f64->bits (car xs))) acc))))))
+      (go go ws nil)))
+
+  ;; fdlibm atan polynomial constants (s1: indices 0..5, s2: indices 6..10), exact match with geo_ellipsoid.
+  (defmacro atan-tab ()
+    `(pack-f64 3.33333333333329318027e-01 1.42857142725034663711e-01 9.09088713343650656196e-02
+               6.66107313738753120669e-02 4.97687799461593236017e-02 1.62858201153657823623e-02
+               -1.99999999998764832476e-01 -1.11111104054623557880e-01 -7.69187620504482999495e-02
+               -5.83357013379057348645e-02 -3.65315727442169155270e-02))
+
+  ;; Inline fdlibm atan polynomial using exact 11-term Horner order (100% bit-exact with geo-atan-poly-m).
+  (defmacro atan-poly-fast (x)
+    `(let* ((t# (atan-tab)) (x# ,x) (z# (f64* x# x#)) (w# (f64* z# z#))
+            (a5# (f64+ (bytes-f64-at t# 32) (f64* w# (bytes-f64-at t# 40))))
+            (a4# (f64+ (bytes-f64-at t# 24) (f64* w# a5#)))
+            (a3# (f64+ (bytes-f64-at t# 16) (f64* w# a4#)))
+            (a2# (f64+ (bytes-f64-at t# 8) (f64* w# a3#)))
+            (s1# (f64* z# (f64+ (bytes-f64-at t# 0) (f64* w# a2#))))
+            (b4# (f64+ (bytes-f64-at t# 72) (f64* w# (bytes-f64-at t# 80))))
+            (b3# (f64+ (bytes-f64-at t# 64) (f64* w# b4#)))
+            (b2# (f64+ (bytes-f64-at t# 56) (f64* w# b3#)))
+            (s2# (f64* w# (f64+ (bytes-f64-at t# 48) (f64* w# b2#)))))
+       (f64* x# (f64+ s1# s2#))))
+
+  ;; Shared polynomial kernel for slow-path atan reduction branches (avoids 5x code bloat).
+  (def- atan-poly-k ((x f64)) -> f64 (atan-poly-fast x))
+
+  ;; Private nonnegative atan reduction using the shared polynomial kernel.
+  (def- atan-pos-k ((x f64)) -> f64 (geo/geo-atan-pos-m x atan-poly-k))
+
+  ;; Full C99 atan2 fallback for non-first-octant, zero, infinite, and NaN arguments.
+  (def- atan2-slow ((y f64) (x f64)) -> f64 (geo/geo-atan2-m y x atan-pos-k))
+
+  ;; Four-quadrant arctangent with a single-guard fast path for the dominant panel regime (x > 0, 0 < |y|/x < 0.4375).
+  ;; Any NaN, +Inf y, or y == 0 makes (and (f64> q 0.0) (f64< q 0.4375)) false and routes cleanly to atan2-slow.
+  (def- atan2-k ((y f64) (x f64)) -> f64
+    (if (f64> x 0.0)
+      (let* ((ay (if (f64< y 0.0) (f64- 0.0 y) (f64- y 0.0)))
+             (q (f64/ ay x)))
+        (if (and (f64> q 0.0) (f64< q 0.4375))
+          (let ((r (f64- q (atan-poly-fast q))))
+            (if (f64< y 0.0) (f64* -1.0 r) (f64- r 0.0)))
+          (atan2-slow y x)))
+      (atan2-slow y x)))
+
+  ;; Remove redundant log-f macro: direct f64* consumes m/log immediately without an extra multiply.
+  ;; Select the greatest-magnitude pivot in one column (first wins on ties).
+  (def- pivot ((a &f64-vec) (s i64) (n i64) (k i64) (i i64) (p i64) (best f64)) -> i64
+    (if (fx>= i n) p
+      (let ((x (abs (v a (fx+ (fx* i s) k)))))
+        (if (f64> x best) (pivot a s n k (fx+ i 1) i x) (pivot a s n k (fx+ i 1) p best)))))
+
+  ;; Swap the active row suffix, including all right-hand sides.
+  (def- swap-rows ((a !f64-vec) (i0 i64) (j0 i64) (j i64) (cnt i64)) -> !f64-vec
+    (if (fx>= j cnt) a
+      (let* ((pi (fx+ i0 j)) (pj (fx+ j0 j)) (x (v a pi)) (y (v a pj))
+             ((b !f64-vec) (f64-vec-set a pi y)))
+        (swap-rows (f64-vec-set b pj x) i0 j0 (fx+ j 1) cnt))))
+
+  ;; Stage the active pivot row suffix into piv[pad..pad+cnt-1] with pad leading zeros so row-update needs no remainder.
+  (def- copy-piv-pad ((a &f64-vec) (piv !f64-vec) (src i64) (pad i64) (j i64) (cnt i64)) -> !f64-vec
+    (cond
+      ((fx<= (fx+ j 4) cnt)
+       (let ((s0 (fx+ src j)) (p0 (fx+ pad j)))
+         (copy-piv-pad a
+           (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set piv p0 (v a s0)) (fx+ p0 1) (v a (fx+ s0 1)))
+                          (fx+ p0 2) (v a (fx+ s0 2))) (fx+ p0 3) (v a (fx+ s0 3)))
+           src pad (fx+ j 4) cnt)))
+      ((fx< j cnt)
+       (copy-piv-pad a (f64-vec-set piv (fx+ pad j) (v a (fx+ src j))) src pad (fx+ j 1) cnt))
+      (t piv)))
+
+  ;; Zero leading lanes [i, pad) of the pivot staging buffer so padded 8-wide elimination leaves earlier columns exact.
+  (def- zero-pad ((piv !f64-vec) (i i64) (pad i64)) -> !f64-vec
+    (if (fx>= i pad) piv (zero-pad (f64-vec-set piv i 0.0) (fx+ i 1) pad)))
+
+  ;; Two-latch 8x SLP row elimination (invariant factor as 2nd operand hoists broadcast outside the inner loop!).
+  (def- row-update-8 ((a !f64-vec) (piv &f64-vec) (dst i64) (j i64) (cnt i64) (factor f64)) -> !f64-vec
+    (cond
+      ((fx<= (fx+ j 8) cnt)
+       (let* ((d0 (fx+ dst j)) (d1 (fx+ d0 1)) (d2 (fx+ d0 2)) (d3 (fx+ d0 3))
+              (d4 (fx+ d0 4)) (d5 (fx+ d0 5)) (d6 (fx+ d0 6)) (d7 (fx+ d0 7))
+              (x0 (f64- (v a d0) (f64* (v piv j) factor)))
+              (x1 (f64- (v a d1) (f64* (v piv (fx+ j 1)) factor)))
+              (x2 (f64- (v a d2) (f64* (v piv (fx+ j 2)) factor)))
+              (x3 (f64- (v a d3) (f64* (v piv (fx+ j 3)) factor)))
+              (x4 (f64- (v a d4) (f64* (v piv (fx+ j 4)) factor)))
+              (x5 (f64- (v a d5) (f64* (v piv (fx+ j 5)) factor)))
+              (x6 (f64- (v a d6) (f64* (v piv (fx+ j 6)) factor)))
+              (x7 (f64- (v a d7) (f64* (v piv (fx+ j 7)) factor))))
+         (row-update-8
+           (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set
+             (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set a d0 x0) d1 x1) d2 x2) d3 x3)
+             d4 x4) d5 x5) d6 x6) d7 x7)
+           piv dst (fx+ j 8) cnt factor)))
+      ((fx< j cnt)
+       (let* ((d0 (fx+ dst j)) (x0 (f64- (v a d0) (f64* (v piv j) factor))))
+         (row-update-8 (f64-vec-set a d0 x0) piv dst (fx+ j 1) cnt factor)))
+      (t a)))
+
+  ;; Two-latch 4x SLP row elimination for medium tails (32 <= tot < 64) with hoisted factor broadcast.
+  (def- row-update-4 ((a !f64-vec) (piv &f64-vec) (dst i64) (j i64) (cnt i64) (factor f64)) -> !f64-vec
+    (cond
+      ((fx<= (fx+ j 4) cnt)
+       (let* ((d0 (fx+ dst j)) (d1 (fx+ d0 1)) (d2 (fx+ d0 2)) (d3 (fx+ d0 3))
+              (x0 (f64- (v a d0) (f64* (v piv j) factor)))
+              (x1 (f64- (v a d1) (f64* (v piv (fx+ j 1)) factor)))
+              (x2 (f64- (v a d2) (f64* (v piv (fx+ j 2)) factor)))
+              (x3 (f64- (v a d3) (f64* (v piv (fx+ j 3)) factor))))
+         (row-update-4 (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set a d0 x0) d1 x1) d2 x2) d3 x3)
+           piv dst (fx+ j 4) cnt factor)))
+      ((fx< j cnt)
+       (let* ((d0 (fx+ dst j)) (x0 (f64- (v a d0) (f64* (v piv j) factor))))
+         (row-update-4 (f64-vec-set a d0 x0) piv dst (fx+ j 1) cnt factor)))
+      (t a)))
+
+  ;; Two-latch 2x SLP row elimination for small tails (16 <= tot < 32) with hoisted factor broadcast.
+  (def- row-update-2 ((a !f64-vec) (piv &f64-vec) (dst i64) (j i64) (cnt i64) (factor f64)) -> !f64-vec
+    (cond
+      ((fx<= (fx+ j 2) cnt)
+       (let* ((d0 (fx+ dst j)) (d1 (fx+ d0 1))
+              (x0 (f64- (v a d0) (f64* (v piv j) factor)))
+              (x1 (f64- (v a d1) (f64* (v piv (fx+ j 1)) factor))))
+         (row-update-2 (f64-vec-set (f64-vec-set a d0 x0) d1 x1) piv dst (fx+ j 2) cnt factor)))
+      ((fx< j cnt)
+       (let* ((d0 (fx+ dst j)) (x0 (f64- (v a d0) (f64* (v piv j) factor))))
+         (row-update-2 (f64-vec-set a d0 x0) piv dst (fx+ j 1) cnt factor)))
+      (t a)))
+
+  ;; Scalar row elimination fallback for small tails (< 16) or first unpadded columns.
+  (def- row-update-1 ((a !f64-vec) (piv &f64-vec) (dst i64) (j i64) (cnt i64) (factor f64)) -> !f64-vec
+    (if (fx>= j cnt) a
+      (let* ((d0 (fx+ dst j)) (x0 (f64- (v a d0) (f64* (v piv j) factor))))
+        (row-update-1 (f64-vec-set a d0 x0) piv dst (fx+ j 1) cnt factor))))
+
+  ;; Eliminate rows below pivot using 6 int/ptr register args (0 TLS spills, 0 imul) for exact 8-multiple tot >= 64.
+  (def- elim-8 ((a !f64-vec) (piv &f64-vec) (s i64) (tot i64) (idx i64) (dst i64) (pk f64)) -> !f64-vec
+    (if (fx>= idx (len a)) a
+      (let ((f (f64/ (v a idx) pk)))
+        (elim-8 (row-update-8 a piv dst 0 tot f) piv s tot (fx+ idx s) (fx+ dst s) pk))))
+
+  ;; Eliminate rows below pivot for exact 4-multiple tot in [32, 64) or early columns where pad8 > k+1.
+  (def- elim-4 ((a !f64-vec) (piv &f64-vec) (s i64) (tot i64) (idx i64) (dst i64) (pk f64)) -> !f64-vec
+    (if (fx>= idx (len a)) a
+      (let ((f (f64/ (v a idx) pk)))
+        (elim-4 (row-update-4 a piv dst 0 tot f) piv s tot (fx+ idx s) (fx+ dst s) pk))))
+
+  ;; Eliminate rows below pivot for exact 2-multiple tails in [16, 32).
+  (def- elim-2 ((a !f64-vec) (piv &f64-vec) (s i64) (tot i64) (idx i64) (dst i64) (pk f64)) -> !f64-vec
+    (if (fx>= idx (len a)) a
+      (let ((f (f64/ (v a idx) pk)))
+        (elim-2 (row-update-2 a piv dst 0 tot f) piv s tot (fx+ idx s) (fx+ dst s) pk))))
+
+  ;; Eliminate rows below pivot when tot is small (< 16) or unpadded (first column).
+  (def- elim-1 ((a !f64-vec) (piv &f64-vec) (s i64) (tot i64) (idx i64) (dst i64) (pk f64)) -> !f64-vec
+    (if (fx>= idx (len a)) a
+      (let ((f (f64/ (v a idx) pk)))
+        (elim-1 (row-update-1 a piv dst 0 tot f) piv s tot (fx+ idx s) (fx+ dst s) pk))))
+
+  ;; Form U with partial pivoting; dispatches once per pivot column to 8x, 4x, 2x, or 1x single-latch SLP elimination.
+  (def- factor ((a !f64-vec) (piv !f64-vec) (s i64) (n i64) (k i64)) -> (r/Result f64-vec str)
+    (if (fx>= k n) (r/Ok a)
+      (let* ((p (pivot a s n k k k 0.0)) (i (fx+ (fx* k s) k)) (j (fx+ (fx* p s) k)) (pk (v a j)))
+        (if (not (and (not (f64= pk 0.0)) (f64= (f64- pk pk) 0.0))) (r/Err "aero: singular dense system")
+          (let* (((b !f64-vec) (if (fx= i j) a (swap-rows a i j 0 (fx- s k))))
+                 (cnt (fx- s (fx+ k 1)))
+                 (idx0 (fx+ i s))
+                 (pad8 (fxand (fx- 8 (fxand cnt 7)) 7))
+                 (pad4 (fxand (fx- 4 (fxand cnt 3)) 3))
+                 (pad2 (fxand cnt 1)))
+            (cond
+              ((and (fx>= (fx+ cnt pad8) 64) (fx<= pad8 (fx+ k 1)))
+               (let* ((tot (fx+ cnt pad8))
+                      ((pv0 !f64-vec) (zero-pad piv 0 pad8))
+                      ((pv !f64-vec) (copy-piv-pad b pv0 (fx+ i 1) pad8 0 cnt)))
+                 (factor (elim-8 b pv s tot idx0 (fx- (fx+ idx0 1) pad8) pk) pv s n (fx+ k 1))))
+              ((and (fx>= (fx+ cnt pad4) 32) (fx<= pad4 (fx+ k 1)))
+               (let* ((tot (fx+ cnt pad4))
+                      ((pv0 !f64-vec) (zero-pad piv 0 pad4))
+                      ((pv !f64-vec) (copy-piv-pad b pv0 (fx+ i 1) pad4 0 cnt)))
+                 (factor (elim-4 b pv s tot idx0 (fx- (fx+ idx0 1) pad4) pk) pv s n (fx+ k 1))))
+              ((and (fx>= (fx+ cnt pad2) 16) (fx<= pad2 (fx+ k 1)))
+               (let* ((tot (fx+ cnt pad2))
+                      ((pv0 !f64-vec) (zero-pad piv 0 pad2))
+                      ((pv !f64-vec) (copy-piv-pad b pv0 (fx+ i 1) pad2 0 cnt)))
+                 (factor (elim-2 b pv s tot idx0 (fx- (fx+ idx0 1) pad2) pk) pv s n (fx+ k 1))))
+              (t (let (((pv !f64-vec) (copy-piv-pad b piv (fx+ i 1) 0 0 cnt)))
+                   (factor (elim-1 b pv s cnt idx0 (fx+ idx0 1) pk) pv s n (fx+ k 1))))))))))
+
+  ;; Fixed-order back-substitution dot product for one right-hand side.
+  (def- back-dot ((a f64-vec) (x &f64-vec) (off i64) (rhs i64) (nr i64) (j i64) (n i64) (sum f64)) -> f64
+    (if (fx>= j n) sum
+      (back-dot a x off rhs nr (fx+ j 1) n (f64- sum (f64* (v a (fx+ off j)) (v x (fx+ (fx* j nr) rhs)))))))
+
+  ;; Fixed-order unit-stride back-substitution dot product for the common single-RHS case.
+  (def- back-dot-1 ((a f64-vec) (x &f64-vec) (off i64) (j i64) (n i64) (sum f64)) -> f64
+    (if (fx>= j n) sum
+      (back-dot-1 a x off (fx+ j 1) n (f64- sum (f64* (v a (fx+ off j)) (v x j))))))
+
+  ;; Write exactly one solved row, keeping multiple RHS results packed by row.
+  (def- back-row ((a f64-vec) (x !f64-vec) (off i64) (i i64) (n i64) (nr i64) (rhs i64)) -> !f64-vec
+    (if (fx>= rhs nr) x
+      (let* ((b (v a (fx+ (fx+ off n) rhs))) (d (v a (fx+ off i)))
+             (y (f64/ (if (fx= nr 1) (back-dot-1 a x off (fx+ i 1) n b) (back-dot a x off rhs nr (fx+ i 1) n b)) d)))
+        (back-row a (f64-vec-set x (fx+ (fx* i nr) rhs) y) off i n nr (fx+ rhs 1)))))
+
+  ;; Descend from the last row of U to the first.
+  (def- back ((a f64-vec) (x !f64-vec) (i i64) (n i64) (nr i64)) -> f64-vec
+    (if (fx< i 0) x (back a (back-row a x (fx* i (fx+ n nr)) i n nr 0) (fx- i 1) n nr)))
+
+  ;; Scan owned input without escaping its unique reference; a finite AVX2 sum certifies every lane at once.
+  (def- (finite-lanes-scan a) ((xs &f64-vec) (i i64) (n i64)) -> bool
+    (if (fx>= i n) t
+      (let ((z (v xs i))) (and (f64= (f64- z z) 0.0) (finite-lanes-scan xs (fx+ i 1) n)))))
+
+  ;; Certify finiteness via AVX2 f64-vec-sum first, falling back to a linear scan only if the sum overflows.
+  (def- (finite-lanes? a) ((xs &f64-vec) (i i64) (n i64)) -> bool
+    (let ((s (f64-vec-sum xs)))
+      (if (f64= (f64- s s) 0.0) t (finite-lanes-scan xs i n))))
+
+  ;; Share pivoted dense elimination between the surface, vortex lattice and lifting-line solvers.
+  (def (aero-dense-solve a) ((aug !f64-vec) (n int) (nrhs int) (lim a)) -> (r/Result f64-vec str)
+    (let ((i (lane-count n)) (j (lane-count nrhs)))
+      (if (not (and (fx> j 0) (aero-workspace? i (fx+ i j) lim) (fx= (len aug) (fx* i (fx+ i j)))
+                    (finite-lanes? aug 0 (len aug)))) (r/Err "aero: invalid dense system shape or values")
+        (let ((s (fx+ i j)))
+          (match (factor aug (f64-vec-make s 0.0) s i 0)
+            ((r/Err why) (r/Err why))
+            ((r/Ok u)
+             (let ((x (back u (f64-vec-make (fx* i j) 0.0) (fx- i 1) i j)))
+               (if (lc/f64-vec-all-finite-p x) (r/Ok x) (r/Err "aero: nonfinite dense solution")))))))))
+
+  ;; Stream one NACA point, reflecting the cosine coordinate so zero camber is exactly symmetric.
+  (def- naca-points ((a !f64-vec) (n i64) (i i64) (camber f64) (pos f64) (thick f64)) -> f64-vec
+    (if (fx= i n) a
+      (let* ((up (fx<= i (fx/ n 2))) (j (if up i (fx- n i)))
+             (x (f64* 0.5 (f64+ 1.0 (m/cos (f64* 6.283185307179586 (f64/ (f64 j) (f64 n)))))))
+             (q (if (f64< x pos) pos (f64- 1.0 pos))) (dx (f64- x pos)) (d (f64/ camber (sq q)))
+             (yc (f64- camber (f64* d (sq dx)))) (slope (f64* -2.0 (f64* d dx)))
+             (yt (f64* (if up 5.0 -5.0) (f64* thick
+                   (f64+ (f64* 0.2969 (f64sqrt x)) (f64* x (f64+ -0.1260 (f64* x (f64+ -0.3516
+                     (f64* x (f64+ 0.2843 (f64* x -0.1036)))))))))))
+             (yn (f64/ yt (f64sqrt (f64+ 1.0 (sq slope))))) (k (fx* 2 i))
+             ((b !f64-vec) (f64-vec-set a k (if (fx= i 0) 1.0 (f64- x (f64* slope yn)))))
+             ((c !f64-vec) (f64-vec-set b (fx+ k 1) (if (fx= i 0) 0.0 (f64+ yc yn)))))
+        (naca-points c n (fx+ i 1) camber pos thick))))
+
+  ;; Closed trailing-edge 4-digit NACA section, ordered counterclockwise starting at the cusp.
+  (def (aero-naca4 a) ((code int) (panels int) (lim a)) -> (r/Result f64-vec str)
+    (let ((n (lane-count panels)))
+      (if (not (and (fixnump code) (fx>= code 0) (fx<= code 9999) (fx>= n 8) (fx= (fxand n 1) 0)
+                    (aero-workspace? n 2 lim))) (r/Err "aero: invalid NACA code or panel count")
+        (let ((camber (fx/ code 1000)) (pos (fxmod (fx/ code 100) 10)) (thick (fxmod code 100)))
+          (if (or (fx= thick 0) (and (fx= camber 0) (not (fx= pos 0))) (and (fx> camber 0) (fx= pos 0)))
+            (r/Err "aero: invalid NACA camber position or zero thickness")
+            (r/Ok (naca-points (f64-vec-make (fx* 2 n) 0.0) n 0 (f64* 0.01 (f64 camber))
+                    (if (fx= pos 0) 0.5 (f64* 0.1 (f64 pos))) (f64* 0.01 (f64 thick)))))))))
+
+  ;; The other critical point z=-1 must lie strictly inside the generating circle.
+  (def- jouk? ((epsilon f64) (beta f64)) -> bool
+    (and (f64> epsilon 0.0) (f64< epsilon 2.0) (f64< (abs beta) 1.0)
+         (f64> (f64* (f64+ 1.0 epsilon) (m/cos beta)) 1.00000001)))
+
+  ;; Map the circle point at angle phi-beta with z+1/z, then normalize by reference chord four.
+  (def- jouk-points ((a !f64-vec) (n i64) (i i64) (radius f64) (beta f64) (cx f64) (cy f64)) -> f64-vec
+    (if (fx= i n) a
+      (let* ((angle (f64- (f64* 6.283185307179586 (f64/ (f64 i) (f64 n))) beta))
+             (x (f64+ cx (f64* radius (m/cos angle)))) (y (f64+ cy (f64* radius (m/sin angle))))
+             (z2 (dot x y x y)) (k (fx* 2 i))
+             ((b !f64-vec) (f64-vec-set a k (if (fx= i 0) 1.0 (f64+ 0.5 (f64* 0.25 (f64+ x (f64/ x z2)))))))
+             ((c !f64-vec) (f64-vec-set b (fx+ k 1) (if (fx= i 0) 0.0 (f64* 0.25 (f64- y (f64/ y z2)))))))
+        (jouk-points c n (fx+ i 1) radius beta cx cy))))
+
+  ;; Generate a conformal section with R=1+epsilon and TE circle angle -beta (radians).
+  (def (aero-joukowski a) ((epsilon f64) (beta f64) (panels int) (lim a)) -> (r/Result f64-vec str)
+    (let ((n (lane-count panels)) (radius (f64+ 1.0 epsilon)))
+      (if (not (and (fx>= n 8) (aero-workspace? n 2 lim) (jouk? epsilon beta))) (r/Err "aero: invalid Joukowski contour")
+        (r/Ok (jouk-points (f64-vec-make (fx* 2 n) 0.0) n 0 radius beta
+          (f64- 1.0 (f64* radius (m/cos beta))) (f64* radius (m/sin beta)))))))
+
+  ;; Exact lift and local Cp at circle angle phi from the cusp. Cancel the common TE zero analytically.
+  (def aero-joukowski-exact ((epsilon f64) (beta f64) (alpha f64) (phi f64)) -> (r/Result (pair f64 f64) str)
+    (if (not (and (jouk? epsilon beta) (f64< (abs alpha) 3.141592653589793)
+                  (not (f64< phi 0.0)) (or (f64< phi 6.283185307179586) (f64= phi 6.283185307179586))))
+      (r/Err "aero: invalid exact Joukowski inputs")
+      (let* ((radius (f64+ 1.0 epsilon)) (p (f64* 0.5 phi)) (t0 (f64- p beta))
+             (chord (f64* (f64* 2.0 radius) (m/sin p)))
+             (x (f64- 1.0 (f64* chord (m/sin t0)))) (y (f64* chord (m/cos t0)))
+             (speed (f64/ (f64* (f64* 2.0 (m/cos (f64- t0 alpha))) (dot x y x y))
+                      (f64* radius (f64sqrt (dot (f64+ x 1.0) y (f64+ x 1.0) y)))))
+             (cl (f64* (f64* 6.283185307179586 radius) (m/sin (f64+ alpha beta)))))
+        (r/Ok (cons cl (f64- 1.0 (sq speed)))))))
+
+  ;; Wrap the trailing-edge seam without requiring a duplicate input vertex.
+  (def- next-vertex ((k i64) (lanes i64)) -> i64 (if (fx= (fx+ k 2) lanes) 0 (fx+ k 2)))
+
+  ;; A sensible chord frame, finite vertices, strictly positive edges and counterclockwise signed area.
+  (def- contour? ((xy f64-vec) (i i64) (n i64) (area f64)) -> bool
+    (if (fx>= i n) (f64> area 1e-12)
+      (let* ((j (next-vertex i n)) (x (v xy i)) (y (v xy (fx+ i 1)))
+             (a (v xy j)) (b (v xy (fx+ j 1))) (dx (f64- a x)) (dy (f64- b y)))
+        (and (f64< (abs x) 100.0) (f64< (abs y) 100.0) (f64> (dot dx dy dx dy) 1e-26)
+          (contour? xy (fx+ i 2) n (f64+ area (f64- (f64* x b) (f64* y a))))))))
+
+  ;; Pack start point, unit tangent, length and collocation coordinates for each straight panel.
+  (def- geometry ((xy f64-vec) (g !f64-vec) (i i64) (n i64)) -> f64-vec
+    (if (fx>= i n) g
+      (let* ((k (fx* 2 i)) (j (next-vertex k (len xy))) (x (v xy k)) (y (v xy (fx+ k 1)))
+             (dx (f64- (v xy j) x)) (dy (f64- (v xy (fx+ j 1)) y)) (l (f64sqrt (dot dx dy dx dy)))
+             (p (fx* 7 i))
+             ((a !f64-vec) (f64-vec-set g p x)) ((b !f64-vec) (f64-vec-set a (fx+ p 1) y))
+             ((c !f64-vec) (f64-vec-set b (fx+ p 2) (f64/ dx l))) ((d !f64-vec) (f64-vec-set c (fx+ p 3) (f64/ dy l)))
+             ((e !f64-vec) (f64-vec-set d (fx+ p 4) l))
+             ((f !f64-vec) (f64-vec-set e (fx+ p 5) (f64+ x (f64* 0.5 dx))))
+             ((h !f64-vec) (f64-vec-set f (fx+ p 6) (f64+ y (f64* 0.5 dy)))))
+        (geometry xy h (fx+ i 1) n))))
+
+  ;; Evaluate local source velocity and first linear moment inline without boxing (values ...) tuples.
+  (defmacro with-far-source (s h l u w u1 w1 body)
+    `(let* ((x0# (f64- ,s (f64* 0.1127016653792583 ,l)))
+            (sc0# (f64/ (f64* 0.15915494309189535 ,l) (dot x0# ,h x0# ,h)))
+            (u0# (f64* x0# sc0#)) (v0# (f64* ,h sc0#))
+            (x1# (f64- ,s (f64* 0.5 ,l)))
+            (sc1# (f64/ (f64* 0.15915494309189535 ,l) (dot x1# ,h x1# ,h)))
+            (um# (f64* x1# sc1#)) (vm# (f64* ,h sc1#))
+            (x2# (f64- ,s (f64* 0.8872983346207417 ,l)))
+            (sc2# (f64/ (f64* 0.15915494309189535 ,l) (dot x2# ,h x2# ,h)))
+            (u2# (f64* x2# sc2#)) (v2# (f64* ,h sc2#))
+            (,u (dot (f64+ u0# u2#) um# 0.2777777777777778 0.4444444444444444))
+            (,w (dot (f64+ v0# v2#) vm# 0.2777777777777778 0.4444444444444444))
+            (,u1 (f64+ (dot u0# u2# 0.031306018160905086 0.24647175961687268) (f64* um# 0.2222222222222222)))
+            (,w1 (f64+ (dot v0# v2# 0.031306018160905086 0.24647175961687268) (f64* vm# 0.2222222222222222))))
+       ,body))
+
+  ;; Cold far-field 3-node Gauss-Legendre source quadrature (only reached for distant off-body queries).
+  (def- far-source-cold ((s f64) (h f64) (l f64)) -> (values f64 f64 f64 f64)
+    (with-far-source s h l u w u1 w1 (values u w u1 w1)))
+
+  ;; Bind local panel unit-source basis (u, w, u1, w1) and source tangent (txj, tyj) in raw f64 registers.
+  (defmacro with-panel-source (g p x y self txj tyj u w u1 w1 body)
+    `(let* ((p# ,p) (,txj (v ,g (fx+ p# 2))) (,tyj (v ,g (fx+ p# 3))))
+       (if ,self
+         (let ((,u 0.0) (,w -0.5) (,u1 -0.15915494309189535) (,w1 -0.25)) ,body)
+         (let* ((dx# (f64- ,x (v ,g p#))) (dy# (f64- ,y (v ,g (fx+ p# 1))))
+                (s# (dot dx# dy# ,txj ,tyj)) (h# (f64- (f64* dy# ,txj) (f64* dx# ,tyj)))
+                (l# (v ,g (fx+ p# 4))) (e# (f64- s# l#))
+                (r1# (dot s# h# s# h#)) (r2# (dot e# h# e# h#)))
+           (if (f64> r1# (f64* 268435456.0 (sq l#)))
+             (bind (u# w# u1# w1#) (far-source-cold s# h# l#)
+               (let ((,u (f64- u# 0.0)) (,w (f64- w# 0.0)) (,u1 (f64- u1# 0.0)) (,w1 (f64- w1# 0.0))) ,body))
+             (let* ((,u (f64* 0.07957747154594767 (m/log (f64/ r1# r2#))))
+                    (,w (f64* 0.15915494309189535 (atan2-k (f64* h# l#) (dot s# h# e# h#))))
+                    (a# (f64/ s# l#)) (b# (f64/ h# l#))
+                    (,u1 (f64- (dot a# b# ,u ,w) 0.15915494309189535))
+                    (,w1 (f64- (f64* a# ,w) (f64* b# ,u))))
+               ,body))))))
+
+  ;; Project rotated vortex basis onto one direction (a, b) and bind (start, end) in raw f64 registers.
+  (defmacro with-vortex-proj (txj tyj a b u w u1 w1 start end body)
+    `(let* ((t0# (dot ,a ,b ,txj ,tyj))
+            (sv# (f64- (f64* ,b ,txj) (f64* ,a ,tyj)))
+            (full# (f64- (f64* sv# ,u) (f64* t0# ,w)))
+            (,end (f64- (f64* sv# ,u1) (f64* t0# ,w1)))
+            (,start (f64- full# ,end)))
+       ,body))
+
+  ;; Every interior node is shared by adjacent linear panels; retain both one-sided TE nodes.
+  (def- aic-row ((g f64-vec) (a !f64-vec) (i i64) (n i64) (j i64) (row i64) (x f64) (y f64) (nx f64) (ny f64)
+                 (prev f64) (rhs f64)) -> !f64-vec
+    (if (fx>= j n)
+      (let (((b !f64-vec) (f64-vec-set a (fx+ row n) prev))) (f64-vec-set b (fx+ row (fx+ n 1)) rhs))
+      (with-panel-source g (fx* 7 j) x y (fx= i j) txj tyj u w u1 w1
+        (with-vortex-proj txj tyj nx ny u w u1 w1 start end
+          (aic-row g (f64-vec-set a (fx+ row j) (f64+ prev start)) i n (fx+ j 1) row x y nx ny end rhs)))))
+
+  ;; Append the exact Kutta row: gamma at the two trailing-edge endpoints sums to zero.
+  (def- assemble ((g f64-vec) (a !f64-vec) (i i64) (n i64) (ux f64) (uy f64)) -> !f64-vec
+    (let ((row (fx* i (fx+ n 2))))
+      (if (fx>= i n)
+        (let (((b !f64-vec) (f64-vec-set a row 1.0))) (f64-vec-set b (fx+ row n) 1.0))
+        (let* ((p (fx* 7 i)) (x (v g (fx+ p 5))) (y (v g (fx+ p 6)))
+               (nx (v g (fx+ p 3))) (ny (f64- 0.0 (v g (fx+ p 2)))))
+          (assemble g (aic-row g a i n 0 row x y nx ny 0.0 (f64- 0.0 (dot ux uy nx ny))) (fx+ i 1) n ux uy)))))
+
+  ;; Induced velocity projected on a direction using the same nodal basis as matrix assembly.
+  (def- projected ((g f64-vec) (z f64-vec) (i i64) (j i64) (n i64) (x f64) (y f64)
+                   (a f64) (b f64) (sum f64)) -> f64
+    (if (fx>= j n) sum
+      (with-panel-source g (fx* 7 j) x y (fx= i j) txj tyj u w u1 w1
+        (with-vortex-proj txj tyj a b u w u1 w1 s e
+          (projected g z i (fx+ j 1) n x y a b (f64+ sum (dot s e (v z j) (v z (fx+ j 1)))))))))
+
+  ;; Accumulate surface tangent velocity from the pre-projected endpoint basis cached during assembly.
+  (def- projected-cached ((tv f64-vec) (z f64-vec) (trow i64) (j i64) (n i64) (sum f64)) -> f64
+    (if (fx>= j n) (f64- sum 0.0)
+      (let ((k (fx+ trow (fxshl j 1))))
+        (projected-cached tv z trow (fx+ j 1) n
+          (f64+ sum (dot (v tv k) (v tv (fx+ k 1)) (v z j) (v z (fx+ j 1))))))))
+
+  ;; Integrate pressure forces, vortex-sheet circulation and moment about (1/4,0).
+  (def- surface ((xy f64-vec) (g f64-vec) (tv f64-vec) (z f64-vec) (cp !f64-vec) (vt !f64-vec) (i i64) (n i64)
+                 (alpha f64) (ux f64) (uy f64) (cl f64) (cm f64) (circulation f64)) -> (r/Result AeroPanel str)
+    (if (fx>= i n)
+      (let ((clg (f64* -2.0 circulation)))
+        (if (and (lc/f64-finite-p cl) (lc/f64-finite-p clg) (lc/f64-finite-p cm)
+                 (finite-lanes? cp 0 n) (finite-lanes? vt 0 n))
+          (r/Ok (make-aeropanel xy z alpha cp vt cl clg cm)) (r/Err "aero: nonfinite panel solution")))
+      (let* ((p (fx* 7 i)) (tx (v g (fx+ p 2))) (ty (v g (fx+ p 3))) (l (v g (fx+ p 4)))
+             (x (v g (fx+ p 5))) (y (v g (fx+ p 6))) (u0 (dot ux uy tx ty))
+             (u (if (fx> (len tv) 0) (projected-cached tv z (fx* i (fxshl n 1)) 0 n u0)
+                  (projected g z i 0 n x y tx ty u0)))
+             (cp-i (f64- 1.0 (sq u))) (f (f64* cp-i l)) (fx0 (f64* f (f64- 0.0 ty))) (fy (f64* f tx))
+             (gi (f64* (f64* 0.5 l) (f64+ (v z i) (v z (fx+ i 1))))))
+        (surface xy g tv z (f64-vec-set cp i cp-i) (f64-vec-set vt i u) (fx+ i 1) n alpha ux uy
+          (f64+ cl (f64- (f64* fy ux) (f64* fx0 uy)))
+          (f64+ cm (f64- (f64* y fx0) (f64* (f64- x 0.25) fy))) (f64+ circulation gi)))))
+
+  ;; Carry outer panel-solve metadata out of the inner (i, j) assembly loop to minimize register spills.
+  (struct (PanelCtx a) (xy f64-vec) (alpha f64) (ux f64) (uy f64) (lim a))
+
+  ;; Out-of-loop solve and surface integration so match never creates a closure frame inside solve-cached.
+  (def- (finish-cached a) ((ctx (PanelCtx a)) (g f64-vec) (mat !f64-vec) (tv f64-vec) (n i64) (row i64))
+    -> (r/Result AeroPanel str)
+    (let* (((b !f64-vec) (f64-vec-set mat row 1.0)) ((c !f64-vec) (f64-vec-set b (fx+ row n) 1.0)))
+      (match (aero-dense-solve c (fx+ n 1) 1 (panelctx-lim ctx))
+        ((r/Err why) (r/Err why))
+        ((r/Ok z) (surface (panelctx-xy ctx) g tv z (f64-vec-make n 0.0) (f64-vec-make n 0.0) 0 n
+                    (panelctx-alpha ctx) (panelctx-ux ctx) (panelctx-uy ctx) 0.0 0.0 0.0)))))
+
+  ;; Closure-free single-pass assembly of normal AIC and endpoint tangent basis (exact bit-for-bit projected order).
+  (def- (solve-cached a) ((ctx (PanelCtx a)) (g f64-vec) (mat !f64-vec) (tv !f64-vec) (i i64) (j i64) (n i64)
+                          (row i64) (trow i64) (x f64) (y f64) (txi f64) (tyi f64) (prev f64) (rhs f64))
+    -> (r/Result AeroPanel str)
+    (cond
+      ((fx>= i n) (finish-cached ctx g mat tv n row))
+      ((fx>= j n)
+       (let* (((b !f64-vec) (f64-vec-set mat (fx+ row n) prev))
+              ((c !f64-vec) (f64-vec-set b (fx+ row (fx+ n 1)) rhs))
+              (i1 (fx+ i 1)) (row1 (fx+ row (fx+ n 2))) (trow1 (fx+ trow (fxshl n 1))))
+         (if (fx>= i1 n)
+           (finish-cached ctx g c tv n row1)
+           (let* ((p1 (fx* 7 i1)) (tx1 (v g (fx+ p1 2))) (ty1 (v g (fx+ p1 3)))
+                  (nx1 ty1) (ny1 (f64- 0.0 tx1)))
+             (solve-cached ctx g c tv i1 0 n row1 trow1 (v g (fx+ p1 5)) (v g (fx+ p1 6)) tx1 ty1 0.0
+               (f64- 0.0 (dot (panelctx-ux ctx) (panelctx-uy ctx) nx1 ny1)))))))
+      (t
+       (let ((tk (fx+ trow (fxshl j 1))))
+         (with-panel-source g (fx* 7 j) x y (fx= i j) txj tyj u w u1 w1
+           (let* ((t0t (dot txi tyi txj tyj)) (st0 (f64- (f64* tyi txj) (f64* txi tyj)))
+                  (sn0 (f64- 0.0 t0t))
+                  (fn (f64- (f64* sn0 u) (f64* st0 w))) (en (f64- (f64* sn0 u1) (f64* st0 w1)))
+                  (sn (f64- fn en))
+                  (ft (f64- (f64* st0 u) (f64* t0t w))) (et (f64- (f64* st0 u1) (f64* t0t w1)))
+                  (st (f64- ft et))
+                  ((m1 !f64-vec) (f64-vec-set mat (fx+ row j) (f64+ prev sn)))
+                  ((t1 !f64-vec) (f64-vec-set tv tk st))
+                  ((t2 !f64-vec) (f64-vec-set t1 (fx+ tk 1) et)))
+             (solve-cached ctx g m1 t2 i (fx+ j 1) n row trow x y txi tyi en rhs)))))))
+
+  ;; Solve on a unit-reference-chord CCW contour, with unit incident speed and incidence in radians.
+  (def (aero-panel-solve a) ((vertices f64-vec) (alpha f64) (lim a)) -> (r/Result AeroPanel str)
+    (let* ((size (len vertices)) (n (fx/ size 2)))
+      (if (not (and (fx>= n 8) (fx= size (fx* n 2)) (f64< (abs alpha) 3.141592653589793)
+                    (aero-workspace? n 7 lim) (aero-workspace? (fx+ n 1) (fx+ n 2) lim) (contour? vertices 0 size 0.0)))
+        (r/Err "aero: malformed panel contour, incidence or workspace")
+        (let* ((g (geometry vertices (f64-vec-make (fx* n 7) 0.0) 0 n)) (ux (f64* 1.0 (m/cos alpha))) (uy (f64* 1.0 (m/sin alpha))))
+          (if (aero-workspace? n (fxshl n 1) lim)
+            (let* ((tx0 (v g 2)) (ty0 (v g 3)) (nx0 ty0) (ny0 (f64- 0.0 tx0)))
+              (solve-cached (make-panelctx vertices alpha ux uy lim) g (f64-vec-make (fx* (fx+ n 1) (fx+ n 2)) 0.0)
+                (f64-vec-make (fx* n (fxshl n 1)) 0.0) 0 0 n 0 0 (v g 5) (v g 6) tx0 ty0 0.0
+                (f64- 0.0 (dot ux uy nx0 ny0))))
+            (let (((a0 !f64-vec) (assemble g (f64-vec-make (fx* (fx+ n 1) (fx+ n 2)) 0.0) 0 n ux uy)))
+              (match (aero-dense-solve a0 (fx+ n 1) 1 lim)
+                ((r/Err why) (r/Err why))
+                ((r/Ok z) (surface vertices g (f64-vec-make 0 0.0) z (f64-vec-make n 0.0) (f64-vec-make n 0.0)
+                            0 n alpha ux uy 0.0 0.0 0.0)))))))))
+
+  ;; Check boxed record tags, slot representations and physical numeric values before any typed read.
+  (def- (panel-valid? a) ((raw a)) -> bool
+    (and (aeropanel-p raw)
+      (let (((s (vec a)) (narrow raw)))
+        (and (f64-vecp (at s 1)) (f64-vecp (at s 2)) (f64p (at s 3)) (f64-vecp (at s 4)) (f64-vecp (at s 5))
+             (f64p (at s 6)) (f64p (at s 7)) (f64p (at s 8))
+             (lc/f64-finite-p (narrow (at s 6))) (lc/f64-finite-p (narrow (at s 7))) (lc/f64-finite-p (narrow (at s 8)))))))
+
+  ;; Reject on-surface queries before taking either one-sided limit or evaluating a vertex singularity.
+  (def- on-contour? ((g f64-vec) (p i64) (end i64) (x f64) (y f64)) -> bool
+    (if (fx>= p end) nil
+      (let* ((dx (f64- x (v g p))) (dy (f64- y (v g (fx+ p 1)))) (tx (v g (fx+ p 2))) (ty (v g (fx+ p 3)))
+             (s (dot dx dy tx ty)) (h (f64- (f64* dy tx) (f64* dx ty))))
+        (or (and (f64< (abs h) 1e-13) (f64> s -1e-13) (f64< s (f64+ (v g (fx+ p 4)) 1e-13)))
+          (on-contour? g (fx+ p 7) end x y)))))
+
+  ;; Evaluate both off-body Cartesian velocity components in a single pass over the panel source kernels.
+  (def- velocity-field ((g f64-vec) (z f64-vec) (j i64) (n i64) (x f64) (y f64) (su f64) (sw f64))
+    -> (r/Result (pair f64 f64) str)
+    (if (fx>= j n)
+      (if (and (lc/f64-finite-p su) (lc/f64-finite-p sw)) (r/Ok (cons su sw)) (r/Err "aero: nonfinite velocity"))
+      (with-panel-source g (fx* 7 j) x y nil txj tyj u w u1 w1
+        (let ((zj (v z j)) (zj1 (v z (fx+ j 1))))
+          (with-vortex-proj txj tyj 1.0 0.0 u w u1 w1 su0 eu0
+            (with-vortex-proj txj tyj 0.0 1.0 u w u1 w1 sw0 ew0
+              (velocity-field g z (fx+ j 1) n x y
+                (f64+ su (dot su0 eu0 zj zj1))
+                (f64+ sw (dot sw0 ew0 zj zj1)))))))))
+
+  ;; Evaluate the field away from the boundary from a validated solution, without another solve.
+  (def (aero-panel-velocity a b) ((raw a) (x f64) (y f64) (lim b)) -> (r/Result (pair f64 f64) str)
+    (if (not (and (panel-valid? raw) (f64< (abs x) 1e100) (f64< (abs y) 1e100)))
+      (r/Err "aero: malformed panel solution or query point")
+      (let* (((s AeroPanel) (narrow raw)) (xy (aeropanel-vertices s)) (z (aeropanel-strength s))
+             (alpha (aeropanel-alpha s)) (n (fx/ (len xy) 2)) (cp (aeropanel-cp s)) (vt (aeropanel-tangent s)))
+        (if (not (and (fx>= n 8) (fx= (len xy) (fx* n 2)) (aero-workspace? n 7 lim) (fx= (len z) (fx+ n 1))
+                      (fx= (len cp) n) (fx= (len vt) n) (f64< (abs alpha) 3.141592653589793)
+                      (lc/f64-vec-all-finite-p z) (lc/f64-vec-all-finite-p cp) (lc/f64-vec-all-finite-p vt)
+                      (contour? xy 0 (len xy) 0.0)))
+          (r/Err "aero: malformed panel solution or workspace")
+          (let ((g (geometry xy (f64-vec-make (fx* n 7) 0.0) 0 n)))
+            (if (on-contour? g 0 (len g) x y) (r/Err "aero: velocity query on the contour")
+              (velocity-field g z 0 n x y (f64* 1.0 (m/cos alpha)) (f64* 1.0 (m/sin alpha))))))))))

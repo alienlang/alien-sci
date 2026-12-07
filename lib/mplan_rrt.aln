@@ -1,0 +1,579 @@
+;;; Euclidean configuration-space motion planning with closed boxes and balls.
+;;; Radius schedules use a conservative upper bound on free volume (the workspace box).
+(module mplan_rrt
+  (import result :as r)
+  (import mplan_curves :as limits)
+  (import ml.math_pure :as math)
+  (export MplanObstacle MplanSpace MplanRoadmap mplan-box mplan-sphere mplan-space
+    mplan-segment-clear mplan-rrt-star mplan-shortcut mplan-prm-build mplan-prm-query mplan-prm-star)
+
+  ;; For a box, a and b are closed faces. For a sphere, a is the center and b is empty.
+  (struct MplanObstacle (a f64-vec) (b f64-vec) (radius f64) (box? bool))
+  ;; Checked workspace geometry remains immutable throughout the solve.
+  (struct MplanSpace (lo f64-vec) (hi f64-vec) (obstacles (vec MplanObstacle)))
+  ;; Undirected radius graph; each row is an adjacency mask in the flat edge matrix.
+  (struct MplanRoadmap (space MplanSpace) (points (vec f64-vec)) (edges i32-vec) (radius f64))
+  ;; Solve-wide invariant data, including the stable Householder vector for informed sampling.
+  (struct Search (space MplanSpace) (a f64-vec) (b f64-vec) (axis f64-vec) (focus f64) (sign f64) (step f64) (gamma f64))
+  ;; Parent and cost of an insertion candidate.
+  (type Parent (tuple i64 f64))
+  ;; Random state and a single U(0,1) variate.
+  (type Draw (tuple i64 f64))
+  ;; Random state and coordinates drawn using it.
+  (type Sample (tuple i64 f64-vec))
+  ;; Unboxed distance sentinel larger than any admitted path over the vector cap.
+  (def- infinity () -> f64 1.0e200)
+  ;; Lift the static type after the unchecked representation has been inspected.
+  (def- (narrow a b) ((v a)) -> b (let ((i 1)) (at (vec 0 v) i)))
+  ;; A subtraction detects both infinities as well as NaN.
+  (def- finite? ((x f64)) -> bool (f64= (f64- x x) 0.0))
+  ;; Non-strict order of finite or infinite slab endpoints.
+  (defmacro le (a b) `(not (f64> ,a ,b)))
+  ;; Absolute lane magnitude for a scaled norm.
+  (def- mag ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+  ;; Smaller of two checked bounds.
+  (def- minf ((a f64) (b f64)) -> f64 (if (f64< a b) a b))
+  ;; Larger of two checked bounds.
+  (def- maxf ((a f64) (b f64)) -> f64 (if (f64> a b) a b))
+  ;; Bound coordinates so arithmetic on differences and sampled ellipsoids remains finite.
+  (def- lanes? ((p f64-vec) (i i64)) -> bool
+    (or (fx= i (len p)) (let ((v (f64-vec-ref p i)))
+      (and (finite? v) (le (mag v) 1.0e100) (lanes? p (fx+ i 1))))))
+  ;; Guard both dimension and numeric domains before geometry operations.
+  (def- point? ((p f64-vec) (d i64)) -> bool (and (fx= (len p) d) (fx>= d 1) (fx<= d 64) (lanes? p 0)))
+  ;; Check aligned finite faces, permitting zero thickness only for obstacles.
+  (def- ordered? ((lo f64-vec) (hi f64-vec) (i i64) (strict bool)) -> bool
+    (or (fx= i (len lo))
+      (let ((a (f64-vec-ref lo i)) (b (f64-vec-ref hi i)))
+        (and (if strict (f64< a b) (le a b)) (ordered? lo hi (fx+ i 1) strict)))))
+  ;; Construct a closed box with up to 64 dimensions.
+  (def mplan-box ((lo f64-vec) (hi f64-vec)) -> (r/Result MplanObstacle str)
+    (let ((d (len lo)))
+      (if (and (point? lo d) (point? hi d) (ordered? lo hi 0 nil))
+        (r/Ok (make-mplanobstacle lo hi 0.0 t)) (r/Err "mplan: invalid box"))))
+  ;; Construct a closed ball; radius zero denotes a point obstacle.
+  (def mplan-sphere ((center f64-vec) (radius f64)) -> (r/Result MplanObstacle str)
+    (if (and (point? center (len center)) (finite? radius) (le 0.0 radius) (le radius 1.0e100))
+      (r/Ok (make-mplanobstacle center (f64-vec-make 0 0.0) radius nil)) (r/Err "mplan: invalid sphere")))
+  ;; Check tags before any typed load from an externally supplied obstacle.
+  (def- (obstacle-shape? a) ((v (vec a))) -> bool
+    (and (fx= (len v) 5) (f64-vecp (at v 1)) (f64-vecp (at v 2)) (f64p (at v 3))
+         (or (null (at v 4)) (eq (at v 4) t))))
+  ;; Recheck dimensions and geometric invariants after the shape is known.
+  (def- (obstacle? a) ((raw a) (d i64)) -> bool
+    (and (vecp raw) (mplanobstacle-p raw) (obstacle-shape? (narrow raw))
+      (let* (((o MplanObstacle) (narrow raw)) (a (mplanobstacle-a o)) (b (mplanobstacle-b o))
+             (rad (mplanobstacle-radius o)))
+        (and (point? a d) (finite? rad)
+          (if (mplanobstacle-box? o) (and (f64= rad 0.0) (point? b d) (ordered? a b 0 nil))
+            (and (fx= (len b) 0) (le 0.0 rad) (le rad 1.0e100)))))))
+  ;; Traverse unchecked vector elements before treating the obstacle vector as typed.
+  (def- (obstacles? a) ((o (vec a)) (d i64) (i i64)) -> bool
+    (or (fx= i (len o)) (and (obstacle? (at o i) d) (obstacles? o d (fx+ i 1)))))
+  ;; Admit a bounded, nondegenerate domain and exact obstacle descriptions.
+  (def (mplan-space a) ((lo f64-vec) (hi f64-vec) (raw a)) -> (r/Result MplanSpace str)
+    (let ((d (len lo)))
+      (if (and (point? lo d) (point? hi d) (ordered? lo hi 0 t) (vecp raw) (obstacles? (narrow raw) d 0))
+        (r/Ok (make-mplanspace lo hi (narrow raw))) (r/Err "mplan: invalid configuration space"))))
+  ;; Verify unchecked workspace tag and backing fields before using its accessors.
+  (def- (space-fields? a) ((v (vec a))) -> bool
+    (and (fx= (len v) 4) (f64-vecp (at v 1)) (f64-vecp (at v 2)) (vecp (at v 3))))
+  ;; Repeat validation so externally constructed vectors cannot bypass the space constructor.
+  (def- (space? a) ((raw a)) -> bool
+    (and (vecp raw) (mplanspace-p raw) (space-fields? (narrow raw))
+      (let* (((p MplanSpace) (narrow raw)) (a (mplanspace-lo p)) (b (mplanspace-hi p)) (d (len a)))
+        (and (point? a d) (point? b d) (ordered? a b 0 t) (obstacles? (mplanspace-obstacles p) d 0)))))
+  ;; The enclosing workspace is convex, so checking its endpoints suffices for a segment.
+  (def- inside? ((p f64-vec) (lo f64-vec) (hi f64-vec) (i i64)) -> bool
+    (or (fx= i (len p))
+      (let ((x (f64-vec-ref p i)))
+        (and (finite? x) (le (f64-vec-ref lo i) x) (le x (f64-vec-ref hi i)) (inside? p lo hi (fx+ i 1))))))
+  ;; 2^n as an exact integer, squaring so no intermediate product narrows to a fixnum.
+  (def- power2 ((n i64)) -> int
+    (if (fx< n 60) (fxshl 1 n)
+      (let* ((h (power2 (fxshr n 1))) (s (* h h))) (if (fx= (fxand n 1) 0) s (* 2 s)))))
+  ;; x * 2^1074 as an exact integer: every finite binary64 is a multiple of the least subnormal.
+  (def- scaled ((x f64)) -> int
+    (let* ((bits (f64->bits x)) (top 9223372036854775808) (neg (>= bits top)) (mag (if neg (- bits top) bits))
+           (e (/ mag 4503599627370496)) (f (mod mag 4503599627370496))
+           (v (if (fixnump e) (if (fx= e 0) f (* (+ f 4503599627370496) (power2 (fx- e 1)))) 0)))
+      (if neg (- 0 v) v)))
+  ;; Exact closed slab test on scaled lanes: the interval ends are fractions with positive denominators.
+  (def- exact-box? ((a f64-vec) (b f64-vec) (lo f64-vec) (hi f64-vec) (i i64) (n0 int) (d0 int) (n1 int) (d1 int)) -> bool
+    (if (fx= i (len a)) (<= (* n0 d1) (* n1 d0))
+      (let* ((x (scaled (f64-vec-ref a i))) (d (- (scaled (f64-vec-ref b i)) x))
+             (l (- (scaled (f64-vec-ref lo i)) x)) (h (- (scaled (f64-vec-ref hi i)) x)))
+        (if (= d 0) (and (<= l 0) (<= 0 h) (exact-box? a b lo hi (fx+ i 1) n0 d0 n1 d1))
+          (let* ((p (if (> d 0) l (- 0 h))) (q (if (> d 0) h (- 0 l))) (w (if (> d 0) d (- 0 d)))
+                 (up (> (* p d0) (* n0 w))) (down (< (* q d1) (* n1 w))))
+            (exact-box? a b lo hi (fx+ i 1) (if up p n0) (if up w d0) (if down q n1) (if down w d1)))))))
+  ;; Intersect the closed parameter intervals for each slab; a tangent is a collision. Rounded ends are
+  ;; within 1e-12 of the exact ones wherever they can still meet in [0,1], so only near-ties go exact.
+  (def- hits-box? ((a f64-vec) (b f64-vec) (lo f64-vec) (hi f64-vec) (i i64) (enter f64) (leave f64)) -> bool
+    (cond ((f64> enter (f64+ leave 1.0e-12)) nil)
+          ((fx= i (len a)) (or (f64< enter (f64- leave 1.0e-12)) (exact-box? a b lo hi 0 0 1 1 1)))
+      (t (let* ((x (f64-vec-ref a i)) (d (f64- (f64-vec-ref b i) x))
+                (l (f64-vec-ref lo i)) (h (f64-vec-ref hi i)))
+           (if (f64= d 0.0)
+             (and (le l x) (le x h) (hits-box? a b lo hi (fx+ i 1) enter leave))
+             (let ((p (f64/ (f64- l x) d)) (q (f64/ (f64- h x) d)))
+               (hits-box? a b lo hi (fx+ i 1) (maxf enter (minf p q)) (minf leave (maxf p q)))))))))
+  ;; Scale by the widest span when computing the norm of a tiny displacement.
+  (def- max-span ((a f64-vec) (b f64-vec) (i i64) (x f64)) -> f64
+    (if (fx= i (len a)) x
+      (max-span a b (fx+ i 1) (maxf x (mag (f64- (f64-vec-ref a i) (f64-vec-ref b i)))))))
+  ;; Dot products for distances and normalized sphere projections.
+  (def- span-dot ((a f64-vec) (b f64-vec) (c f64-vec) (d f64) (s f64) (i i64) (v f64)) -> f64
+    (if (fx= i (len a)) v
+      (let ((x (f64/ (f64- (f64-vec-ref b i) (f64-vec-ref a i)) d))
+            (y (f64/ (f64- (f64-vec-ref c i) (f64-vec-ref a i)) s)))
+        (span-dot a b c d s (fx+ i 1) (f64+ v (f64* x y))))))
+  ;; Hot two-dimensional branch avoids divisions and a loop in neighbor scans.
+  (def- squared-distance ((a f64-vec) (b f64-vec) (i i64) (sum f64)) -> f64
+    (if (fx= i (len a)) sum
+      (let ((d (f64- (f64-vec-ref a i) (f64-vec-ref b i))))
+        (squared-distance a b (fx+ i 1) (f64+ sum (f64* d d))))))
+  ;; Keep the common 2D neighbor kernel entirely in scalar floating-point registers.
+  (def- distance2 ((a f64-vec) (b f64-vec)) -> f64
+    (let ((x (f64- (f64-vec-ref a 0) (f64-vec-ref b 0))) (y (f64- (f64-vec-ref a 1) (f64-vec-ref b 1))))
+      (f64+ (f64* x x) (f64* y y))))
+  ;; Most distances use an unscaled dot; the fallback preserves subnormal steps.
+  (def- dist ((a f64-vec) (b f64-vec)) -> f64
+    (let ((q (if (fx= (len a) 2) (distance2 a b) (squared-distance a b 0 0.0))))
+      (if (f64> q 1.0e-280) (f64sqrt q)
+        (let ((s (max-span a b 0 0.0)))
+          (if (f64= s 0.0) 0.0 (f64* s (f64sqrt (span-dot a b b s s 0 0.0))))))))
+  ;; The residual at the projection, evaluated relative to the nearer endpoint.
+  (def- residual ((a f64-vec) (b f64-vec) (c f64-vec) (u f64) (i i64)) -> f64
+    (f64+ (f64- (f64-vec-ref a i) (f64-vec-ref c i))
+      (f64* u (f64- (f64-vec-ref b i) (f64-vec-ref a i)))))
+  ;; Compute a scaled squared distance without ever dividing a lane by a tiny radius.
+  (def- residual-max ((a f64-vec) (b f64-vec) (c f64-vec) (u f64) (i i64) (s f64)) -> f64
+    (if (fx= i (len a)) s (residual-max a b c u (fx+ i 1) (maxf s (mag (residual a b c u i))))))
+  ;; Accumulate squared normalized residuals on the projected point.
+  (def- residual-sq ((a f64-vec) (b f64-vec) (c f64-vec) (u f64) (s f64) (i i64) (q f64)) -> f64
+    (if (fx= i (len a)) q
+      (let ((x (f64/ (residual a b c u i) s))) (residual-sq a b c u s (fx+ i 1) (f64+ q (f64* x x))))))
+  ;; Exact dot product of the lane differences (q - p) and (s - r), on scaled integers.
+  (def- exact-dot ((p f64-vec) (q f64-vec) (r f64-vec) (s f64-vec) (i i64) (acc int)) -> int
+    (if (fx= i (len p)) acc
+      (exact-dot p q r s (fx+ i 1)
+        (+ acc (* (- (scaled (f64-vec-ref q i)) (scaled (f64-vec-ref p i))) (- (scaled (f64-vec-ref s i)) (scaled (f64-vec-ref r i))))))))
+  ;; Exact closed-ball test: the squared distance from the nearest point of the segment against r^2.
+  (def- exact-ball? ((a f64-vec) (b f64-vec) (c f64-vec) (radius f64)) -> bool
+    (let* ((dd (exact-dot a b a b 0 0)) (dw (exact-dot a b a c 0 0)) (ww (exact-dot a c a c 0 0))
+           (r (scaled radius)) (r2 (* r r)))
+      (cond ((or (= dd 0) (<= dw 0)) (<= ww r2))
+            ((>= dw dd) (<= (exact-dot b c b c 0 0) r2))
+            (t (<= (- (* ww dd) (* dw dw)) (* r2 dd))))))
+  ;; Rounded distance from the segment to the center through the scaled projection, with no sampling.
+  ;; Its largest residual lane already bounds the distance from below, so a lane past far ends the work.
+  (def- ball-distance ((a f64-vec) (b f64-vec) (c f64-vec) (d f64) (s f64) (far f64)) -> f64
+    (cond ((f64= d 0.0) (dist a c))
+      ((fx= (len a) 1)
+       (let* ((x (f64-vec-ref a 0)) (y (f64-vec-ref b 0)) (z (f64-vec-ref c 0))
+              (near (maxf (minf x y) (minf (maxf x y) z))))
+         (mag (f64- near z))))
+      (t (let* ((dot (span-dot a b c d s 0 0.0)) (norm (span-dot a b b d d 0 0.0))
+                (u (if (f64> dot 0.0) (minf 1.0 (f64/ (f64* dot s) (f64* norm d))) 0.0))
+                (p (if (le u 0.5) a b)) (q (if (le u 0.5) b a))
+                (w (if (le u 0.5) u (f64- 1.0 u))) (scale (residual-max p q c w 0 0.0)))
+           (if (or (f64= scale 0.0) (f64> scale far)) scale (f64* scale (f64sqrt (residual-sq p q c w scale 0 0.0))))))))
+  ;; Decide in binary64 when the margin is clear. Rounding in the projection moves the distance by far
+  ;; less than 1e-9 of the spans, so tangent contacts and point obstacles on the segment go exact.
+  ;; Near the subnormal range rounding is absolute rather than relative and the slack itself
+  ;; underflows, so tiny geometry always goes exact.
+  (def- hits-sphere? ((a f64-vec) (b f64-vec) (c f64-vec) (radius f64)) -> bool
+    (let* ((d (max-span a b 0 0.0)) (s (max-span a c 0 0.0)))
+      (or (f64= s 0.0)
+        (let ((slack (f64* 1.0e-9 (f64+ (f64* (f64 (len a)) (f64+ d s)) radius))))
+          (if (f64< slack 1.0e-298) (exact-ball? a b c radius)
+            (let ((g (ball-distance a b c d s (f64+ radius slack))))
+              (cond ((f64> g (f64+ radius slack)) nil) ((f64< g (f64- radius slack)) t)
+                    (t (exact-ball? a b c radius)))))))))
+  ;; Test each closed primitive, stopping at the first intersection.
+  (def- clear? ((o (vec MplanObstacle)) (a f64-vec) (b f64-vec) (i i64)) -> bool
+    (or (fx= i (len o))
+      (let* ((x (at o i)) (lo (mplanobstacle-a x)))
+        (and (not (if (mplanobstacle-box? x) (hits-box? a b lo (mplanobstacle-b x) 0 0.0 1.0)
+                    (hits-sphere? a b lo (mplanobstacle-radius x))))
+             (clear? o a b (fx+ i 1))))))
+  ;; Admit a point only if the singleton segment is entirely in free space.
+  (def- free? ((s MplanSpace) (x f64-vec)) -> bool
+    (and (point? x (len (mplanspace-lo s))) (inside? x (mplanspace-lo s) (mplanspace-hi s) 0)
+         (clear? (mplanspace-obstacles s) x x 0)))
+  ;; Report whether the entire closed segment is in bounds and collision-free.
+  (def (mplan-segment-clear a) ((raw a) (a f64-vec) (b f64-vec)) -> (r/Result bool str)
+    (if (space? raw)
+      (let* (((s MplanSpace) (narrow raw)) (lo (mplanspace-lo s)) (hi (mplanspace-hi s)) (d (len lo)))
+        (if (and (point? a d) (point? b d))
+          (r/Ok (and (inside? a lo hi 0) (inside? b lo hi 0) (clear? (mplanspace-obstacles s) a b 0)))
+          (r/Err "mplan: invalid segment")))
+      (r/Err "mplan: malformed configuration space")))
+
+  ;; xorshift32 keeps the seed and every transition within a portable native word.
+  (def- random ((s i64)) -> Draw
+    (let* ((x (fxand 4294967295 (fxxor s (fxshl s 13)))) (y (fxxor x (fxshr x 17)))
+           (z (fxand 4294967295 (fxxor y (fxshl y 5)))))
+      (vec z (f64* 2.3283064365386963e-10 (f64+ (f64 z) 0.5)))))
+  ;; Reject wide and zero seeds before shifting; zero would be an absorbing state.
+  (def- seed? ((s i64)) -> bool (and (fx> s 0) (fx<= s 4294967295)))
+  ;; Independent uniform coordinates fill the bounded workspace.
+  (def- uniform ((lo f64-vec) (hi f64-vec) (i i64) (s i64) (p !f64-vec)) -> Sample
+    (if (fx= i (len lo)) (vec s p)
+      (let* ((z (random s)) (a (f64-vec-ref lo i)) (b (f64-vec-ref hi i)))
+        (uniform lo hi (fx+ i 1) (at z 0) (f64-vec-set p i (f64+ a (f64* (at z 1) (f64- b a))))))))
+  ;; Normal samples determine a uniform direction in any supported dimension.
+  (def- normals ((n i64) (i i64) (s i64) (p !f64-vec)) -> Sample
+    (if (fx= i n) (vec s p)
+      (let* ((u (random s)) (v (random (at u 0))) (a (f64sqrt (f64* -2.0 (math/log (at u 1)))))
+             (b (f64* 6.283185307179586 (at v 1))) ((q !f64-vec) (f64-vec-set p i (f64* a (math/cos b)))))
+        (if (fx= (fx+ i 1) n) (vec (at v 0) q)
+          (normals n (fx+ i 2) (at v 0) (f64-vec-set q (fx+ i 1) (f64* a (math/sin b))))))))
+  ;; Fixed-order dot product for the Householder transform and the Gaussian radius.
+  (def- dot ((a f64-vec) (b f64-vec) (i i64) (v f64)) -> f64
+    (if (fx= i (len a)) v
+      (dot a b (fx+ i 1) (f64+ v (f64* (f64-vec-ref a i) (f64-vec-ref b i))))))
+  ;; Construct the noncancelling reflection normal e1 + sign(delta[0]) * delta / |delta|.
+  (def- axis ((a f64-vec) (b f64-vec) (norm f64) (sign f64) (i i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i (len a)) out
+      (let* ((base (if (fx= i 0) 1.0 0.0))
+             (dx (if (f64= norm 0.0) base (f64/ (f64- (f64-vec-ref b i) (f64-vec-ref a i)) norm))))
+        (axis a b norm sign (fx+ i 1) (f64-vec-set out i (f64+ base (f64* sign dx)))))))
+  ;; Project the scaled unit ball onto its foci's direction and translate to their midpoint.
+  (def- ellipsoid ((g Search) (z f64-vec) (major f64) (minor f64) (scale f64) (turn f64) (i i64) (p !f64-vec)) -> f64-vec
+    (if (fx= i (len z)) p
+      (let* ((a (f64-vec-ref (search-a g) i)) (b (f64-vec-ref (search-b g) i))
+             (y (f64* scale (f64* (if (fx= i 0) major minor) (f64-vec-ref z i))))
+             (c (f64- y (f64* turn (f64-vec-ref (search-axis g) i)))))
+        (ellipsoid g z major minor scale turn (fx+ i 1)
+          (f64-vec-set p i (f64+ (f64* 0.5 (f64+ a b)) (f64* (search-sign g) c)))))))
+  ;; Draw uniformly in the whole informed ellipsoid before rejecting points outside the workspace.
+  (def- informed ((g Search) (cost f64) (seed i64)) -> Sample
+    (let* ((d (len (search-a g))) (z0 (normals d 0 seed (f64-vec-make d 0.0))) (z (at z0 1))
+           (u (random (at z0 0))) (major (f64* 0.5 cost)) (focus (search-focus g))
+           (minor (f64* 0.5 (f64sqrt (f64* (maxf 0.0 (f64- cost focus)) (f64+ cost focus)))))
+           (scale (f64/ (math/pow (at u 1) (f64/ 1.0 (f64 d))) (f64sqrt (dot z z 0 0.0))))
+           (v (search-axis g)) (prod (f64* minor (dot v z 0 0.0)))
+           (correction (f64* (f64- major minor) (f64* (f64-vec-ref v 0) (f64-vec-ref z 0))))
+           (turn (f64/ (f64* 2.0 (f64* scale (f64+ prod correction))) (dot v v 0 0.0))))
+      (vec (at u 0) (ellipsoid g z major minor scale turn 0 (f64-vec-make d 0.0)))))
+  ;; Largest side bounds the normalized volume term uniformly in dimension.
+  (def- gamma ((s MplanSpace)) -> f64
+    (f64* 2.0 (f64* (f64sqrt (f64 (len (mplanspace-lo s))))
+                  (max-span (mplanspace-hi s) (mplanspace-lo s) 0 0.0))))
+  ;; The RRT*/PRM* connection schedule for a full-dimensional box.
+  (def- near-radius ((g f64) (n i64) (d i64)) -> f64
+    (let ((x (f64 (fx+ n 1)))) (f64* g (math/pow (f64/ (math/log x) x) (f64/ 1.0 (f64 d))))))
+  ;; Interpolate only up to the extension length, keeping the whole move in the box.
+  (def- steer ((p f64-vec) (q f64-vec) (u f64) (i i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i (len p)) out
+      (let ((a (f64-vec-ref p i)) (b (f64-vec-ref q i)))
+        (steer p q u (fx+ i 1) (f64-vec-set out i (f64+ a (f64* u (f64- b a))))))))
+  ;; Squared distance between the packed node coordinates at offset o and the point q, accumulated in lane order exactly
+  ;; like dist (whose two-dimensional form is the same sum without the leading zero).
+  (defmacro packed-sq (xyz o q d)
+    `(if (fx= ,d 2)
+       (let ((x# (f64- (f64-vec-ref ,xyz ,o) (f64-vec-ref ,q 0))) (y# (f64- (f64-vec-ref ,xyz (fx+ ,o 1)) (f64-vec-ref ,q 1))))
+         (f64+ (f64* x# x#) (f64* y# y#)))
+       (packed-sq-loop ,xyz ,o ,q 0 ,d 0.0)))
+  ;; General-dimension packed squared distance.
+  (def- packed-sq-loop ((xyz &f64-vec) (o i64) (q f64-vec) (i i64) (d i64) (sum f64)) -> f64
+    (if (fx= i d) sum
+      (let ((x (f64- (f64-vec-ref xyz (fx+ o i)) (f64-vec-ref q i)))) (packed-sq-loop xyz o q (fx+ i 1) d (f64+ sum (f64* x x))))))
+  ;; Bound radius^2 from above so that a normal squared distance beyond it always rounds to a distance beyond radius;
+  ;; outside the normal range the bound is infinite and filters nothing.
+  (def- radius-bound ((r f64)) -> f64
+    (let ((rr (f64* r r))) (if (and (f64> rr 1.0e-280) (f64< rr 1.0e300)) (f64* rr 1.000000001) (f64/ 1.0 0.0))))
+  ;; Linear Euclidean nearest-neighbor search with deterministic ties. A normal squared distance at least the best one
+  ;; cannot round to a strictly shorter distance, so only candidate improvements take a square root.
+  (def- nearest ((xyz &f64-vec) (pts (&vec f64-vec)) (q f64-vec) (d i64) (n i64) (i i64) (best i64) (bq f64) (bd f64)) -> i64
+    (if (fx= i n) best
+      (let ((sq (packed-sq xyz (fx* i d) q d)))
+        (if (and (not (f64< sq bq)) (f64> sq 1.0e-280) (f64> bq 1.0e-280)) (nearest xyz pts q d n (fx+ i 1) best bq bd)
+          (let ((dd (if (f64> sq 1.0e-280) (f64sqrt sq) (dist q (at pts i)))))
+            (if (f64< dd bd) (nearest xyz pts q d n (fx+ i 1) i sq dd) (nearest xyz pts q d n (fx+ i 1) best bq bd)))))))
+  ;; Planar squared distance from packed node i to (q0, q1), in the lane order of dist.
+  (defmacro packed-sq2 (xyz i q0 q1)
+    `(let* ((o# (fx* 2 ,i)) (x# (f64- (f64-vec-ref ,xyz o#) ,q0)) (y# (f64- (f64-vec-ref ,xyz (fx+ o# 1)) ,q1)))
+       (f64+ (f64* x# x#) (f64* y# y#))))
+  ;; First planar node in [i, n) that could be strictly closer than the best: a call-free loop whose state stays in
+  ;; registers (a normal squared distance at least bq cannot round to a shorter distance).
+  (def- closer2 ((xyz &f64-vec) (q0 f64) (q1 f64) (bq f64) (n i64) (i i64)) -> i64
+    (if (fx>= i n) n
+      (let ((sq (packed-sq2 xyz i q0 q1)))
+        (if (and (not (f64< sq bq)) (f64> sq 1.0e-280) (f64> bq 1.0e-280)) (closer2 xyz q0 q1 bq n (fx+ i 1)) i))))
+  ;; Planar nearest scan: candidate improvements take the exact distance, everything else is filtered by closer2.
+  (def- nearest2 ((xyz &f64-vec) (pts (&vec f64-vec)) (q f64-vec) (q0 f64) (q1 f64) (n i64) (i i64) (best i64) (bq f64)
+                  (bd f64)) -> i64
+    (let ((k (closer2 xyz q0 q1 bq n i)))
+      (if (fx>= k n) best
+        (let* ((sq (packed-sq2 xyz k q0 q1)) (dd (if (f64> sq 1.0e-280) (f64sqrt sq) (dist q (at pts k)))))
+          (if (f64< dd bd) (nearest2 xyz pts q q0 q1 n (fx+ k 1) k sq dd) (nearest2 xyz pts q q0 q1 n (fx+ k 1) best bq bd))))))
+  ;; Nodes of [i, n) that may lie within the connection radius of q: a normal squared distance beyond the bound r2
+  ;; rounds to a distance beyond the radius. Their indices are appended from slot m in increasing order and ended by
+  ;; -1; the parent and rewire passes can accept no other node.
+  (def- near-list ((xyz &f64-vec) (q f64-vec) (d i64) (r2 f64) (n i64) (i i64) (out !i32-vec) (m i64)) -> !i32-vec
+    (if (fx= i n) (i32-vec-set out m -1)
+      (let ((sq (packed-sq xyz (fx* i d) q d)))
+        (if (and (f64> sq r2) (f64> sq 1.0e-280)) (near-list xyz q d r2 n (fx+ i 1) out m)
+          (near-list xyz q d r2 n (fx+ i 1) (i32-vec-set out m i) (fx+ m 1))))))
+  ;; First planar node in [i, n) that may lie within the connection radius (call-free loop).
+  (def- within2 ((xyz &f64-vec) (q0 f64) (q1 f64) (r2 f64) (n i64) (i i64)) -> i64
+    (if (fx>= i n) n
+      (let ((sq (packed-sq2 xyz i q0 q1))) (if (and (f64> sq r2) (f64> sq 1.0e-280)) (within2 xyz q0 q1 r2 n (fx+ i 1)) i))))
+  ;; Planar radius filter appending the candidates found by within2.
+  (def- near-list2 ((xyz &f64-vec) (q0 f64) (q1 f64) (r2 f64) (n i64) (i i64) (out !i32-vec) (m i64)) -> !i32-vec
+    (let ((k (within2 xyz q0 q1 r2 n i)))
+      (if (fx>= k n) (i32-vec-set out m -1) (near-list2 xyz q0 q1 r2 n (fx+ k 1) (i32-vec-set out m k) (fx+ m 1)))))
+  ;; Examine every radius-ball candidate in index order, testing geometry only when it improves the parent.
+  (def- parent ((cost &f64-vec) (pts (&vec f64-vec)) (o (vec MplanObstacle)) (q f64-vec) (radius f64) (nl &i32-vec)
+                (k i64) (bi i64) (bc f64)) -> i64
+    (let ((i (i32-vec-ref nl k)))
+      (if (fx< i 0) bi
+        (let* ((p (at pts i)) (dd (dist p q)) (c (f64+ (f64-vec-ref cost i) dd)))
+          (if (and (le dd radius) (f64< c bc) (clear? o p q 0)) (parent cost pts o q radius nl (fx+ k 1) i c)
+            (parent cost pts o q radius nl (fx+ k 1) bi bc))))))
+  ;; Position in the near list, from k, of the next node other than the root that the new node at cost base improves
+  ;; beyond the relative tolerance through a free edge (the terminating -1 slot when none remains).
+  (def- rewire-next ((cost &f64-vec) (pts (&vec f64-vec)) (o (vec MplanObstacle)) (q f64-vec) (radius f64) (nl &i32-vec)
+                     (k i64) (base f64)) -> i64
+    (let ((i (i32-vec-ref nl k)))
+      (cond ((fx< i 0) k)
+            ((fx= i 0) (rewire-next cost pts o q radius nl (fx+ k 1) base))
+            (t (let* ((p (at pts i)) (dd (dist p q)))
+                 (if (and (le dd radius) (f64< (f64+ base dd) (f64* (f64-vec-ref cost i) 0.999999999999999)) (clear? o p q 0)) k
+                   (rewire-next cost pts o q radius nl (fx+ k 1) base)))))))
+  ;; Ascend until another descendant awaits, without visiting siblings of the root.
+  (def- next-up ((par &i32-vec) (next &i32-vec) (root i64) (i i64)) -> i64
+    (if (fx= i root) -1
+      (let ((nx (i32-vec-ref next i))) (if (fx>= nx 0) nx (next-up par next root (i32-vec-ref par i))))))
+  ;; Propagate a cost delta through the rewired subtree in preorder, with no recursion stack or extra vector.
+  (def- propagate ((cost !f64-vec) (par &i32-vec) (child &i32-vec) (next &i32-vec) (root i64) (i i64) (delta f64)) -> !f64-vec
+    (if (fx< i 0) cost
+      (let* ((c (i32-vec-ref child i)) (j (if (fx>= c 0) c (next-up par next root i))))
+        (propagate (f64-vec-set cost i (f64+ (f64-vec-ref cost i) delta)) par child next root j delta))))
+  ;; Best goal link among goal-connected nodes, in index order: every other node carries the infinite sentinel,
+  ;; which can never improve the best.
+  (def- best-goal ((cost &f64-vec) (edge &f64-vec) (goals &i32-vec) (k i64) (ng i64) (bi i64) (bc f64)) -> i64
+    (if (fx= k ng) bi
+      (let* ((i (i32-vec-ref goals k)) (c (f64+ (f64-vec-ref cost i) (f64-vec-ref edge i))))
+        (if (f64< c bc) (best-goal cost edge goals (fx+ k 1) ng i c) (best-goal cost edge goals (fx+ k 1) ng bi bc)))))
+  ;; Append the root-to-goal chain in reverse order using a proper list.
+  (def- tree-chain ((pts (&vec f64-vec)) (par &i32-vec) (i i64) (out (list f64-vec))) -> (list f64-vec)
+    (if (fx< i 0) out (tree-chain pts par (i32-vec-ref par i) (cons (at pts i) out))))
+  ;; Copy a point's lanes into the packed coordinate buffer at offset o.
+  (def- pack-point ((xyz !f64-vec) (o i64) (q f64-vec) (i i64)) -> !f64-vec
+    (if (fx= i (len q)) xyz (pack-point (f64-vec-set xyz (fx+ o i) (f64-vec-ref q i)) o q (fx+ i 1))))
+  ;; Every pending rewire of the new node first unlinks node j from its parent's child list, relinks it as the new
+  ;; node's first child and lowers its subtree; then the goal links are rescanned before the next sample.
+  (def- rewire ((g Search) (pts (!vec f64-vec)) (xyz !f64-vec) (cost !f64-vec) (edge !f64-vec) (par !i32-vec)
+                (child !i32-vec) (prev !i32-vec) (next !i32-vec) (goals !i32-vec) (ng i64) (nl !i32-vec) (q f64-vec) (rad f64)
+                (new i64) (i i64) (base f64) (seed i64) (remaining i64) (bi i64) (bc f64)) -> (r/Result (list f64-vec) str)
+    (let* ((pos (rewire-next cost pts (mplanspace-obstacles (search-space g)) q rad nl i base)) (j (i32-vec-ref nl pos)))
+      (if (fx< j 0)
+        (let* ((k (best-goal cost edge goals 0 ng bi bc)) (kc (if (fx< k 0) bc (f64+ (f64-vec-ref cost k) (f64-vec-ref edge k)))))
+          (grow g pts xyz cost edge par child prev next goals ng nl seed (fx+ new 1) remaining k kc))
+        (let* ((delta (f64- (f64+ base (dist (at pts j) q)) (f64-vec-ref cost j)))
+               (pr (i32-vec-ref par j)) (pv (i32-vec-ref prev j)) (nx (i32-vec-ref next j))
+               ((c1 !i32-vec) (if (fx< pv 0) (i32-vec-set child pr nx) child))
+               ((n1 !i32-vec) (if (fx< pv 0) next (i32-vec-set next pv nx)))
+               ((p1 !i32-vec) (if (fx< nx 0) prev (i32-vec-set prev nx pv)))
+               (head (i32-vec-ref c1 new))
+               ((c2 !i32-vec) (i32-vec-set c1 new j)) ((a2 !i32-vec) (i32-vec-set par j new))
+               ((p2 !i32-vec) (let (((p3 !i32-vec) (i32-vec-set p1 j -1))) (if (fx< head 0) p3 (i32-vec-set p3 head j))))
+               ((n2 !i32-vec) (i32-vec-set n1 j head)))
+          (rewire g pts xyz (propagate cost a2 c2 n2 j j delta) edge a2 c2 p2 n2 goals ng nl q rad new (fx+ pos 1) base
+            seed remaining bi bc)))))
+  ;; The new point must have a valid nearest edge before other parents or rewires are considered; it then joins the
+  ;; tree as its parent's first child.
+  (def- try-add ((g Search) (pts (!vec f64-vec)) (xyz !f64-vec) (cost !f64-vec) (edge !f64-vec) (par !i32-vec)
+                 (child !i32-vec) (prev !i32-vec) (next !i32-vec) (goals !i32-vec) (ng i64) (nl !i32-vec) (sample f64-vec)
+                 (n i64) (seed i64) (remaining i64) (bi i64) (bc f64)) -> (r/Result (list f64-vec) str)
+    (let* ((s (search-space g)) (o (mplanspace-obstacles s)) (lo (mplanspace-lo s)) (hi (mplanspace-hi s)) (d (len lo))
+           (j (if (fx= d 2) (nearest2 xyz pts sample (f64-vec-ref sample 0) (f64-vec-ref sample 1) n 0 0 (f64/ 1.0 0.0) (infinity))
+                (nearest xyz pts sample d n 0 0 (f64/ 1.0 0.0) (infinity))))
+           (p (at pts j)) (step (search-step g)) (dj (dist sample p))
+           (q (if (le dj step) sample (steer p sample (f64/ step dj) 0 (f64-vec-make (len p) 0.0))))
+           (e (dist p q)))
+      (if (not (and (f64> e 0.0) (inside? q lo hi 0) (clear? o p q 0)))
+        (grow g pts xyz cost edge par child prev next goals ng nl seed n remaining bi bc)
+        (let* ((rad (minf step (near-radius (search-gamma g) n d))) (r2 (radius-bound rad))
+               ((ns !i32-vec) (if (fx= d 2) (near-list2 xyz (f64-vec-ref q 0) (f64-vec-ref q 1) r2 n 0 nl 0) (near-list xyz q d r2 n 0 nl 0)))
+               (k (parent cost pts o q rad ns 0 j (f64+ (f64-vec-ref cost j) e)))
+               (c (f64+ (f64-vec-ref cost k) (dist (at pts k) q)))
+               (b (search-b g)) (gd (dist q b)) (goal (if (and (le gd step) (clear? o q b 0)) gd (infinity)))
+               (head (i32-vec-ref child k)) (linked (f64< goal (infinity))))
+          (rewire g (put pts n q) (pack-point xyz (fx* n d) q 0) (f64-vec-set cost n c) (f64-vec-set edge n goal)
+            (i32-vec-set par n k) (i32-vec-set (i32-vec-set child k n) n -1)
+            (let (((pp !i32-vec) (i32-vec-set prev n -1))) (if (fx< head 0) pp (i32-vec-set pp head n)))
+            (i32-vec-set next n head) (if linked (i32-vec-set goals ng n) goals) (if linked (fx+ ng 1) ng) ns
+            q rad n 0 c seed remaining bi bc)))))
+  ;; Spend exactly the requested sampling budget unless the Euclidean lower bound is attained.
+  (def- grow ((g Search) (pts (!vec f64-vec)) (xyz !f64-vec) (cost !f64-vec) (edge !f64-vec) (par !i32-vec)
+              (child !i32-vec) (prev !i32-vec) (next !i32-vec) (goals !i32-vec) (ng i64) (nl !i32-vec) (seed i64) (n i64)
+              (remaining i64) (bi i64) (bc f64)) -> (r/Result (list f64-vec) str)
+    (if (or (fx= remaining 0) (le bc (search-focus g)))
+      (if (fx< bi 0) (r/Err "mplan: no tree path within sampling budget") (r/Ok (tree-chain pts par bi (list (search-b g)))))
+      (let* ((lo (mplanspace-lo (search-space g))) (hi (mplanspace-hi (search-space g)))
+             (z (if (fx>= bi 0) (informed g bc seed) (uniform lo hi 0 seed (f64-vec-make (len lo) 0.0)))))
+        (if (inside? (at z 1) lo hi 0)
+          (try-add g pts xyz cost edge par child prev next goals ng nl (at z 1) n (at z 0) (fx- remaining 1) bi bc)
+          (grow g pts xyz cost edge par child prev next goals ng nl (at z 0) n (fx- remaining 1) bi bc)))))
+  ;; Bound allocations before constructing any tree, point samples or output chain.
+  (def (mplan-rrt-star a b) ((raw a) (start f64-vec) (goal f64-vec) (step f64) (budget int) (seed int) (cap b))
+    -> (r/Result (list f64-vec) str)
+    (match (limits/mplan-limits-data cap)
+      ((r/Err e) (r/Err e))
+      ((r/Ok caps)
+       (if (not (and (space? raw) (fixnump budget) (fixnump seed) (seed? seed) (fx> budget 0)
+                     (fx<= budget (fx- (at caps 0) 2)) (finite? step) (f64> step 0.0)))
+         (r/Err "mplan: invalid RRT* options")
+         (let* (((s MplanSpace) (narrow raw)) (o (mplanspace-obstacles s)) (d (len (mplanspace-lo s))))
+           (cond ((fx> (fx* (fx+ budget 2) d) (at caps 1)) (r/Err "mplan: RRT* exceeds lane limit"))
+                 ((not (and (free? s start) (free? s goal))) (r/Err "mplan: blocked or invalid endpoint"))
+                 ((clear? o start goal 0) (r/Ok (list start goal)))
+                 (t (let* ((f (dist start goal)) (sign (if (f64< (f64-vec-ref goal 0) (f64-vec-ref start 0)) -1.0 1.0))
+                           (g (make-search s start goal (axis start goal f sign 0 (f64-vec-make d 0.0)) f (f64- 0.0 sign) step (gamma s)))
+                           (size (fx+ budget 1)))
+                      (grow g (vec-make size start) (pack-point (f64-vec-make (fx* size d) 0.0) 0 start 0) (f64-vec-make size 0.0)
+                        (f64-vec-set (f64-vec-make size 0.0) 0 (infinity)) (i32-vec-make size -1) (i32-vec-make size -1)
+                        (i32-vec-make size -1) (i32-vec-make size -1) (i32-vec-make size 0) 0 (i32-vec-make size -1)
+                        seed 1 budget -1 (infinity))))))))))
+
+  ;; Verify a user-supplied route from its raw vector representation.
+  (def- (route? a) ((s MplanSpace) (v (vec a)) (i i64) (prev f64-vec)) -> bool
+    (or (fx= i (len v))
+      (let ((x (at v i)))
+        (and (f64-vecp x) (free? s x) (or (fx= i 0) (clear? (mplanspace-obstacles s) prev x 0))
+             (route? s v (fx+ i 1) x)))))
+  ;; Scan backward to find the furthest visible remaining waypoint.
+  (def- visible-last ((o (vec MplanObstacle)) (v (vec f64-vec)) (i i64) (j i64)) -> i64
+    (if (or (fx= j (fx+ i 1)) (clear? o (at v i) (at v j) 0)) j (visible-last o v i (fx- j 1))))
+  ;; Replace each run with a single collision-free segment without increasing Euclidean length.
+  (def- shortcuts ((o (vec MplanObstacle)) (v (vec f64-vec)) (i i64) (out (list f64-vec))) -> (list f64-vec)
+    (let* ((last (fx- (len v) 1)) (next (cons (at v i) out)))
+      (if (fx= i last) (reverse next) (shortcuts o v (visible-last o v i last) next))))
+  ;; Count proper list nodes without allowing malformed tails or oversize workspaces.
+  (def- (route-count a) ((xs a) (limit i64) (n i64)) -> i64
+    (cond ((null xs) n) ((or (fx= n limit) (not (pairp xs))) -1)
+          (t (let (((rest (pair a a)) (narrow xs))) (route-count (cdr rest) limit (fx+ n 1))))))
+  ;; Copy only after route-count establishes that all cons cells and vector indices exist.
+  (def- (route-vector a) ((xs a) (i i64) (out (!vec a))) -> (vec a)
+    (if (null xs) out
+      (let (((rest (pair a a)) (narrow xs))) (route-vector (cdr rest) (fx+ i 1) (put out i (car rest))))))
+  ;; Smoothing never makes a blocked path appear usable, even when it skips the blocked edge.
+  (def- (shortcut-checked a) ((s MplanSpace) (path (vec a))) -> (r/Result (list f64-vec) str)
+    (if (route? s path 0 (mplanspace-lo s))
+      (r/Ok (shortcuts (mplanspace-obstacles s) (narrow path) 0 nil)) (r/Err "mplan: invalid route")))
+  ;; Accept a planner's proper point list directly, or a flat vector of points.
+  (def (mplan-shortcut a b c) ((raw a) (path b) (cap c)) -> (r/Result (list f64-vec) str)
+    (match (limits/mplan-limits-data cap)
+      ((r/Err e) (r/Err e))
+      ((r/Ok caps)
+       (if (not (space? raw)) (r/Err "mplan: malformed configuration space")
+         (let* (((s MplanSpace) (narrow raw)) (d (len (mplanspace-lo s)))
+                (limit (if (fx< (at caps 0) (fx/ (at caps 1) d)) (at caps 0) (fx/ (at caps 1) d))))
+           (if (vecp path)
+             (let* (((v (vec b)) (narrow path)) (n (len v)))
+               (if (and (fx>= n 2) (fx<= n limit)) (shortcut-checked s v) (r/Err "mplan: invalid route size")))
+             (let ((n (route-count path limit 0)))
+               (if (fx>= n 2)
+                 (shortcut-checked s (route-vector path 0 (vec-make n path))) (r/Err "mplan: invalid route size")))))))))
+
+  ;; Rejection sampling uses a finite draw budget and packs accepted points into an immutable vector.
+  (def- roadmap-samples ((s MplanSpace) (seed i64) (left i64) (accepted i64) (want i64) (out (!vec f64-vec))) -> (tuple i64 (vec f64-vec))
+    (if (or (fx= accepted want) (fx= left 0)) (vec accepted out)
+      (let* ((lo (mplanspace-lo s)) (hi (mplanspace-hi s)) (z (uniform lo hi 0 seed (f64-vec-make (len lo) 0.0)))
+             (q (at z 1)) (more (fx- left 1)))
+        (if (clear? (mplanspace-obstacles s) q q 0)
+          (roadmap-samples s (at z 0) more (fx+ accepted 1) want (put out accepted q))
+          (roadmap-samples s (at z 0) more accepted want out)))))
+  ;; Collision-check one triangle and mirror each successful adjacency.
+  (def- connect ((o (vec MplanObstacle)) (v (vec f64-vec)) (rad f64) (i i64) (j i64) (out !i32-vec)) -> i32-vec
+    (let ((n (len v)))
+      (cond ((fx= i n) out) ((fx= j i) (connect o v rad (fx+ i 1) 0 out))
+        (t (let ((a (at v i)) (b (at v j)))
+             (if (and (le (dist a b) rad) (clear? o a b 0))
+               (connect o v rad i (fx+ j 1) (i32-vec-set (i32-vec-set out (fx+ (fx* i n) j) 1) (fx+ (fx* j n) i) 1))
+               (connect o v rad i (fx+ j 1) out)))))))
+  ;; Build reusable PRM* visibility once, with the square adjacency budget checked before allocation.
+  (def (mplan-prm-build a b) ((raw a) (samples int) (seed int) (cap b)) -> (r/Result MplanRoadmap str)
+    (match (limits/mplan-limits-data cap)
+      ((r/Err e) (r/Err e))
+      ((r/Ok caps)
+       (if (not (and (space? raw) (fixnump samples) (fixnump seed) (seed? seed) (fx> samples 0)
+                     (fx<= samples (fx- (at caps 0) 2)) (fx<= (fx* samples samples) (at caps 1))))
+         (r/Err "mplan: invalid PRM* options or adjacency exceeds lane limit")
+         (let* (((s MplanSpace) (narrow raw)) (lo (mplanspace-lo s)) (d (len lo)))
+           (if (fx> (fx* (fx+ samples 2) d) (at caps 1)) (r/Err "mplan: roadmap exceeds lane limit")
+             (let ((batch (roadmap-samples s seed (fx* samples 32) 0 samples (vec-make samples lo))))
+               (if (fx< (at batch 0) samples) (r/Err "mplan: free-space sample budget exhausted")
+                 (let* ((pts (at batch 1)) (rad (near-radius (gamma s) samples d))
+                        (edges (connect (mplanspace-obstacles s) pts rad 1 0 (i32-vec-make (fx* samples samples) 0))))
+                   (if (f64> rad 0.0) (r/Ok (make-mplanroadmap s pts edges rad))
+                      (r/Err "mplan: unrepresentable connection radius")))))))))))
+  ;; Validate all sample points and all row weights are derived from geometry, not stored costs.
+  (def- (samples? a) ((s MplanSpace) (v (vec a)) (i i64)) -> bool
+    (or (fx= i (len v)) (let ((p (at v i))) (and (f64-vecp p) (free? s p) (samples? s v (fx+ i 1))))))
+  ;; Check the untrusted graph representation before reading typed fields.
+  (def- (road-fields? a) ((v (vec a))) -> bool
+    (and (fx= (len v) 5) (space? (at v 1)) (vecp (at v 2)) (i32-vecp (at v 3)) (f64p (at v 4))))
+  ;; A reusable roadmap carries a symmetric binary adjacency mask with no self-loops.
+  (def- adjacency? ((e i32-vec) (n i64) (i i64) (j i64)) -> bool
+    (if (fx= i n) t
+      (let ((x (i32-vec-ref e (fx+ (fx* i n) j))))
+        (if (fx= i j)
+          (and (fx= x 0) (adjacency? e n (fx+ i 1) 0))
+          (and (or (fx= x 0) (fx= x 1)) (fx= x (i32-vec-ref e (fx+ (fx* j n) i)))
+            (adjacency? e n i (fx+ j 1)))))))
+  ;; Append start and goal without copying the geometry of intermediate points.
+  (def- graph-points ((v (vec f64-vec)) (i i64) (out (!vec f64-vec))) -> (vec f64-vec)
+    (if (fx= i (len v)) out (graph-points v (fx+ i 1) (put out i (at v i)))))
+  ;; Dense Dijkstra selection has deterministic ties and no repeated heap entries.
+  (def- closest ((cost &f64-vec) (parents &i32-vec) (i i64) (best Parent)) -> Parent
+    (if (fx= i (len cost)) best
+      (let ((v (f64-vec-ref cost i)))
+        (closest cost parents (fx+ i 1) (if (and (fx>= (i32-vec-ref parents i) -1) (f64< v (at best 1))) (vec i v) best)))))
+  ;; Settled parents are encoded as -3-parent; -2 marks the root after it settles.
+  (def- relax ((m MplanRoadmap) (pts (vec f64-vec)) (i i64) (j i64) (goal i64) (cost !f64-vec) (parents !i32-vec)) -> (r/Result (list f64-vec) str)
+    (if (fx= j (len pts)) (dijkstra m pts goal cost parents)
+      (let* ((n (len (mplanroadmap-points m))) (p (at pts i)) (q (at pts j)) (d (dist p q))
+             (v (f64+ (f64-vec-ref cost i) d)))
+        (if (and (fx>= (i32-vec-ref parents j) -1) (f64< v (f64-vec-ref cost j))
+                 (le d (mplanroadmap-radius m))
+                 (if (and (fx< i n) (fx< j n)) (fx= (i32-vec-ref (mplanroadmap-edges m) (fx+ (fx* i n) j)) 1)
+                   (clear? (mplanspace-obstacles (mplanroadmap-space m)) p q 0)))
+          (relax m pts i (fx+ j 1) goal (f64-vec-set cost j v) (i32-vec-set parents j i))
+          (relax m pts i (fx+ j 1) goal cost parents)))))
+  ;; Replay the chosen chain and fail closed if a forged mask admitted a blocked edge.
+  (def- graph-chain ((o (vec MplanObstacle)) (pts (vec f64-vec)) (p i32-vec) (i i64) (out (list f64-vec))) -> (r/Result (list f64-vec) str)
+    (let* ((q (at pts i)) (parent (fx- -3 (i32-vec-ref p i))))
+      (cond ((and (not (null out)) (not (clear? o q (car out) 0))) (r/Err "mplan: invalid roadmap edge"))
+            ((fx< parent 0) (r/Ok (cons q out)))
+            (t (graph-chain o pts p parent (cons q out))))))
+  ;; Settle every reachable label at most once, and reconstruct only after the goal is settled.
+  (def- dijkstra ((m MplanRoadmap) (pts (vec f64-vec)) (goal i64) (cost !f64-vec) (p !i32-vec)) -> (r/Result (list f64-vec) str)
+    (let* ((best (closest cost p 0 (vec -1 (infinity)))) (i (at best 0)))
+      (if (fx< i 0) (r/Err "mplan: disconnected roadmap")
+        (let (((ps !i32-vec) (i32-vec-set p i (fx- -3 (i32-vec-ref p i)))))
+          (if (fx= i goal) (graph-chain (mplanspace-obstacles (mplanroadmap-space m)) pts ps i nil)
+            (relax m pts i 0 goal cost ps))))))
+  ;; Add two query endpoints to a checked reusable roadmap and solve its shortest-path problem.
+  (def (mplan-prm-query a) ((raw a) (start f64-vec) (goal f64-vec)) -> (r/Result (list f64-vec) str)
+    (if (not (and (vecp raw) (mplanroadmap-p raw) (road-fields? (narrow raw)))) (r/Err "mplan: malformed roadmap")
+      (let* (((m MplanRoadmap) (narrow raw)) (s (mplanroadmap-space m))
+             (p (mplanroadmap-points m)) (n (len p)) (rad (mplanroadmap-radius m)))
+        (cond ((not (and (fx> n 0) (fx<= n 5792) (fx= (len (mplanroadmap-edges m)) (fx* n n))
+                         (finite? rad) (f64> rad 0.0) (samples? s p 0) (free? s start) (free? s goal)
+                         (adjacency? (mplanroadmap-edges m) n 0 0)))
+               (r/Err "mplan: invalid roadmap fields or endpoints"))
+              ((clear? (mplanspace-obstacles s) start goal 0) (r/Ok (list start goal)))
+              (t (let* ((size (fx+ n 2)) (g (fx+ n 1))
+                        (pts (graph-points p 0 (put (vec-make size start) g goal)))
+                        ((cost !f64-vec) (f64-vec-set (f64-vec-make size (infinity)) n 0.0)))
+                   (dijkstra m pts g cost (i32-vec-make size -1))))))))
+  ;; Convenience single query; use build and query separately to amortize construction.
+  (def (mplan-prm-star a b) ((s a) (start f64-vec) (goal f64-vec) (samples int) (seed int) (cap b)) -> (r/Result (list f64-vec) str)
+    (match (mplan-prm-build s samples seed cap)
+      ((r/Err e) (r/Err e)) ((r/Ok m) (mplan-prm-query m start goal)))))

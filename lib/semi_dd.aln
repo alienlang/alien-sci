@@ -1,0 +1,532 @@
+;;; Isothermal finite-volume PN and PIN devices with conservative Scharfetter-Gummel fluxes.
+(module semi_dd
+  (import result :as r)
+  (import quant_math :as m)
+  (import stats_num :as num)
+  (export SemiLimits SemiDiode semi-limits semi-default-limits semi-pn-device semi-bernoulli
+    semi-pn-equilibrium semi-pn-iv-solve semi-pn-iv-sweep)
+
+  ;; Caps per-vector lanes, mesh points, requested bias points, and nonlinear work, respectively.
+  (struct SemiLimits (lanes int) (nodes int) (steps int) (iterations int))
+
+  ;; The raw electrostatic input record retains Kelvin, cm and cm^-3 units.
+  (struct Doping (temp f64) (na f64) (nd f64) (ni f64) (length f64))
+
+  ;; The raw transport input record retains mobility, lifetime, and intrinsic-region width fraction.
+  (struct Transport (mn f64) (mp f64) (tn f64) (tp f64) (intrinsic f64))
+
+  ;; Keeps two independently checkable raw f64 records behind a private constructor.
+  (struct SemiDiode (doping Doping) (transport Transport))
+
+  ;; Holds normalized device scales. A node contains [potential, electron offset, hole offset, Jn, Jtotal].
+  (struct Mesh (last i64) (it i64) (vt f64) (scale f64) (ni f64) (left f64) (right f64)
+    (cutl f64) (cutr f64) (da f64) (dd f64) (k f64) (dn f64) (dp f64) (rate f64) (tn f64) (tp f64) (amp f64))
+
+  ;; Stores bias in thermal volts and the two cancellation-free exponential boundary factors.
+  (struct Bias (v f64) (e f64) (jump f64) (drive f64))
+
+  ;; Carries a node's Boltzmann density prefactors, populations, and local SRH Jacobian.
+  (struct Node (phi f64) (u f64) (w f64) (a f64) (b f64) (n f64) (p f64) (rr f64) (rp f64) (ru f64) (rw f64))
+
+  ;; Holds SG conductances and the derivative of log electron conductance at the left node.
+  (struct Face (gn f64) (gp f64) (t0 f64))
+
+  ;; Ordered comparisons keep NaNs outside closed intervals.
+  (defmacro f64<= (a b) `(let ((a# ,a) (b# ,b)) (or (f64< a# b#) (f64= a# b#))))
+
+  ;; Ordered comparison with the operands reversed.
+  (defmacro f64>= (a b) `(f64<= ,b ,a))
+
+  ;; Expands small-argument scalars without making closures part of the numerical path.
+  (defmacro horner (x &rest coefficients)
+    (let ((walk (lambda (self cs)
+                  (if (null (cdr cs)) (car cs) `(f64+ ,(car cs) (f64* ,x ,(self self (cdr cs))))))))
+      (walk walk coefficients)))
+
+  ;; Reads a packed numeric lane.
+  (defmacro getf (v i) `(f64-vec-ref ,v ,i))
+
+  ;; Writes one affine packed numeric lane.
+  (defmacro putf (v i x) `(f64-vec-set ,v ,i ,x))
+
+  ;; Both ordinary and raw calls must satisfy ordered physical limits.
+  (def- range? ((x f64) (a f64) (b f64)) -> bool (and (f64>= x a) (f64<= x b)))
+
+  ;; Requires fixnum representation before arithmetic on any public integer.
+  (def- cap? ((x int)) -> bool (and (fixnump x) (fx> x 0) (fx<= x 33554432)))
+
+  ;; Makes the caller's allocation ceilings explicit; nonlinear work also has an independent hard ceiling.
+  (def semi-limits ((lanes int) (nodes int) (steps int) (iters int)) -> (r/Result SemiLimits str)
+    (if (and (cap? lanes) (cap? nodes) (cap? steps) (fixnump iters) (fx>= iters 1) (fx<= iters 256))
+      (r/Ok (make-semilimits lanes nodes steps iters)) (r/Err "semi DD: invalid resource limits")))
+
+  ;; Provides conservative resource ceilings for ordinary diode meshes.
+  (def semi-default-limits () -> SemiLimits (make-semilimits 1048576 4096 512 80))
+
+  ;; Validates boxed limits by layout and contents. A matching tag alone is not enough.
+  (def- (limits a) ((value a)) -> (r/Result (vec i64) str)
+    (if (and (vecp value) (fx= (len value) 5) (semilimits-p value))
+      (let ((v (at value 1)) (n (at value 2)) (s (at value 3)) (k (at value 4)))
+        (if (and (fixnump v) (fixnump n) (fixnump s) (fixnump k) (cap? v) (cap? n) (cap? s)
+                 (fx>= k 1) (fx<= k 256))
+          (r/Ok (vec (fx+ v 0) (fx+ n 0) (fx+ s 0) (fx+ k 0))) (r/Err "semi DD: invalid limits fields")))
+      (r/Err "semi DD: malformed limits")))
+
+  ;; Applies the same model domain to constructor and raw-record boundaries.
+  (def- physical? ((temp f64) (na f64) (nd f64) (ni f64) (length f64) (mn f64) (mp f64) (tn f64) (tp f64) (pin f64)) -> bool
+    (and (range? temp 80.0 650.0) (range? na 1.0 1e21) (range? nd 1.0 1e21) (range? ni 1e-20 1e20)
+      (range? length 1e-9 1.0) (range? mn 1e-6 1e7) (range? mp 1e-6 1e7)
+      (range? tn 1e-15 1e20) (range? tp 1e-15 1e20) (range? pin 0.0 0.8)))
+
+  ;; Constructs a uniform-temperature silicon diode. Length is in cm; zero intrinsic fraction makes a PN junction.
+  (def semi-pn-device ((temp f64) (na f64) (nd f64) (ni f64) (length f64)
+      (mn f64) (mp f64) (tn f64) (tp f64) (pin f64)) -> (r/Result SemiDiode str)
+    (if (physical? temp na nd ni length mn mp tn tp pin)
+      (r/Ok (make-semidiode (make-doping temp na nd ni length) (make-transport mn mp tn tp pin))) (r/Err "semi DD: invalid device parameters")))
+
+  ;; Computes asinh(N/(2*ni)) without loss when concentration approaches intrinsic.
+  (def- contact ((d f64) (ni f64)) -> f64
+    (let* ((x (f64/ (f64* 0.5 d) ni))
+           (x2 (f64* x x))
+           (y (m/log1p (f64+ x (f64/ x2 (f64+ 1.0 (f64sqrt (f64+ 1.0 x2))))))))
+      y))
+
+  ;; Computes exp(x)-1 with an analytic small-argument branch.
+  (def- exp-minus-one ((x f64)) -> f64
+    (if (f64< (m/abs-f x) 0.25)
+      (f64* x (horner x 1.0 0.5 0.16666666666666666 0.041666666666666664 0.008333333333333333
+        0.001388888888888889 0.0001984126984126984 2.48015873015873e-5 2.7557319223985893e-6
+        2.755731922398589e-7 2.505210838544172e-8 2.08767569878681e-9 1.6059043836821613e-10))
+      (f64- (m/exp x) 1.0)))
+
+  ;; Positive Bernoulli arm uses exp(-x); the negative arm follows by exact reflection.
+  (def- bern-pos ((x f64)) -> f64
+    (if (f64< x 0.0625)
+      (let ((q (f64* x x))) (f64+ (f64- 1.0 (f64* 0.5 x))
+        (f64* q (horner q 0.08333333333333333 -0.001388888888888889 3.306878306878307e-5 -8.267195767195768e-7 2.08767569878681e-8))))
+      (f64/ (f64* x (m/exp (f64- 0.0 x))) (f64- 0.0 (exp-minus-one (f64- 0.0 x))))))
+
+  ;; Evaluates the SG Bernoulli weight without cancellation at x=0 or a positive exponential overflow.
+  (def semi-bernoulli ((x f64)) -> (r/Result f64 str)
+    (if (m/finite? x)
+      (r/Ok (if (f64< x 0.0) (f64- (bern-pos (f64- 0.0 x)) x) (bern-pos x))) (r/Err "semi DD: nonfinite Bernoulli argument")))
+
+  ;; The derivative of the log-mean electron conductance determines the coupled Newton Jacobian.
+  (def- mix ((x f64) (b f64)) -> f64
+    (if (f64< x 0.25)
+      (let ((q (f64* x x))) (f64+ 0.5 (f64* x (horner q -0.08333333333333333 0.001388888888888889
+        -3.306878306878307e-5 8.267195767195768e-7 -2.08767569878681e-8 5.284190138687493e-10))))
+      (f64/ (f64- 1.0 b) x)))
+
+  ;; Validates both raw f64 blocks before normalizing the device for the numerical solver.
+  (def- (mesh-fields a b) ((d a) (tr b) (n i64) (it i64)) -> (r/Result Mesh str)
+    (if (and (doping-p d) (transport-p tr))
+      (let* ((na (doping-na d)) (nd (doping-nd d)) (ni (doping-ni d)) (l (doping-length d))
+             (temp (doping-temp d)) (mn (transport-mn tr)) (mp (transport-mp tr))
+             (tn (transport-tn tr)) (tp (transport-tp tr)) (f (transport-intrinsic tr)))
+        (if (not (physical? temp na nd ni l mn mp tn tp f)) (r/Err "semi DD: invalid device fields")
+          (let* ((vt (f64* 8.617333262145179e-5 temp)) (last (fx- n 1)) (dx (f64/ l (f64 last)))
+                 (sc (m/max-f ni (m/max-f na nd))) (cn (f64/ ni sc)) (mu (m/max-f mn mp))
+                 (k (f64* 1.5465921521134896e-07 (f64/ (f64* (f64* dx dx) sc) vt)))
+                 (g (f64* 0.5 f)) (rate (f64/ (f64* (f64* cn dx) (f64* cn dx)) (f64* vt mu)))
+                 (amp (f64/ (f64* 1.602176634e-19 (f64* (f64* mu vt) sc)) dx)))
+            (if (f64<= k 1e10)
+              (r/Ok (make-mesh last it vt sc cn (f64- 0.0 (contact na ni)) (contact nd ni)
+                (f64- 0.5 g) (f64+ 0.5 g) (f64/ na sc) (f64/ nd sc) k (f64/ mn mu) (f64/ mp mu) rate tn tp amp))
+              (r/Err "semi DD: electrostatic scale is too stiff for this grid")))))
+      (r/Err "semi DD: malformed device fields")))
+
+  ;; Checks the boxed outer tag before inspecting its two f64 records.
+  (def- (mesh a) ((raw a) (n i64) (it i64)) -> (r/Result Mesh str)
+    (if (and (vecp raw) (fx= (len raw) 3) (semidiode-p raw))
+      (mesh-fields (at raw 1) (at raw 2) n it)
+      (r/Err "semi DD: malformed device")))
+
+  ;; Doping is piecewise constant across the PN interface or the central intrinsic region.
+  (def- dopant ((g Mesh) (i i64)) -> f64
+    (let ((x (f64/ (f64 i) (f64 (mesh-last g)))))
+      (cond ((f64< x (mesh-cutl g)) (f64- 0.0 (mesh-da g)))
+        ((f64>= x (mesh-cutr g)) (mesh-dd g)) (else 0.0))))
+
+  ;; Creates exact relative contact Slotboom offsets for positive, zero, and reverse bias.
+  (def- bias ((v f64)) -> Bias
+    (make-bias v (m/exp v) (exp-minus-one (f64- 0.0 v)) (exp-minus-one v)))
+
+  ;; Computes the local carrier and recombination Jacobian in offset Slotboom variables.
+  (def- node ((g Mesh) (b Bias) (state f64-vec) (i i64)) -> Node
+    (let* ((j (fx* 5 i)) (u (getf state (fx+ j 1))) (w (getf state (fx+ j 2))) (v (getf state j))
+           (a (f64* (mesh-ni g) (m/exp v))) (c (f64* (mesh-ni g) (m/exp (f64- (bias-v b) v))))
+           (u1 (f64+ 1.0 u)) (w1 (f64+ 1.0 w)) (n (f64* a u1)) (p (f64* c w1))
+           (tn (mesh-tn g)) (tp (mesh-tp g)) (ni (mesh-ni g))
+           (den (f64+ (f64* tp (f64+ n ni)) (f64* tn (f64+ p ni))))
+           (scale (f64/ (mesh-rate g) den)) (e (bias-e b))
+           (excess (if (f64< (m/abs-f (bias-v b)) 0.25)
+                     (f64+ (bias-drive b) (f64* e (f64+ (f64+ u w) (f64* u w))))
+                     (f64- (f64* e (f64* u1 w1)) 1.0)))
+           (rr (f64* scale excess)) (q (f64/ rr den)))
+      (make-node v u w a c n p rr (f64* q (f64- (f64* tn p) (f64* tp n)))
+        (f64- (f64* (f64* scale e) w1) (f64* q (f64* tp a)))
+        (f64- (f64* (f64* scale e) u1) (f64* q (f64* tn c))))))
+
+  ;; Uses the high-side Boltzmann prefactor with B(|delta|), or the equivalent low-side reflected weight.
+  (def- face ((g Mesh) (l Node) (q Node)) -> Face
+    (let* ((d (f64- (node-phi q) (node-phi l))) (a (m/abs-f d)) (z (bern-pos a)) (t0 (mix a z))
+           (weight (f64+ z a)) (pos (f64>= d 0.0)))
+      (make-face (f64* (mesh-dn g) (f64* (if pos (node-a l) (node-a q)) weight))
+        (f64* (mesh-dp g) (f64* (if pos (node-b q) (node-b l)) weight)) (if pos t0 (f64- 1.0 t0)))))
+
+  ;; Computes normalized negative Laplacian plus space charge at an interior control volume.
+  (def- poisson ((g Mesh) (i i64) (left f64) (x Node) (right f64)) -> f64
+    (let ((v (node-phi x)))
+      (f64+ (f64- (f64- v left) (f64- right v))
+        (f64* (mesh-k g) (f64- (f64- (node-n x) (node-p x)) (dopant g i))))))
+
+  ;; Starts at the contacted linear potential and zero quasi-Fermi offsets (zero bias only).
+  (def- initial ((g Mesh) (i i64) (state !f64-vec)) -> !f64-vec
+    (if (fx> i (mesh-last g)) state
+      (let* ((v (f64+ (mesh-left g) (f64* (f64/ (f64 i) (f64 (mesh-last g))) (f64- (mesh-right g) (mesh-left g)))))
+             (p (if (fx= i (mesh-last g)) (mesh-right g) v)))
+        (initial g (fx+ i 1) (putf state (fx* 5 i) p)))))
+
+  ;; Solves the fixed-carrier-offset Poisson Newton system with a scalar Thomas factorization.
+  (def- poisson-front ((g Mesh) (b Bias) (x f64-vec) (i i64) (d f64) (y f64) (tmp !f64-vec)) -> !f64-vec
+    (if (fx= i (mesh-last g)) tmp
+      (let* ((j (fx* 5 i)) (n (node g b x i)) (p (poisson g i (getf x (fx- j 5)) n (getf x (fx+ j 5))))
+             (diag (f64/ 1.0 (f64- (f64+ 2.0 (f64* (mesh-k g) (f64+ (node-n n) (node-p n)))) d)))
+             (rhs (f64* diag (f64- y p))) (k (fx* 2 i)))
+        (poisson-front g b x (fx+ i 1) diag rhs (putf (putf tmp k diag) (fx+ k 1) rhs)))))
+
+  ;; Back-substitutes the tridiagonal correction and bounds each thermal-voltage update.
+  (def- poisson-back ((i i64) (v f64) (a f64-vec) (out !f64-vec)) -> !f64-vec
+    (if (fx<= i 0) out
+      (let* ((j (fx* 2 i)) (c (f64+ (getf a (fx+ j 1)) (f64* v (getf a j)))) (k (fx* 5 i))
+             (q (f64+ (getf out k) (m/clamp-f c -2.0 2.0))))
+        (poisson-back (fx- i 1) c a (putf out k q)))))
+
+  ;; Copies state to a unique packed slab before applying affine updates.
+  (def- copy-state ((x f64-vec) (i i64) (v !f64-vec)) -> !f64-vec
+    (if (fx= i (len x)) v (copy-state x (fx+ i 1) (putf v i (getf x i)))))
+
+  ;; One decoupled nonlinear electrostatics step used both at equilibrium and in Gummel iteration.
+  (def- poisson-step ((g Mesh) (b Bias) (x f64-vec)) -> !f64-vec
+    (let* ((n (fx+ (mesh-last g) 1)) (a (poisson-front g b x 1 0.0 0.0 (num/fresh-f64 (fx* 2 n)))))
+      (poisson-back (fx- n 2) 0.0 a (copy-state x 0 (num/fresh-f64 (len x))))))
+
+  ;; The node ordering gives a five-lane half-band, with ten upper lanes reserved for pivot fill.
+  (defmacro slot (i j) `(fx+ (fx* 17 ,i) (fx+ 5 (fx- ,j ,i))))
+
+  ;; A separate last lane in each matrix row stores the Newton right-hand side.
+  (defmacro rhs-slot (i) `(fx+ 16 (fx* 17 ,i)))
+
+  ;; Inserts a sparse row into initially zeroed packed band storage.
+  (defmacro row (matrix index rhs &rest entries)
+    (let ((walk (lambda (self v xs i)
+                  (if (null xs) v
+                    (self self `(putf ,v (slot ,i ,(car (car xs))) ,(car (cdr (car xs)))) (cdr xs) i)))))
+      (walk walk `(putf ,matrix (rhs-slot ,index) ,rhs) entries index)))
+
+  ;; Keeps contact voltages/carriers fixed; their displacements are always exactly zero.
+  (def- boundary-rows ((j i64) (a !f64-vec)) -> !f64-vec
+    (row (row (row a j 0.0 (j 1.0)) (fx+ j 1) 0.0 ((fx+ j 1) 1.0)) (fx+ j 2) 0.0 ((fx+ j 2) 1.0)))
+
+  ;; Linearizes Poisson, or holds the electrostatic block fixed for the Gummel carrier step.
+  (def- poisson-row ((g Mesh) (i i64) (j i64) (l Node) (x Node) (y Node) (coupled bool) (a !f64-vec)) -> !f64-vec
+    (if (not coupled) (row a j 0.0 (j 1.0))
+      (let* ((k (mesh-k g)) (d (f64+ 2.0 (f64* k (f64+ (node-n x) (node-p x)))))
+             (rhs (f64- 0.0 (poisson g i (node-phi l) x (node-phi y)))))
+        (row a j rhs ((fx- j 5) -1.0) (j d) ((fx+ j 1) (f64* k (node-a x)))
+          ((fx+ j 2) (f64* (f64- 0.0 k) (node-b x))) ((fx+ j 5) -1.0)))))
+
+  ;; Uses one continuity row for electrons and an exact zero-divergence row for total current.
+  (def- continuity-rows ((j i64) (x Node) (s f64-vec) (coupled bool) (a !f64-vec)) -> !f64-vec
+    (let* ((n (getf s (fx+ j 3))) (np (getf s (fx- j 2))) (jt (getf s (fx+ j 4))) (jp (getf s (fx- j 1)))
+           ((ax !f64-vec) (row a (fx+ j 1) (f64+ (node-rr x) (f64- np n))
+                 ((fx- j 2) -1.0) (j (if coupled (f64- 0.0 (node-rp x)) 0.0))
+                 ((fx+ j 1) (f64- 0.0 (node-ru x))) ((fx+ j 2) (f64- 0.0 (node-rw x))) ((fx+ j 3) 1.0))))
+      (row ax (fx+ j 2) (f64- jp jt) ((fx- j 1) -1.0) ((fx+ j 4) 1.0))))
+
+  ;; Uses current as a primary unknown on each edge, retaining minority and majority current precision.
+  (def- sg-rows ((j i64) (x Node) (y Node) (f Face) (s f64-vec) (coupled bool) (a !f64-vec)) -> !f64-vec
+    (let* ((n (getf s (fx+ j 3))) (tot (getf s (fx+ j 4))) (gn (face-gn f)) (gp (face-gp f))
+           (jn (f64* gn (f64- (node-u y) (node-u x)))) (jp (f64* gp (f64- (node-w x) (node-w y))))
+           (q (face-t0 f)) (p (f64- 1.0 q)) (a1 (if coupled (f64- 0.0 jn) 0.0)) (a2 (if coupled jp 0.0))
+           ((ax !f64-vec) (row a (fx+ j 3) (f64- jn n) (j (f64* p a1)) ((fx+ j 1) gn) ((fx+ j 3) 1.0)
+                 ((fx+ j 5) (f64* q a1)) ((fx+ j 6) (f64- 0.0 gn)))))
+      (row ax (fx+ j 4) (f64+ jp (f64- n tot)) (j (f64* q a2)) ((fx+ j 2) (f64- 0.0 gp))
+        ((fx+ j 3) -1.0) ((fx+ j 4) 1.0) ((fx+ j 5) (f64* p a2)) ((fx+ j 7) gp))))
+
+  ;; Assembles the Newton system in mesh order, recycling neighbor evaluations.
+  (def- assemble ((g Mesh) (b Bias) (s f64-vec) (i i64) (l Node) (x Node) (coupled bool) (a !f64-vec)) -> !f64-vec
+    (let ((j (fx* 5 i)))
+      (if (fx= i (mesh-last g))
+        (row (row (boundary-rows j a) (fx+ j 3) 0.0 ((fx+ j 3) 1.0)) (fx+ j 4) 0.0 ((fx+ j 4) 1.0))
+        (let* ((y (node g b s (fx+ i 1)))
+               ((ax !f64-vec) (if (fx= i 0) (boundary-rows j a)
+                     (continuity-rows j x s coupled (poisson-row g i j l x y coupled a))))
+               ((ay !f64-vec) (sg-rows j x y (face g x y) s coupled ax)))
+          (assemble g b s (fx+ i 1) x y coupled ay)))))
+
+  ;; Selects the largest available pivot inside the lower band.
+  (def- pivot ((a &f64-vec) (j i64) (i i64) (end i64) (best i64) (mag f64)) -> i64
+    (if (fx> i end) best
+      (let ((v (m/abs-f (getf a (slot i j)))))
+        (if (f64> v mag) (pivot a j (fx+ i 1) end i v) (pivot a j (fx+ i 1) end best mag)))))
+
+  ;; Swaps the active suffix of two band rows; entries left of the pivot are already eliminated.
+  (def- swap-columns ((a !f64-vec) (i i64) (j i64) (k i64) (end i64)) -> !f64-vec
+    (if (fx> k end) a
+      (let* ((x (slot i k)) (y (slot j k)) (p (getf a x)) (q (getf a y)))
+        (swap-columns (putf (putf a x q) y p) i j (fx+ k 1) end))))
+
+  ;; Swaps one pivot row together with its right-hand side.
+  (def- swap-rows ((a !f64-vec) (i i64) (j i64) (end i64)) -> !f64-vec
+    (if (fx= i j) a
+      (let* ((x (getf a (rhs-slot i))) (y (getf a (rhs-slot j))))
+        (swap-columns (putf (putf a (rhs-slot i) y) (rhs-slot j) x) i j i end))))
+
+  ;; Applies a scalar row operation over only the live upper band.
+  (def- eliminate-columns ((a !f64-vec) (i i64) (j i64) (k i64) (end i64) (f f64)) -> !f64-vec
+    (if (fx> k end) a
+      (let* ((s (slot i k)) (y (f64- (getf a s) (f64* f (getf a (slot j k))))))
+        (eliminate-columns (putf a s y) i j (fx+ k 1) end f))))
+
+  ;; Eliminates the live entries below a pivot, including their right-hand sides.
+  (def- eliminate-rows ((a !f64-vec) (i i64) (j i64) (ilo i64) (ihi i64) (diag f64)) -> !f64-vec
+    (if (fx> i ilo) a
+      (let ((x (getf a (slot i j))))
+        (if (f64= x 0.0) (eliminate-rows a (fx+ i 1) j ilo ihi diag)
+          (let* ((f (f64/ x diag)) (y (f64- (getf a (rhs-slot i)) (f64* f (getf a (rhs-slot j)))))
+                 ((next !f64-vec) (eliminate-columns (putf a (rhs-slot i) y) i j (fx+ j 1) ihi f)))
+            (eliminate-rows next (fx+ i 1) j ilo ihi diag))))))
+
+  ;; Finishes an upper triangular row using the already-computed Newton corrections.
+  (def- subtract-upper ((a &f64-vec) (x &f64-vec) (j i64) (k i64) (end i64) (s f64)) -> f64
+    (if (fx> k end) s
+      (subtract-upper a x j (fx+ k 1) end (f64- s (f64* (getf a (slot j k)) (getf x k))))))
+
+  ;; Back substitution consumes each scalar row without allocating a separate dense matrix.
+  (def- back-substitute ((a f64-vec) (x !f64-vec) (j i64) (last i64)) -> !f64-vec
+    (if (fx< j 0) x
+      (let ((v (subtract-upper a x j (fx+ j 1) (if (fx< (fx+ j 10) last) (fx+ j 10) last) (getf a (rhs-slot j)))))
+        (back-substitute a (putf x j (f64/ v (getf a (slot j j)))) (fx- j 1) last))))
+
+  ;; Partial pivoting keeps weak injection and strongly disparate mobilities well scaled.
+  (def- factor ((a !f64-vec) (j i64) (last i64)) -> (r/Result f64-vec str)
+    (if (fx> j last) (r/Ok (back-substitute a (num/fresh-f64 (fx+ last 1)) last last))
+      (let* ((lo (if (fx< (fx+ j 5) last) (fx+ j 5) last)) (hi (if (fx< (fx+ j 10) last) (fx+ j 10) last))
+             (p (pivot a j (fx+ j 1) lo j (m/abs-f (getf a (slot j j)))))
+             (diag (getf a (slot p j))))
+        (if (and (m/finite? diag) (not (f64= diag 0.0)))
+          (factor (eliminate-rows (swap-rows a j p hi) (fx+ j 1) j lo hi diag) (fx+ j 1) last)
+          (r/Err "semi DD: singular Newton system")))))
+
+  ;; Applies a Newton correction, backing off when a carrier or potential would cross its safe domain.
+  (def- fraction ((x f64-vec) (d f64-vec) (j i64) (a f64)) -> f64
+    (if (fx= j (len x)) a
+      (let* ((dp (m/abs-f (getf d j))) (du (getf d (fx+ j 1))) (dw (getf d (fx+ j 2)))
+             (b (if (f64> dp 2.0) (m/min-f a (f64/ 2.0 dp)) a))
+             (u (if (f64< du 0.0) (m/min-f b (f64/ (f64* 0.95 (f64+ 1.0 (getf x (fx+ j 1)))) (f64- 0.0 du))) b))
+             (w (if (f64< dw 0.0) (m/min-f u (f64/ (f64* 0.95 (f64+ 1.0 (getf x (fx+ j 2)))) (f64- 0.0 dw))) u)))
+        (fraction x d (fx+ j 5) w))))
+
+  ;; Writes a damped update to fresh affine state so the previous iterate is available on failure.
+  (def- update-state ((x f64-vec) (d f64-vec) (j i64) (f f64) (out !f64-vec)) -> !f64-vec
+    (if (fx= j (len x)) out
+      (update-state x d (fx+ j 1) f (putf out j (f64+ (getf x j) (f64* f (getf d j)))))))
+
+  ;; Solves the linearized transport or fully coupled Jacobian for one nonlinear update.
+  (def- newton-step ((g Mesh) (b Bias) (x f64-vec) (coupled bool)) -> (r/Result f64-vec str)
+    (let* ((first (node g b x 0)) (n (len x)) ((a !f64-vec) (assemble g b x 0 first first coupled (num/fresh-f64 (fx* n 17)))))
+      (match (factor a 0 (fx- n 1))
+        ((r/Err msg) (r/Err msg))
+        ((r/Ok d)
+         (if (not (num/finite-vector? d)) (r/Err "semi DD: nonfinite Newton update")
+           (let* ((f (fraction x d 0 1.0)) (y (update-state x d 0 f (num/fresh-f64 n))))
+             (r/Ok (if coupled y (poisson-step g b y)))))))))
+
+  ;; Reports independent Poisson, transport and continuity defects plus the average total current.
+  (struct Defect (poisson f64) (sg f64) (cont f64) (scale f64) (total f64))
+
+  ;; Uses unaltered incident edge currents and constituent residuals; no post-solve projection.
+  (def- check-state ((g Mesh) (b Bias) (s f64-vec) (i i64) (l Node) (x Node) (z Defect)) -> Defect
+    (if (fx= i (mesh-last g)) z
+      (let* ((j (fx* 5 i)) (y (node g b s (fx+ i 1))) (f (face g x y))
+             (n (getf s (fx+ j 3))) (total (getf s (fx+ j 4))) (p (f64- total n))
+             (sn (f64* (face-gn f) (f64- (node-u y) (node-u x)))) (sp (f64* (face-gp f) (f64- (node-w x) (node-w y))))
+             (q0 (m/max-f (m/abs-f (f64- n sn)) (m/abs-f (f64- p sp))))
+             (im (m/max-f (m/abs-f n) (m/abs-f p)))
+             (pr (if (fx= i 0) 0.0 (m/abs-f (poisson g i (node-phi l) x (node-phi y)))))
+             (dr (if (fx= i 0) 0.0
+                   (m/max-f (m/abs-f (f64- (f64- n (getf s (fx- j 2))) (node-rr x)))
+                     (m/abs-f (f64- total (getf s (fx- j 1))))))))
+        (check-state g b s (fx+ i 1) x y
+          (make-defect (m/max-f (defect-poisson z) pr) (m/max-f (defect-sg z) q0) (m/max-f (defect-cont z) dr)
+            (m/max-f (defect-scale z) im) (f64+ (defect-total z) total))))))
+
+  ;; Measures the largest discrete residual before declaring convergence.
+  (def- defects ((g Mesh) (b Bias) (s f64-vec)) -> Defect
+    (let ((x (node g b s 0))) (check-state g b s 0 x x (make-defect 0.0 0.0 0.0 0.0 0.0))))
+
+  ;; Uses independent criteria for the elliptic equation and current continuity.
+  (def- converged? ((g Mesh) (b Bias) (z Defect)) -> bool
+    (and (f64<= (defect-poisson z) (f64* 9.0e-13 (m/max-f 1.0 (mesh-k g))))
+         (or (f64= (bias-v b) 0.0)
+             (let ((scale (m/max-f (defect-scale z) 1e-260)))
+               (and (f64<= (defect-sg z) (f64* 2.0e-10 scale))
+                    (f64<= (defect-cont z) (f64* 7.5e-12 scale)))))))
+
+  ;; Iterates zero-bias Poisson, decoupled Gummel, or the fully coupled Newton method.
+  (def- iterate ((g Mesh) (b Bias) (x f64-vec) (coupled bool) (left i64)) -> (r/Result f64-vec str)
+    (if (not (num/finite-vector? x)) (r/Err "semi DD: nonfinite iterate")
+      (let ((z (defects g b x)))
+        (cond ((converged? g b z) (r/Ok x))
+          ((fx= left 0)
+           (let ((s (m/max-f (defect-scale z) 1e-260)))
+             (r/Err (cat "semi DD: no convergence at V/Vt=" (f64->str (bias-v b))
+               "; Poisson=" (f64->str (defect-poisson z)) "; SG=" (f64->str (f64/ (defect-sg z) s))
+               "; continuity=" (f64->str (f64/ (defect-cont z) s))))))
+          ((f64= (bias-v b) 0.0) (iterate g b (poisson-step g b x) coupled (fx- left 1)))
+          (else
+            (match (newton-step g b x coupled)
+              ((r/Err msg) (r/Err msg))
+              ((r/Ok y) (iterate g b y coupled (fx- left 1)))))))))
+
+  ;; Rescales the previous current and offsets to warm-start a neighboring bias point.
+  (def- shift ((g Mesh) (s f64-vec) (i i64) (v f64) (gain f64) (jump f64) (out !f64-vec)) -> !f64-vec
+    (let ((last (mesh-last g)))
+      (if (fx> i last) out
+        (let* ((j (fx* 5 i)) (p (f64/ (f64 (fx- last i)) (f64 last)))
+               (f (cond ((fx= i 0) (f64+ (mesh-left g) v)) ((fx= i last) (mesh-right g))
+                    (else (f64+ (getf s j) (f64* p v)))))
+               (u (cond ((fx= i 0) jump) ((fx= i last) 0.0) (else (m/max-f -0.99999999999 (f64* gain (getf s (fx+ j 1)))))))
+               (w (cond ((fx= i 0) 0.0) ((fx= i last) jump) (else (m/max-f -0.99999999999 (f64* gain (getf s (fx+ j 2)))))))
+               (n (f64* gain (getf s (fx+ j 3)))) (t0 (f64* gain (getf s (fx+ j 4)))))
+          (shift g s (fx+ i 1) v gain jump (putf (putf (putf (putf (putf out j f) (fx+ j 1) u) (fx+ j 2) w)
+            (fx+ j 3) n) (fx+ j 4) t0))))))
+
+  ;; Installs the exact contact voltages and preserves the previous interior electrostatic profile.
+  (def- set-left ((g Mesh) (x !f64-vec) (v f64)) -> !f64-vec
+    (putf x 0 (f64+ (mesh-left g) v)))
+
+  ;; Continues in thermal-voltage increments and solves each nonlinear step with checked residuals.
+  (def- continue-bias ((g Mesh) (old Bias) (goal f64) (x f64-vec) (coupled bool)) -> (r/Result f64-vec str)
+    (let ((prior (bias-v old)))
+      (if (f64= prior goal) (r/Ok x)
+        (let* ((dist (f64- goal prior))
+               (v (if (f64<= (m/abs-f dist) 2.0) goal (f64+ prior (if (f64> dist 0.0) 2.0 -2.0))))
+               (next (bias v)) (p (bias-jump old))
+               (gain (if (f64= p 0.0) 0.0 (f64/ (bias-jump next) p)))
+               (s (set-left g (shift g x 0 (f64- v prior) gain (bias-jump next) (num/fresh-f64 (len x))) v)))
+          (match (iterate g next s coupled (mesh-it g))
+            ((r/Err msg) (r/Err msg))
+            ((r/Ok y) (continue-bias g next goal y coupled)))))))
+
+  ;; Converts the internal dimensionless state to [potential V, n, p, outgoing Jn, outgoing Jp].
+  (def- physical-state ((g Mesh) (b Bias) (s f64-vec) (i i64) (out !f64-vec)) -> !f64-vec
+    (if (fx> i (mesh-last g)) out
+      (let* ((x (node g b s i)) (j (fx* 5 i)) (n (getf s (fx+ j 3))) (tot (getf s (fx+ j 4)))
+             ((a !f64-vec) (putf (putf (putf out j (f64* (node-phi x) (mesh-vt g)))
+                         (fx+ j 1) (f64* (node-n x) (mesh-scale g))) (fx+ j 2) (f64* (node-p x) (mesh-scale g)))))
+        (physical-state g b s (fx+ i 1)
+          (putf (putf a (fx+ j 3) (f64* n (mesh-amp g))) (fx+ j 4) (f64* (f64- tot n) (mesh-amp g)))))))
+
+  ;; Builds the independent residual certificate, with current-related errors in normalized units.
+  (def- metrics ((g Mesh) (b Bias) (s f64-vec)) -> f64-vec
+    (let* ((z (defects g b s)) (avg (f64/ (defect-total z) (f64 (mesh-last g))))
+           (r0 (m/max-f (defect-scale z) 1e-260)))
+      (f64-vec-from-list (list (f64* (mesh-vt g) (f64- (mesh-right g) (mesh-left g)))
+        (f64* (mesh-amp g) avg) (f64/ (defect-poisson z) (m/max-f 1.0 (mesh-k g)))
+        (f64/ (defect-sg z) r0) (f64/ (defect-cont z) r0)))))
+
+  ;; Validates counts and packed workspace size before any mesh vector allocation.
+  (def- (checked-mesh a b) ((dev a) (n int) (lim b)) -> (r/Result Mesh str)
+    (match (limits lim)
+      ((r/Err msg) (r/Err msg))
+      ((r/Ok cap)
+       (if (and (fixnump n) (fx>= n 3) (fx<= n (at cap 1)) (fx<= n (fx/ (at cap 0) 85)))
+         (mesh dev (fx+ n 0) (at cap 3)) (r/Err "semi DD: mesh exceeds limits")))))
+
+  ;; Solves the electrostatic equilibrium used as a bias-continuation starting point.
+  (def- equilibrium ((g Mesh)) -> (r/Result f64-vec str)
+    (let* ((s (initial g 0 (num/fresh-f64 (fx* 5 (fx+ (mesh-last g) 1))))) (b (bias 0.0)))
+      (iterate g b s t (mesh-it g))))
+
+  ;; Packages a checked converged mesh; terminal outgoing current lanes are zero padding.
+  (def- report ((g Mesh) (b Bias) (s f64-vec)) -> (r/Result (pair f64-vec f64-vec) str)
+    (let ((x (physical-state g b s 0 (num/fresh-f64 (len s)))) (a (metrics g b s)))
+      (if (and (num/finite-vector? x) (num/finite-vector? a)) (r/Ok (cons x a))
+        (r/Err "semi DD: nonfinite physical output"))))
+
+  ;; Returns equilibrium mesh and certificate, with exactly zero SG current on every edge.
+  (def (semi-pn-equilibrium a b) ((dev a) (nodes int) (lim b)) -> (r/Result (pair f64-vec f64-vec) str)
+    (match (checked-mesh dev nodes lim)
+      ((r/Err msg) (r/Err msg))
+      ((r/Ok g)
+       (match (equilibrium g) ((r/Err msg) (r/Err msg)) ((r/Ok s) (report g (bias 0.0) s))))))
+
+  ;; Bounds the applied bias before exponentiating either contact offset.
+  (def- bias? ((g Mesh) (volts f64)) -> bool (range? (f64/ volts (mesh-vt g)) -40.0 20.0))
+
+  ;; Supports both a decoupled Gummel step and the full analytic coupled Newton Jacobian.
+  (def- method? ((kind sym)) -> bool (or (eq kind 'gummel) (eq kind 'newton)))
+
+  ;; Solves one biased diode with ideal neutral Ohmic contacts and midgap SRH recombination.
+  (def (semi-pn-iv-solve a b) ((dev a) (nodes int) (volts f64) (kind sym) (lim b)) -> (r/Result (pair f64-vec f64-vec) str)
+    (match (checked-mesh dev nodes lim)
+      ((r/Err msg) (r/Err msg))
+      ((r/Ok g)
+       (if (not (and (method? kind) (bias? g volts))) (r/Err "semi DD: invalid solver or applied bias")
+         (match (equilibrium g)
+           ((r/Err msg) (r/Err msg))
+           ((r/Ok s)
+            (let ((v (f64/ volts (mesh-vt g))))
+              (match (continue-bias g (bias 0.0) v s (eq kind 'newton))
+                ((r/Err msg) (r/Err msg)) ((r/Ok x) (report g (bias v) x))))))))))
+
+  ;; Checks every requested bias before starting an otherwise expensive continuation.
+  (def- biases? ((g Mesh) (v f64-vec) (i i64)) -> bool
+    (or (fx= i (len v)) (and (bias? g (getf v i)) (biases? g v (fx+ i 1)))))
+
+  ;; Checks the complete result after relinquishing its unique write handle.
+  (def- finish-sweep ((out f64-vec)) -> (r/Result f64-vec str)
+    (if (num/finite-vector? out) (r/Ok out) (r/Err "semi DD: nonfinite sweep")))
+
+  ;; Records [applied volts, mean J, normalized Poisson residual, relative flux and continuity defects].
+  (def- sweep ((g Mesh) (v f64-vec) (i i64) (old Bias) (s f64-vec) (coupled bool) (out !f64-vec)) -> (r/Result f64-vec str)
+    (if (fx= i (len v)) (finish-sweep out)
+      (let* ((volts (getf v i)) (x (f64/ volts (mesh-vt g))) (b (bias x)))
+        (if (f64= x 0.0)
+          (match (equilibrium g)
+            ((r/Err msg) (r/Err msg))
+            ((r/Ok y) (store-bias g v i b y coupled out)))
+          (match (continue-bias g old x s coupled)
+            ((r/Err msg) (r/Err msg))
+            ((r/Ok y) (store-bias g v i b y coupled out)))))))
+
+  ;; Advances the sweep using the converged state, not freshly restarted contact guesses.
+  (def- store-bias ((g Mesh) (v f64-vec) (i i64) (b Bias) (s f64-vec) (coupled bool) (out !f64-vec)) -> (r/Result f64-vec str)
+    (let* ((z (metrics g b s)) (j (fx* 5 i))
+           ((a !f64-vec) (putf (putf (putf (putf (putf out j (getf v i)) (fx+ j 1) (getf z 1)) (fx+ j 2) (getf z 2))
+                (fx+ j 3) (getf z 3)) (fx+ j 4) (getf z 4))))
+      (sweep g v (fx+ i 1) b s coupled a)))
+
+  ;; Checks the vector representation before the order, count, and allocation checks.
+  (def (semi-pn-iv-sweep a b c) ((dev a) (nodes int) (volts b) (kind sym) (lim c)) -> (r/Result f64-vec str)
+    (if (f64-vecp volts) (checked-sweep dev nodes volts kind lim)
+      (r/Err "semi DD: expected packed bias vector")))
+
+  ;; Runs a caller-ordered bias sweep with a bounded output and the same Ohmic device at each point.
+  (def- (checked-sweep a b) ((dev a) (nodes int) (volts f64-vec) (kind sym) (lim b)) -> (r/Result f64-vec str)
+    (match (limits lim)
+      ((r/Err msg) (r/Err msg))
+      ((r/Ok cap)
+       (let ((n (len volts)))
+         (if (not (and (method? kind) (fx> n 0) (fx<= n (at cap 2)) (fx<= n (fx/ (at cap 0) 5))))
+           (r/Err "semi DD: invalid method or bias count")
+           (match (checked-mesh dev nodes lim)
+             ((r/Err msg) (r/Err msg))
+             ((r/Ok g)
+              (if (not (biases? g volts 0)) (r/Err "semi DD: bias outside supported range")
+                (match (equilibrium g)
+                  ((r/Err msg) (r/Err msg))
+                  ((r/Ok s) (sweep g volts 0 (bias 0.0) s (eq kind 'newton) (num/fresh-f64 (fx* 5 n))))))))))))))

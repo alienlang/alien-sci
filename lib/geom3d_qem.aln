@@ -1,0 +1,572 @@
+;;; Garland-Heckbert quadrics and topology-preserving batched edge collapses.
+(module geom3d_qem
+  (import result :as r)
+  (import geom3d_core :as g)
+  (import mesh_core :as mc)
+  (export geom3d-qem-decimate)
+
+  ;; Local working origin used when global mesh coordinates dwarf mesh diameter.
+  (struct Origin (has bool) (ox f64) (oy f64) (oz f64))
+  ;; Immutable batch context with contiguous CSR one-rings csr[4*k]=(dest, opp, _, h) and linearized plane-flip coeffs cf[4*k]=(nx(opp-dest), orig).
+  (struct QCtx (p f64-vec) (f i32-vec) (q f64-vec) (dg i32-vec)
+               (off i32-vec) (csr i32-vec) (cf f64-vec) (o Origin))
+  ;; Mesh and accumulated vertex quadrics after one independent collapse batch.
+  (struct Stage (m mc/Mesh) (q f64-vec))
+
+  ;; Body-only inline scalar macros to eliminate call overhead in inner loops.
+  (defmacro fabs-m (x) `(let ((qa-x ,x)) (if (f64< qa-x 0.0) (f64- 0.0 qa-x) qa-x)))
+  ;; Inline branchless maximum of two f64 values without cross-module boxing.
+  (defmacro fmax-m (x y) `(let ((qm-x ,x) (qm-y ,y)) (if (f64> qm-x qm-y) qm-x qm-y)))
+  ;; Inline branchless minimum of two f64 values without cross-module boxing.
+  (defmacro fmin-m (x y) `(let ((qn-x ,x) (qn-y ,y)) (if (f64< qn-x qn-y) qn-x qn-y)))
+  ;; Inline IEEE-754 finiteness test without cross-module boxing.
+  (defmacro fin-m (x) `(let ((qf-x ,x)) (f64= (f64- qf-x qf-x) 0.0)))
+  ;; Inline ordered f64 <= comparison without cross-module boxing.
+  (defmacro fle-m (a b) `(let ((ql-a ,a) (ql-b ,b)) (or (f64< ql-a ql-b) (f64= ql-a ql-b))))
+  ;; Inline 2x2 determinant a*b - c*d for 3x3 cofactor evaluation.
+  (defmacro minor-m (a b c d) `(f64- (f64* ,a ,b) (f64* ,c ,d)))
+  ;; Inline finiteness and coordinate-range predicate for a 3D point.
+  (defmacro coord-xyz-m (x y z)
+    `(and (fle-m (fabs-m ,x) 1.0e50) (fle-m (fabs-m ,y) 1.0e50) (fle-m (fabs-m ,z) 1.0e50)))
+  ;; Inline symmetric 4x4 quadratic form v^T Q v in raw XMM registers.
+  (defmacro quad-eval-m (a b c d e f g0 h0 i0 j0 x y z)
+    `(let* ((qe-x ,x) (qe-y ,y) (qe-z ,z)
+            (qe-u (f64* qe-x (f64+ (f64* ,a qe-x) (f64* 2.0 (f64+ ,d (f64+ (f64* ,b qe-y) (f64* ,c qe-z)))))))
+            (qe-v (f64* qe-y (f64+ (f64* ,e qe-y) (f64* 2.0 (f64+ ,g0 (f64* ,f qe-z))))))
+            (qe-w (f64* qe-z (f64+ (f64* ,h0 qe-z) (f64* 2.0 ,i0)))))
+       (fmax-m 0.0 (f64+ (f64+ qe-u qe-v) (f64+ qe-w ,j0)))))
+
+  ;; Division-free next half-edge around a triangle (exact for all 0 <= h < 67,108,864).
+  (defmacro next-e-fast-m (h)
+    `(let* ((nf-h ,h) (nf-q (fxshr (fx* nf-h 1431655766) 32))
+            (nf-r (fx- nf-h (fx+ nf-q (fxshl nf-q 1)))))
+       (if (fx= nf-r 2) (fx- nf-h 2) (fx+ nf-h 1))))
+
+  ;; Pass 1: count vertex degrees from triangle buffer f (#505 BCE).
+  (def- csr-count-deg ((f i32-vec) (h i64) (nf3 i64) (dg !i32-vec)) -> i32-vec
+    (if (fx>= h nf3) dg
+      (let ((v (i32-vec-ref f h)))
+        (csr-count-deg f (fx+ h 1) nf3 (i32-vec-set dg v (fx+ (i32-vec-ref dg v) 1))))))
+
+  ;; Pass 2: compute prefix-sum offsets off[0..nv] and working write cursors cur[0..nv-1] (*4), then tail-call csr-scatter.
+  (def- csr-prefix-go ((p f64-vec) (f i32-vec) (dg i32-vec) (v i64) (nv i64) (nf3 i64) (acc i64)
+                       (off !i32-vec) (cur !i32-vec)) -> (values i32-vec i32-vec f64-vec)
+    (if (fx>= v nv)
+      (bind (csr cf) (csr-scatter p f 0 nf3 cur (i32-vec-make (fxshl nf3 2) 0) (f64-vec-make (fxshl nf3 2) 0.0))
+        (values (i32-vec-set off nv acc) csr cf))
+      (let ((d (i32-vec-ref dg v)))
+        (csr-prefix-go p f dg (fx+ v 1) nv nf3 (fx+ acc (fxshl d 2)) (i32-vec-set off v acc) (i32-vec-set cur v acc)))))
+
+  ;; Pass 3: scatter contiguous CSR entries [dest, opp, 0, h] AND linearized orientation-test coeffs cf[4*k] = [n x (opp-dest), orig] in ONE pass!
+  ;; Exact identity: n . ((dest - p) x (opp - p)) = orig + (n x (opp - dest)) . (p - u), with c_c = -(c_a + c_b)!
+  (def- csr-scatter ((p f64-vec) (f i32-vec) (h i64) (nf3 i64) (cur !i32-vec) (csr !i32-vec) (cf !f64-vec)) -> (values i32-vec f64-vec)
+    (if (fx>= h nf3) (values csr cf)
+      (let* ((h1 (fx+ h 1)) (h2 (fx+ h 2))
+             (a (i32-vec-ref f h)) (b (i32-vec-ref f h1)) (c (i32-vec-ref f h2))
+             (ja (fx* a 3)) (jb (fx* b 3)) (jc (fx* c 3))
+             (ax (f64-vec-ref p ja)) (ay (f64-vec-ref p (fx+ ja 1))) (az (f64-vec-ref p (fx+ ja 2)))
+             (bx (f64-vec-ref p jb)) (by (f64-vec-ref p (fx+ jb 1))) (bz (f64-vec-ref p (fx+ jb 2)))
+             (cx (f64-vec-ref p jc)) (cy (f64-vec-ref p (fx+ jc 1))) (cz (f64-vec-ref p (fx+ jc 2)))
+             (abx (f64- bx ax)) (aby (f64- by ay)) (abz (f64- bz az))
+             (acx (f64- cx ax)) (acy (f64- cy ay)) (acz (f64- cz az))
+             (nx (minor-m aby acz abz acy)) (ny (minor-m abz acx abx acz)) (nz (minor-m abx acy aby acx))
+             (orig (f64+ (f64+ (f64* nx nx) (f64* ny ny)) (f64* nz nz)))
+             ;; Corner a: e_a = c - b; corner b: e_b = a - c = -ac; corner c: c_c = -(c_a + c_b).
+             (eax (f64- cx bx)) (eay (f64- cy by)) (eaz (f64- cz bz))
+             (cax (minor-m ny eaz nz eay)) (cay (minor-m nz eax nx eaz)) (caz (minor-m nx eay ny eax))
+             (cbx (minor-m ny (f64- 0.0 acz) nz (f64- 0.0 acy)))
+             (cby (minor-m nz (f64- 0.0 acx) nx (f64- 0.0 acz)))
+             (cbz (minor-m nx (f64- 0.0 acy) ny (f64- 0.0 acx)))
+             (ccx (f64- 0.0 (f64+ cax cbx))) (ccy (f64- 0.0 (f64+ cay cby))) (ccz (f64- 0.0 (f64+ caz cbz)))
+             (pa (i32-vec-ref cur a)) (pb (i32-vec-ref cur b)) (pc (i32-vec-ref cur c))
+             ((c1 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set cur a (fx+ pa 4)) b (fx+ pb 4)) c (fx+ pc 4)))
+             ((r1 !i32-vec)
+              (i32-vec-set (i32-vec-set (i32-vec-set
+                (i32-vec-set (i32-vec-set (i32-vec-set
+                  (i32-vec-set (i32-vec-set (i32-vec-set csr
+                    pa b) (fx+ pa 1) c) (fx+ pa 3) h)
+                    pb c) (fx+ pb 1) a) (fx+ pb 3) h1)
+                    pc a) (fx+ pc 1) b) (fx+ pc 3) h2))
+             ((f1 !f64-vec)
+              (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set
+                (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set
+                  (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set cf
+                    pa cax) (fx+ pa 1) cay) (fx+ pa 2) caz) (fx+ pa 3) orig)
+                    pb cbx) (fx+ pb 1) cby) (fx+ pb 2) cbz) (fx+ pb 3) orig)
+                    pc ccx) (fx+ pc 1) ccy) (fx+ pc 2) ccz) (fx+ pc 3) orig)))
+        (csr-scatter p f (fx+ h 3) nf3 c1 r1 f1))))
+
+  ;; Find twin half-edge k AND opposite vertex y of (u -> v) in ONE scan of v's CSR slice [j..end): returns (k<<24)|y or -1.
+  (def- csr-find-twin-opp ((csr i32-vec) (j i64) (end i64) (u i64)) -> i64
+    (cond
+      ((fx>= j end) -1)
+      ((fx= (i32-vec-ref csr j) u)
+       (fxor (fxshl (i32-vec-ref csr (fx+ j 3)) 24) (i32-vec-ref csr (fx+ j 1))))
+      (t (csr-find-twin-opp csr (fx+ j 4) end u))))
+
+  ;; Scaled Euclidean norm of three scalar lanes.
+  (def- norm3 ((x f64) (y f64) (z f64)) -> f64
+    (let ((m (fmax-m (fabs-m x) (fmax-m (fabs-m y) (fabs-m z)))))
+      (if (f64= m 0.0) 0.0
+        (let ((u (f64/ x m)) (v (f64/ y m)) (w (f64/ z m)))
+          (f64* m (f64sqrt (f64+ (f64+ (f64* u u) (f64* v v)) (f64* w w))))))))
+
+  ;; Choose a local translation only when the global coordinates dwarf the mesh diameter.
+  (def- quad-origin ((m mc/Mesh)) -> Origin
+    (let* ((b (mc/mesh-bounds m)) (x (f64- (f64-vec-ref b 3) (f64-vec-ref b 0)))
+           (y (f64- (f64-vec-ref b 4) (f64-vec-ref b 1))) (z (f64- (f64-vec-ref b 5) (f64-vec-ref b 2)))
+           (cx (f64+ (f64-vec-ref b 0) (f64* 0.5 x)))
+           (cy (f64+ (f64-vec-ref b 1) (f64* 0.5 y)))
+           (cz (f64+ (f64-vec-ref b 2) (f64* 0.5 z))))
+      (if (f64> (norm3 cx cy cz) (f64* 4.0 (fmax-m x (fmax-m y z))))
+        (make-origin t cx cy cz) (make-origin nil 0.0 0.0 0.0))))
+
+  ;; Accumulate a normalized plane outer product (x,y,z,w) into vertex v's 10-slot quadric in place.
+  (def- add-plane-quad ((out !f64-vec) (v i64) (x f64) (y f64) (z f64) (w f64)) -> !f64-vec
+    (let* ((j (fx* v 10))
+           (v0 (f64+ (f64-vec-ref out j) (f64* x x))) (v1 (f64+ (f64-vec-ref out (fx+ j 1)) (f64* x y)))
+           (v2 (f64+ (f64-vec-ref out (fx+ j 2)) (f64* x z))) (v3 (f64+ (f64-vec-ref out (fx+ j 3)) (f64* x w)))
+           (v4 (f64+ (f64-vec-ref out (fx+ j 4)) (f64* y y))) (v5 (f64+ (f64-vec-ref out (fx+ j 5)) (f64* y z)))
+           (v6 (f64+ (f64-vec-ref out (fx+ j 6)) (f64* y w))) (v7 (f64+ (f64-vec-ref out (fx+ j 7)) (f64* z z)))
+           (v8 (f64+ (f64-vec-ref out (fx+ j 8)) (f64* z w))) (v9 (f64+ (f64-vec-ref out (fx+ j 9)) (f64* w w))))
+      (f64-vec-set
+        (f64-vec-set
+          (f64-vec-set
+            (f64-vec-set
+              (f64-vec-set
+                (f64-vec-set
+                  (f64-vec-set
+                    (f64-vec-set
+                      (f64-vec-set (f64-vec-set out j v0) (fx+ j 1) v1)
+                      (fx+ j 2) v2) (fx+ j 3) v3)
+                    (fx+ j 4) v4) (fx+ j 5) v5)
+                  (fx+ j 6) v6) (fx+ j 7) v7)
+                (fx+ j 8) v8) (fx+ j 9) v9)))
+
+  ;; Sum the incident face-plane errors at each vertex of the original mesh without boxing Point3/Quad.
+  (def- initial-quads ((p f64-vec) (f i32-vec) (h i64) (nf3 i64) (out !f64-vec) (o Origin)) -> f64-vec
+    (if (fx= h nf3) out
+      (let* ((a (i32-vec-ref f h)) (b (i32-vec-ref f (fx+ h 1))) (c (i32-vec-ref f (fx+ h 2)))
+             (ja (fx* a 3)) (jb (fx* b 3)) (jc (fx* c 3))
+             (ax (f64-vec-ref p ja)) (ay (f64-vec-ref p (fx+ ja 1))) (az (f64-vec-ref p (fx+ ja 2)))
+             (ux (f64- (f64-vec-ref p jb) ax)) (uy (f64- (f64-vec-ref p (fx+ jb 1)) ay)) (uz (f64- (f64-vec-ref p (fx+ jb 2)) az))
+             (vx (f64- (f64-vec-ref p jc) ax)) (vy (f64- (f64-vec-ref p (fx+ jc 1)) ay)) (vz (f64- (f64-vec-ref p (fx+ jc 2)) az))
+             (nx (minor-m uy vz uz vy)) (ny (minor-m uz vx ux vz)) (nz (minor-m ux vy uy vx))
+             (ln (norm3 nx ny nz)) (x (f64/ nx ln)) (y (f64/ ny ln)) (z (f64/ nz ln))
+             (lax (if (origin-has o) (f64- ax (origin-ox o)) ax))
+             (lay (if (origin-has o) (f64- ay (origin-oy o)) ay))
+             (laz (if (origin-has o) (f64- az (origin-oz o)) az))
+             (w (f64- 0.0 (f64+ (f64+ (f64* x lax) (f64* y lay)) (f64* z laz)))))
+        (initial-quads p f (fx+ h 3) nf3
+          (add-plane-quad (add-plane-quad (add-plane-quad out a x y z w) b x y z w) c x y z w) o))))
+
+  ;; 6-GPR fused stamp + link-edge test over CSR slice [j..end): xy=(x<<24)|y; marks st[a+1]=mark & sets st[0]=1 if (x,y) seen!
+  (def- stamp-and-link ((csr i32-vec) (j i64) (end i64) (st !i32-vec) (mark i64) (xy i64)) -> !i32-vec
+    (if (fx= j end) st
+      (let* ((a (i32-vec-ref csr j)) (b (i32-vec-ref csr (fx+ j 1)))
+             (x (fxshr xy 24)) (y (fxand xy 16777215))
+             ((s1 !i32-vec) (i32-vec-set st (fx+ a 1) mark)))
+        (if (or (and (fx= a x) (fx= b y)) (and (fx= a y) (fx= b x)))
+          (stamp-and-link csr (fx+ j 4) end (i32-vec-set s1 0 1) mark xy)
+          (stamp-and-link csr (fx+ j 4) end s1 mark xy)))))
+
+  ;; 6-GPR sequential leaf counting neighbors in CSR range [j..end) stamped with mark, storing count in st[0].
+  (def- count-stamped-leaf ((csr i32-vec) (j i64) (end i64) (st !i32-vec) (mark i64) (n i64)) -> !i32-vec
+    (if (or (fx= j end) (fx> n 2)) (i32-vec-set st 0 n)
+      (let ((hit (if (fx= (i32-vec-ref st (fx+ (i32-vec-ref csr j) 1)) mark) 1 0)))
+        (count-stamped-leaf csr (fx+ j 4) end st mark (fx+ n hit)))))
+
+  ;; Sequential test for a shared edge (x, y) in contiguous CSR link [j..end) (only called on rare <0.1% hits!).
+  (def- link-edge? ((csr i32-vec) (j i64) (end i64) (x i64) (y i64)) -> bool
+    (and (fx< j end)
+         (let ((a (i32-vec-ref csr j)) (b (i32-vec-ref csr (fx+ j 1))))
+           (or (and (fx= a x) (fx= b y)) (and (fx= a y) (fx= b x))
+               (link-edge? csr (fx+ j 4) end x y)))))
+
+  ;; 5-GPR + 3-XMM linearized orientation leaf: dir = orig + c . (new - old) in 3 muls + 3 adds, 1 sequential read (0 p[] lookups!).
+  ;; Returns 1=ok, 0=inverted/collapsed, -1=tiny orig needing cold scaled-normal fallback.
+  (def- ring-ok-leaf ((csr i32-vec) (cf f64-vec) (j i64) (end i64) (skip i64) (dx f64) (dy f64) (dz f64)) -> i64
+    (cond
+      ((fx= j end) 1)
+      ((or (fx= (i32-vec-ref csr j) skip) (fx= (i32-vec-ref csr (fx+ j 1)) skip))
+       (ring-ok-leaf csr cf (fx+ j 4) end skip dx dy dz))
+      (t
+       (let ((orig (f64-vec-ref cf (fx+ j 3))))
+         (if (not (f64> orig 1.0e-280)) -1
+           (let ((dir (f64+ orig (f64+ (f64+ (f64* (f64-vec-ref cf j) dx) (f64* (f64-vec-ref cf (fx+ j 1)) dy))
+                                       (f64* (f64-vec-ref cf (fx+ j 2)) dz)))))
+             (if (f64> dir (f64* 1.0e-12 orig))
+               (ring-ok-leaf csr cf (fx+ j 4) end skip dx dy dz)
+               0)))))))
+
+  ;; At tiny scales divide both normals before the dot product, retaining the relative area floor.
+  (def- scaled-normal-ok? ((x f64) (y f64) (z f64) (u f64) (v f64) (w f64)) -> bool
+    (let ((a (fmax-m (fabs-m x) (fmax-m (fabs-m y) (fabs-m z))))
+          (b (fmax-m (fabs-m u) (f64- (fmax-m (fabs-m v) (fabs-m w)) 0.0))))
+      (and (f64> a 0.0) (f64> b 0.0)
+           (let* ((nx (f64/ x a)) (ny (f64/ y a)) (nz (f64/ z a))
+                  (mx (f64/ u b)) (my (f64/ v b)) (mz (f64/ w b))
+                  (dot (f64+ (f64+ (f64* nx mx) (f64* ny my)) (f64* nz mz)))
+                  (orig (f64+ (f64+ (f64* nx nx) (f64* ny ny)) (f64* nz nz))))
+             (and (f64> dot 0.0) (f64> (f64* dot (f64/ b a)) (f64* 1.0e-12 orig)))))))
+
+  ;; Cold fallback validating surviving incident faces in CSR [j..end) when any face has tiny squared norm <= 1e-280.
+  (def- ring-ok-slow? ((p f64-vec) (csr i32-vec) (j i64) (end i64) (skip i64)
+                       (oldx f64) (oldy f64) (oldz f64) (newx f64) (newy f64) (newz f64)) -> bool
+    (if (fx= j end) t
+      (let ((a (i32-vec-ref csr j)) (b (i32-vec-ref csr (fx+ j 1))))
+        (if (or (fx= a skip) (fx= b skip))
+          (ring-ok-slow? p csr (fx+ j 4) end skip oldx oldy oldz newx newy newz)
+          (let* ((ja (fx* a 3)) (jb (fx* b 3))
+                 (ax (f64-vec-ref p ja)) (ay (f64-vec-ref p (fx+ ja 1))) (az (f64-vec-ref p (fx+ ja 2)))
+                 (bx (f64-vec-ref p jb)) (by (f64-vec-ref p (fx+ jb 1))) (bz (f64-vec-ref p (fx+ jb 2)))
+                 (ux (f64- ax oldx)) (uy (f64- ay oldy)) (uz (f64- az oldz))
+                 (vx (f64- bx oldx)) (vy (f64- by oldy)) (vz (f64- bz oldz))
+                 (nx (minor-m uy vz uz vy)) (ny (minor-m uz vx ux vz)) (nz (minor-m ux vy uy vx))
+                 (px (f64- ax newx)) (py (f64- ay newy)) (pz (f64- az newz))
+                 (qx (f64- bx newx)) (qy (f64- by newy)) (qz (f64- bz newz))
+                 (mx (minor-m py qz pz qy)) (my (minor-m pz qx px qz)) (mz (minor-m px qy py qx))
+                 (orig (f64+ (f64+ (f64* nx nx) (f64* ny ny)) (f64* nz nz)))
+                 (dir (f64+ (f64+ (f64* nx mx) (f64* ny my)) (f64* nz mz)))
+                 (ok (if (f64> orig 1.0e-280) (f64> dir (f64* 1.0e-12 orig)) (scaled-normal-ok? nx ny nz mx my mz))))
+            (and ok (ring-ok-slow? p csr (fx+ j 4) end skip oldx oldy oldz newx newy newz)))))))
+
+  ;; Inline move-ok macro calling 5-GPR linearized ring-ok-leaf directly on u and v (zero wrapper calls!).
+  (defmacro move-ok-m (cx u v wx wy wz)
+    `(let ((mo-wx ,wx) (mo-wy ,wy) (mo-wz ,wz))
+       (and (coord-xyz-m mo-wx mo-wy mo-wz)
+            (let* ((mo-p (qctx-p ,cx)) (mo-csr (qctx-csr ,cx)) (mo-cf (qctx-cf ,cx)) (mo-off (qctx-off ,cx))
+                   (mo-su (i32-vec-ref mo-off ,u)) (mo-eu (i32-vec-ref mo-off (fx+ ,u 1)))
+                   (mo-ju (fx* ,u 3))
+                   (mo-ux (f64-vec-ref mo-p mo-ju)) (mo-uy (f64-vec-ref mo-p (fx+ mo-ju 1))) (mo-uz (f64-vec-ref mo-p (fx+ mo-ju 2)))
+                   (mo-s1 (ring-ok-leaf mo-csr mo-cf mo-su mo-eu ,v (f64- mo-wx mo-ux) (f64- mo-wy mo-uy) (f64- mo-wz mo-uz))))
+              (and (if (fx= mo-s1 1) t
+                     (if (fx= mo-s1 0) nil
+                       (ring-ok-slow? mo-p mo-csr mo-su mo-eu ,v mo-ux mo-uy mo-uz mo-wx mo-wy mo-wz)))
+                   (let* ((mo-sv (i32-vec-ref mo-off ,v)) (mo-ev (i32-vec-ref mo-off (fx+ ,v 1)))
+                          (mo-jv (fx* ,v 3))
+                          (mo-vx (f64-vec-ref mo-p mo-jv)) (mo-vy (f64-vec-ref mo-p (fx+ mo-jv 1))) (mo-vz (f64-vec-ref mo-p (fx+ mo-jv 2)))
+                          (mo-s2 (ring-ok-leaf mo-csr mo-cf mo-sv mo-ev ,u (f64- mo-wx mo-vx) (f64- mo-wy mo-vy) (f64- mo-wz mo-vz))))
+                     (if (fx= mo-s2 1) t
+                       (if (fx= mo-s2 0) nil
+                         (ring-ok-slow? mo-p mo-csr mo-sv mo-ev ,u mo-vx mo-vy mo-vz mo-wx mo-wy mo-wz)))))))))
+
+  ;; Push one winning candidate (u, v) into flat arrays and continue build-cands.
+  (def- record-cand ((cx QCtx) (h i64) (step i64) (nf3 i64) (cnt i64)
+                     (cu !i32-vec) (cv !i32-vec) (cc !f64-vec) (cp !f64-vec)
+                     (st !i32-vec) (mark i64) (u i64) (v i64) (cost f64) (bx f64) (by f64) (bz f64))
+      -> (values i32-vec i32-vec f64-vec f64-vec i64)
+    (let ((j3 (fx* cnt 3)) (nstep (if (fx= step 2) 0 (fx+ step 1))))
+      (build-cands cx (fx+ h 1) nstep nf3 (fx+ cnt 1)
+        (i32-vec-set cu cnt u) (i32-vec-set cv cnt v) (f64-vec-set cc cnt cost)
+        (f64-vec-set (f64-vec-set (f64-vec-set cp j3 bx) (fx+ j3 1) by) (fx+ j3 2) bz) st mark)))
+
+  ;; Evaluate candidate optimal, on-edge, v and u positions in scalar XMM registers and record the best.
+  ;; Short-circuits directly only when the legal optimum achieves exact zero cost (c1 == 0.0, lower bound of quad-eval-m).
+  (def- score-and-push ((cx QCtx) (h i64) (step i64) (u i64) (v i64) (nf3 i64) (cnt i64)
+                        (cu !i32-vec) (cv !i32-vec) (cc !f64-vec) (cp !f64-vec) (st !i32-vec) (mark i64))
+      -> (values i32-vec i32-vec f64-vec f64-vec i64)
+    (let* ((p (qctx-p cx)) (q (qctx-q cx)) (o (qctx-o cx)) (ho (origin-has o))
+           (ox (origin-ox o)) (oy (origin-oy o)) (oz (origin-oz o))
+           (qu (fx* u 10)) (qv (fx* v 10))
+           (a (f64+ (f64-vec-ref q qu) (f64-vec-ref q qv)))
+           (b (f64+ (f64-vec-ref q (fx+ qu 1)) (f64-vec-ref q (fx+ qv 1))))
+           (c (f64+ (f64-vec-ref q (fx+ qu 2)) (f64-vec-ref q (fx+ qv 2))))
+           (d (f64+ (f64-vec-ref q (fx+ qu 3)) (f64-vec-ref q (fx+ qv 3))))
+           (e (f64+ (f64-vec-ref q (fx+ qu 4)) (f64-vec-ref q (fx+ qv 4))))
+           (f0 (f64+ (f64-vec-ref q (fx+ qu 5)) (f64-vec-ref q (fx+ qv 5))))
+           (g0 (f64+ (f64-vec-ref q (fx+ qu 6)) (f64-vec-ref q (fx+ qv 6))))
+           (h0 (f64+ (f64-vec-ref q (fx+ qu 7)) (f64-vec-ref q (fx+ qv 7))))
+           (i0 (f64+ (f64-vec-ref q (fx+ qu 8)) (f64-vec-ref q (fx+ qv 8))))
+           (j0 (f64+ (f64-vec-ref q (fx+ qu 9)) (f64-vec-ref q (fx+ qv 9))))
+           ;; 1. Stationary global minimum of the positive-definite 3x3 normal matrix.
+           (aa (minor-m e h0 f0 f0)) (ab (minor-m c f0 b h0)) (ac (minor-m b f0 c e))
+           (bb (minor-m a h0 c c)) (bc (minor-m b c a f0)) (cc0 (minor-m a e b b))
+           (det (f64+ (f64+ (f64* a aa) (f64* b ab)) (f64* c ac))) (tr (f64+ (f64+ a e) h0))
+           (has-opt (f64> det (f64* 1.0e-13 (f64* (f64* tr tr) tr)))))
+      (if has-opt
+        (let* ((inv (f64/ -1.0 det))
+               (opx (f64* (f64+ (f64+ (f64* aa d) (f64* ab g0)) (f64* ac i0)) inv))
+               (opy (f64* (f64+ (f64+ (f64* ab d) (f64* bb g0)) (f64* bc i0)) inv))
+               (opz (f64* (f64+ (f64+ (f64* ac d) (f64* bc g0)) (f64* cc0 i0)) inv))
+               (w1x (if ho (f64+ opx ox) opx)) (w1y (if ho (f64+ opy oy) opy)) (w1z (if ho (f64+ opz oz) opz))
+               (c1 (quad-eval-m a b c d e f0 g0 h0 i0 j0 (if ho (f64- w1x ox) w1x) (if ho (f64- w1y oy) w1y) (if ho (f64- w1z oz) w1z)))
+               (ok1 (and (fin-m c1) (move-ok-m cx u v w1x w1y w1z))))
+          (if (and ok1 (f64= c1 0.0))
+            (record-cand cx h step nf3 cnt cu cv cc cp st mark u v c1 w1x w1y w1z)
+            (score-rest cx h step u v nf3 cnt cu cv cc cp st mark a b c d e f0 g0 h0 i0 j0 ok1 c1 w1x w1y w1z)))
+        (score-rest cx h step u v nf3 cnt cu cv cc cp st mark a b c d e f0 g0 h0 i0 j0 nil 0.0 0.0 0.0 0.0))))
+
+  ;; Compare on-edge minimum and endpoints v, u strictly against initial best (ok1, b1c, b1x, b1y, b1z).
+  ;; Skips move-ok-m whenever a candidate cannot beat the current best cost, preserving exact candidate selection.
+  (def- score-rest ((cx QCtx) (h i64) (step i64) (u i64) (v i64) (nf3 i64) (cnt i64)
+                    (cu !i32-vec) (cv !i32-vec) (cc !f64-vec) (cp !f64-vec) (st !i32-vec) (mark i64)
+                    (a f64) (b f64) (c f64) (d f64) (e f64) (f0 f64) (g0 f64) (h0 f64) (i0 f64) (j0 f64)
+                    (b1ok bool) (b1c f64) (b1x f64) (b1y f64) (b1z f64))
+      -> (values i32-vec i32-vec f64-vec f64-vec i64)
+    (let* ((p (qctx-p cx)) (o (qctx-o cx)) (ho (origin-has o))
+           (ox (origin-ox o)) (oy (origin-oy o)) (oz (origin-oz o))
+           (ju (fx* u 3)) (jv (fx* v 3))
+           (wux (f64-vec-ref p ju)) (wuy (f64-vec-ref p (fx+ ju 1))) (wuz (f64-vec-ref p (fx+ ju 2)))
+           (wvx (f64-vec-ref p jv)) (wvy (f64-vec-ref p (fx+ jv 1))) (wvz (f64-vec-ref p (fx+ jv 2)))
+           (ux (if ho (f64- wux ox) wux)) (uy (if ho (f64- wuy oy) wuy)) (uz (if ho (f64- wuz oz) wuz))
+           (vx (if ho (f64- wvx ox) wvx)) (vy (if ho (f64- wvy oy) wvy)) (vz (if ho (f64- wvz oz) wvz))
+           (mx (f64* (f64+ ux vx) 0.5)) (my (f64* (f64+ uy vy) 0.5)) (mz (f64* (f64+ uz vz) 0.5))
+           (eu (quad-eval-m a b c d e f0 g0 h0 i0 j0 ux uy uz))
+           (ev (quad-eval-m a b c d e f0 g0 h0 i0 j0 vx vy vz))
+           (em (quad-eval-m a b c d e f0 g0 h0 i0 j0 mx my mz))
+           (den (f64* 2.0 (f64- (f64+ eu ev) (f64* 2.0 em))))
+           (t2 (if (f64> den 0.0) (fmin-m 1.0 (fmax-m 0.0 (f64/ (f64- (f64* 4.0 em) (f64+ (f64* 3.0 eu) ev)) (f64* -2.0 den)))) -1.0))
+           (e2x (cond ((f64> den 0.0) (f64+ ux (f64* (f64- vx ux) t2))) ((fle-m em (fmin-m eu ev)) mx) ((f64< eu ev) ux) (t vx)))
+           (e2y (cond ((f64> den 0.0) (f64+ uy (f64* (f64- vy uy) t2))) ((fle-m em (fmin-m eu ev)) my) ((f64< eu ev) uy) (t vy)))
+           (e2z (cond ((f64> den 0.0) (f64+ uz (f64* (f64- vz uz) t2))) ((fle-m em (fmin-m eu ev)) mz) ((f64< eu ev) uz) (t vz)))
+           (w2x (if ho (f64+ e2x ox) e2x)) (w2y (if ho (f64+ e2y oy) e2y)) (w2z (if ho (f64+ e2z oz) e2z))
+           (c2 (quad-eval-m a b c d e f0 g0 h0 i0 j0 (if ho (f64- w2x ox) w2x) (if ho (f64- w2y oy) w2y) (if ho (f64- w2z oz) w2z)))
+           (take2 (and (fin-m c2) (or (not b1ok) (f64< c2 b1c)) (move-ok-m cx u v w2x w2y w2z)))
+           (ok2 (or b1ok take2)) (b2c (if take2 c2 b1c)) (b2x (if take2 w2x b1x)) (b2y (if take2 w2y b1y)) (b2z (if take2 w2z b1z))
+           (c3 (if ho (quad-eval-m a b c d e f0 g0 h0 i0 j0 (f64- (f64+ vx ox) ox) (f64- (f64+ vy oy) oy) (f64- (f64+ vz oz) oz)) ev))
+           (take3 (and (fin-m c3) (or (not ok2) (f64< c3 b2c)) (move-ok-m cx u v wvx wvy wvz)))
+           (ok3 (or ok2 take3)) (b3c (if take3 c3 b2c)) (b3x (if take3 wvx b2x)) (b3y (if take3 wvy b2y)) (b3z (if take3 wvz b2z))
+           (c4 (if ho (quad-eval-m a b c d e f0 g0 h0 i0 j0 (f64- (f64+ ux ox) ox) (f64- (f64+ uy oy) oy) (f64- (f64+ uz oz) oz)) eu))
+           (take4 (and (fin-m c4) (or (not ok3) (f64< c4 b3c)) (move-ok-m cx u v wux wuy wuz)))
+           (ok4 (or ok3 take4)) (b4c (if take4 c4 b3c)) (b4x (if take4 wux b3x)) (b4y (if take4 wuy b3y)) (b4z (if take4 wuz b3z)))
+      (if (not ok4)
+        (build-cands cx (fx+ h 1) (if (fx= step 2) 0 (fx+ step 1)) nf3 cnt cu cv cc cp st mark)
+        (record-cand cx h step nf3 cnt cu cv cc cp st mark u v b4c b4x b4y b4z))))
+
+  ;; Scan half-edges h=0..nf3-1; fuse twin+opp lookup and stamp+link-edge so each ring is walked at most once!
+  (def- build-cands ((cx QCtx) (h i64) (step i64) (nf3 i64) (cnt i64)
+                     (cu !i32-vec) (cv !i32-vec) (cc !f64-vec) (cp !f64-vec) (st !i32-vec) (mark i64))
+      -> (values i32-vec i32-vec f64-vec f64-vec i64)
+    (if (fx>= h nf3) (values cu cv cc cp cnt)
+      (let* ((f (qctx-f cx)) (off (qctx-off cx)) (csr (qctx-csr cx))
+             (u (i32-vec-ref f h))
+             (v (i32-vec-ref f (if (fx= step 2) (fx- h 2) (fx+ h 1))))
+             (sv (i32-vec-ref off v)) (ev (i32-vec-ref off (fx+ v 1)))
+             (ky (csr-find-twin-opp csr sv ev u))
+             (k (fxshr ky 24))
+             (nstep (if (fx= step 2) 0 (fx+ step 1))))
+        (if (or (fx< ky 0) (not (fx< h k)))
+          (build-cands cx (fx+ h 1) nstep nf3 cnt cu cv cc cp st mark)
+          (let* ((su (i32-vec-ref off u)) (eu (i32-vec-ref off (fx+ u 1)))
+                 (x (i32-vec-ref f (if (fx= step 0) (fx+ h 2) (fx- h 1))))
+                 (y (fxand ky 16777215)) (m1 (fx+ mark 1))
+                 ((st0 !i32-vec) (stamp-and-link csr su eu (i32-vec-set st 0 0) m1 (fxor (fxshl x 24) y)))
+                 (uhit (i32-vec-ref st0 0))
+                 ((st1 !i32-vec) (count-stamped-leaf csr sv ev st0 m1 0)))
+            (if (and (fx= (i32-vec-ref st1 0) 2)
+                     (or (fx= uhit 0) (not (link-edge? csr sv ev x y))))
+              (score-and-push cx h step u v nf3 cnt cu cv cc cp st1 m1)
+              (build-cands cx (fx+ h 1) nstep nf3 cnt cu cv cc cp st1 m1)))))))
+
+  ;; Copy tail of a sorted merge run for ord only (1 written array, #505 BCE + lv-wdisp).
+  (def- copy-ord-tail ((src !i32-vec) (dst !i32-vec) (cc f64-vec)
+                       (i i64) (end i64) (k i64) (w i64) (n i64) (next-i i64)) -> i32-vec
+    (if (fx>= i end)
+      (ms-pass src dst cc next-i w n)
+      (let ((id (i32-vec-ref src i)))
+        (copy-ord-tail src (i32-vec-set dst k id) cc (fx+ i 1) end (fx+ k 1) w n next-i))))
+
+  ;; Merge two adjacent sorted runs carrying current heads (a, b) in ab=(a<<24)|b and (ca, cb) in XMM0/XMM1!
+  ;; Cuts src[] and cc[] loads & bounds checks in HALF (only reloads the single advancing side per step!).
+  (def- ms-pair ((src !i32-vec) (dst !i32-vec) (cc f64-vec)
+                 (i i64) (j i64) (me i64) (wn i64) (ab i64) (ca f64) (cb f64)) -> i32-vec
+    (let* ((mid (fxshr me 24)) (end (fxand me 16777215)) (k (fx- (fx+ i j) mid))
+           (a (fxshr ab 24)) (b (fxand ab 16777215)))
+      (if (or (f64< ca cb) (and (f64= ca cb) (fx< a b)))
+        (let ((ni (fx+ i 1)) ((d1 !i32-vec) (i32-vec-set dst k a)))
+          (if (fx= ni mid)
+            (copy-ord-tail src d1 cc j end (fx+ k 1) (fxshr wn 24) (fxand wn 16777215) end)
+            (let ((na (i32-vec-ref src ni)))
+              (ms-pair src d1 cc ni j me wn (fxor (fxshl na 24) b) (f64-vec-ref cc na) cb))))
+        (let ((nj (fx+ j 1)) ((d1 !i32-vec) (i32-vec-set dst k b)))
+          (if (fx= nj end)
+            (copy-ord-tail src d1 cc i mid (fx+ k 1) (fxshr wn 24) (fxand wn 16777215) end)
+            (let ((nb (i32-vec-ref src nj)))
+              (ms-pair src d1 cc i nj me wn (fxor (fxshl a 24) nb) ca (f64-vec-ref cc nb))))))))
+
+  ;; Ping-pong bottom-up merge pass of width w across [0..n), skipping already-ordered boundaries in O(1), 0 per-pass allocs!
+  (def- ms-pass ((src !i32-vec) (dst !i32-vec) (cc f64-vec) (i i64) (w i64) (n i64)) -> i32-vec
+    (if (fx>= i n)
+      (let ((w2 (fxshl w 1)))
+        (if (fx>= w2 n) dst (ms-pass dst src cc 0 w2 n)))
+      (let ((mid (fx+ i w)))
+        (if (fx>= mid n)
+          (copy-ord-tail src dst cc i n i w n n)
+          (let* ((end0 (fx+ mid w)) (end (if (fx< end0 n) end0 n))
+                 (a (i32-vec-ref src (fx- mid 1))) (b (i32-vec-ref src mid))
+                 (cl (f64-vec-ref cc a)) (cr (f64-vec-ref cc b)))
+            (if (or (f64< cl cr) (and (f64= cl cr) (fx< a b)))
+              (copy-ord-tail src dst cc i end i w n end)
+              (let ((a0 (i32-vec-ref src i)))
+                (ms-pair src dst cc i mid (fxor (fxshl mid 24) end) (fxor (fxshl w 24) n)
+                         (fxor (fxshl a0 24) b) (f64-vec-ref cc a0) cr))))))))
+
+  ;; Inline 4-element sorting network for width-4 initial runs (eliminates BOTH w=1 AND w=2 merge passes!).
+  (def- ms-init-runs4 ((cc f64-vec) (a !i32-vec) (b !i32-vec) (i i64) (n i64)) -> i32-vec
+    (cond
+      ((fx>= i n) (if (fx<= n 4) a (ms-pass a b cc 0 4 n)))
+      ((fx<= (fx+ i 4) n)
+       (let* ((i0 i) (i1 (fx+ i 1)) (i2 (fx+ i 2)) (i3 (fx+ i 3))
+              (c0 (f64-vec-ref cc i0)) (c1 (f64-vec-ref cc i1)) (c2 (f64-vec-ref cc i2)) (c3 (f64-vec-ref cc i3))
+              (s01 (f64> c0 c1)) (a0 (if s01 i1 i0)) (ca0 (if s01 c1 c0)) (a1 (if s01 i0 i1)) (ca1 (if s01 c0 c1))
+              (s23 (f64> c2 c3)) (a2 (if s23 i3 i2)) (ca2 (if s23 c3 c2)) (a3 (if s23 i2 i3)) (ca3 (if s23 c2 c3))
+              (s02 (or (f64> ca0 ca2) (and (f64= ca0 ca2) (fx> a0 a2))))
+              (b0 (if s02 a2 a0)) (b2 (if s02 a0 a2)) (cb2 (if s02 ca0 ca2))
+              (s13 (or (f64> ca1 ca3) (and (f64= ca1 ca3) (fx> a1 a3))))
+              (b1 (if s13 a3 a1)) (cb1 (if s13 ca3 ca1)) (b3 (if s13 a1 a3))
+              (s12 (or (f64> cb1 cb2) (and (f64= cb1 cb2) (fx> b1 b2))))
+              (r1 (if s12 b2 b1)) (r2 (if s12 b1 b2)))
+         (ms-init-runs4 cc (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set a i0 b0) i1 r1) i2 r2) i3 b3) b (fx+ i 4) n)))
+      ((fx= (fx+ i 3) n)
+       (let* ((i0 i) (i1 (fx+ i 1)) (i2 (fx+ i 2))
+              (c0 (f64-vec-ref cc i0)) (c1 (f64-vec-ref cc i1)) (c2 (f64-vec-ref cc i2))
+              (s01 (f64> c0 c1)) (a0 (if s01 i1 i0)) (ca0 (if s01 c1 c0)) (a1 (if s01 i0 i1)) (ca1 (if s01 c0 c1))
+              (s12 (or (f64> ca1 c2) (and (f64= ca1 c2) (fx> a1 i2))))
+              (b1 (if s12 i2 a1)) (cb1 (if s12 c2 ca1)) (b2 (if s12 a1 i2))
+              (s01b (or (f64> ca0 cb1) (and (f64= ca0 cb1) (fx> a0 b1))))
+              (r0 (if s01b b1 a0)) (r1 (if s01b a0 b1)))
+         (ms-init-runs4 cc (i32-vec-set (i32-vec-set (i32-vec-set a i0 r0) i1 r1) i2 b2) b n n)))
+      ((fx= (fx+ i 2) n)
+       (let* ((i1 (fx+ i 1)) (s01 (f64> (f64-vec-ref cc i) (f64-vec-ref cc i1))))
+         (ms-init-runs4 cc (i32-vec-set (i32-vec-set a i (if s01 i1 i)) i1 (if s01 i i1)) b n n)))
+      (t (ms-init-runs4 cc (i32-vec-set a i i) b n n))))
+
+  ;; Block each neighbor in contiguous CSR slice [j..end) (4 GPRs, sequential L1 hits).
+  (def- block-ring ((csr i32-vec) (j i64) (end i64) (out !i32-vec)) -> !i32-vec
+    (if (fx>= j end) out
+      (block-ring csr (fx+ j 4) end (i32-vec-set out (i32-vec-ref csr j) 1))))
+
+  ;; Scan sorted candidates linearly to select a maximal independent collapse batch.
+  (def- pick-sorted ((ord i32-vec) (i i64) (cnt i64) (cu i32-vec) (cv i32-vec) (cx QCtx)
+                     (blocked !i32-vec) (remap !i32-vec) (edit-v !i32-vec) (edit-c !i32-vec) (n i64) (need i64))
+      -> (values i32-vec i32-vec i32-vec i64)
+    (if (or (fx= n need) (fx= i cnt)) (values remap edit-v edit-c n)
+      (let* ((idx (i32-vec-ref ord i)) (u (i32-vec-ref cu idx)) (v (i32-vec-ref cv idx)))
+        (if (or (fx= 1 (i32-vec-ref blocked u)) (fx= 1 (i32-vec-ref blocked v)))
+          (pick-sorted ord (fx+ i 1) cnt cu cv cx blocked remap edit-v edit-c n need)
+          (let ((off (qctx-off cx)) (csr (qctx-csr cx)))
+            (pick-sorted ord (fx+ i 1) cnt cu cv cx
+              (block-ring csr (i32-vec-ref off v) (i32-vec-ref off (fx+ v 1))
+                (block-ring csr (i32-vec-ref off u) (i32-vec-ref off (fx+ u 1)) blocked))
+              (i32-vec-set remap v u) (i32-vec-set edit-v u v) (i32-vec-set edit-c u idx) (fx+ n 1) need))))))
+
+  ;; Copy 10 quadric doubles from q[10*src] into dst[10*j].
+  (def- copy-quad10 ((q f64-vec) (src i64) (dst !f64-vec) (j i64)) -> !f64-vec
+    (let ((s (fx* src 10)) (d (fx* j 10)))
+      (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set
+        (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set dst d (f64-vec-ref q s))
+          (fx+ d 1) (f64-vec-ref q (fx+ s 1))) (fx+ d 2) (f64-vec-ref q (fx+ s 2)))
+          (fx+ d 3) (f64-vec-ref q (fx+ s 3))) (fx+ d 4) (f64-vec-ref q (fx+ s 4)))
+          (fx+ d 5) (f64-vec-ref q (fx+ s 5))) (fx+ d 6) (f64-vec-ref q (fx+ s 6)))
+          (fx+ d 7) (f64-vec-ref q (fx+ s 7))) (fx+ d 8) (f64-vec-ref q (fx+ s 8)))
+          (fx+ d 9) (f64-vec-ref q (fx+ s 9)))))
+
+  ;; Sum two 10-slot quadrics q[10*u] + q[10*v] into dst[10*j].
+  (def- sum-quad10 ((q f64-vec) (u i64) (v i64) (dst !f64-vec) (j i64)) -> !f64-vec
+    (let ((su (fx* u 10)) (sv (fx* v 10)) (d (fx* j 10)))
+      (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set
+        (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set
+          (f64-vec-set dst d (f64+ (f64-vec-ref q su) (f64-vec-ref q sv)))
+          (fx+ d 1) (f64+ (f64-vec-ref q (fx+ su 1)) (f64-vec-ref q (fx+ sv 1))))
+          (fx+ d 2) (f64+ (f64-vec-ref q (fx+ su 2)) (f64-vec-ref q (fx+ sv 2))))
+          (fx+ d 3) (f64+ (f64-vec-ref q (fx+ su 3)) (f64-vec-ref q (fx+ sv 3))))
+          (fx+ d 4) (f64+ (f64-vec-ref q (fx+ su 4)) (f64-vec-ref q (fx+ sv 4))))
+          (fx+ d 5) (f64+ (f64-vec-ref q (fx+ su 5)) (f64-vec-ref q (fx+ sv 5))))
+          (fx+ d 6) (f64+ (f64-vec-ref q (fx+ su 6)) (f64-vec-ref q (fx+ sv 6))))
+          (fx+ d 7) (f64+ (f64-vec-ref q (fx+ su 7)) (f64-vec-ref q (fx+ sv 7))))
+          (fx+ d 8) (f64+ (f64-vec-ref q (fx+ su 8)) (f64-vec-ref q (fx+ sv 8))))
+          (fx+ d 9) (f64+ (f64-vec-ref q (fx+ su 9)) (f64-vec-ref q (fx+ sv 9))))))
+
+  ;; Surviving vertices keep their original order, with flat-array lookup and summed quadrics.
+  (def- compact-verts ((p f64-vec) (q f64-vec) (cp f64-vec) (remap i32-vec) (edit-v i32-vec) (edit-c i32-vec)
+                       (i i64) (n i64) (j i64) (pos !f64-vec) (quads !f64-vec) (ids !i32-vec))
+      -> (values f64-vec f64-vec i32-vec)
+    (cond
+      ((fx= i n) (values pos quads ids))
+      ((fx>= (i32-vec-ref remap i) 0)
+       (compact-verts p q cp remap edit-v edit-c (fx+ i 1) n j pos quads ids))
+      (t
+       (let ((ev (i32-vec-ref edit-v i)) (dj (fx* j 3)))
+         (if (fx< ev 0)
+           (let ((si (fx* i 3)))
+             (compact-verts p q cp remap edit-v edit-c (fx+ i 1) n (fx+ j 1)
+               (f64-vec-set (f64-vec-set (f64-vec-set pos dj (f64-vec-ref p si))
+                                         (fx+ dj 1) (f64-vec-ref p (fx+ si 1)))
+                            (fx+ dj 2) (f64-vec-ref p (fx+ si 2)))
+               (copy-quad10 q i quads j) (i32-vec-set ids i j)))
+           (let ((sc (fx* (i32-vec-ref edit-c i) 3)))
+             (compact-verts p q cp remap edit-v edit-c (fx+ i 1) n (fx+ j 1)
+               (f64-vec-set (f64-vec-set (f64-vec-set pos dj (f64-vec-ref cp sc))
+                                         (fx+ dj 1) (f64-vec-ref cp (fx+ sc 1)))
+                            (fx+ dj 2) (f64-vec-ref cp (fx+ sc 2)))
+               (sum-quad10 q i ev quads j) (i32-vec-set ids i j))))))))
+
+  ;; Remove the two degenerate triangles of each selected edge, remapping all other corners in O(1).
+  (def- compact-faces ((f i32-vec) (remap i32-vec) (ids i32-vec) (h i64) (nf3 i64) (j i64) (out !i32-vec)) -> i32-vec
+    (if (fx= h nf3) out
+      (let* ((a0 (i32-vec-ref f h)) (b0 (i32-vec-ref f (fx+ h 1))) (c0 (i32-vec-ref f (fx+ h 2)))
+             (ra (i32-vec-ref remap a0)) (rb (i32-vec-ref remap b0)) (rc (i32-vec-ref remap c0))
+             (a (if (fx>= ra 0) ra a0)) (v (if (fx>= rb 0) rb b0)) (c (if (fx>= rc 0) rc c0)))
+        (if (or (fx= a v) (fx= v c) (fx= a c)) (compact-faces f remap ids (fx+ h 3) nf3 j out)
+          (compact-faces f remap ids (fx+ h 3) nf3 (fx+ j 3)
+            (i32-vec-set (i32-vec-set (i32-vec-set out j (i32-vec-ref ids a))
+                                      (fx+ j 1) (i32-vec-ref ids v))
+                         (fx+ j 2) (i32-vec-ref ids c)))))))
+
+  ;; Rebuild compact mesh and quadric arrays once per independent batch.
+  (def- apply-batch ((p f64-vec) (f i32-vec) (q f64-vec) (cp f64-vec) (remap i32-vec)
+                     (edit-v i32-vec) (edit-c i32-vec) (count i64) (n i64)) -> Stage
+    (let ((nv (fx- n count)))
+      (bind (ps qs ids)
+        (compact-verts p q cp remap edit-v edit-c 0 n 0
+          (f64-vec-make (fx* nv 3) 0.0) (f64-vec-make (fx* nv 10) 0.0) (i32-vec-make n -1))
+        (make-stage (g/xyz-mesh ps (compact-faces f remap ids 0 (len f) 0 (i32-vec-make (fx- (len f) (fx* count 6)) 0))) qs))))
+
+  ;; Bound both high-valence ring products and linear work without needing a twin array (symmetric on u < v).
+  (def- budget-after-links ((f i32-vec) (dg i32-vec) (h i64) (step i64) (nf3 i64) (left i64)) -> i64
+    (if (or (fx< left 0) (fx>= h nf3)) left
+      (let* ((u (i32-vec-ref f h)) (v (i32-vec-ref f (if (fx= step 2) (fx- h 2) (fx+ h 1))))
+             (nstep (if (fx= step 2) 0 (fx+ step 1))))
+        (if (fx< u v)
+          (let* ((a (i32-vec-ref dg u)) (b (i32-vec-ref dg v)) (cost (fx+ (fx* a b) (fx+ a b))))
+            (budget-after-links f dg (fx+ h 1) nstep nf3 (fx- left cost)))
+          (budget-after-links f dg (fx+ h 1) nstep nf3 left)))))
+
+  ;; Charge high-valence link tests and rebuild contiguous CSR per batch; validate final output topology once at exit.
+  (def- decimate ((m mc/Mesh) (q f64-vec) (target i64) (lim g/Geom3dLimits) (work i64) (o Origin))
+      -> (r/Result mc/Mesh str)
+    (let* ((p (mc/mesh-positions m)) (f (mc/mesh-tris m)) (nf3 (len f)) (nf (fx/ nf3 3)) (nv (fx/ (len p) 3)))
+      (if (fx<= nf target)
+        (match (g/topology m lim) ((r/Err e) (r/Err e)) ((r/Ok _) (r/Ok m)))
+        (let* ((dg (csr-count-deg f 0 nf3 (i32-vec-make nv 0)))
+               (left (budget-after-links f dg 0 0 nf3 (fx- work nf3))))
+          (if (fx< left 0) (r/Err "geom3d: QEM work limit")
+            (bind (off csr cf) (csr-prefix-go p f dg 0 nv nf3 0 (i32-vec-make (fx+ nv 1) 0) (i32-vec-make nv 0))
+              (let* ((ne (fxshr nf3 1))
+                     (cx (make-qctx p f q dg off csr cf o)))
+                (bind (cu cv cc cp cnt)
+                  (build-cands cx 0 0 nf3 0 (i32-vec-make ne 0) (i32-vec-make ne 0)
+                               (f64-vec-make ne 0.0) (f64-vec-make (fx* ne 3) 0.0) (i32-vec-make (fx+ nv 1) 0) 0)
+                  (if (fx= cnt 0) (r/Err "geom3d: no topology-preserving QEM collapse reaches target")
+                    (let* ((ord (ms-init-runs4 cc (i32-vec-make cnt 0) (i32-vec-make cnt 0) 0 cnt))
+                           (need (fx/ (fx+ (fx- nf target) 1) 2)))
+                      (bind (remap edit-v edit-c bcount)
+                        (pick-sorted ord 0 cnt cu cv cx (i32-vec-make nv 0) (i32-vec-make nv -1)
+                                     (i32-vec-make nv -1) (i32-vec-make nv -1) 0 need)
+                        (if (fx= 0 bcount) (r/Err "geom3d: no topology-preserving QEM collapse reaches target")
+                          (let ((next (apply-batch p f q cp remap edit-v edit-c bcount nv)))
+                            (decimate (stage-m next) (stage-q next) target lim left o))))))))))))))
+
+  ;; Simplify to at most target faces; a closed mesh has an even face count and at least four faces.
+  (def geom3d-qem-decimate ((m mc/Mesh) (target int) (lim g/Geom3dLimits)) -> (r/Result mc/Mesh str)
+    (let* ((p (mc/mesh-positions m)) (f (mc/mesh-tris m)) (nf (fx/ (len f) 3)) (nv (fx/ (len p) 3)))
+      (cond
+        ((not (and (fixnump target) (fx>= target 4) (fx< target nf))) (r/Err "geom3d: invalid QEM target"))
+        ((or (not (g/limits? lim)) (fx> nv 3355443) (fx> (len f) (g/workcap lim))) (r/Err "geom3d: QEM exceeds workspace limits"))
+        (t (match (g/topology m lim)
+             ((r/Err e) (r/Err e))
+             ((r/Ok _)
+              (let ((o (quad-origin m)))
+                (decimate m (initial-quads p f 0 (len f) (f64-vec-make (fx* nv 10) 0.0) o)
+                          (fx+ target 0) lim (g/workcap lim) o)))))))))
