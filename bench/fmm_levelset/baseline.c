@@ -11,6 +11,7 @@
 static const double inf = 1e100;
 static double sq(double a) { return a*a; }
 static double min(double a, double b) { return a < b ? a : b; }
+static double max(double a, double b) { return a > b ? a : b; }
 static void *alloc(size_t n, size_t size) {
     void *p = calloc(n, size);
     if (!p) { perror("calloc"); exit(1); }
@@ -120,11 +121,12 @@ static double *sweep(const double *f, int w) {
     return v;
 }
 
-/* Jiang-Shu smoothness and overflow-safe nonlinear weight normalization. */
+/* Jiang-Shu smoothness, Jiang-Peng scale-invariant regularization and overflow-safe weight normalization. */
 static double weno(double a,double b,double c,double d,double e) {
-    double s0=1e-6+(1.0833333333333333*sq((a-2*b)+c)+0.25*sq((a-4*b)+3*c));
-    double s1=1e-6+(1.0833333333333333*sq((b-2*c)+d)+0.25*sq(b-d));
-    double s2=1e-6+(1.0833333333333333*sq((c-2*d)+e)+0.25*sq((3*c-4*d)+e));
+    double eps=1e-99+1e-6*max(max(max(sq(a),sq(b)),max(sq(c),sq(d))),sq(e));
+    double s0=eps+(1.0833333333333333*sq((a-2*b)+c)+0.25*sq((a-4*b)+3*c));
+    double s1=eps+(1.0833333333333333*sq((b-2*c)+d)+0.25*sq(b-d));
+    double s2=eps+(1.0833333333333333*sq((c-2*d)+e)+0.25*sq((3*c-4*d)+e));
     double m=min(min(s0,s1),s2), w0=0.1*sq(m/s0),w1=0.6*sq(m/s1),w2=0.3*sq(m/s2);
     double p0=(2*a-7*b)+11*c,p1=(-b+5*c)+2*d,p2=(2*c+5*d)-e;
     return ((w0*p0+w1*p1)+w2*p2)/(6.0*((w0+w1)+w2));

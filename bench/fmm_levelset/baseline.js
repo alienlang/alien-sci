@@ -84,9 +84,10 @@ function sweep(f,w) {
   return v;
 }
 function weno(a,b,c,d,e) {
-  const s0=1e-6+(1.0833333333333333*sq((a-2*b)+c)+0.25*sq((a-4*b)+3*c));
-  const s1=1e-6+(1.0833333333333333*sq((b-2*c)+d)+0.25*sq(b-d));
-  const s2=1e-6+(1.0833333333333333*sq((c-2*d)+e)+0.25*sq((3*c-4*d)+e));
+  const eps=1e-99+1e-6*Math.max(sq(a),sq(b),sq(c),sq(d),sq(e));
+  const s0=eps+(1.0833333333333333*sq((a-2*b)+c)+0.25*sq((a-4*b)+3*c));
+  const s1=eps+(1.0833333333333333*sq((b-2*c)+d)+0.25*sq(b-d));
+  const s2=eps+(1.0833333333333333*sq((c-2*d)+e)+0.25*sq((3*c-4*d)+e));
   const m=Math.min(s0,s1,s2), w0=0.1*sq(m/s0),w1=0.6*sq(m/s1),w2=0.3*sq(m/s2);
   const p0=(2*a-7*b)+11*c,p1=(-b+5*c)+2*d,p2=(2*c+5*d)-e;
   return ((w0*p0+w1*p1)+w2*p2)/(6*((w0+w1)+w2));
