@@ -1,6 +1,6 @@
 /* bench/sat/cdcl.c -- MiniSat-class CDCL comparator for bench/sat (C11, built with gcc -O3).
  *
- * Implements the exact search specified in bench/sat/README.md, the same one lib/exp/sat_cdcl.aln and the Go,
+ * Implements the exact search specified in bench/sat/README.md, the same one lib/exp/sat_cdcl_kernel.aln and the Go,
  * Node.js and Python comparators implement: two unordered watched literals (the other watch is c[0] ^ c[1] ^ false)
  * with blocking literals and swap-remove watch lists, separate binary implication
  * lists, integer EVSIDS on a binary max-heap with phase saving, first-UIP learning with recursive minimization, Luby(100)
@@ -9,7 +9,7 @@
  *
  * Usage: cdcl FILE.cnf [PROOF.drat | -] [MAX_CONFLICTS] [MAX_DECISIONS]
  * Prints `s SATISFIABLE`, `s UNSATISFIABLE` or `s UNKNOWN` (a budget ran out), a `c stats ...` line and, for SAT,
- * one `v ... 0` model line. The budgets follow lib/exp/sat_cdcl.aln: a conflict found once MAX_CONFLICTS conflicts
+ * one `v ... 0` model line. The budgets follow lib/exp/sat_cdcl_kernel.aln: a conflict found once MAX_CONFLICTS conflicts
  * were counted stops the search uncounted (so contradictory input units need a budget of one), and a decision is
  * refused once MAX_DECISIONS decisions were made; an empty input clause is a refutation under any budget.
  * parse_ns covers reading and tokenizing the file; solve_ns covers clause normalization, setup and search.

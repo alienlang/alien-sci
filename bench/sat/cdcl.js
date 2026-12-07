@@ -1,7 +1,7 @@
 // bench/sat/cdcl.js -- MiniSat-class CDCL comparator for bench/sat (Node.js).
 //
 // A line-for-line port of bench/sat/cdcl.c implementing the exact search of bench/sat/README.md, so conflict,
-// decision and propagation counts match the C, Go, Python and Alien (lib/exp/sat_cdcl.aln) solvers. Every array
+// decision and propagation counts match the C, Go, Python and Alien (lib/exp/sat_cdcl_kernel.aln) solvers. Every array
 // is a typed array; watch lists are growable Int32Array pairs (cref, blocker).
 //
 // Usage: node cdcl.js FILE.cnf [PROOF.drat]
@@ -95,12 +95,8 @@ function parse(buf) {
   return [nv, flat];
 }
 
-function main() {
-  if (process.argv.length < 3) die('usage: node cdcl.js FILE.cnf [PROOF.drat]');
-  const t0 = process.hrtime.bigint();
-  const [nvars, flat] = parse(fs.readFileSync(process.argv[2]));
-  const t1 = process.hrtime.bigint();
-  const proofPath = process.argv.length > 3 ? process.argv[3] : null;
+function solve(nvars, flat, proofPath, parseNs, emit) {
+  const start = process.hrtime.bigint();
   const proofParts = [];
   const nl = 2 * nvars + 2;
   const nn = nvars + 1;
@@ -603,7 +599,8 @@ function main() {
       restarts++;
     }
   }
-  const t2 = process.hrtime.bigint();
+  const elapsed = process.hrtime.bigint() - start;
+  if (!emit) return status;
   if (proofPath !== null) {
     if (status === 20) proofParts.push('0\n');
     fs.writeFileSync(proofPath, proofParts.join(''));
@@ -611,14 +608,25 @@ function main() {
   const out = [];
   out.push(status === 10 ? 's SATISFIABLE' : 's UNSATISFIABLE');
   out.push(`c stats conflicts ${conflicts} decisions ${decisions} propagations ${propagations} restarts ${restarts} ` +
-           `reductions ${reductions} learnt_lits ${learntLits} deleted ${deleted} parse_ns ${t1 - t0} solve_ns ${t2 - t1}`);
+           `reductions ${reductions} learnt_lits ${learntLits} deleted ${deleted} parse_ns ${parseNs} solve_ns ${elapsed}`);
   if (status === 10) {
     const vs = new Array(nvars);
     for (let v = 1; v <= nvars; v++) vs[v - 1] = val[2 * v] === 1 ? v : -v;
     out.push('v ' + vs.join(' ') + ' 0');
   }
   process.stdout.write(out.join('\n') + '\n');
-  process.exitCode = status;
+  return status;
+}
+
+function main() {
+  if (process.argv.length < 3) die('usage: node cdcl.js FILE.cnf [PROOF.drat]');
+  const start = process.hrtime.bigint();
+  const [nvars, flat] = parse(fs.readFileSync(process.argv[2]));
+  const parseNs = process.hrtime.bigint() - start;
+  const proof = process.argv.length > 3 ? process.argv[3] : null;
+  const warm = proof === null ? Number(process.env.SAT_WARMUP || '0') : 0;
+  for (let i = 0; i < warm; i++) solve(nvars, flat, null, parseNs, false);
+  process.exitCode = solve(nvars, flat, proof, parseNs, true);
 }
 
 main();

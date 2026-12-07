@@ -1,7 +1,7 @@
-# bench/sat: CDCL SAT across Alien, C, Go, Node.js and Python
+# bench/sat: Certified SAT, weighted MaxSAT and exact cover
 
 This suite measures the pure zero-capability CDCL engine of [`exp.sat`](../../lib/exp/README.md#expsat-sataln)
-against implementations of **the same search** in C, Go, Node.js and Python. Every entrant makes the same
+against implementations of **the same search** in C, Rust, Go, Node.js and Python. Every entrant makes the same
 decisions in the same order, so conflict, decision, propagation, restart, reduction and deletion counts agree
 exactly on every instance, and the timings compare implementations of one algorithm rather than different
 heuristics. Instances come from the deterministic generators of [`exp.sat_gen`](../../lib/exp/sat_gen.aln), so the
@@ -15,9 +15,46 @@ repository holds no CNF fixtures.
 | [`sat_legacy.aln`](sat_legacy.aln) | Legacy-API entrant (`sat-solve-opts`), buildable against older revisions of `lib/exp/sat.aln` |
 | [`diff_cases.aln`](diff_cases.aln), [`diff_legacy.aln`](diff_legacy.aln) | Per-configuration case runners of the differential |
 | [`fuzz.aln`](fuzz.aln) | Hostile DIMACS/DRAT fuzzer |
-| [`cdcl.c`](cdcl.c), [`cdcl.go`](cdcl.go), [`cdcl.js`](cdcl.js), [`cdcl.py`](cdcl.py) | Comparators implementing the specification below |
+| [`cdcl.c`](cdcl.c), [`cdcl.rs`](cdcl.rs), [`cdcl.go`](cdcl.go), [`cdcl.js`](cdcl.js), [`cdcl.py`](cdcl.py) | CDCL comparators implementing the specification below |
+| [`dlx.c`](dlx.c), [`dlx.rs`](dlx.rs), [`dlx.go`](dlx.go), [`dlx.js`](dlx.js), [`dlx.py`](dlx.py) | Algorithm X comparators using the same packed links and column order |
+| [`dlx_alien.aln`](dlx_alien.aln) | Alien exact-cover entrant and shared fixture generator |
+| [`maxsat_alien.aln`](maxsat_alien.aln) | Alien weighted solver entrant with an exhaustive, untimed oracle |
+| [`results.json`](results.json) | Recorded times, exact transcript hashes, sanitizer checks, and run metadata |
 
 ## Running
+
+The curated regression corpus is 40 seeded 120-variable/510-clause 3-SAT instances and `PHP(7,6)`.
+`--combinatorial` also checks the full 12-Queens count and 50 symmetry/digit variants of AI Escargot across
+six DLX arms, and the Alien weighted MaxSAT solver against independent exhaustive optima on 15 weighted
+Max-3SAT and 15 weighted Max-Cut inputs. MaxSAT currently has an Alien timing only; the truth-table oracle
+is not a comparative timing arm. Exact-cover setup and search are timed, not fixture generation or parsing.
+
+```sh
+./bench/sat/run.aln --phase120 --combinatorial --reps 3 --pin 9 --cc clang \
+  --out-json bench/sat/results.json
+```
+
+The combined run checks C under ASan, UBSan and LSan before publishing results. Release arms use `-O3
+-march=native` for C, native `opt-level=3` for Rust, `GOAMD64=v3` for Go, and in-process warmup for Node.js.
+`--node` and `--python` accept interpreter paths. The result file records the Python version (without local
+build suffixes) and uptime before and after the run.
+
+### Recorded results
+
+From [`results.json`](results.json), in milliseconds. CDCL sums the per-instance medians for 41 cases;
+DLX reports the median batch time for one 12-Queens count and 50 Sudoku counts.
+
+| Entrant | CDCL (ms) | DLX (ms) |
+| --- | ---: | ---: |
+| Alien | 173.50 | 187.86 |
+| C `-O3` | 98.99 | 96.97 |
+| Rust | 114.42 | 109.41 |
+| Go | 129.82 | 98.74 |
+| Node.js | 258.74 | 342.62 |
+| Python | 2,382.86 | 7,613.06 |
+
+All six entrants matched the CDCL and DLX answer transcripts. The Alien-only weighted MaxSAT batch took
+58.21 ms and matched all 30 exhaustive optima.
 
 ```sh
 # Full suite: 3 timed rounds, pinned to CPU 9, with the legacy engine at a baseline revision as "before".
@@ -32,7 +69,7 @@ repository holds no CNF fixtures.
 ```
 
 Both scripts need `build/alien` (or `--compiler`), GNU time at `/usr/bin/time` (CPU and peak RSS) and `gcc` (or
-`--cc`) for the C comparator, which is also the certified reference. Go, Node.js, Python, `taskset` and
+`--cc`) for the C comparator, which is also the certified reference. Rust, Go, Node.js, Python, `taskset` and
 `qemu-aarch64` are optional and print `[SKIP]` lines when absent.
 
 **Certification before timing.** For every instance the runner solves with the C comparator and certifies its
