@@ -203,6 +203,580 @@
   ;; Do not expose nonfinite results, even on otherwise legal extreme inputs.
   (def- finish ((p f64-vec) (v f64-vec)) -> (r/Result (pair f64-vec f64-vec) str)
     (if (and (k/sph-finite-buffer? p) (k/sph-finite-buffer? v)) (r/Ok (cons p v)) (r/Err "sph: nonfinite integration")))
+
+  ;; Borrow-only finiteness scan for unique scratch buffers, four lanes per step.
+  (def- finite-buf? ((v &f64-vec) (i i64) (n i64)) -> bool
+    (cond ((fx<= (fx+ i 4) n)
+           (let ((a (f64-vec-ref v i)) (b (f64-vec-ref v (fx+ i 1)))
+                 (c (f64-vec-ref v (fx+ i 2))) (d (f64-vec-ref v (fx+ i 3))))
+             (if (f64= (f64+ (f64+ (f64- a a) (f64- b b)) (f64+ (f64- c c) (f64- d d))) 0.0)
+               (finite-buf? v (fx+ i 4) n) nil)))
+          ((fx< i n) (let ((x (f64-vec-ref v i))) (if (f64= (f64- x x) 0.0) (finite-buf? v (fx+ i 1) n) nil)))
+          (t t)))
+  ;; Floor division to integer cell index, matching sph_kernel/grid-coordinate exactly.
+  (def- grid-coord ((x f64) (w f64)) -> i64
+    (let* ((q (f64/ x w)) (n (f64->int q)))
+      (if (fixnump n) (if (f64< q (f64 n)) (fx- n 1) (fx+ n 0)) 0)))
+  ;; Validate coordinate resolution against h, matching sph_kernel/coordinates? exactly.
+  (def- coords2? ((p &f64-vec) (h f64) (i i64) (n i64)) -> bool
+    (if (fx>= i n) t
+      (let ((x (f64/ (f64-vec-ref p i) h)))
+        (and (or (f64< -100000000.0 x) (f64= -100000000.0 x))
+             (or (f64< x 100000000.0) (f64= x 100000000.0))
+             (coords2? p h (fx+ i 1) n)))))
+  ;; Power-of-two bucket count no greater than N, matching sph_kernel/buckets.
+  (def- nbuckets ((n i64) (b i64)) -> i64 (if (fx<= (fx* b 2) n) (nbuckets n (fx* b 2)) b))
+  ;; 2D spatial hash matching sph_kernel/bucket with z = 0.
+  (def- hash2 ((x i64) (y i64) (mask i64)) -> i64
+    (fxand mask (fxxor (fx* x 73856093) (fx* y 19349663))))
+  ;; Zero an i32 scratch range in place.
+  (def- zero-i32 ((v !i32-vec) (i i64) (n i64)) -> !i32-vec
+    (if (fx>= i n) v (zero-i32 (i32-vec-set v i 0) (fx+ i 1) n)))
+  ;; Copy an f64 buffer into a freshly owned mutable vector.
+  (def- copy-f64 ((src &f64-vec) (i i64) (n i64) (dst !f64-vec)) -> !f64-vec
+    (if (fx>= i n) dst (copy-f64 src (fx+ i 1) n (f64-vec-set dst i (f64-vec-ref src i)))))
+  ;; Copy a prefix of an i32 buffer into a target vector.
+  (def- copy-i32 ((src &i32-vec) (i i64) (n i64) (dst !i32-vec)) -> !i32-vec
+    (if (fx>= i n) dst (copy-i32 src (fx+ i 1) n (i32-vec-set dst i (i32-vec-ref src i)))))
+  ;; Fill 2D cell coordinates into a reused i32 scratch vector.
+  (def- fill-cells2 ((p &f64-vec) (w f64) (i i64) (n i64) (out !i32-vec)) -> !i32-vec
+    (if (fx>= i n) out (fill-cells2 p w (fx+ i 1) n (i32-vec-set out i (grid-coord (f64-vec-ref p i) w)))))
+  ;; Count 2D particle IDs per hash bucket into a reused histogram vector.
+  (def- hist2 ((c &i32-vec) (mask i64) (i i64) (n i64) (out !i32-vec)) -> !i32-vec
+    (if (fx>= i n) out
+      (let* ((a (fx* 2 i)) (b (hash2 (i32-vec-ref c a) (i32-vec-ref c (fx+ a 1)) mask)))
+        (hist2 c mask (fx+ i 1) n (i32-vec-set out b (fx+ 1 (i32-vec-ref out b)))))))
+  ;; Exclusive prefix sum of bucket counts into a reused offsets vector.
+  (def- prefix2 ((counts &i32-vec) (i i64) (n i64) (s i64) (out !i32-vec)) -> !i32-vec
+    (if (fx>= i n) (i32-vec-set out n s)
+      (prefix2 counts (fx+ i 1) n (fx+ s (i32-vec-ref counts i)) (i32-vec-set out i s))))
+  ;; Scatter 2D particle IDs into deterministic bucket order in a reused vector.
+  (def- scatter2 ((c &i32-vec) (mask i64) (i i64) (n i64) (cur !i32-vec) (out !i32-vec)) -> !i32-vec
+    (if (fx>= i n) out
+      (let* ((a (fx* 2 i)) (b (hash2 (i32-vec-ref c a) (i32-vec-ref c (fx+ a 1)) mask)) (j (i32-vec-ref cur b)))
+        (scatter2 c mask (fx+ i 1) n (i32-vec-set cur b (fx+ j 1)) (i32-vec-set out j i)))))
+  ;; Permute 2D positions into bucket order in a reused scratch vector.
+  (def- sort-pts2 ((p &f64-vec) (bids &i32-vec) (s i64) (n i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= s n) out
+      (let* ((b (fx* 2 (i32-vec-ref bids s))) (a (fx* 2 s)))
+        (sort-pts2 p bids (fx+ s 1) n
+          (f64-vec-set (f64-vec-set out a (f64-vec-ref p b)) (fx+ a 1) (f64-vec-ref p (fx+ b 1)))))))
+  ;; Permute 2D signed cells into bucket order in a reused scratch vector.
+  (def- sort-cells2 ((c &i32-vec) (bids &i32-vec) (s i64) (n i64) (out !i32-vec)) -> !i32-vec
+    (if (fx>= s n) out
+      (let* ((b (fx* 2 (i32-vec-ref bids s))) (a (fx* 2 s)))
+        (sort-cells2 c bids (fx+ s 1) n
+          (i32-vec-set (i32-vec-set out a (i32-vec-ref c b)) (fx+ a 1) (i32-vec-ref c (fx+ b 1)))))))
+  ;; Test whether every entry in a 2D bucket span shares one cell coordinate.
+  (def- bsame2? ((sc &i32-vec) (k i64) (ke i64) (x i64) (y i64)) -> bool
+    (if (fx>= k ke) t
+      (let ((a (fx* 2 k)))
+        (and (fx= (i32-vec-ref sc a) x) (fx= (i32-vec-ref sc (fx+ a 1)) y) (bsame2? sc (fx+ k 1) ke x y)))))
+  ;; Classify 2D hash buckets into 0 (empty), 1 (single cell), or 2 (colliding cells).
+  (def- classify2 ((boff &i32-vec) (sc &i32-vec) (b i64) (nb i64) (flags !i32-vec)) -> !i32-vec
+    (if (fx>= b nb) flags
+      (let* ((k (i32-vec-ref boff b)) (ke (i32-vec-ref boff (fx+ b 1)))
+             (fl (if (fx>= k ke) 0
+                   (let ((a (fx* 2 k)))
+                     (if (bsame2? sc (fx+ k 1) ke (i32-vec-ref sc a) (i32-vec-ref sc (fx+ a 1))) 1 2)))))
+        (classify2 boff sc (fx+ b 1) nb (i32-vec-set flags b fl)))))
+  ;; Count candidate checks across the 3x3 stencil around one 2D cell, matching sph_kernel/cell-cost.
+  (def- cell-cost2 ((o &i32-vec) (mask i64) (x i64) (y i64) (dx i64) (dy i64) (sum i64)) -> i64
+    (if (fx> dy 1) sum
+      (let* ((b (hash2 (fx+ x dx) (fx+ y dy) mask)) (s (fx+ sum (fx- (i32-vec-ref o (fx+ b 1)) (i32-vec-ref o b)))))
+        (if (fx< dx 1) (cell-cost2 o mask x y (fx+ dx 1) dy s) (cell-cost2 o mask x y -1 (fx+ dy 1) s)))))
+  ;; Total candidate check debits across all 2D rows, matching sph_kernel/debits.
+  (def- debits2 ((o &i32-vec) (c &i32-vec) (bids &i32-vec) (mask i64) (s i64) (n i64) (px i64) (py i64) (each i64) (sum i64)) -> i64
+    (if (fx>= s n) sum
+      (let* ((b (fx* 2 (i32-vec-ref bids s))) (x (i32-vec-ref c b)) (y (i32-vec-ref c (fx+ b 1))))
+        (if (and (fx= x px) (fx= y py)) (debits2 o c bids mask (fx+ s 1) n px py each (fx+ sum each))
+          (let ((e (cell-cost2 o mask x y -1 -1 0)))
+            (debits2 o c bids mask (fx+ s 1) n x y e (fx+ sum e)))))))
+  ;; Axis stencil range code matching sph_kernel/reach.
+  (def- reach1 ((x f64) (w f64) (cell i64)) -> i64
+    (let ((f (f64- (f64/ x w) (f64 cell))))
+      (fx+ (if (f64> f 0.5009765625) 1 0) (if (f64< f 0.4990234375) 4 8))))
+  ;; Grow packed CSR buffer [off[0..n], ids...], capped at max-len <= lanes.
+  (def- room-csr ((csr !i32-vec) (used i64) (need i64) (max-len i64)) -> !i32-vec
+    (let* ((want (fx+ used (fx+ need 1))) (goal (if (fx< want max-len) want max-len)))
+      (if (fx<= goal (len csr)) csr
+        (let ((twice (fx* 2 (len csr))))
+          (copy-i32 csr 0 used (i32-vec-make (if (fx< goal twice) (if (fx< twice max-len) twice max-len) goal) -1))))))
+  ;; BCE-clean scan of a pure-cell 2D bucket [k, ke) into packed CSR; writes new cursor at csr[slot].
+  (def- fscan-pure2 ((sp &f64-vec) (bids &i32-vec) (x f64) (y f64) (rr f64)
+                     (k i64) (ke i64) (at i64) (slot i64) (csr !i32-vec)) -> !i32-vec
+    (if (fx>= k ke) (i32-vec-set csr slot at)
+      (let* ((q (fx* 2 k)) (u (f64- x (f64-vec-ref sp q))) (v (f64- y (f64-vec-ref sp (fx+ q 1)))))
+        (if (f64> (f64+ (f64* u u) (f64* v v)) rr)
+          (fscan-pure2 sp bids x y rr (fx+ k 1) ke at slot csr)
+          (fscan-pure2 sp bids x y rr (fx+ k 1) ke (fx+ at 1) slot (i32-vec-set csr at (i32-vec-ref bids k)))))))
+  ;; BCE-clean scan of a colliding 2D bucket [k, ke) into packed CSR; writes new cursor at csr[slot].
+  (def- fscan-mix2 ((sp &f64-vec) (sc &i32-vec) (bids &i32-vec) (x f64) (y f64) (rr f64) (cx i64) (cy i64)
+                    (k i64) (ke i64) (at i64) (slot i64) (csr !i32-vec)) -> !i32-vec
+    (if (fx>= k ke) (i32-vec-set csr slot at)
+      (let* ((q (fx* 2 k)) (u (f64- x (f64-vec-ref sp q))) (v (f64- y (f64-vec-ref sp (fx+ q 1)))))
+        (if (or (f64> (f64+ (f64* u u) (f64* v v)) rr)
+                (not (and (fx= (i32-vec-ref sc q) cx) (fx= (i32-vec-ref sc (fx+ q 1)) cy))))
+          (fscan-mix2 sp sc bids x y rr cx cy (fx+ k 1) ke at slot csr)
+          (fscan-mix2 sp sc bids x y rr cx cy (fx+ k 1) ke (fx+ at 1) slot (i32-vec-set csr at (i32-vec-ref bids k)))))))
+  ;; Compute exact [minx, maxx, miny, maxy] of bucket span [k, ke) into baabb[4*b..4*b+3].
+  (def- aabb-span2 ((sp &f64-vec) (k i64) (ke i64) (mnx f64) (mxx f64) (mny f64) (mxy f64)
+                    (o4 i64) (baabb !f64-vec)) -> !f64-vec
+    (if (fx>= k ke)
+      (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set baabb o4 mnx) (fx+ o4 1) mxx) (fx+ o4 2) mny) (fx+ o4 3) mxy)
+      (let* ((a (fx* 2 k)) (x (f64-vec-ref sp a)) (y (f64-vec-ref sp (fx+ a 1))))
+        (aabb-span2 sp (fx+ k 1) ke (if (f64< x mnx) x mnx) (if (f64> x mxx) x mxx)
+          (if (f64< y mny) y mny) (if (f64> y mxy) y mxy) o4 baabb))))
+  ;; Populate per-bucket exact bounding boxes for all non-empty 2D buckets.
+  (def- fill-baabb2 ((boff &i32-vec) (sp &f64-vec) (b i64) (nb i64) (baabb !f64-vec)) -> !f64-vec
+    (if (fx>= b nb) baabb
+      (let ((k (i32-vec-ref boff b)) (ke (i32-vec-ref boff (fx+ b 1))))
+        (if (fx>= k ke) (fill-baabb2 boff sp (fx+ b 1) nb baabb)
+          (let* ((a (fx* 2 k)) (x0 (f64-vec-ref sp a)) (y0 (f64-vec-ref sp (fx+ a 1))))
+            (fill-baabb2 boff sp (fx+ b 1) nb (aabb-span2 sp (fx+ k 1) ke x0 x0 y0 y0 (fx* 4 b) baabb)))))))
+  ;; Exact AABB rejection test: true iff bucket b can hold a point with (px-x)^2 + (py-y)^2 <= rr.
+  (defmacro aabb-hit? (baabb bk px py rr)
+    `(let* ((o4# (fx* 4 ,bk)) (mnx# (f64-vec-ref ,baabb o4#)) (mxx# (f64-vec-ref ,baabb (fx+ o4# 1)))
+            (mny# (f64-vec-ref ,baabb (fx+ o4# 2))) (mxy# (f64-vec-ref ,baabb (fx+ o4# 3)))
+            (dx# (cond ((f64< ,px mnx#) (f64- ,px mnx#)) ((f64> ,px mxx#) (f64- ,px mxx#)) (t 0.0)))
+            (dy# (cond ((f64< ,py mny#) (f64- ,py mny#)) ((f64> ,py mxy#) (f64- ,py mxy#)) (t 0.0))))
+       (not (f64> (f64+ (f64* dx# dx#) (f64* dy# dy#)) ,rr))))
+  ;; Scan one 2D stencil cell (kx, ky) into packed CSR, skipping empty, wrong-cell, or AABB-disjoint buckets.
+  (def- scan-cell2 ((boff &i32-vec) (flags &i32-vec) (baabb &f64-vec) (sp &f64-vec) (sc &i32-vec) (bids &i32-vec)
+                    (px f64) (py f64) (rr f64) (kx i64) (ky i64) (mask i64) (n i64) (max-len i64) (edge-cap i64)
+                    (csr !i32-vec)) -> !i32-vec
+    (let* ((bk (hash2 kx ky mask)) (fl (i32-vec-ref flags bk)))
+      (if (fx= fl 0) csr
+        (let* ((nk (i32-vec-ref boff bk)) (nke (i32-vec-ref boff (fx+ bk 1))))
+          (if (or (and (fx= fl 1) (let ((sa (fx* 2 nk)))
+                                    (not (and (fx= (i32-vec-ref sc sa) kx) (fx= (i32-vec-ref sc (fx+ sa 1)) ky)))))
+                  (not (aabb-hit? baabb bk px py rr)))
+            csr
+            (let* ((slot0 (fx- (len csr) 1)) (at (i32-vec-ref csr slot0)) (need (fx- nke nk)))
+              (if (and (fx<= (fx+ at need) slot0) (fx<= (fx+ (fx- at (fx+ n 1)) need) edge-cap))
+                (if (fx= fl 1) (fscan-pure2 sp bids px py rr nk nke at slot0 csr)
+                  (fscan-mix2 sp sc bids px py rr kx ky nk nke at slot0 csr))
+                (let* (((c2 !i32-vec) (room-csr csr at need max-len)) (slot (fx- (len c2) 1)))
+                  (if (and (fx<= (fx+ at need) slot) (fx<= (fx+ (fx- at (fx+ n 1)) need) edge-cap))
+                    (if (fx= fl 1) (fscan-pure2 sp bids px py rr nk nke at slot c2)
+                      (fscan-mix2 sp sc bids px py rr kx ky nk nke at slot c2))
+                    (scan-cap-csr2 sp sc bids px py rr kx ky nk nke at n edge-cap slot c2))))))))))
+  ;; Boundary-checked 2D bucket scan near lanes/checks cap; sets csr[0] = -1/-2 on overflow.
+  (def- scan-cap-csr2 ((sp &f64-vec) (sc &i32-vec) (bids &i32-vec) (x f64) (y f64) (rr f64) (cx i64) (cy i64)
+                       (k i64) (ke i64) (at i64) (n i64) (edge-cap i64) (slot i64) (csr !i32-vec)) -> !i32-vec
+    (if (fx>= k ke)
+      (i32-vec-set csr slot at)
+      (let* ((q (fx* 2 k))
+             (u (f64- x (f64-vec-ref sp q)))
+             (v (f64- y (f64-vec-ref sp (fx+ q 1)))))
+        (cond
+          ((or (f64> (f64+ (f64* u u) (f64* v v)) rr)
+               (not (and (fx= (i32-vec-ref sc q) cx) (fx= (i32-vec-ref sc (fx+ q 1)) cy))))
+           (scan-cap-csr2 sp sc bids x y rr cx cy (fx+ k 1) ke at n edge-cap slot csr))
+          ((fx>= (fx- at (fx+ n 1)) edge-cap) (i32-vec-set csr 0 -1))
+          ((fx>= at slot) (i32-vec-set csr 0 -2))
+          (t (scan-cap-csr2 sp sc bids x y rr cx cy (fx+ k 1) ke (fx+ at 1) n edge-cap slot
+               (i32-vec-set csr at (i32-vec-ref bids k))))))))
+  ;; Generic stencil loop for particles whose reach spans 3 cells on either axis (rare boundary ties).
+  (def- scan-rect2 ((boff &i32-vec) (flags &i32-vec) (baabb &f64-vec) (sp &f64-vec) (sc &i32-vec) (bids &i32-vec)
+                    (px f64) (py f64) (rr f64) (c0 i64) (c1 i64) (xlo i64) (xhi i64) (yhi i64)
+                    (dx i64) (dy i64) (mask i64) (n i64) (max-len i64) (edge-cap i64) (csr !i32-vec)) -> !i32-vec
+    (if (or (fx> dy yhi) (fx< (i32-vec-ref csr 0) 0)) csr
+      (let (((c1v !i32-vec) (scan-cell2 boff flags baabb sp sc bids px py rr (fx+ c0 dx) (fx+ c1 dy) mask n max-len edge-cap csr)))
+        (if (fx< dx xhi)
+          (scan-rect2 boff flags baabb sp sc bids px py rr c0 c1 xlo xhi yhi (fx+ dx 1) dy mask n max-len edge-cap c1v)
+          (scan-rect2 boff flags baabb sp sc bids px py rr c0 c1 xlo xhi yhi xlo (fx+ dy 1) mask n max-len edge-cap c1v)))))
+  ;; Fill packed CSR [off[0..n], ids...] over all 2D rows with inline 2x2 common stencil and AABB bucket pruning.
+  (def- fill-csr2-rows ((p &f64-vec) (c &i32-vec) (boff &i32-vec) (flags &i32-vec) (baabb &f64-vec)
+                        (sp &f64-vec) (sc &i32-vec) (bids &i32-vec) (rr f64) (w f64) (mask i64)
+                        (i i64) (n i64) (max-len i64) (edge-cap i64) (csr !i32-vec)) -> !i32-vec
+    (let* ((slot0 (fx- (len csr) 1)) (at (i32-vec-ref csr slot0)))
+      (if (fx>= i n) (i32-vec-set csr n at)
+        (let* (((csr0 !i32-vec) (i32-vec-set csr i at))
+               (a (fx* 2 i)) (px (f64-vec-ref p a)) (py (f64-vec-ref p (fx+ a 1)))
+               (c0 (i32-vec-ref c a)) (c1 (i32-vec-ref c (fx+ a 1)))
+               (rx (reach1 px w c0)) (ry (reach1 py w c1))
+               (xlo (fx- (fxand rx 3) 1)) (xhi (fx- (fxand (fxshr rx 2) 3) 1))
+               (ylo (fx- (fxand ry 3) 1)) (yhi (fx- (fxand (fxshr ry 2) 3) 1))
+               ((csr1 !i32-vec)
+                (if (and (fx= (fx- xhi xlo) 1) (fx= (fx- yhi ylo) 1))
+                  (let* ((x0 (fx+ c0 xlo)) (x1 (fx+ c0 xhi)) (y0 (fx+ c1 ylo)) (y1 (fx+ c1 yhi))
+                         ((s1 !i32-vec) (scan-cell2 boff flags baabb sp sc bids px py rr x0 y0 mask n max-len edge-cap csr0))
+                         ((s2 !i32-vec) (if (fx< (i32-vec-ref s1 0) 0) s1 (scan-cell2 boff flags baabb sp sc bids px py rr x1 y0 mask n max-len edge-cap s1)))
+                         ((s3 !i32-vec) (if (fx< (i32-vec-ref s2 0) 0) s2 (scan-cell2 boff flags baabb sp sc bids px py rr x0 y1 mask n max-len edge-cap s2))))
+                    (if (fx< (i32-vec-ref s3 0) 0) s3 (scan-cell2 boff flags baabb sp sc bids px py rr x1 y1 mask n max-len edge-cap s3)))
+                  (scan-rect2 boff flags baabb sp sc bids px py rr c0 c1 xlo xhi yhi xlo ylo mask n max-len edge-cap csr0))))
+          (if (fx< (i32-vec-ref csr1 0) 0) csr1
+            (fill-csr2-rows p c boff flags baabb sp sc bids rr w mask (fx+ i 1) n max-len edge-cap csr1))))))
+
+  ;; Gather contiguous (eu, ev, err) planes for one 2D CSR row into a 3-plane edge slab.
+  (def- gather-row2 ((p &f64-vec) (csr &i32-vec) (x f64) (y f64) (k i64) (e i64)
+                     (off1 i64) (off2 i64) (base i64) (edge !f64-vec)) -> !f64-vec
+    (if (fx>= k e) edge
+      (let* ((b (fx* 2 (i32-vec-ref csr k))) (u (f64- x (f64-vec-ref p b))) (v (f64- y (f64-vec-ref p (fx+ b 1))))
+             (idx (fx- k base))
+             ((e1 !f64-vec) (f64-vec-set (f64-vec-set edge idx u) (fx+ off1 idx) v)))
+        (gather-row2 p csr x y (fx+ k 1) e off1 off2 base (f64-vec-set e1 (fx+ off2 idx) (f64+ (f64* u u) (f64* v v)))))))
+  ;; Populate the 3-plane edge slab (eu at 0, ev at cap, err at 2*cap) across all 2D CSR rows.
+  (def- gather-edges2 ((p &f64-vec) (csr &i32-vec) (i i64) (n i64) (cap i64) (edge !f64-vec)) -> !f64-vec
+    (if (fx>= i n) edge
+      (let* ((a (fx* 2 i)) (k (i32-vec-ref csr i)) (e (i32-vec-ref csr (fx+ i 1))))
+        (gather-edges2 p csr (fx+ i 1) n cap
+          (gather-row2 p csr (f64-vec-ref p a) (f64-vec-ref p (fx+ a 1)) k e cap (fx* 2 cap) (fx+ n 1) edge)))))
+  ;; Vectorized Poly6 evaluation over contiguous squared distances err = edge[base..base+ne).
+  (def- poly-edges ((edge &f64-vec) (base i64) (hh f64) (pc f64) (i i64) (ne i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= i ne) out
+      (let ((s (f64- 1.0 (f64/ (f64-vec-ref edge (fx+ base i)) hh))))
+        (poly-edges edge base hh pc (fx+ i 1) ne (f64-vec-set out i (f64* pc (f64* s (f64* s s))))))))
+  ;; Vectorized PBF gain * Spiky radial slope directly from squared distances err = edge[base..base+ne).
+  (def- pbf-spiky-edges ((edge &f64-vec) (base i64) (h f64) (sp f64) (gain f64) (i i64) (ne i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= i ne) out
+      (let* ((d (f64sqrt (f64-vec-ref edge (fx+ base i)))) (q (f64- 1.0 (f64/ d h))))
+        (pbf-spiky-edges edge base h sp gain (fx+ i 1) ne
+          (f64-vec-set out i (f64* gain (f64/ (f64* sp (f64* q q)) d)))))))
+  ;; Repair zero-distance and boundary-tie lanes in raw Spiky output for bit-exact spiky-g parity.
+  (def- fix-spiky ((edge &f64-vec) (base i64) (hh-hi f64) (h f64) (sp f64) (gain f64) (i i64) (ne i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= i ne) out
+      (let ((r (f64-vec-ref edge (fx+ base i))))
+        (cond ((f64= r 0.0) (fix-spiky edge base hh-hi h sp gain (fx+ i 1) ne (f64-vec-set out i 0.0)))
+              ((not (f64< r hh-hi))
+               (fix-spiky edge base hh-hi h sp gain (fx+ i 1) ne (f64-vec-set out i (f64* gain (spiky-g r h sp)))))
+              (t (fix-spiky edge base hh-hi h sp gain (fx+ i 1) ne out))))))
+  ;; Vectorized artificial tensile correction term tensile * (epw[i] / base)^4.
+  (def- tensile-edges ((epw &f64-vec) (ref-w f64) (tens f64) (i i64) (ne i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= i ne) out
+      (let* ((w (f64/ (f64-vec-ref epw i) ref-w)) (w2 (f64* w w)))
+        (tensile-edges epw ref-w tens (fx+ i 1) ne (f64-vec-set out i (f64* tens (f64* w2 w2)))))))
+  ;; Sum contiguous Poly6 weights for one 2D row.
+  (def- sum-slice ((epw &f64-vec) (k i64) (e i64) (s f64)) -> f64
+    (if (fx>= k e) s (sum-slice epw (fx+ k 1) e (f64+ s (f64-vec-ref epw k)))))
+  ;; Compute mass-scaled densities from precomputed contiguous Poly6 weights.
+  (def- rho-from-pw ((csr &i32-vec) (epw &f64-vec) (m f64) (i i64) (n i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= i n) out
+      (let ((base (fx+ n 1)))
+        (rho-from-pw csr epw m (fx+ i 1) n
+          (f64-vec-set out i (f64* m (sum-slice epw (fx- (i32-vec-ref csr i) base) (fx- (i32-vec-ref csr (fx+ i 1)) base) 0.0)))))))
+  ;; Sum 2D PBF lambda gradient norm from contiguous cached edge vectors (eu, ev, egs).
+  (def- lam-cached2 ((edge &f64-vec) (egs &f64-vec) (off1 i64) (gx f64) (gy f64) (s f64) (k i64) (e i64)) -> f64
+    (if (fx>= k e) (f64+ (f64+ (f64* gx gx) (f64* gy gy)) s)
+      (let* ((a0 (f64-vec-ref egs k)) (dx (f64* a0 (f64-vec-ref edge k))) (dy (f64* a0 (f64-vec-ref edge (fx+ off1 k)))))
+        (lam-cached2 edge egs off1 (f64+ gx dx) (f64+ gy dy) (f64+ s (f64+ (f64* dx dx) (f64* dy dy))) (fx+ k 1) e))))
+  ;; Compute PBF Lagrange multipliers from cached edge geometry and Spiky slopes.
+  (def- lambdas-cached2 ((csr &i32-vec) (edge &f64-vec) (egs &f64-vec) (rho &f64-vec)
+                         (rho0 f64) (eps f64) (off1 i64) (i i64) (n i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= i n) out
+      (let ((err (f64- (f64/ (f64-vec-ref rho i) rho0) 1.0)))
+        (lambdas-cached2 csr edge egs rho rho0 eps off1 (fx+ i 1) n
+          (f64-vec-set out i
+            (if (f64> err 0.0)
+              (let ((base (fx+ n 1)))
+                (f64/ (f64- 0.0 err)
+                  (f64+ eps (lam-cached2 edge egs off1 0.0 0.0 0.0
+                              (fx- (i32-vec-ref csr i) base) (fx- (i32-vec-ref csr (fx+ i 1)) base)))))
+              0.0))))))
+  ;; Clamp one scalar against [lo, hi], preserving NaN without extra box lookup.
+  (defmacro clip1 (x lo hi) `(let ((x# ,x)) (cond ((f64< x# ,lo) ,lo) ((f64> x# ,hi) ,hi) (t x#))))
+  ;; Accumulate 2D PBF Jacobi position shift for one row and write clamped position into out[a..a+1] (zero boxing).
+  (def- cor-cached2 ((csr &i32-vec) (edge &f64-vec) (egs &f64-vec) (et &f64-vec) (lam &f64-vec)
+                     (off1 i64) (base i64) (li f64) (sx f64) (sy f64) (k i64) (e i64)
+                     (px f64) (py f64) (has-box bool) (xlo f64) (ylo f64) (xhi f64) (yhi f64)
+                     (a i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= k e)
+      (let* ((nx (f64+ px sx)) (ny (f64+ py sy))
+             (qx (if has-box (clip1 nx xlo xhi) nx)) (qy (if has-box (clip1 ny ylo yhi) ny)))
+        (f64-vec-set (f64-vec-set out a qx) (fx+ a 1) qy))
+      (let* ((j (i32-vec-ref csr (fx+ base k)))
+             (s (f64* (f64-vec-ref egs k) (f64- (f64+ li (f64-vec-ref lam j)) (f64-vec-ref et k)))))
+        (cor-cached2 csr edge egs et lam off1 base li
+          (f64+ sx (f64* s (f64-vec-ref edge k))) (f64+ sy (f64* s (f64-vec-ref edge (fx+ off1 k))))
+          (fx+ k 1) e px py has-box xlo ylo xhi yhi a out))))
+  ;; Apply cached 2D PBF Jacobi shifts and optional box clamping into reused output vector.
+  (def- corrections-cached2 ((p &f64-vec) (csr &i32-vec) (edge &f64-vec) (egs &f64-vec) (et &f64-vec) (lam &f64-vec)
+                             (has-box bool) (xlo f64) (ylo f64) (xhi f64) (yhi f64) (off1 i64)
+                             (i i64) (n i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= i n) out
+      (let* ((a (fx* 2 i)) (base (fx+ n 1)) (k (fx- (i32-vec-ref csr i) base)) (e (fx- (i32-vec-ref csr (fx+ i 1)) base)))
+        (corrections-cached2 p csr edge egs et lam has-box xlo ylo xhi yhi off1 (fx+ i 1) n
+          (cor-cached2 csr edge egs et lam off1 base (f64-vec-ref lam i) 0.0 0.0 k e
+            (f64-vec-ref p a) (f64-vec-ref p (fx+ a 1)) has-box xlo ylo xhi yhi a out)))))
+  ;; In-place 2D symplectic drift with optional box clamping and finite guard.
+  (def- drift2-ip ((u &f64-vec) (dt f64) (has-box bool) (xlo f64) (ylo f64) (xhi f64) (yhi f64)
+                   (i i64) (n i64) (p !f64-vec)) -> !f64-vec
+    (if (fx>= i n) p
+      (let* ((a (fx* 2 i)) (x (f64+ (f64-vec-ref p a) (f64* dt (f64-vec-ref u a))))
+             (y (f64+ (f64-vec-ref p (fx+ a 1)) (f64* dt (f64-vec-ref u (fx+ a 1)))))
+             (cx (if (and has-box (f64= (f64- x x) 0.0)) (clip1 x xlo xhi) x))
+             (cy (if (and has-box (f64= (f64- y y) 0.0)) (clip1 y ylo yhi) y)))
+        (drift2-ip u dt has-box xlo ylo xhi yhi (fx+ i 1) n (f64-vec-set (f64-vec-set p a cx) (fx+ a 1) cy)))))
+  ;; Apply 2D box wall reflections into a reused velocity vector.
+  (def- walls2-into ((q &f64-vec) (u &f64-vec) (has-box bool) (xlo f64) (ylo f64) (xhi f64) (yhi f64)
+                     (nbounce f64) (i i64) (n i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= i n) out
+      (let* ((a (fx* 2 i)) (px (f64-vec-ref q a)) (py (f64-vec-ref q (fx+ a 1)))
+             (ux (f64-vec-ref u a)) (uy (f64-vec-ref u (fx+ a 1)))
+             (vx (if (and has-box (or (and (f64= px xlo) (f64< ux 0.0)) (and (f64= px xhi) (f64> ux 0.0)))) (f64* nbounce ux) ux))
+             (vy (if (and has-box (or (and (f64= py ylo) (f64< uy 0.0)) (and (f64= py yhi) (f64> uy 0.0)))) (f64* nbounce uy) uy)))
+        (walls2-into q u has-box xlo ylo xhi yhi nbounce (fx+ i 1) n (f64-vec-set (f64-vec-set out a vx) (fx+ a 1) vy)))))
+  ;; Predict 2D positions under gravity into a reused output vector.
+  (def- predict2-into ((p &f64-vec) (v &f64-vec) (dt f64) (gx f64) (gy f64) (has-box bool)
+                       (xlo f64) (ylo f64) (xhi f64) (yhi f64) (i i64) (n i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= i n) out
+      (let* ((a (fx* 2 i))
+             (x (f64+ (f64-vec-ref p a) (f64* dt (f64+ (f64-vec-ref v a) (f64* dt gx)))))
+             (y (f64+ (f64-vec-ref p (fx+ a 1)) (f64* dt (f64+ (f64-vec-ref v (fx+ a 1)) (f64* dt gy)))))
+             (cx (if (and has-box (f64= (f64- x x) 0.0)) (clip1 x xlo xhi) x))
+             (cy (if (and has-box (f64= (f64- y y) 0.0)) (clip1 y ylo yhi) y)))
+        (predict2-into p v dt gx gy has-box xlo ylo xhi yhi (fx+ i 1) n (f64-vec-set (f64-vec-set out a cx) (fx+ a 1) cy)))))
+  ;; Extract unpacked CSR pair from a packed CSR buffer when rare vorticity path needs a Cloud.
+  (def- unpack-csr ((csr &i32-vec) (n i64)) -> (pair i32-vec i32-vec)
+    (let* ((base (fx+ n 1)) (ne (fx- (i32-vec-ref csr n) base)))
+      (cons (unpack-off csr 0 n base (i32-vec-make base 0)) (unpack-ids csr base 0 ne (i32-vec-make ne 0)))))
+  ;; Subtract base offset from packed CSR row pointers.
+  (def- unpack-off ((csr &i32-vec) (i i64) (n i64) (base i64) (out !i32-vec)) -> i32-vec
+    (if (fx> i n) out (unpack-off csr (fx+ i 1) n base (i32-vec-set out i (fx- (i32-vec-ref csr i) base)))))
+  ;; Copy packed CSR neighbor IDs into a standalone i32-vec.
+  (def- unpack-ids ((csr &i32-vec) (base i64) (i i64) (ne i64) (out !i32-vec)) -> i32-vec
+    (if (fx>= i ne) out (unpack-ids csr base (fx+ i 1) ne (i32-vec-set out i (i32-vec-ref csr (fx+ base i))))))
+  ;; Ensure scratch capacity >= need (caller enforces need <= max-cap <= lanes) with geometric growth capped at max-cap.
+  (def- ensure-f64 ((v !f64-vec) (need i64) (max-cap i64)) -> !f64-vec
+    (if (fx<= need (len v)) v
+      (let* ((twice (fx* 2 (len v))) (sz (if (fx> need twice) need twice)))
+        (f64-vec-make (if (fx< sz max-cap) sz max-cap) 0.0))))
+  ;; Check whether all 2D box parameters exist and unpack them as (values has-box xlo ylo xhi yhi).
+  (def- box2-bounds ((b f64-vec)) -> (values bool f64 f64 f64 f64)
+    (if (fx= (len b) 0) (values nil 0.0 0.0 0.0 0.0)
+      (values t (f64-vec-ref b 0) (f64-vec-ref b 1) (f64-vec-ref b 2) (f64-vec-ref b 3))))
+  ;; Direct 2D Poly6 density row over packed CSR without materializing an edge slab (used by WCSPH and PBF final pass).
+  (def- rho-csr2-row ((p &f64-vec) (csr &i32-vec) (x f64) (y f64) (hh f64) (pc f64) (sum f64) (k i64) (e i64)) -> f64
+    (if (fx>= k e) sum
+      (let* ((b (fx* 2 (i32-vec-ref csr k))) (u (f64- x (f64-vec-ref p b))) (v (f64- y (f64-vec-ref p (fx+ b 1)))))
+        (rho-csr2-row p csr x y hh pc (f64+ sum (poly-w (f64+ (f64* u u) (f64* v v)) hh pc)) (fx+ k 1) e))))
+  ;; Compute mass-scaled densities directly over packed CSR rows.
+  (def- rho-csr2 ((p &f64-vec) (csr &i32-vec) (hh f64) (pc f64) (m f64) (i i64) (n i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= i n) out
+      (let* ((a (fx* 2 i)) (s (rho-csr2-row p csr (f64-vec-ref p a) (f64-vec-ref p (fx+ a 1)) hh pc 0.0
+                                (i32-vec-ref csr i) (i32-vec-ref csr (fx+ i 1)))))
+        (rho-csr2 p csr hh pc m (fx+ i 1) n (f64-vec-set out i (f64* m s))))))
+  ;; Direct 2D WCSPH pair acceleration row over packed CSR writing kicked velocity into out[a..a+1] (zero boxing).
+  (def- accel-csr2-row ((p &f64-vec) (v &f64-vec) (rho &f64-vec) (q &f64-vec) (csr &i32-vec)
+                        (x f64) (y f64) (vx f64) (vy f64) (ri f64) (qi f64)
+                        (h f64) (sp f64) (vl f64) (nm f64) (nv bool) (dt f64) (gx f64) (gy f64)
+                        (sx f64) (sy f64) (k i64) (e i64) (a i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= k e)
+      (f64-vec-set (f64-vec-set out a (f64+ vx (f64* dt (f64+ sx gx)))) (fx+ a 1) (f64+ vy (f64* dt (f64+ sy gy))))
+      (let* ((j (i32-vec-ref csr k)) (b (fx* 2 j)) (u (f64- x (f64-vec-ref p b))) (w (f64- y (f64-vec-ref p (fx+ b 1))))
+             (s (pair-force (f64+ (f64* u u) (f64* w w))
+                  (f64+ (f64* u (f64- vx (f64-vec-ref v b))) (f64* w (f64- vy (f64-vec-ref v (fx+ b 1)))))
+                  ri (f64-vec-ref rho j) qi (f64-vec-ref q j) h sp vl nm nv)))
+        (accel-csr2-row p v rho q csr x y vx vy ri qi h sp vl nm nv dt gx gy
+          (f64+ sx (f64* s u)) (f64+ sy (f64* s w)) (fx+ k 1) e a out))))
+  ;; Kick 2D WCSPH velocities directly over packed CSR rows into a reused vector.
+  (def- kicks-csr2 ((p &f64-vec) (v &f64-vec) (rho &f64-vec) (q &f64-vec) (csr &i32-vec)
+                    (dt f64) (gx f64) (gy f64) (h f64) (sp f64) (vl f64) (nm f64) (nv bool)
+                    (i i64) (n i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= i n) out
+      (let* ((a (fx* 2 i)) (vx (f64-vec-ref v a)) (vy (f64-vec-ref v (fx+ a 1))))
+        (kicks-csr2 p v rho q csr dt gx gy h sp vl nm nv (fx+ i 1) n
+          (accel-csr2-row p v rho q csr (f64-vec-ref p a) (f64-vec-ref p (fx+ a 1)) vx vy
+            (f64-vec-ref rho i) (f64-vec-ref q i) h sp vl nm nv dt gx gy 0.0 0.0
+            (i32-vec-ref csr i) (i32-vec-ref csr (fx+ i 1)) a out)))))
+  ;; Direct 2D XSPH smoothing row over packed CSR writing smoothed velocity into out[a..a+1] (zero boxing).
+  (def- xsph-csr2-row ((p &f64-vec) (v &f64-vec) (rho &f64-vec) (csr &i32-vec)
+                       (x f64) (y f64) (vx f64) (vy f64) (ri f64) (hh f64) (pc f64) (m2 f64) (xs f64)
+                       (sx f64) (sy f64) (k i64) (e i64) (a i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= k e)
+      (f64-vec-set (f64-vec-set out a (f64+ vx (f64* xs sx))) (fx+ a 1) (f64+ vy (f64* xs sy)))
+      (let* ((j (i32-vec-ref csr k)) (b (fx* 2 j)) (u (f64- x (f64-vec-ref p b))) (w (f64- y (f64-vec-ref p (fx+ b 1))))
+             (s (f64/ (f64* m2 (poly-w (f64+ (f64* u u) (f64* w w)) hh pc)) (f64+ ri (f64-vec-ref rho j)))))
+        (xsph-csr2-row p v rho csr x y vx vy ri hh pc m2 xs
+          (f64+ sx (f64* s (f64- (f64-vec-ref v b) vx))) (f64+ sy (f64* s (f64- (f64-vec-ref v (fx+ b 1)) vy)))
+          (fx+ k 1) e a out))))
+  ;; Apply direct 2D XSPH smoothing over packed CSR rows into a reused vector.
+  (def- smooth-csr2 ((p &f64-vec) (v &f64-vec) (rho &f64-vec) (csr &i32-vec)
+                     (hh f64) (pc f64) (m2 f64) (xs f64) (i i64) (n i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= i n) out
+      (let* ((a (fx* 2 i)) (vx (f64-vec-ref v a)) (vy (f64-vec-ref v (fx+ a 1))))
+        (smooth-csr2 p v rho csr hh pc m2 xs (fx+ i 1) n
+          (xsph-csr2-row p v rho csr (f64-vec-ref p a) (f64-vec-ref p (fx+ a 1)) vx vy
+            (f64-vec-ref rho i) hh pc m2 xs 0.0 0.0 (i32-vec-ref csr i) (i32-vec-ref csr (fx+ i 1)) a out)))))
+  ;; Choose an odd-cache-line plane stride >= ne to eliminate 4K/L1 set aliasing across the 3 edge planes.
+  (def- edge-stride ((ne i64)) -> i64
+    (let ((s (if (fx> ne 0) (fx+ ne 16) 17))) (if (fx= (fxand s 511) 0) (fx+ s 17) (fxor s 7))))
+  ;; Run the 2D WCSPH loop with reused workspaces, AABB-pruned CSR and direct register kernels (zero edge slab).
+  (def- (wcsph2-loop a) ((c Params) (lim a) (lanes i64) (checks i64) (n i64) (nb i64) (left i64)
+                         (p !f64-vec) (v !f64-vec) (u !f64-vec) (rho !f64-vec) (pr !f64-vec) (qv !f64-vec)
+                         (cells !i32-vec) (counts !i32-vec) (boff !i32-vec) (bids !i32-vec) (sp !f64-vec)
+                         (sc !i32-vec) (flags !i32-vec) (baabb !f64-vec) (csr !i32-vec)) -> (r/Result (pair f64-vec f64-vec) str)
+    (if (fx= left 0) (r/Ok (cons p v))
+      (let* ((h (params-h c)) (l (fx* 2 n)))
+        (if (not (coords2? p h 0 l)) (r/Err "sph: invalid point extent or coordinates")
+          (let* ((mask (fx- nb 1)) (w (f64* 2.0 h)) (most (if (fx< lanes checks) lanes checks))
+                 (max-len (let ((lim-csr (fx+ (fx+ n 1) most))) (if (fx< lim-csr lanes) lim-csr lanes)))
+                 ((c1 !i32-vec) (fill-cells2 p w 0 l cells))
+                 ((cnt1 !i32-vec) (hist2 c1 mask 0 n (zero-i32 counts 0 nb)))
+                 ((bo1 !i32-vec) (prefix2 cnt1 0 nb 0 boff))
+                 ((bi1 !i32-vec) (scatter2 c1 mask 0 n (copy-i32 bo1 0 nb (i32-vec-make nb 0)) bids)))
+            (if (fx> (debits2 bo1 c1 bi1 mask 0 n 1099511627776 0 0 0) checks)
+              (r/Err "sph: neighborhood budget exceeded")
+              (let* (((sp1 !f64-vec) (sort-pts2 p bi1 0 n sp))
+                     ((sc1 !i32-vec) (sort-cells2 c1 bi1 0 n sc))
+                     ((fl1 !i32-vec) (classify2 bo1 sc1 0 nb flags))
+                     ((ab1 !f64-vec) (fill-baabb2 bo1 sp1 0 nb baabb))
+                     (cslot (fx- (len csr) 1))
+                     ((csr0 !i32-vec) (i32-vec-set (i32-vec-set csr 0 0) cslot (fx+ n 1)))
+                     ((csr1 !i32-vec) (fill-csr2-rows p c1 bo1 fl1 ab1 sp1 sc1 bi1 (f64* h h) w mask 0 n max-len most csr0))
+                     (st (i32-vec-ref csr1 0)))
+                (cond
+                  ((fx= st -1) (r/Err "sph: neighborhood budget exceeded"))
+                  ((fx= st -2) (advance p v c lim left 0))
+                  (t (let* ((hh (f64* h h))
+                            ((r1 !f64-vec) (rho-csr2 p csr1 hh (params-poly c) (params-mass c) 0 n rho))
+                            ((pr1 !f64-vec) (pressures c r1 0 pr)))
+                       (if (not (finite-buf? pr1 0 n)) (r/Err "sph: pressure overflow")
+                         (let* (((q1 !f64-vec) (over-rho2 pr1 r1 0 qv))
+                                (g (params-gravity c)) (dt (params-dt c))
+                                ((u1 !f64-vec) (kicks-csr2 p v r1 q1 csr1 dt (f64-vec-ref g 0) (f64-vec-ref g 1)
+                                                 h (params-spiky c) (f64* (params-visc c) (params-lap c))
+                                                 (f64- 0.0 (params-mass c)) (f64= (params-visc c) 0.0) 0 n u)))
+                           (bind (hb xlo ylo xhi yhi) (box2-bounds (params-box c))
+                             (let* (((p1 !f64-vec) (drift2-ip u1 dt hb xlo ylo xhi yhi 0 n p))
+                                    ((v1 !f64-vec) (walls2-into p1 u1 hb xlo ylo xhi yhi (f64- 0.0 (params-bounce c)) 0 n v)))
+                               (if (and (finite-buf? p1 0 l) (finite-buf? v1 0 l))
+                                 (wcsph2-loop c lim lanes checks n nb (fx- left 1) p1 v1 u1 r1 pr1 q1 c1 cnt1 bo1 bi1 sp1 sc1 fl1 ab1 csr1)
+                                 (r/Err "sph: nonfinite integration"))))))))))))))))
+
+  ;; Run one 2D PBF step (iters projections plus velocity reconstruction and smoothing) with reused workspaces.
+  (def- (pbf2-proj a) ((c Params) (lim a) (lanes i64) (checks i64) (n i64) (nb i64) (rem-iters i64) (rem-steps i64)
+                       (old-p !f64-vec) (old-v !f64-vec) (p !f64-vec) (qbuf !f64-vec) (vbuf !f64-vec) (rho !f64-vec)
+                       (lam !f64-vec) (cells !i32-vec) (counts !i32-vec) (boff !i32-vec) (bids !i32-vec) (sp !f64-vec)
+                       (sc !i32-vec) (flags !i32-vec) (baabb !f64-vec) (csr !i32-vec) (edge !f64-vec) (epw !f64-vec)
+                       (egs !f64-vec) (et !f64-vec)) -> (r/Result (pair f64-vec f64-vec) str)
+    (let* ((h (params-h c)) (l (fx* 2 n)))
+      (if (not (coords2? p h 0 l)) (r/Err "sph: invalid point extent or coordinates")
+        (let* ((mask (fx- nb 1)) (w (f64* 2.0 h)) (most (if (fx< lanes checks) lanes checks))
+               (max-len (let ((lim-csr (fx+ (fx+ n 1) most))) (if (fx< lim-csr lanes) lim-csr lanes)))
+               ((c1 !i32-vec) (fill-cells2 p w 0 l cells))
+               ((cnt1 !i32-vec) (hist2 c1 mask 0 n (zero-i32 counts 0 nb)))
+               ((bo1 !i32-vec) (prefix2 cnt1 0 nb 0 boff))
+               ((bi1 !i32-vec) (scatter2 c1 mask 0 n (copy-i32 bo1 0 nb (i32-vec-make nb 0)) bids)))
+          (if (fx> (debits2 bo1 c1 bi1 mask 0 n 1099511627776 0 0 0) checks)
+            (r/Err "sph: neighborhood budget exceeded")
+            (let* (((sp1 !f64-vec) (sort-pts2 p bi1 0 n sp))
+                   ((sc1 !i32-vec) (sort-cells2 c1 bi1 0 n sc))
+                   ((fl1 !i32-vec) (classify2 bo1 sc1 0 nb flags))
+                   ((ab1 !f64-vec) (fill-baabb2 bo1 sp1 0 nb baabb))
+                   (cslot (fx- (len csr) 1))
+                   ((csr0 !i32-vec) (i32-vec-set (i32-vec-set csr 0 0) cslot (fx+ n 1)))
+                   ((csr1 !i32-vec) (fill-csr2-rows p c1 bo1 fl1 ab1 sp1 sc1 bi1 (f64* h h) w mask 0 n max-len most csr0))
+                   (st (i32-vec-ref csr1 0)))
+              (cond
+                ((fx= st -1) (r/Err "sph: neighborhood budget exceeded"))
+                ((fx= st -2) (advance old-p old-v c lim rem-steps 1))
+                ((fx= rem-iters 0)
+                 (let (((r1 !f64-vec) (rho-csr2 p csr1 (f64* h h) (params-poly c) (params-mass c) 0 n rho)))
+                   (pbf2-finish c lim lanes checks n nb rem-steps old-p old-v p qbuf vbuf r1 lam
+                     c1 cnt1 bo1 bi1 sp1 sc1 fl1 ab1 csr1 edge epw egs et)))
+                ((or (fx> (fx- (i32-vec-ref csr1 n) (fx+ n 1)) 262144)
+                     (fx> (fx* 3 (edge-stride (fx- (i32-vec-ref csr1 n) (fx+ n 1))))
+                          (if (fx< lanes 786432) lanes 786432)))
+                 (advance old-p old-v c lim rem-steps 1))
+                (t (let* ((ne (fx- (i32-vec-ref csr1 n) (fx+ n 1))) (ecap (if (fx> ne 0) ne 1))
+                          (cap (edge-stride ne)) (hh (f64* h h))
+                          (emax (if (fx< lanes 786432) lanes 786432)) (smax (if (fx< lanes 262144) lanes 262144))
+                          ((e0 !f64-vec) (ensure-f64 edge (fx* 3 cap) emax))
+                          ((e1 !f64-vec) (gather-edges2 p csr1 0 n cap e0))
+                          ((pw1 !f64-vec) (poly-edges e1 (fx* 2 cap) hh (params-poly c) 0 ne (ensure-f64 epw ecap smax)))
+                          ((r1 !f64-vec) (rho-from-pw csr1 pw1 (params-mass c) 0 n rho))
+                          (gain (f64/ (params-mass c) (params-rho c)))
+                          ((eg1 !f64-vec) (fix-spiky e1 (fx* 2 cap) (f64* hh 0.999999999) h (params-spiky c) gain 0 ne
+                                            (pbf-spiky-edges e1 (fx* 2 cap) h (params-spiky c) gain 0 ne (ensure-f64 egs ecap smax))))
+                          ((lm1 !f64-vec) (lambdas-cached2 csr1 e1 eg1 r1 (params-rho c) (params-epsilon c) cap 0 n lam))
+                          (ref-w (poly-w (f64* hh 0.09) hh (params-poly c)))
+                          ((et1 !f64-vec) (tensile-edges pw1 ref-w (params-tensile c) 0 ne (ensure-f64 et ecap smax))))
+                     (bind (hb xlo ylo xhi yhi) (box2-bounds (params-box c))
+                       (let (((q1 !f64-vec) (corrections-cached2 p csr1 e1 eg1 et1 lm1 hb xlo ylo xhi yhi cap 0 n qbuf)))
+                         (pbf2-proj c lim lanes checks n nb (fx- rem-iters 1) rem-steps old-p old-v q1 p vbuf r1 lm1
+                           c1 cnt1 bo1 bi1 sp1 sc1 fl1 ab1 csr1 e1 pw1 eg1 et1))))))))))))
+
+  ;; Finish a bounded 2D PBF step after XSPH smoothing and advance to the next step with distinct unique buffers.
+  (def- (pbf2-next a) ((c Params) (lim a) (lanes i64) (checks i64) (n i64) (nb i64) (rem-steps i64)
+                       (hb bool) (xlo f64) (ylo f64) (xhi f64) (yhi f64)
+                       (old-p !f64-vec) (old-v !f64-vec) (q !f64-vec) (u !f64-vec) (qbuf !f64-vec) (rho !f64-vec)
+                       (lam !f64-vec) (cells !i32-vec) (counts !i32-vec) (boff !i32-vec) (bids !i32-vec) (sp !f64-vec)
+                       (sc !i32-vec) (flags !i32-vec) (baabb !f64-vec) (csr !i32-vec) (edge !f64-vec) (epw !f64-vec)
+                       (egs !f64-vec) (et !f64-vec)) -> (r/Result (pair f64-vec f64-vec) str)
+    (let (((v1 !f64-vec) (walls2-into q u hb xlo ylo xhi yhi (f64- 0.0 (params-bounce c)) 0 n old-v))
+          (l (fx* 2 n)))
+      (cond
+        ((not (and (finite-buf? q 0 l) (finite-buf? v1 0 l)))
+         (r/Err "sph: nonfinite integration"))
+        ((fx= rem-steps 1) (r/Ok (cons q v1)))
+        (t
+         (let* ((g (params-gravity c))
+                ((pred !f64-vec) (predict2-into q v1 (params-dt c) (f64-vec-ref g 0) (f64-vec-ref g 1) hb xlo ylo xhi yhi 0 n old-p)))
+           (pbf2-proj c lim lanes checks n nb (params-iters c) (fx- rem-steps 1) q v1 pred qbuf u rho lam
+             cells counts boff bids sp sc flags baabb csr edge epw egs et))))))
+
+  ;; Reconstruct 2D PBF velocities, apply XSPH/vorticity/walls or conservation, then advance to the next step.
+  (def- (pbf2-finish a) ((c Params) (lim a) (lanes i64) (checks i64) (n i64) (nb i64) (rem-steps i64)
+                         (old-p !f64-vec) (old-v !f64-vec) (q !f64-vec) (qbuf !f64-vec) (vbuf !f64-vec) (rho !f64-vec)
+                         (lam !f64-vec) (cells !i32-vec) (counts !i32-vec) (boff !i32-vec) (bids !i32-vec) (sp !f64-vec)
+                         (sc !i32-vec) (flags !i32-vec) (baabb !f64-vec) (csr !i32-vec) (edge !f64-vec) (epw !f64-vec)
+                         (egs !f64-vec) (et !f64-vec)) -> (r/Result (pair f64-vec f64-vec) str)
+    (let* ((xs (params-xsph c))
+           (vc (params-vort c))
+           (b (params-box c))
+           (h (params-h c))
+           (hh (f64* h h))
+           ((v0 !f64-vec) (recon q old-p (params-dt c) 0 vbuf)))
+      (if (and (f64= vc 0.0) (fx> (len b) 0))
+        (bind (hb xlo ylo xhi yhi) (box2-bounds b)
+          (if (f64= xs 0.0)
+            (pbf2-next c lim lanes checks n nb rem-steps hb xlo ylo xhi yhi old-p old-v q v0 qbuf rho lam
+              cells counts boff bids sp sc flags baabb csr edge epw egs et)
+            (let (((u1 !f64-vec) (smooth-csr2 q v0 rho csr hh (params-poly c) (f64* 2.0 (params-mass c)) xs 0 n qbuf)))
+              (pbf2-next c lim lanes checks n nb rem-steps hb xlo ylo xhi yhi old-p old-v q u1 v0 rho lam
+                cells counts boff bids sp sc flags baabb csr edge epw egs et))))
+        (let* (((qs f64-vec) q)
+               ((rs f64-vec) rho)
+               ((ops f64-vec) old-p)
+               ((ovs f64-vec) old-v)
+               ((v0s f64-vec) v0)
+               (u (if (f64= xs 0.0) v0s
+                    (smooth-csr2 qs v0s rs csr hh (params-poly c) (f64* 2.0 (params-mass c)) xs 0 n (f64-vec-make (len qs) 0.0))))
+               (u2 (if (f64= vc 0.0) u
+                     (let* ((uc (unpack-csr csr n)) (cl (make-cloud qs (car uc) (cdr uc) c))
+                            (curl (velocity-pass cl u rs 1 3 0 (f64-vec-make (fx* 3 n) 0.0))))
+                       (confine cl u rs curl 0 (f64-vec-make (len qs) 0.0)))))
+               (vf (if (and (fx= (len b) 0) (f64= vc 0.0)) (conserve ops ovs qs u2 c)
+                     (walls c qs u2 0 0 (f64-vec-make (len qs) 0.0)))))
+          (cond
+            ((not (and (k/sph-finite-buffer? qs) (k/sph-finite-buffer? vf)))
+             (r/Err "sph: nonfinite integration"))
+            ((fx= rem-steps 1) (r/Ok (cons qs vf)))
+            (t (advance qs vf c lim (fx- rem-steps 1) 1)))))))
+
+  ;; Allocate one reusable 2D workspace and launch WCSPH or PBF for steps >= 1.
+  (def- (run2-fast a) ((p f64-vec) (v f64-vec) (c Params) (lim a) (lanes i64) (checks i64) (steps i64) (mode i64))
+    -> (r/Result (pair f64-vec f64-vec) str)
+    (let* ((l (len p)) (n (fx/ l 2)) (nb (nbuckets n 1)) (most (if (fx< lanes checks) lanes checks))
+           (init-e (let ((t0 (fx* n 32))) (if (fx< t0 most) t0 most)))
+           (init-csr (let ((t0 (fx+ (fx+ n 1) (fx+ init-e 1)))) (if (fx< t0 lanes) t0 lanes)))
+           (ecap (let ((s (edge-stride init-e))) (if (and (fx< s 262144) (fx<= (fx* 3 s) lanes)) s 1)))
+           ((p0 !f64-vec) (copy-f64 p 0 l (f64-vec-make l 0.0)))
+           ((v0 !f64-vec) (copy-f64 v 0 l (f64-vec-make l 0.0))))
+      (if (fx= mode 0)
+        (wcsph2-loop c lim lanes checks n nb steps p0 v0 (f64-vec-make l 0.0) (f64-vec-make n 0.0) (f64-vec-make n 0.0)
+          (f64-vec-make n 0.0) (i32-vec-make l 0) (i32-vec-make nb 0) (i32-vec-make (fx+ nb 1) 0) (i32-vec-make n 0)
+          (f64-vec-make l 0.0) (i32-vec-make l 0) (i32-vec-make nb 0) (f64-vec-make (fx* 4 nb) 0.0) (i32-vec-make init-csr -1))
+        (bind (hb xlo ylo xhi yhi) (box2-bounds (params-box c))
+          (let* ((g (params-gravity c))
+                 ((pred !f64-vec) (predict2-into p0 v0 (params-dt c) (f64-vec-ref g 0) (f64-vec-ref g 1) hb xlo ylo xhi yhi 0 n (f64-vec-make l 0.0))))
+            (pbf2-proj c lim lanes checks n nb (params-iters c) steps p0 v0 pred (f64-vec-make l 0.0) (f64-vec-make l 0.0)
+              (f64-vec-make n 0.0) (f64-vec-make n 0.0) (i32-vec-make l 0) (i32-vec-make nb 0) (i32-vec-make (fx+ nb 1) 0)
+              (i32-vec-make n 0) (f64-vec-make l 0.0) (i32-vec-make l 0) (i32-vec-make nb 0) (f64-vec-make (fx* 4 nb) 0.0)
+              (i32-vec-make init-csr -1) (f64-vec-make (fx* 3 ecap) 0.0) (f64-vec-make ecap 0.0) (f64-vec-make ecap 0.0)
+              (f64-vec-make ecap 0.0)))))))
   ;; Tait pressure, then q = pressure / rho^2 per particle for the symmetric pair force.
   (def- pressures ((c Params) (rho &f64-vec) (i i64) (pr !f64-vec)) -> !f64-vec
     (if (fx>= i (len pr)) pr
@@ -514,7 +1088,18 @@
   (def- (run a b) ((p f64-vec) (v f64-vec) (raw a) (lim b) (steps int) (mode i64))
     -> (r/Result (pair f64-vec f64-vec) str)
     (match (admit p v raw lim steps mode)
-      ((r/Err e) (r/Err e)) ((r/Ok c) (if (fixnump steps) (advance p v c lim (fx+ steps 0) mode) (r/Err "sph: wide steps")))))
+      ((r/Err e) (r/Err e))
+      ((r/Ok c)
+        (if (fixnump steps)
+          (let ((st (fx+ steps 0)))
+            (if (and (fx> st 0) (fx= (params-dim c) 2))
+              (bind (lanes checks _ms _mi) (k/sph-budgets lim)
+                (let* ((n (fx/ (len p) 2)) (nb (nbuckets n 1)))
+                  (if (and (fx<= (fx+ n 2) lanes) (fx<= (fx* 4 nb) lanes))
+                    (run2-fast p v c lim lanes checks st mode)
+                    (advance p v c lim st mode))))
+              (advance p v c lim st mode)))
+          (r/Err "sph: wide steps")))))
   ;; Compute Poly6 mass density for a checked point snapshot.
   (def (sph-density a b) ((p f64-vec) (raw a) (lim b)) -> (r/Result f64-vec str)
     (match (admit p p raw lim 0 0)
