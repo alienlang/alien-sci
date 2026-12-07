@@ -1,0 +1,23 @@
+# Continuum constitutive material-models benchmark
+
+Run `./bench/mat_constit/run.aln <scratch-parent> <logical-cpu> [rounds] [out-json]` from the repository root after `make tools`. The runner requires `alien-run` in `PATH` and checks all six language arms before writing a result. Override tool paths with `MAT_CC`, `MAT_CLANG`, `MAT_RUSTC`, `MAT_GO`, `MAT_NODE`, and `MAT_PYTHON`. Python requires NumPy; Clang requires its ASan, UBSan, and LSan runtimes. The recorded medians, per-round samples, and `uptime` snapshots live in [`results.json`](results.json).
+
+## Workloads
+
+- Ogden hyperelasticity: 5,000 3D Gauss points evaluated under a Flory-split 3-term Ogden rubber model (`mu = [0.63, 0.012, -0.01]`, `alpha = [1.3, 5.0, -2.0]`, `kappa = 12.0`), computing strain energy density, 2nd Piola-Kirchhoff stress, Cauchy stress, and the full 6x6 symmetric material tangent via 3x3 symmetric Jacobi eigendecomposition and exact L'Hopital equal-stretch limits (every 50th point is a degenerate equal-stretch state).
+- J2 Voce + Armstrong-Frederick plasticity: 50 Gauss points x 200 non-proportional 3D cyclic strain increments (`E = 210000`, `nu = 0.3`, `sigma_y0 = 250`, `H_iso = 1500`, `Q_inf = 180`, `delta = 15`, `C_kin = 12000`, `gamma_kin = 60`), solving the exact non-proportional backward-Euler radial return equation by bracketed Newton-Raphson and assembling the exact 6x6 consistent algorithmic tangent and plastic dissipation at every increment.
+- Prony linear viscoelasticity: 100 Gauss points x 500 non-uniform time steps under a 6-branch Generalized Maxwell Prony series (`G0 = 1000`, `K0 = 2500`, `g = [0.18, 0.16, 0.14, 0.11, 0.08, 0.06]`, `tau = [0.005, 0.02, 0.08, 0.35, 1.5, 6.0]`), performing exact Simo-Hughes exponential hereditary branch updates, exact closed-form branch dissipation, and 6x6 consistent viscoelastic tangents.
+
+All six arms execute the same deterministic fixture generation and hash every output lane into a wrapping 32-bit FNV-1a checksum with ties rounded away from zero. Expected checksums are `2399893071`, `2894830157`, and `2980108880`.
+
+## Measurement
+
+The runner pins one logical CPU, sets single-thread library environment variables, rotates arm order each round, and records `uptime` around every round. Process start and warmup are excluded; fixture construction and full output checksums are included.
+
+- Alien: `-O2 --strict-types --caps io`, calling the checked public `exp.mat_hyper`, `exp.mat_plastic`, and `exp.mat_visco` APIs.
+- C: `-std=c11 -O3 -march=native -ffp-contract=fast -lm`.
+- Rust: `--edition=2021 -C opt-level=3 -C target-cpu=native`.
+- Go: `GOAMD64=v3` with `CGO_ENABLED=0`.
+- Node: warmed with 500 kernel invocations per workload plus three full-size passes, using `Float64Array`, `Math.imul`, and `performance.now()` (zero `BigInt`).
+- Python/NumPy: vectorized across Gauss points and branches using the actual interpreter executable (`sys.executable`) rather than a launch wrapper.
+- Clang C11 separately verifies the C baseline under `-Wall -Wextra -Werror -fsanitize=address,undefined,leak -fno-sanitize-recover=all`.
