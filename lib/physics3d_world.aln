@@ -1,4 +1,6 @@
 ;;; Pure discrete rigid-body worlds: warm-started velocity constraints and split contact stabilization.
+;;; Stepping runs on flat opaque body/shape/cache arrays and a single packed !f64-vec solver workspace
+;;; so broadphase, sphere narrowphase, warm-start matching, and every PGS iteration stay allocation-free.
 (module physics3d_world
   (import result :as r)
   (import physics3d_quat :as q)
@@ -23,14 +25,16 @@
   (defmacro fle (a b) `(let ((a# ,a) (b# ,b)) (or (f64< a# b#) (f64= a# b#))))
   ;; Inline unboxed finiteness check.
   (defmacro ffin? (x) `(let ((x# ,x)) (f64= (f64- x# x#) 0.0)))
-  ;; Avoid division for immobile or unresolvable constraints.
-  (def- inv-k ((k f64)) -> f64 (if (f64> k 1.0e-24) (f64/ 1.0 k) 0.0))
-  ;; Disk projection enforces the full circular Coulomb cone, not two independently clamped tangents.
-  (def- disk-scale ((u f64) (v f64) (cap f64)) -> f64
-    (let ((rr (f64+ (f64* u u) (f64* v v))))
-      (if (f64> rr (f64* cap cap)) (f64/ cap (f64sqrt rr)) 1.0)))
-  ;; Unique pair key for admitted body indices (<65536).
-  (def- pair-key ((a i64) (b i64)) -> i64 (fx+ (fxshl a 16) b))
+  ;; Inline unboxed effective-mass reciprocal guard.
+  (defmacro inv-km (k) `(let ((k# ,k)) (if (f64> k# 1.0e-24) (f64/ 1.0 k#) 0.0)))
+  ;; Inline unboxed circular Coulomb disk projection.
+  (defmacro disk-scalem (u v cap)
+    `(let* ((u# ,u) (v# ,v) (c# ,cap) (rr# (f64+ (f64* u# u#) (f64* v# v#))))
+       (if (f64> rr# (f64* c# c#)) (f64/ c# (f64sqrt rr#)) 1.0)))
+  ;; True for fixtures that cannot receive constraint impulses (inline).
+  (defmacro fixed? (b) `(f64= (body-im ,b) 0.0))
+  ;; Unique 32-bit pair key for admitted body indices (<65536).
+  (defmacro pair-key-m (a b) `(fx+ (fxshl ,a 16) ,b))
 
   ;; An unnormalized or out-of-domain pose never reaches the inertia or solver kernels.
   (def- inertia ((s c/Shape) (m f64)) -> (r/Result q/V3 str)
@@ -45,6 +49,7 @@
   ;; Reciprocate a previously checked positive principal tensor.
   (def- inverse-diag ((d q/V3)) -> q/V3
     (q/make-v3 (f64/ 1.0 (q/v3-x d)) (f64/ 1.0 (q/v3-y d)) (f64/ 1.0 (q/v3-z d))))
+
   ;; Create a dynamic fixture with inertia derived from its uniform-density shape.
   (def p3d-dynamic ((s c/Shape) (p q/V3) (rot q/Quat) (v q/V3) (w q/V3) (mass f64) (e f64) (mu f64))
     -> (r/Result Body str)
@@ -58,14 +63,14 @@
            ((r/Ok i)
             (let ((inv (inverse-diag i)))
               (r/Ok (make-body co v w mass (f64/ 1.0 mass) i inv (q/world-tensor rot inv) e mu)))))))))
+
   ;; Fixtures have zero velocity and inverse mass; the same material conventions apply.
   (def p3d-static ((s c/Shape) (p q/V3) (rot q/Quat) (e f64) (mu f64)) -> (r/Result Body str)
     (if (not (material? e mu)) (r/Err "physics3d: invalid material")
       (match (c/place s p rot)
         ((r/Err err) (r/Err err))
         ((r/Ok co) (let ((z (q/zero))) (r/Ok (make-body co z z 0.0 0.0 z z (q/make-m3 z z z) e mu)))))))
-  ;; True for fixtures that cannot receive constraint impulses (inline).
-  (defmacro fixed? (b) `(f64= (body-im ,b) 0.0))
+
   ;; Read the orientation used both by contact poses and rotation diagnostics.
   (def- orientation ((b Body)) -> q/Quat (c/collider-orientation (body-collider b)))
   ;; Read the center of mass about which constraint torques are measured.
@@ -89,53 +94,780 @@
   ;; Explicitly guard before converting an externally representable integer to a fixnum.
   (def- narrow ((n int)) -> i64 (if (fixnump n) n 0))
 
-  ;; Stable local anchors and world tangent impulse allow warm-starting under small changes of frame.
-  (struct Cached (pa q/V3) (pb q/V3) (normal q/V3) (jn f64) (jt q/V3))
-  ;; Joint impulses are retained in world coordinates, independent of a hinge's tangent frame.
-  (struct JointCache (linear q/V3) (swing q/V3))
-  ;; Opaque value: all indices and budgets have already passed admission. flat holds the same bodies as bodies, in
-  ;; index order, for constant-time reads inside a step.
+  ;; Opaque value: all indices and budgets have already passed admission.
+  ;; bstate holds 36 f64 lanes per body; skind holds shape tags (0 sphere, 1 box, 2 capsule, 3 plane);
+  ;; all-ball records whether every joint is a ball joint so pgs-gs-joints-lin can run under #505 BCE + PWF;
+  ;; chash/cspan/cdata hold the flat open-addressed warm-start contact cache; jcdata holds flat joint warm starts.
   (struct World (bodies (pvec Body)) (joints (vec Joint)) (gravity q/V3) (limits c/Physics3dLimits)
-    (cache (map i64 (list Cached))) (joint-cache (list JointCache)) (previous-dt f64) (flat (vec Body)))
+    (chash i64-vec) (cspan i32-vec) (cdata f64-vec) (jcdata f64-vec) (previous-dt f64)
+    (flat (vec Body)) (bstate f64-vec) (skind i32-vec) (jmeta i32-vec) (jgeo f64-vec)
+    (all-ball bool))
 
   ;; Check actual body count before using a validated descriptor's indices.
   (def- joints-fit? ((js (vec Joint)) (i i64) (n i64)) -> bool
     (or (fx= i (len js))
       (let* ((j (at js i)) (a (joint-a j)) (b (joint-b j)))
         (and (fixnump a) (fixnump b) (fx< a n) (fx< b n) (joints-fit? js (fx+ i 1) n)))))
-  ;; Freeze input into an indexed persistent world. Each intermediate respects the admitted size.
+  ;; Freeze input into an indexed persistent world.
   (def- freeze ((bs (vec Body)) (i i64) (out (pvec Body))) -> (pvec Body)
     (if (fx= i (len bs)) out (freeze bs (fx+ i 1) (pvec-push out (at bs i)))))
-  ;; Copy admitted bodies into the world's own index-ordered vector, independent of the caller's vector.
+  ;; Copy admitted bodies into the world's own index-ordered vector.
   (def- snapshot ((bs (vec Body)) (i i64) (out (!vec Body))) -> (vec Body)
     (if (fx= i (len bs)) out (snapshot bs (fx+ i 1) (put out i (at bs i)))))
+
+  ;; Pack one Body into 36 flat bstate lanes at offset o = 36 * i.
+  (def- pack-body-lanes ((b Body) (o i64) (out !f64-vec)) -> !f64-vec
+    (let* ((co (body-collider b)) (p (c/collider-center co)) (u (c/collider-orientation co))
+           (v (body-velocity b)) (w (body-omega b)) (ii (body-inertia b)) (inv (body-inverse b))
+           (iw (body-iw b)) (c0 (q/m3-x iw)) (c1 (q/m3-y iw)) (c2 (q/m3-z iw))
+           ((o1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set out o (q/v3-x p)) (fx+ o 1) (q/v3-y p)) (fx+ o 2) (q/v3-z p)))
+           ((o2 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set o1 (fx+ o 3) (q/quat-w u))
+                            (fx+ o 4) (q/quat-x u)) (fx+ o 5) (q/quat-y u)) (fx+ o 6) (q/quat-z u)))
+           ((o3 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set o2 (fx+ o 7) (q/v3-x v)) (fx+ o 8) (q/v3-y v)) (fx+ o 9) (q/v3-z v)))
+           ((o4 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set o3 (fx+ o 10) (q/v3-x w)) (fx+ o 11) (q/v3-y w)) (fx+ o 12) (q/v3-z w)))
+           ((o5 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set o4 (fx+ o 13) (body-im b))
+                            (fx+ o 14) (body-restitution b)) (fx+ o 15) (body-friction b)))
+           ((o6 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set o5 (fx+ o 16) (q/v3-x ii))
+                            (fx+ o 17) (q/v3-y ii)) (fx+ o 18) (q/v3-z ii)))
+           ((o7 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set o6 (fx+ o 19) (q/v3-x inv))
+                            (fx+ o 20) (q/v3-y inv)) (fx+ o 21) (q/v3-z inv)))
+           ((o8 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set o7 (fx+ o 22) (q/v3-x c0))
+                            (fx+ o 23) (q/v3-y c0)) (fx+ o 24) (q/v3-z c0)))
+           ((o9 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set o8 (fx+ o 25) (q/v3-x c1))
+                            (fx+ o 26) (q/v3-y c1)) (fx+ o 27) (q/v3-z c1)))
+           ((o10 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set o9 (fx+ o 28) (q/v3-x c2))
+                             (fx+ o 29) (q/v3-y c2)) (fx+ o 30) (q/v3-z c2))))
+      (match (c/collider-shape co)
+        ((c/Sphere rad) (f64-vec-set o10 (fx+ o 31) rad))
+        ((c/Box h) (f64-vec-set (f64-vec-set (f64-vec-set o10 (fx+ o 31) (q/v3-x h)) (fx+ o 32) (q/v3-y h)) (fx+ o 33) (q/v3-z h)))
+        ((c/Capsule rad h) (f64-vec-set (f64-vec-set o10 (fx+ o 31) rad) (fx+ o 32) h))
+        ((c/Plane)
+         (let ((ny (q/rotate u (q/ey))))
+           (f64-vec-set (f64-vec-set (f64-vec-set o10 (fx+ o 31) (q/v3-x ny)) (fx+ o 32) (q/v3-y ny)) (fx+ o 33) (q/v3-z ny)))))))
+
+  ;; Pack all bodies into bstate (36 lanes per body).
+  (def- pack-bstate ((bs (vec Body)) (i i64) (n i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= i n) out (pack-bstate bs (fx+ i 1) n (pack-body-lanes (at bs i) (fx* i 36) out))))
+
+  ;; Pack shape kind tags (0 sphere, 1 box, 2 capsule, 3 plane) once at admission.
+  (def- pack-skind ((bs (vec Body)) (i i64) (n i64) (out !i32-vec)) -> !i32-vec
+    (if (fx>= i n) out
+      (let ((k (match (c/collider-shape (body-collider (at bs i)))
+                 ((c/Sphere _) 0) ((c/Box _) 1) ((c/Capsule _ _) 2) ((c/Plane) 3))))
+        (pack-skind bs (fx+ i 1) n (i32-vec-set out i k)))))
+
+  ;; Pack joint indices and hinge flags (3 lanes per joint) once at admission.
+  (def- pack-jmeta ((js (vec Joint)) (i i64) (n i64) (out !i32-vec)) -> !i32-vec
+    (if (fx>= i n) out
+      (let ((j (at js i)) (o (fx* i 3)))
+        (pack-jmeta js (fx+ i 1) n
+          (i32-vec-set (i32-vec-set (i32-vec-set out o (narrow (joint-a j))) (fx+ o 1) (narrow (joint-b j)))
+            (fx+ o 2) (if (joint-hinge j) 1 0))))))
+
+  ;; Pack joint local anchors and axes (12 lanes per joint) once at admission.
+  (def- pack-jgeo ((js (vec Joint)) (i i64) (n i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= i n) out
+      (let* ((j (at js i)) (o (fx* i 12)) (pa (joint-pa j)) (pb (joint-pb j)) (ua (joint-ua j)) (ub (joint-ub j))
+             ((o1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set out o (q/v3-x pa)) (fx+ o 1) (q/v3-y pa)) (fx+ o 2) (q/v3-z pa)))
+             ((o2 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set o1 (fx+ o 3) (q/v3-x pb)) (fx+ o 4) (q/v3-y pb)) (fx+ o 5) (q/v3-z pb)))
+             ((o3 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set o2 (fx+ o 6) (q/v3-x ua)) (fx+ o 7) (q/v3-y ua)) (fx+ o 8) (q/v3-z ua))))
+        (pack-jgeo js (fx+ i 1) n
+          (f64-vec-set (f64-vec-set (f64-vec-set o3 (fx+ o 9) (q/v3-x ub)) (fx+ o 10) (q/v3-y ub)) (fx+ o 11) (q/v3-z ub))))))
+
+  ;; True when every admitted joint in js is a ball joint (all joint rows are axis-aligned linear rows).
+  (def- all-ball-js ((js (vec Joint)) (i i64) (n i64)) -> bool
+    (or (fx>= i n) (and (not (joint-hinge (at js i))) (all-ball-js js (fx+ i 1) n))))
+
   ;; All scene-size and topology checks precede allocation of persistent state.
+  ;; Large joint tables (>4096) defer flat jmeta/jgeo packing until p3d-step passes solve-room? so rejected worlds stay compact.
   (def p3d-new ((bs (vec Body)) (js (vec Joint)) (g q/V3) (limits c/Physics3dLimits)) -> (r/Result World str)
     (cond ((not (c/limits-valid? limits)) (r/Err "physics3d: invalid limits"))
       ((or (> (len bs) (c/physics3dlimits-bodies limits)) (> (len js) (c/physics3dlimits-joints limits)))
        (r/Err "physics3d: world count limit"))
       ((not (q/bounded-v? g 1.0e9)) (r/Err "physics3d: invalid gravity"))
       ((not (joints-fit? js 0 (len bs))) (r/Err "physics3d: joint body out of bounds"))
-      (t (r/Ok (make-world (freeze bs 0 (pvec-empty)) js g limits (map) nil 0.0
-                 (if (fx= (len bs) 0) (vec) (snapshot bs 0 (vec-make (len bs) (at bs 0)))))))))
+      (t (let* ((nb (len bs)) (nj (len js))
+                (fl (if (fx= nb 0) (vec) (snapshot bs 0 (vec-make nb (at bs 0)))))
+                (sk (pack-skind fl 0 nb (i32-vec-make nb 0)))
+                (eager-j (and (fx> nj 0) (fx<= nj 4096)))
+                (jm (if eager-j (pack-jmeta js 0 nj (i32-vec-make (fx* nj 3) 0)) (i32-vec-make 0 0)))
+                (jg (if eager-j (pack-jgeo js 0 nj (f64-vec-make (fx* nj 12) 0.0)) (f64-vec-make 0 0.0))))
+           (r/Ok (make-world (freeze bs 0 (pvec-empty)) js g limits
+                   (i64-vec-make 0 0) (i32-vec-make 0 0) (f64-vec-make 0 0.0) (f64-vec-make 0 0.0) 0.0 fl
+                   (pack-bstate fl 0 nb (f64-vec-make (fx* nb 36) 0.0)) sk jm jg
+                   (all-ball-js js 0 nj)))))))
+
   ;; Checked access for callers with a possibly wide body ID.
   (def p3d-body-at ((w World) (i int)) -> (r/Result Body str)
-    (if (and (fixnump i) (fx>= i 0) (fx< i (pvec-len (world-bodies w))))
-      (r/Ok (pvec-ref (world-bodies w) i)) (r/Err "physics3d: body out of bounds")))
+    (let ((fl (world-flat w)))
+      (if (and (fixnump i) (fx>= i 0) (fx< i (len fl)))
+        (r/Ok (at fl i)) (r/Err "physics3d: body out of bounds"))))
 
   ;; ---------------------------------------------------------------------------
-  ;; Flat zero-allocation PGS solver buffers and preparation
+  ;; Internal flat zero-allocation SAP broadphase for p3d-step
   ;; ---------------------------------------------------------------------------
 
-  ;; Non-empty narrow-phase manifold paired with canonical body indices.
-  (struct HitPair (a i64) (b i64) (m c/Manifold))
+  ;; Sort finite ids, pack contiguous sbox, and run bounded SAP; receives frozen boxes/fids/pids linearly from pack-step-aabb.
+  (def- sap-sort-and-sweep ((bst f64-vec) (boxes f64-vec) (fids !i32-vec) (pids i32-vec)
+                            (nf i64) (np i64) (n i64) (maxp i64) (maxc i64)) -> (r/Result i32-vec str)
+    (let* ((sorted (if (fx<= nf 64)
+                     (sap-ins-sort boxes fids 1 nf)
+                     (sap-msort boxes (copy-i32 fids (i32-vec-make (fxshl nf 1) 0) 0 nf) 0 nf nf 1)))
+           (sbox (pack-sbox3d boxes bst sorted 0 nf (f64-vec-make (fx* nf 7) 0.0)))
+           (out (sap-outer-flat bst sbox sorted pids 0 nf np maxp maxc 0
+                  (i32-vec-make (fx+ 2 (fxshl (if (fx< n 4) 4 n) 1)) 0)))
+           (nc (i32-vec-ref out 0)))
+      (cond ((fx= nc -1) (r/Err "physics3d: broadphase check limit"))
+        ((fx= nc -2) (r/Err "physics3d: broadphase pair limit"))
+        (t (r/Ok out)))))
 
-  ;; Frozen solver metadata passed through all zero-alloc in-place PGS iterations.
-  (struct PgsData (jidx i32-vec) (jrow f64-vec) (cidx i32-vec) (crow f64-vec)
-    (njr i64) (npts i64) (iters i64))
+  ;; Compute AABB for one body i into boxes[6*i..6*i+5] directly from flat bstate/skind, then chain into sap-sort-and-sweep.
+  (def- pack-step-aabb ((bst f64-vec) (skind i32-vec) (i i64) (n i64) (nf i64) (np i64)
+                        (boxes !f64-vec) (fids !i32-vec) (pids !i32-vec) (maxp i64) (maxc i64)) -> (r/Result i32-vec str)
+    (if (fx>= i n) (sap-sort-and-sweep bst boxes fids pids nf np n maxp maxc)
+      (let* ((k (i32-vec-ref skind i)) (b36 (fx* i 36)) (o (fx* i 6)))
+        (cond
+          ((fx= k 3)
+           (pack-step-aabb bst skind (fx+ i 1) n nf (fx+ np 1) boxes fids (i32-vec-set pids np i) maxp maxc))
+          ((fx= k 0)
+           (let* ((px (f64-vec-ref bst b36)) (py (f64-vec-ref bst (fx+ b36 1))) (pz (f64-vec-ref bst (fx+ b36 2)))
+                  (rad (f64-vec-ref bst (fx+ b36 31)))
+                  ((b1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set boxes o (f64- px rad)) (fx+ o 1) (f64- py rad)) (fx+ o 2) (f64- pz rad)))
+                  ((b2 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set b1 (fx+ o 3) (f64+ px rad)) (fx+ o 4) (f64+ py rad)) (fx+ o 5) (f64+ pz rad))))
+             (pack-step-aabb bst skind (fx+ i 1) n (fx+ nf 1) np b2 (i32-vec-set fids nf i) pids maxp maxc)))
+          (t
+           (let* ((px (f64-vec-ref bst b36)) (py (f64-vec-ref bst (fx+ b36 1))) (pz (f64-vec-ref bst (fx+ b36 2)))
+                  (qw (f64-vec-ref bst (fx+ b36 3))) (qx (f64-vec-ref bst (fx+ b36 4)))
+                  (qy (f64-vec-ref bst (fx+ b36 5))) (qz (f64-vec-ref bst (fx+ b36 6)))
+                  (t1x (f64* (f64- 0.0 qz) 2.0)) (t1z (f64* qx 2.0))
+                  (r01 (f64+ (f64* t1x qw) (f64* qy t1z)))
+                  (r11 (f64+ 1.0 (f64- (f64* qz t1x) (f64* qx t1z))))
+                  (r21 (f64+ (f64* t1z qw) (f64- 0.0 (f64* qy t1x)))))
+             (if (fx= k 2)
+               (let* ((rad (f64-vec-ref bst (fx+ b36 31))) (h (f64-vec-ref bst (fx+ b36 32)))
+                      (ex (f64+ rad (f64* (fabs r01) h))) (ey (f64+ rad (f64* (fabs r11) h))) (ez (f64+ rad (f64* (fabs r21) h)))
+                      ((b1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set boxes o (f64- px ex)) (fx+ o 1) (f64- py ey)) (fx+ o 2) (f64- pz ez)))
+                      ((b2 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set b1 (fx+ o 3) (f64+ px ex)) (fx+ o 4) (f64+ py ey)) (fx+ o 5) (f64+ pz ez))))
+                 (pack-step-aabb bst skind (fx+ i 1) n (fx+ nf 1) np b2 (i32-vec-set fids nf i) pids maxp maxc))
+               (let* ((t0y (f64* qz 2.0)) (t0z (f64* (f64- 0.0 qy) 2.0))
+                      (r00 (f64+ 1.0 (f64- (f64* qy t0z) (f64* qz t0y))))
+                      (r10 (f64+ (f64* t0y qw) (f64- 0.0 (f64* qx t0z))))
+                      (r20 (f64+ (f64* t0z qw) (f64* qx t0y)))
+                      (t2x (f64* qy 2.0)) (t2y (f64* (f64- 0.0 qx) 2.0))
+                      (r02 (f64+ (f64* t2x qw) (f64- 0.0 (f64* qz t2y))))
+                      (r12 (f64+ (f64* t2y qw) (f64* qz t2x)))
+                      (r22 (f64+ 1.0 (f64- (f64* qx t2y) (f64* qy t2x))))
+                      (hx (f64-vec-ref bst (fx+ b36 31))) (hy (f64-vec-ref bst (fx+ b36 32))) (hz (f64-vec-ref bst (fx+ b36 33)))
+                      (ex (f64+ (f64+ (f64* (fabs r00) hx) (f64* (fabs r01) hy)) (f64* (fabs r02) hz)))
+                      (ey (f64+ (f64+ (f64* (fabs r10) hx) (f64* (fabs r11) hy)) (f64* (fabs r12) hz)))
+                      (ez (f64+ (f64+ (f64* (fabs r20) hx) (f64* (fabs r21) hy)) (f64* (fabs r22) hz)))
+                      ((b1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set boxes o (f64- px ex)) (fx+ o 1) (f64- py ey)) (fx+ o 2) (f64- pz ez)))
+                      ((b2 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set b1 (fx+ o 3) (f64+ px ex)) (fx+ o 4) (f64+ py ey)) (fx+ o 5) (f64+ pz ez))))
+                 (pack-step-aabb bst skind (fx+ i 1) n (fx+ nf 1) np b2 (i32-vec-set fids nf i) pids maxp maxc)))))))))
 
-  ;; Frozen buffers needed after PGS to rebuild warm-start caches and integrate poses.
-  (struct PgsOut (mv f64-vec) (jj f64-vec) (cj f64-vec))
+  ;; Stable in-place insertion shift placing key into fids[0..j] ordered by boxes[6*id].
+  (def- sap-ins-shift ((boxes f64-vec) (fids !i32-vec) (j i64) (key i64) (kx f64)) -> !i32-vec
+    (if (fx< j 0) (i32-vec-set fids 0 key)
+      (let* ((prev (i32-vec-ref fids j)) (px (f64-vec-ref boxes (fx* prev 6))))
+        (if (fle px kx) (i32-vec-set fids (fx+ j 1) key)
+          (sap-ins-shift boxes (i32-vec-set fids (fx+ j 1) prev) (fx- j 1) key kx)))))
+
+  ;; Stable in-place insertion sort over fids[0..nf-1] by AABB min-X.
+  (def- sap-ins-sort ((boxes f64-vec) (fids !i32-vec) (i i64) (nf i64)) -> !i32-vec
+    (if (fx>= i nf) fids
+      (let* ((key (i32-vec-ref fids i)) (kx (f64-vec-ref boxes (fx* key 6))))
+        (sap-ins-sort boxes (sap-ins-shift boxes fids (fx- i 1) key kx) (fx+ i 1) nf))))
+
+  ;; Merge two sorted runs buf[a..mid) and buf[b..hi) stably into buf[k..].
+  (def- sap-merge-run ((boxes f64-vec) (buf !i32-vec) (a i64) (mid i64) (b i64) (hi i64) (k i64)) -> !i32-vec
+    (cond
+      ((fx>= a mid) (if (fx>= b hi) buf (sap-merge-run boxes (i32-vec-set buf k (i32-vec-ref buf b)) a mid (fx+ b 1) hi (fx+ k 1))))
+      ((fx>= b hi) (sap-merge-run boxes (i32-vec-set buf k (i32-vec-ref buf a)) (fx+ a 1) mid b hi (fx+ k 1)))
+      (t (let ((ia (i32-vec-ref buf a)) (ib (i32-vec-ref buf b)))
+           (if (fle (f64-vec-ref boxes (fx* ia 6)) (f64-vec-ref boxes (fx* ib 6)))
+             (sap-merge-run boxes (i32-vec-set buf k ia) (fx+ a 1) mid b hi (fx+ k 1))
+             (sap-merge-run boxes (i32-vec-set buf k ib) a mid (fx+ b 1) hi (fx+ k 1)))))))
+
+  ;; One bottom-up merge pass of width w from osrc into odst.
+  (def- sap-msort-pass ((boxes f64-vec) (buf !i32-vec) (osrc i64) (odst i64) (nf i64) (w i64) (lo i64)) -> !i32-vec
+    (if (fx>= lo nf) buf
+      (let* ((mid0 (fx+ lo w)) (mid (if (fx< mid0 nf) mid0 nf)) (hi0 (fx+ mid0 w)) (hi (if (fx< hi0 nf) hi0 nf)))
+        (sap-msort-pass boxes (sap-merge-run boxes buf (fx+ osrc lo) (fx+ osrc mid) (fx+ osrc mid) (fx+ osrc hi) (fx+ odst lo))
+          osrc odst nf w hi))))
+
+  ;; Copy sorted upper half down to 0..nf-1 when needed.
+  (def- sap-msort-fin ((buf !i32-vec) (osrc i64) (i i64) (nf i64)) -> i32-vec
+    (if (or (fx= osrc 0) (fx>= i nf)) buf
+      (sap-msort-fin (i32-vec-set buf i (i32-vec-ref buf (fx+ osrc i))) osrc (fx+ i 1) nf)))
+
+  ;; Bottom-up O(N log N) stable merge sort in one 2*nf i32-vec.
+  (def- sap-msort ((boxes f64-vec) (buf !i32-vec) (osrc i64) (odst i64) (nf i64) (w i64)) -> i32-vec
+    (if (fx>= w nf) (sap-msort-fin buf osrc 0 nf)
+      (sap-msort boxes (sap-msort-pass boxes buf osrc odst nf w 0) odst osrc nf (fxshl w 1))))
+
+  ;; Copy n lanes of i32-vec from src into dst.
+  (def- copy-i32 ((src &i32-vec) (dst !i32-vec) (i i64) (n i64)) -> !i32-vec
+    (if (fx>= i n) dst (copy-i32 src (i32-vec-set dst i (i32-vec-ref src i)) (fx+ i 1) n)))
+
+  ;; Pack sorted AABBs + dynamic flag into contiguous 7-lane sbox[7*r..7*r+6] for linear BCE finite sweep.
+  (def- pack-sbox3d ((boxes &f64-vec) (bst &f64-vec) (fids i32-vec) (r i64) (nf i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= r nf) out
+      (let* ((id (i32-vec-ref fids r)) (q (fx* id 6)) (o (fx* r 7))
+             (dyn (if (f64= (f64-vec-ref bst (fx+ (fx* id 36) 13)) 0.0) 0.0 1.0))
+             ((o1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set out o (f64-vec-ref boxes q))
+                              (fx+ o 1) (f64-vec-ref boxes (fx+ q 1))) (fx+ o 2) (f64-vec-ref boxes (fx+ q 2)))
+                              (fx+ o 3) (f64-vec-ref boxes (fx+ q 3)))))
+        (pack-sbox3d boxes bst fids (fx+ r 1) nf
+          (f64-vec-set (f64-vec-set (f64-vec-set o1 (fx+ o 4) (f64-vec-ref boxes (fx+ q 4)))
+            (fx+ o 5) (f64-vec-ref boxes (fx+ q 5))) (fx+ o 6) dyn)))))
+
+  ;; Sweep sorted finite item r against all np planes, emitting canonical pairs into flat out (header: out[0]=k, out[1]=checks).
+  (def- sap-planes-flat ((bst &f64-vec) (sbox &f64-vec) (pids i32-vec) (ia i64) (r7 i64) (afix bool)
+                         (p i64) (np i64) (maxp i64) (checks i64) (k i64) (out !i32-vec)) -> !i32-vec
+    (cond
+      ((fx>= p np) (i32-vec-set (i32-vec-set out 0 k) 1 checks))
+      ((fx= checks 0) (i32-vec-set out 0 -1))
+      (t (let* ((ib (i32-vec-ref pids p)) (b36 (fx* ib 36))
+                (ok (and (not (and afix (f64= (f64-vec-ref bst (fx+ b36 13)) 0.0)))
+                         (let* ((nx (f64-vec-ref bst (fx+ b36 31))) (ny (f64-vec-ref bst (fx+ b36 32))) (nz (f64-vec-ref bst (fx+ b36 33)))
+                                (px (if (f64< nx 0.0) (f64-vec-ref sbox (fx+ r7 3)) (f64-vec-ref sbox r7)))
+                                (py (if (f64< ny 0.0) (f64-vec-ref sbox (fx+ r7 4)) (f64-vec-ref sbox (fx+ r7 1))))
+                                (pz (if (f64< nz 0.0) (f64-vec-ref sbox (fx+ r7 5)) (f64-vec-ref sbox (fx+ r7 2)))))
+                           (fle (f64+ (f64+ (f64* (f64- px (f64-vec-ref bst b36)) nx)
+                                            (f64* (f64- py (f64-vec-ref bst (fx+ b36 1))) ny))
+                                      (f64* (f64- pz (f64-vec-ref bst (fx+ b36 2))) nz)) 0.0)))))
+           (cond
+             ((not ok) (sap-planes-flat bst sbox pids ia r7 afix (fx+ p 1) np maxp (fx- checks 1) k out))
+             ((fx= k maxp) (i32-vec-set out 0 -2))
+             (t (let* ((pos (fx+ 2 (fxshl k 1)))
+                       ((o1 !i32-vec) (if (fx< (fx+ pos 1) (len out)) out (copy-i32 out (i32-vec-make (fxshl (len out) 1) 0) 0 pos))))
+                  (sap-planes-flat bst sbox pids ia r7 afix (fx+ p 1) np maxp (fx- checks 1) (fx+ k 1)
+                    (i32-vec-set (i32-vec-set o1 pos (if (fx< ia ib) ia ib)) (fx+ pos 1) (if (fx< ia ib) ib ia))))))))))
+
+  ;; Sweep sorted finite item r against j = r+1..nf-1 over contiguous sbox[7*j..7*j+6] (full #505 BCE on sbox).
+  (def- sap-finite-flat ((sbox &f64-vec) (fids i32-vec) (ia i64) (afix bool)
+                         (ax0 f64) (ay0 f64) (az0 f64) (ax1 f64) (ay1 f64) (az1 f64)
+                         (j i64) (nf i64) (maxp i64) (checks i64) (k i64) (out !i32-vec)) -> !i32-vec
+    (if (fx>= j nf) (i32-vec-set (i32-vec-set out 0 k) 1 checks)
+      (let* ((o (fx* j 7)) (bx0 (f64-vec-ref sbox o)))
+        (cond
+          ((f64> bx0 ax1) (i32-vec-set (i32-vec-set out 0 k) 1 checks))
+          ((fx= checks 0) (i32-vec-set out 0 -1))
+          (t (let ((ok (and (not (and afix (f64= (f64-vec-ref sbox (fx+ o 6)) 0.0)))
+                            (fle ax0 (f64-vec-ref sbox (fx+ o 3)))
+                            (fle ay0 (f64-vec-ref sbox (fx+ o 4))) (fle (f64-vec-ref sbox (fx+ o 1)) ay1)
+                            (fle az0 (f64-vec-ref sbox (fx+ o 5))) (fle (f64-vec-ref sbox (fx+ o 2)) az1))))
+               (cond
+                 ((not ok) (sap-finite-flat sbox fids ia afix ax0 ay0 az0 ax1 ay1 az1 (fx+ j 1) nf maxp (fx- checks 1) k out))
+                 ((fx= k maxp) (i32-vec-set out 0 -2))
+                 (t (let* ((ib (i32-vec-ref fids j)) (pos (fx+ 2 (fxshl k 1)))
+                           ((o1 !i32-vec) (if (fx< (fx+ pos 1) (len out)) out (copy-i32 out (i32-vec-make (fxshl (len out) 1) 0) 0 pos))))
+                      (sap-finite-flat sbox fids ia afix ax0 ay0 az0 ax1 ay1 az1 (fx+ j 1) nf maxp (fx- checks 1) (fx+ k 1)
+                        (i32-vec-set (i32-vec-set o1 pos (if (fx< ia ib) ia ib)) (fx+ pos 1) (if (fx< ia ib) ib ia))))))))))))
+
+  ;; Outer SAP loop over sorted finite items r = 0..nf-1; returns flat pair buffer (out[0]=nc or -1/-2).
+  (def- sap-outer-flat ((bst &f64-vec) (sbox &f64-vec) (fids i32-vec) (pids i32-vec)
+                        (r i64) (nf i64) (np i64) (maxp i64) (checks i64) (k i64) (out !i32-vec)) -> !i32-vec
+    (if (fx>= r nf) (i32-vec-set out 0 k)
+      (let* ((ia (i32-vec-ref fids r)) (r7 (fx* r 7))
+             (afix (f64= (f64-vec-ref sbox (fx+ r7 6)) 0.0))
+             ((o1 !i32-vec)
+              (if (fx= np 0) (i32-vec-set (i32-vec-set out 0 k) 1 checks)
+                (sap-planes-flat bst sbox pids ia r7 afix 0 np maxp checks k out)))
+             (k1 (i32-vec-ref o1 0)))
+        (if (fx< k1 0) o1
+          (let* ((c1 (i32-vec-ref o1 1)) (j0 (fx+ r 1)) (ax1 (f64-vec-ref sbox (fx+ r7 3))))
+            (if (or (fx>= j0 nf) (f64> (f64-vec-ref sbox (fx* j0 7)) ax1))
+              (sap-outer-flat bst sbox fids pids j0 nf np maxp c1 k1 o1)
+              (let* (((o2 !i32-vec)
+                      (sap-finite-flat sbox fids ia afix (f64-vec-ref sbox r7) (f64-vec-ref sbox (fx+ r7 1))
+                        (f64-vec-ref sbox (fx+ r7 2)) ax1 (f64-vec-ref sbox (fx+ r7 4)) (f64-vec-ref sbox (fx+ r7 5))
+                        j0 nf maxp c1 k1 o1))
+                     (k2 (i32-vec-ref o2 0)))
+                (if (fx< k2 0) o2
+                  (sap-outer-flat bst sbox fids pids j0 nf np maxp (i32-vec-ref o2 1) k2 o2)))))))))
+
+  ;; Run flat zero-alloc SAP over world w matching c/broadphase pair order and budget errors identically.
+  (def- flat-broadphase ((w World)) -> (r/Result i32-vec str)
+    (let* ((bs (world-flat w)) (n (len bs)) (lim (world-limits w))
+           (maxp (narrow (c/physics3dlimits-pairs lim))) (maxc (narrow (c/physics3dlimits-checks lim))))
+      (if (fx= n 0) (r/Ok (i32-vec-make 2 0))
+        (pack-step-aabb (world-bstate w) (world-skind w) 0 n 0 0
+          (f64-vec-make (fx* n 6) 0.0) (i32-vec-make n 0) (i32-vec-make n 0) maxp maxc))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Flat narrowphase + flat open-addressed warm-start cache
+  ;; ---------------------------------------------------------------------------
+
+  ;; Smallest power of two >= target (at least 8).
+  (def- next-pow2 ((cap i64) (target i64)) -> i64
+    (if (fx>= cap target) cap (next-pow2 (fxshl cap 1) target)))
+
+  ;; Knuth multiplicative slot index for a 32-bit body-pair key.
+  (defmacro hash-slot-m (key mask) `(fxand (fxshr (fx* ,key 2654435761) 12) ,mask))
+
+  ;; Insert packed ((pair_key << 19) | (g + 1)) into open-addressed table, bounded by left slots.
+  (def- chash-ins ((tab !i64-vec) (mask i64) (slot i64) (packed i64) (left i64)) -> !i64-vec
+    (cond ((fx<= left 0) tab)
+      ((fx= (i64-vec-ref tab slot) 0) (i64-vec-set tab slot packed))
+      (t (chash-ins tab mask (fxand (fx+ slot 1) mask) packed (fx- left 1)))))
+
+  ;; Probe open-addressed table for key, bounded by left slots so a saturated table terminates cleanly.
+  (def- chash-probe ((tab &i64-vec) (mask i64) (slot i64) (key i64) (left i64)) -> i64
+    (if (fx<= left 0) -1
+      (let ((v (i64-vec-ref tab slot)))
+        (cond ((fx= v 0) -1)
+          ((fx= (fxshr v 19) key) (fx- (fxand v 524287) 1))
+          (t (chash-probe tab mask (fxand (fx+ slot 1) mask) key (fx- left 1)))))))
+
+  ;; O(1) contact-cache group lookup (returns -1 when absent or empty).
+  (def- chash-get ((tab &i64-vec) (a i64) (b i64)) -> i64
+    (let ((sz (len tab)))
+      (if (fx= sz 0) -1
+        (let ((key (pair-key-m a b)) (mask (fx- sz 1)))
+          (chash-probe tab mask (hash-slot-m key mask) key sz)))))
+
+  ;; Fill cspan[2*g..2*g+1] from gmeta[4*g+2..4*g+3] cleanly.
+  (def- build-cspan ((gmeta i32-vec) (gi i64) (ng i64) (out !i32-vec)) -> !i32-vec
+    (if (fx>= gi ng) out
+      (let ((g4 (fxshl gi 2)) (g2 (fxshl gi 1)))
+        (build-cspan gmeta (fx+ gi 1) ng
+          (i32-vec-set (i32-vec-set out g2 (i32-vec-ref gmeta (fx+ g4 2))) (fx+ g2 1) (i32-vec-ref gmeta (fx+ g4 3)))))))
+
+  ;; Build chash from gmeta[0..4*ng-1] using 19-bit group indices (handles g up to 524286 without overflowing key).
+  (def- build-chash ((gmeta i32-vec) (gi i64) (ng i64) (mask i64) (cap i64) (tab !i64-vec)) -> !i64-vec
+    (if (fx>= gi ng) tab
+      (let* ((g4 (fxshl gi 2)) (key (pair-key-m (i32-vec-ref gmeta g4) (i32-vec-ref gmeta (fx+ g4 1))))
+             (packed (fx+ (fxshl key 19) (fx+ gi 1))))
+        (build-chash gmeta (fx+ gi 1) ng mask cap (chash-ins tab mask (hash-slot-m key mask) packed cap)))))
+
+  ;; Pack flat 13-lane cdata per contact point for next step's warm start (0 Cached/V3/cons/map allocs).
+  (def- build-cdata ((crow f64-vec) (st f64-vec) (cbase i64) (ccache f64-vec) (p i64) (npts i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= p npts) out
+      (let* ((o (fx* p 52)) (ou (fx+ o 15)) (ov (fx+ o 30))
+             (j4 (fx+ cbase (fxshl p 2))) (c6 (fx* p 6)) (d13 (fx* p 13))
+             (jn (f64-vec-ref st j4)) (ju (f64-vec-ref st (fx+ j4 1))) (jv (f64-vec-ref st (fx+ j4 2)))
+             ((o1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set out d13 (f64-vec-ref ccache c6))
+                              (fx+ d13 1) (f64-vec-ref ccache (fx+ c6 1))) (fx+ d13 2) (f64-vec-ref ccache (fx+ c6 2))))
+             ((o2 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set o1 (fx+ d13 3) (f64-vec-ref ccache (fx+ c6 3)))
+                              (fx+ d13 4) (f64-vec-ref ccache (fx+ c6 4))) (fx+ d13 5) (f64-vec-ref ccache (fx+ c6 5))))
+             ((o3 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set o2 (fx+ d13 6) (f64-vec-ref crow o))
+                              (fx+ d13 7) (f64-vec-ref crow (fx+ o 1))) (fx+ d13 8) (f64-vec-ref crow (fx+ o 2)))))
+        (build-cdata crow st cbase ccache (fx+ p 1) npts
+          (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set o3 (fx+ d13 9) jn)
+            (fx+ d13 10) (f64+ (f64* (f64-vec-ref crow ou) ju) (f64* (f64-vec-ref crow ov) jv)))
+            (fx+ d13 11) (f64+ (f64* (f64-vec-ref crow (fx+ ou 1)) ju) (f64* (f64-vec-ref crow (fx+ ov 1)) jv)))
+            (fx+ d13 12) (f64+ (f64* (f64-vec-ref crow (fx+ ou 2)) ju) (f64* (f64-vec-ref crow (fx+ ov 2)) jv)))))))
+
+  ;; Accumulate hinge swing impulse from jrow/st[jbase..] for rows [r, end) into jcdata[o..o+2].
+  (def- save-swing ((jrow f64-vec) (st f64-vec) (jbase i64) (r i64) (end i64) (sx f64) (sy f64) (sz f64)
+                    (o i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= r end)
+      (f64-vec-set (f64-vec-set (f64-vec-set out o sx) (fx+ o 1) sy) (fx+ o 2) sz)
+      (let ((ro (fx* r 19)) (s (f64-vec-ref st (fx+ jbase r))))
+        (save-swing jrow st jbase (fx+ r 1) end
+          (f64+ sx (f64* (f64-vec-ref jrow (fx+ ro 3)) s))
+          (f64+ sy (f64* (f64-vec-ref jrow (fx+ ro 4)) s))
+          (f64+ sz (f64* (f64-vec-ref jrow (fx+ ro 5)) s)) o out))))
+
+  ;; Pack flat 6-lane joint warm-start cache jcdata from jspan/jrow/st[jbase..] (0 JointCache/V3/cons allocs).
+  (def- build-jcdata ((jspan i32-vec) (jrow f64-vec) (st f64-vec) (jbase i64) (i i64) (nj i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= i nj) out
+      (let* ((i2 (fxshl i 1)) (lo (i32-vec-ref jspan i2)) (hi (i32-vec-ref jspan (fx+ i2 1))) (o (fx* i 6))
+             ((o1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set out o (f64-vec-ref st (fx+ jbase lo)))
+                              (fx+ o 1) (f64-vec-ref st (fx+ jbase (fx+ lo 1))))
+                              (fx+ o 2) (f64-vec-ref st (fx+ jbase (fx+ lo 2))))))
+        (build-jcdata jspan jrow st jbase (fx+ i 1) nj
+          (save-swing jrow st jbase (fx+ lo 3) hi 0.0 0.0 0.0 (fx+ o 3) o1)))))
+
+  ;; Copy n lanes of f64-vec from src into dst.
+  (def- copy-f64 ((src &f64-vec) (dst !f64-vec) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) dst (copy-f64 src (f64-vec-set dst i (f64-vec-ref src i)) (fx+ i 1) n)))
+
+  ;; Append Manifold contact points into flat hpts[4*npts..] and return updated npts via a separate count helper.
+  (def- append-pts ((ps (list c/Contact)) (npts i64) (hpts !f64-vec)) -> !f64-vec
+    (if (null ps) hpts
+      (let* ((ct (car ps)) (pt (c/contact-point ct)) (o (fxshl npts 2)))
+        (append-pts (cdr ps) (fx+ npts 1)
+          (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set hpts o (q/v3-x pt)) (fx+ o 1) (q/v3-y pt))
+            (fx+ o 2) (q/v3-z pt)) (fx+ o 3) (c/contact-depth ct))))))
+
+  ;; Flat narrowphase collector: direct scalar paths for Sphere-Sphere and Sphere-Plane, c/collide for Boxes/Capsules.
+  ;; Writes hits into gmeta (4 lanes/group: ai, bi, lo, hi), hnorm (3 lanes/group), hpts (4 lanes/point), then chains to solve.
+  (def- narrow-flat ((w World) (pairs i32-vec) (nc i64) (dt f64) (ratio f64) (iters i64)
+                     (k i64) (ng i64) (npts i64) (gmeta !i32-vec) (hnorm !f64-vec) (hpts !f64-vec)) -> (r/Result World str)
+    (if (fx>= k nc)
+      (prep-and-solve w dt ratio iters ng npts gmeta hnorm hpts)
+      (let* ((p2 (fx+ 2 (fxshl k 1))) (ai (i32-vec-ref pairs p2)) (bi (i32-vec-ref pairs (fx+ p2 1)))
+             (sk (world-skind w)) (ka (i32-vec-ref sk ai)) (kb (i32-vec-ref sk bi)) (bst (world-bstate w)))
+        (cond
+          ((and (fx= ka 0) (fx= kb 0))
+           (let* ((oa (fx* ai 36)) (ob (fx* bi 36))
+                  (ax (f64-vec-ref bst oa)) (ay (f64-vec-ref bst (fx+ oa 1))) (az (f64-vec-ref bst (fx+ oa 2)))
+                  (bx (f64-vec-ref bst ob)) (by (f64-vec-ref bst (fx+ ob 1))) (bz (f64-vec-ref bst (fx+ ob 2)))
+                  (ra (f64-vec-ref bst (fx+ oa 31))) (rb (f64-vec-ref bst (fx+ ob 31)))
+                  (dx (f64- bx ax)) (dy (f64- by ay)) (dz (f64- bz az))
+                  (d2 (f64+ (f64+ (f64* dx dx) (f64* dy dy)) (f64* dz dz))) (rr (f64+ ra rb)))
+             (if (f64> d2 (f64* rr rr))
+               (narrow-flat w pairs nc dt ratio iters (fx+ k 1) ng npts gmeta hnorm hpts)
+               (let* ((l (f64sqrt d2)) (valid (and (f64> d2 1.0e-300) (ffin? d2)))
+                      (inv (if valid (f64/ 1.0 l) 0.0))
+                      (nx (if valid (f64* dx inv) 1.0)) (ny (if valid (f64* dy inv) 0.0)) (nz (if valid (f64* dz inv) 0.0))
+                      (pax (f64+ ax (f64* nx ra))) (pay (f64+ ay (f64* ny ra))) (paz (f64+ az (f64* nz ra)))
+                      (pbx (f64- bx (f64* nx rb))) (pby (f64- by (f64* ny rb))) (pbz (f64- bz (f64* nz rb)))
+                      (g4 (fxshl ng 2)) (n3 (fx* ng 3)) (h4 (fxshl npts 2))
+                      ((hp1 !f64-vec) (if (fx< (fx+ h4 3) (len hpts)) hpts (copy-f64 hpts (f64-vec-make (fxshl (len hpts) 1) 0.0) 0 h4)))
+                      ((gm1 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set gmeta g4 ai) (fx+ g4 1) bi)
+                                        (fx+ g4 2) npts) (fx+ g4 3) (fx+ npts 1)))
+                      ((hn1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set hnorm n3 nx) (fx+ n3 1) ny) (fx+ n3 2) nz))
+                      ((hp2 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set hp1 h4 (f64+ pax (f64* (f64- pbx pax) 0.5)))
+                                        (fx+ h4 1) (f64+ pay (f64* (f64- pby pay) 0.5)))
+                                        (fx+ h4 2) (f64+ paz (f64* (f64- pbz paz) 0.5)))
+                                        (fx+ h4 3) (fmax 0.0 (f64- rr l)))))
+                 (narrow-flat w pairs nc dt ratio iters (fx+ k 1) (fx+ ng 1) (fx+ npts 1) gm1 hn1 hp2)))))
+          ((or (and (fx= ka 0) (fx= kb 3)) (and (fx= ka 3) (fx= kb 0)))
+           (let* ((flip-p (fx= ka 3)) (os (fx* (if flip-p bi ai) 36)) (op (fx* (if flip-p ai bi) 36))
+                  (px (f64-vec-ref bst os)) (py (f64-vec-ref bst (fx+ os 1))) (pz (f64-vec-ref bst (fx+ os 2)))
+                  (rad (f64-vec-ref bst (fx+ os 31)))
+                  (ox (f64-vec-ref bst op)) (oy (f64-vec-ref bst (fx+ op 1))) (oz (f64-vec-ref bst (fx+ op 2)))
+                  (pnx (f64-vec-ref bst (fx+ op 31))) (pny (f64-vec-ref bst (fx+ op 32))) (pnz (f64-vec-ref bst (fx+ op 33)))
+                  (sd (f64- (f64+ (f64+ (f64* (f64- px ox) pnx) (f64* (f64- py oy) pny)) (f64* (f64- pz oz) pnz)) rad)))
+             (if (f64> sd 0.0)
+               (narrow-flat w pairs nc dt ratio iters (fx+ k 1) ng npts gmeta hnorm hpts)
+               (let* ((sx (f64- px (f64* pnx rad))) (sy (f64- py (f64* pny rad))) (sz (f64- pz (f64* pnz rad)))
+                      (nx (if flip-p (f64* (f64* pnx -1.0) -1.0) (f64* pnx -1.0)))
+                      (ny (if flip-p (f64* (f64* pny -1.0) -1.0) (f64* pny -1.0)))
+                      (nz (if flip-p (f64* (f64* pnz -1.0) -1.0) (f64* pnz -1.0)))
+                      (g4 (fxshl ng 2)) (n3 (fx* ng 3)) (h4 (fxshl npts 2))
+                      ((hp1 !f64-vec) (if (fx< (fx+ h4 3) (len hpts)) hpts (copy-f64 hpts (f64-vec-make (fxshl (len hpts) 1) 0.0) 0 h4)))
+                      ((gm1 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set gmeta g4 ai) (fx+ g4 1) bi)
+                                        (fx+ g4 2) npts) (fx+ g4 3) (fx+ npts 1)))
+                      ((hn1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set hnorm n3 nx) (fx+ n3 1) ny) (fx+ n3 2) nz))
+                      ((hp2 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set hp1 h4 (f64- sx (f64* pnx sd)))
+                                        (fx+ h4 1) (f64- sy (f64* pny sd))) (fx+ h4 2) (f64- sz (f64* pnz sd)))
+                                        (fx+ h4 3) (fmax 0.0 (f64- 0.0 sd)))))
+                 (narrow-flat w pairs nc dt ratio iters (fx+ k 1) (fx+ ng 1) (fx+ npts 1) gm1 hn1 hp2)))))
+          (t
+           (let* ((bs (world-flat w)) (m (c/collide (body-collider (at bs ai)) (body-collider (at bs bi))))
+                  (ps (c/manifold-points m)))
+             (if (null ps)
+               (narrow-flat w pairs nc dt ratio iters (fx+ k 1) ng npts gmeta hnorm hpts)
+               (let* ((np0 (len ps)) (mn (c/manifold-normal m))
+                      (g4 (fxshl ng 2)) (n3 (fx* ng 3)) (h4 (fxshl npts 2)) (need (fxshl (fx+ npts np0) 2))
+                      ((hp1 !f64-vec) (if (fx<= need (len hpts)) hpts (copy-f64 hpts (f64-vec-make (fxshl (if (fx> need (len hpts)) need (len hpts)) 1) 0.0) 0 h4)))
+                      ((gm1 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set gmeta g4 ai) (fx+ g4 1) bi)
+                                        (fx+ g4 2) npts) (fx+ g4 3) (fx+ npts np0)))
+                      ((hn1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set hnorm n3 (q/v3-x mn)) (fx+ n3 1) (q/v3-y mn))
+                                        (fx+ n3 2) (q/v3-z mn)))
+                      ((hp2 !f64-vec) (append-pts ps npts hp1)))
+                 (narrow-flat w pairs nc dt ratio iters (fx+ k 1) (fx+ ng 1) (fx+ npts np0) gm1 hn1 hp2)))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Flat constraint row preparation (joints + contacts) directly from bstate
+  ;; ---------------------------------------------------------------------------
+
+  ;; Read-only step context shared across compact-argument contact/joint preparation loops (eliminates 36-slot TLS spills).
+  (struct StepCtx (w World) (dt f64) (ratio f64) (iters i64) (ng i64) (npts i64)
+    (gmeta i32-vec) (hnorm f64-vec) (hpts f64-vec) (nj i64) (njr i64) (jbase i64) (cbase i64)
+    (jidx i32-vec) (jrow f64-vec) (jspan i32-vec))
+
+  ;; Inline write of compact 15-lane Row block (n, ta, tb, wa, wb) into buf[o..o+14] and raw k into buf[kslot].
+  ;; Linear impulse factors (n*ima, n*imb) are formed from per-point ima/imb without storing 18 redundant lanes.
+  (defmacro store-axis-flat (buf o kslot bst oa ob nx ny nz tax tay taz tbx tby tbz)
+    `(let* (((b0# !f64-vec) ,buf) (o# ,o) (oa# ,oa) (ob# ,ob)
+            (ima# (f64-vec-ref ,bst (fx+ oa# 13))) (imb# (f64-vec-ref ,bst (fx+ ob# 13)))
+            (nx# ,nx) (ny# ,ny) (nz# ,nz)
+            (tax# ,tax) (tay# ,tay) (taz# ,taz) (tbx# ,tbx) (tby# ,tby) (tbz# ,tbz)
+            (vax# (f64* nx# ima#)) (vay# (f64* ny# ima#)) (vaz# (f64* nz# ima#))
+            (vbx# (f64* nx# imb#)) (vby# (f64* ny# imb#)) (vbz# (f64* nz# imb#))
+            (wax# (f64+ (f64+ (f64* (f64-vec-ref ,bst (fx+ oa# 22)) tax#) (f64* (f64-vec-ref ,bst (fx+ oa# 25)) tay#))
+                    (f64* (f64-vec-ref ,bst (fx+ oa# 28)) taz#)))
+            (way# (f64+ (f64+ (f64* (f64-vec-ref ,bst (fx+ oa# 23)) tax#) (f64* (f64-vec-ref ,bst (fx+ oa# 26)) tay#))
+                    (f64* (f64-vec-ref ,bst (fx+ oa# 29)) taz#)))
+            (waz# (f64+ (f64+ (f64* (f64-vec-ref ,bst (fx+ oa# 24)) tax#) (f64* (f64-vec-ref ,bst (fx+ oa# 27)) tay#))
+                    (f64* (f64-vec-ref ,bst (fx+ oa# 30)) taz#)))
+            (wbx# (f64+ (f64+ (f64* (f64-vec-ref ,bst (fx+ ob# 22)) tbx#) (f64* (f64-vec-ref ,bst (fx+ ob# 25)) tby#))
+                    (f64* (f64-vec-ref ,bst (fx+ ob# 28)) tbz#)))
+            (wby# (f64+ (f64+ (f64* (f64-vec-ref ,bst (fx+ ob# 23)) tbx#) (f64* (f64-vec-ref ,bst (fx+ ob# 26)) tby#))
+                    (f64* (f64-vec-ref ,bst (fx+ ob# 29)) tbz#)))
+            (wbz# (f64+ (f64+ (f64* (f64-vec-ref ,bst (fx+ ob# 24)) tbx#) (f64* (f64-vec-ref ,bst (fx+ ob# 27)) tby#))
+                    (f64* (f64-vec-ref ,bst (fx+ ob# 30)) tbz#)))
+            (k# (f64+ (f64+ (f64+ (f64* nx# (f64+ vax# vbx#)) (f64* ny# (f64+ vay# vby#))) (f64* nz# (f64+ vaz# vbz#)))
+                  (f64+ (f64+ (f64+ (f64* tax# wax#) (f64* tay# way#)) (f64* taz# waz#))
+                        (f64+ (f64+ (f64* tbx# wbx#) (f64* tby# wby#)) (f64* tbz# wbz#)))))
+            ((b1# !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set b0# o# nx#) (fx+ o# 1) ny#) (fx+ o# 2) nz#))
+            ((b2# !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set b1# (fx+ o# 3) tax#) (fx+ o# 4) tay#) (fx+ o# 5) taz#))
+            ((b3# !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set b2# (fx+ o# 6) tbx#) (fx+ o# 7) tby#) (fx+ o# 8) tbz#))
+            ((b4# !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set b3# (fx+ o# 9) wax#) (fx+ o# 10) way#) (fx+ o# 11) waz#))
+            ((b5# !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set b4# (fx+ o# 12) wbx#) (fx+ o# 13) wby#) (fx+ o# 14) wbz#)))
+       (f64-vec-set b5# ,kslot k#)))
+
+  ;; Inline quaternion rotation of (vx, vy, vz) by quat stored at bst[qo..qo+3], binding (rx, ry, rz).
+  (defmacro rot-q-m (bst qo vx vy vz rx ry rz body)
+    `(let* ((_qw (f64-vec-ref ,bst ,qo)) (_qx (f64-vec-ref ,bst (fx+ ,qo 1)))
+            (_qy (f64-vec-ref ,bst (fx+ ,qo 2))) (_qz (f64-vec-ref ,bst (fx+ ,qo 3)))
+            (_vx ,vx) (_vy ,vy) (_vz ,vz)
+            (_tx (f64* (f64- (f64* _qy _vz) (f64* _qz _vy)) 2.0))
+            (_ty (f64* (f64- (f64* _qz _vx) (f64* _qx _vz)) 2.0))
+            (_tz (f64* (f64- (f64* _qx _vy) (f64* _qy _vx)) 2.0))
+            (,rx (f64+ (f64+ _vx (f64* _tx _qw)) (f64- (f64* _qy _tz) (f64* _qz _ty))))
+            (,ry (f64+ (f64+ _vy (f64* _ty _qw)) (f64- (f64* _qz _tx) (f64* _qx _tz))))
+            (,rz (f64+ (f64+ _vz (f64* _tz _qw)) (f64- (f64* _qx _ty) (f64* _qy _tx)))))
+       ,body))
+
+  ;; Inline inverse quaternion rotation of (vx, vy, vz) by quat at bst[qo..qo+3], binding (rx, ry, rz).
+  (defmacro unrot-q-m (bst qo vx vy vz rx ry rz body)
+    `(let* ((_qw (f64-vec-ref ,bst ,qo)) (_qx (f64* (f64-vec-ref ,bst (fx+ ,qo 1)) -1.0))
+            (_qy (f64* (f64-vec-ref ,bst (fx+ ,qo 2)) -1.0)) (_qz (f64* (f64-vec-ref ,bst (fx+ ,qo 3)) -1.0))
+            (_vx ,vx) (_vy ,vy) (_vz ,vz)
+            (_tx (f64* (f64- (f64* _qy _vz) (f64* _qz _vy)) 2.0))
+            (_ty (f64* (f64- (f64* _qz _vx) (f64* _qx _vz)) 2.0))
+            (_tz (f64* (f64- (f64* _qx _vy) (f64* _qy _vx)) 2.0))
+            (,rx (f64+ (f64+ _vx (f64* _tx _qw)) (f64- (f64* _qy _tz) (f64* _qz _ty))))
+            (,ry (f64+ (f64+ _vy (f64* _ty _qw)) (f64- (f64* _qz _tx) (f64* _qx _tz))))
+            (,rz (f64+ (f64+ _vz (f64* _tz _qw)) (f64- (f64* _qx _ty) (f64* _qy _tx)))))
+       ,body))
+
+  ;; Inline point-constraint axis write from scalar normal (nx,ny,nz) and arms (rax..rbz).
+  (defmacro store-pt-s (buf o kslot bst oa ob nx ny nz rax ray raz rbx rby rbz)
+    `(store-axis-flat ,buf ,o ,kslot ,bst ,oa ,ob ,nx ,ny ,nz
+       (f64- (f64* ,ray ,nz) (f64* ,raz ,ny)) (f64- (f64* ,raz ,nx) (f64* ,rax ,nz)) (f64- (f64* ,rax ,ny) (f64* ,ray ,nx))
+       (f64- (f64* ,rby ,nz) (f64* ,rbz ,ny)) (f64- (f64* ,rbz ,nx) (f64* ,rbx ,nz)) (f64- (f64* ,rbx ,ny) (f64* ,rby ,nx))))
+
+  ;; Count exact total bilateral joint rows from flat jmeta.
+  (def- count-jrows ((jmeta i32-vec) (i i64) (nj i64) (acc i64)) -> i64
+    (if (fx>= i nj) acc
+      (count-jrows jmeta (fx+ i 1) nj (fx+ acc (if (fx= (i32-vec-ref jmeta (fx+ (fx* i 3) 2)) 1) 5 3)))))
+
+  ;; Choose reproducible tangent direction in registers matching (q/unit-or (q/cross n ex/ey) ez) bit-for-bit (incl. -0.0).
+  (def- tangent-v ((nx f64) (ny f64) (nz f64)) -> q/V3
+    (let* ((ex-p (f64< (fabs nx) 0.5773502691896258))
+           (bx (if ex-p 1.0 0.0)) (by (if ex-p 0.0 1.0))
+           (cx (f64- (f64* ny 0.0) (f64* nz by)))
+           (cy (f64- (f64* nz bx) (f64* nx 0.0)))
+           (cz (f64- (f64* nx by) (f64* ny bx)))
+           (n2 (f64+ (f64+ (f64* cx cx) (f64* cy cy)) (f64* cz cz))))
+      (if (and (f64> n2 1.0e-300) (ffin? n2))
+        (let ((s (f64/ 1.0 (f64sqrt n2)))) (q/make-v3 (f64* cx s) (f64* cy s) (f64* cz s)))
+        (q/unit-or (q/make-v3 cx cy cz) (q/ez)))))
+
+  ;; Inline tangent computation in registers matching (q/unit-or (q/cross n ex/ey) ez) bit-for-bit (incl. -0.0, zero V3 alloc).
+  (defmacro with-tangent-m (nx ny nz ux uy uz body)
+    `(let* ((_tnx ,nx) (_tny ,ny) (_tnz ,nz)
+            (_tex (f64< (fabs _tnx) 0.5773502691896258))
+            (_tbx (if _tex 1.0 0.0)) (_tby (if _tex 0.0 1.0))
+            (_tcx (f64- (f64* _tny 0.0) (f64* _tnz _tby)))
+            (_tcy (f64- (f64* _tnz _tbx) (f64* _tnx 0.0)))
+            (_tcz (f64- (f64* _tnx _tby) (f64* _tny _tbx)))
+            (_tn2 (f64+ (f64+ (f64* _tcx _tcx) (f64* _tcy _tcy)) (f64* _tcz _tcz)))
+            (_tok (and (f64> _tn2 1.0e-300) (ffin? _tn2)))
+            (_ts (if _tok (f64/ 1.0 (f64sqrt _tn2)) 0.0))
+            (_tfb (if _tok (q/ez) (q/unit-or (q/make-v3 _tcx _tcy _tcz) (q/ez))))
+            (,ux (if _tok (f64* _tcx _ts) (q/v3-x _tfb)))
+            (,uy (if _tok (f64* _tcy _ts) (q/v3-y _tfb)))
+            (,uz (if _tok (f64* _tcz _ts) (q/v3-z _tfb))))
+       ,body))
+
+  ;; Fill all bilateral joint rows (19 lanes/row) into (jidx, jrow, st[jbase..], jspan) linearly, then chain to contacts.
+  (def- fill-joints-flat ((w World) (jmeta i32-vec) (jgeo f64-vec) (dt f64) (ratio f64) (iters i64) (ng i64) (npts i64)
+                          (gmeta i32-vec) (hnorm f64-vec) (hpts f64-vec) (nj i64) (njr i64) (jbase i64) (cbase i64)
+                          (i i64) (r i64) (jidx !i32-vec) (jrow !f64-vec) (st !f64-vec) (jspan !i32-vec)) -> (r/Result World str)
+    (if (fx>= i nj)
+      (fill-cgroups-start (make-stepctx w dt ratio iters ng npts gmeta hnorm hpts nj njr jbase cbase jidx jrow jspan) st)
+      (let* ((bst (world-bstate w)) (jcdata (world-jcdata w))
+             (m3 (fx* i 3)) (ai (i32-vec-ref jmeta m3)) (bi (i32-vec-ref jmeta (fx+ m3 1)))
+             (hinge (fx= (i32-vec-ref jmeta (fx+ m3 2)) 1))
+             (oa (fx* ai 36)) (ob (fx* bi 36)) (a12 (fx* ai 12)) (b12 (fx* bi 12))
+             (ima (f64-vec-ref bst (fx+ oa 13))) (imb (f64-vec-ref bst (fx+ ob 13)))
+             (flg (fx+ (if (f64= ima 0.0) 0 1) (if (f64= imb 0.0) 0 2)))
+             (g12 (fx* i 12)) (i4 (fxshl r 2)) (o0 (fx* r 19)) (o1 (fx+ o0 19)) (o2 (fx+ o1 19))
+             (has-c (fx> (len jcdata) 0)) (jc6 (fx* i 6)) (i2 (fxshl i 1))
+             ((ji1 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set jidx i4 a12) (fx+ i4 1) b12) (fx+ i4 2) flg) (fx+ i4 3) 0))
+             ((ji2 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set ji1 (fx+ i4 4) a12) (fx+ i4 5) b12) (fx+ i4 6) flg) (fx+ i4 7) 1))
+             ((ji3 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set ji2 (fx+ i4 8) a12) (fx+ i4 9) b12) (fx+ i4 10) flg) (fx+ i4 11) 2)))
+        (rot-q-m bst (fx+ oa 3) (f64-vec-ref jgeo g12) (f64-vec-ref jgeo (fx+ g12 1)) (f64-vec-ref jgeo (fx+ g12 2)) rax ray raz
+          (rot-q-m bst (fx+ ob 3) (f64-vec-ref jgeo (fx+ g12 3)) (f64-vec-ref jgeo (fx+ g12 4)) (f64-vec-ref jgeo (fx+ g12 5)) rbx rby rbz
+            (let* ((ex (f64+ (f64- (f64-vec-ref bst ob) (f64-vec-ref bst oa)) (f64- rbx rax)))
+                   (ey (f64+ (f64- (f64-vec-ref bst (fx+ ob 1)) (f64-vec-ref bst (fx+ oa 1))) (f64- rby ray)))
+                   (ez (f64+ (f64- (f64-vec-ref bst (fx+ ob 2)) (f64-vec-ref bst (fx+ oa 2))) (f64- rbz raz)))
+                   ((jr0 !f64-vec) (store-pt-s jrow o0 (fx+ o0 17) bst oa ob 1.0 0.0 0.0 rax ray raz rbx rby rbz))
+                   (mk0 (inv-km (f64-vec-ref jr0 (fx+ o0 17))))
+                   ((jr1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set jr0 (fx+ o0 15) ima) (fx+ o0 16) imb)
+                                     (fx+ o0 17) mk0) (fx+ o0 18) (fclamp (f64/ (f64* -0.25 ex) dt) -20.0 20.0)))
+                   ((jr2 !f64-vec) (store-pt-s jr1 o1 (fx+ o1 17) bst oa ob 0.0 1.0 0.0 rax ray raz rbx rby rbz))
+                   (mk1 (inv-km (f64-vec-ref jr2 (fx+ o1 17))))
+                   ((jr3 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set jr2 (fx+ o1 15) ima) (fx+ o1 16) imb)
+                                     (fx+ o1 17) mk1) (fx+ o1 18) (fclamp (f64/ (f64* -0.25 ey) dt) -20.0 20.0)))
+                   ((jr4 !f64-vec) (store-pt-s jr3 o2 (fx+ o2 17) bst oa ob 0.0 0.0 1.0 rax ray raz rbx rby rbz))
+                   (mk2 (inv-km (f64-vec-ref jr4 (fx+ o2 17))))
+                   ((jr5 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set jr4 (fx+ o2 15) ima) (fx+ o2 16) imb)
+                                     (fx+ o2 17) mk2) (fx+ o2 18) (fclamp (f64/ (f64* -0.25 ez) dt) -20.0 20.0)))
+                   ((st1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set st (fx+ jbase r)
+                                     (if has-c (f64* (f64-vec-ref jcdata jc6) ratio) 0.0))
+                                     (fx+ jbase (fx+ r 1)) (if has-c (f64* (f64-vec-ref jcdata (fx+ jc6 1)) ratio) 0.0))
+                                     (fx+ jbase (fx+ r 2)) (if has-c (f64* (f64-vec-ref jcdata (fx+ jc6 2)) ratio) 0.0))))
+              (if (not hinge)
+                (fill-joints-flat w jmeta jgeo dt ratio iters ng npts gmeta hnorm hpts nj njr jbase cbase (fx+ i 1) (fx+ r 3) ji3 jr5 st1
+                  (i32-vec-set (i32-vec-set jspan i2 r) (fx+ i2 1) (fx+ r 3)))
+                (rot-q-m bst (fx+ oa 3) (f64-vec-ref jgeo (fx+ g12 6)) (f64-vec-ref jgeo (fx+ g12 7)) (f64-vec-ref jgeo (fx+ g12 8)) uax uay uaz
+                  (rot-q-m bst (fx+ ob 3) (f64-vec-ref jgeo (fx+ g12 9)) (f64-vec-ref jgeo (fx+ g12 10)) (f64-vec-ref jgeo (fx+ g12 11)) ubx uby ubz
+                    (let* ((u0 (tangent-v uax uay uaz)) (ux (q/v3-x u0)) (uy (q/v3-y u0)) (uz (q/v3-z u0))
+                           (vx (f64- (f64* uay uz) (f64* uaz uy))) (vy (f64- (f64* uaz ux) (f64* uax uz))) (vz (f64- (f64* uax uy) (f64* uay ux)))
+                           (xx (f64- (f64* uay ubz) (f64* uaz uby))) (xy (f64- (f64* uaz ubx) (f64* uax ubz))) (xz (f64- (f64* uax uby) (f64* uay ubx)))
+                           (ev (if (f64< (f64+ (f64+ (f64* uax ubx) (f64* uay uby)) (f64* uaz ubz)) 0.0)
+                                 (q/unit-or (q/make-v3 xx xy xz) u0) (q/make-v3 xx xy xz)))
+                           (evx (q/v3-x ev)) (evy (q/v3-y ev)) (evz (q/v3-z ev))
+                           (su (if has-c (f64* (f64+ (f64+ (f64* (f64-vec-ref jcdata (fx+ jc6 3)) ux)
+                                                           (f64* (f64-vec-ref jcdata (fx+ jc6 4)) uy))
+                                                     (f64* (f64-vec-ref jcdata (fx+ jc6 5)) uz)) ratio) 0.0))
+                           (sv (if has-c (f64* (f64+ (f64+ (f64* (f64-vec-ref jcdata (fx+ jc6 3)) vx)
+                                                           (f64* (f64-vec-ref jcdata (fx+ jc6 4)) vy))
+                                                     (f64* (f64-vec-ref jcdata (fx+ jc6 5)) vz)) ratio) 0.0))
+                           (o3 (fx+ o0 57)) (o4 (fx+ o3 19))
+                           ((ji4 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set ji3 (fx+ i4 12) a12) (fx+ i4 13) b12) (fx+ i4 14) flg) (fx+ i4 15) -1))
+                           ((ji5 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set ji4 (fx+ i4 16) a12) (fx+ i4 17) b12) (fx+ i4 18) flg) (fx+ i4 19) -1))
+                           ((jr6 !f64-vec) (store-axis-flat jr5 o3 (fx+ o3 17) bst oa ob 0.0 0.0 0.0 ux uy uz ux uy uz))
+                           (mk3 (inv-km (f64-vec-ref jr6 (fx+ o3 17))))
+                           ((jr7 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set jr6 (fx+ o3 15) ima) (fx+ o3 16) imb)
+                                             (fx+ o3 17) mk3)
+                                             (fx+ o3 18) (fclamp (f64/ (f64* -0.25 (f64+ (f64+ (f64* evx ux) (f64* evy uy)) (f64* evz uz))) dt) -20.0 20.0)))
+                           ((jr8 !f64-vec) (store-axis-flat jr7 o4 (fx+ o4 17) bst oa ob 0.0 0.0 0.0 vx vy vz vx vy vz))
+                           (mk4 (inv-km (f64-vec-ref jr8 (fx+ o4 17))))
+                           ((jr9 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set jr8 (fx+ o4 15) ima) (fx+ o4 16) imb)
+                                             (fx+ o4 17) mk4)
+                                             (fx+ o4 18) (fclamp (f64/ (f64* -0.25 (f64+ (f64+ (f64* evx vx) (f64* evy vy)) (f64* evz vz))) dt) -20.0 20.0)))
+                           ((st2 !f64-vec) (f64-vec-set (f64-vec-set st1 (fx+ jbase (fx+ r 3)) su) (fx+ jbase (fx+ r 4)) sv)))
+                      (fill-joints-flat w jmeta jgeo dt ratio iters ng npts gmeta hnorm hpts nj njr jbase cbase (fx+ i 1) (fx+ r 5) ji5 jr9 st2
+                        (i32-vec-set (i32-vec-set jspan i2 r) (fx+ i2 1) (fx+ r 5)))))))))))))
+
+  ;; Find nearest unused cached point in cdata[clo..chi-1] matching (nx,ny,nz,pax..pbz) within 0.0018 (returns index or -1).
+  (def- match-cached-flat ((cdata &f64-vec) (clo i64) (chi i64) (used i64)
+                           (nx f64) (ny f64) (nz f64) (pax f64) (pay f64) (paz f64) (pbx f64) (pby f64) (pbz f64)
+                           (k i64) (best i64) (bd f64)) -> i64
+    (if (fx>= k chi) best
+      (let ((bit (fxshl 1 (fx- k clo))))
+        (if (not (fx= (fxand used bit) 0))
+          (match-cached-flat cdata clo chi used nx ny nz pax pay paz pbx pby pbz (fx+ k 1) best bd)
+          (let* ((d (fx* k 13))
+                 (nd (f64+ (f64+ (f64* nx (f64-vec-ref cdata (fx+ d 6))) (f64* ny (f64-vec-ref cdata (fx+ d 7))))
+                           (f64* nz (f64-vec-ref cdata (fx+ d 8))))))
+            (if (f64< nd 0.95)
+              (match-cached-flat cdata clo chi used nx ny nz pax pay paz pbx pby pbz (fx+ k 1) best bd)
+              (let* ((dax (f64- pax (f64-vec-ref cdata d))) (day (f64- pay (f64-vec-ref cdata (fx+ d 1)))) (daz (f64- paz (f64-vec-ref cdata (fx+ d 2))))
+                     (dbx (f64- pbx (f64-vec-ref cdata (fx+ d 3)))) (dby (f64- pby (f64-vec-ref cdata (fx+ d 4)))) (dbz (f64- pbz (f64-vec-ref cdata (fx+ d 5))))
+                     (s (f64+ (f64+ (f64+ (f64* dax dax) (f64* day day)) (f64* daz daz))
+                              (f64+ (f64+ (f64* dbx dbx) (f64* dby dby)) (f64* dbz dbz)))))
+                (if (f64< s bd)
+                  (match-cached-flat cdata clo chi used nx ny nz pax pay paz pbx pby pbz (fx+ k 1) k s)
+                  (match-cached-flat cdata clo chi used nx ny nz pax pay paz pbx pby pbz (fx+ k 1) best bd)))))))))
+
+  ;; Prepare all contact points pi..pend-1 of group gi using compact StepCtx and 11-float gbuf (eliminates 36 TLS arg spills).
+  ;; gbuf lanes: 0..1 mu/e, 2..4 n, 5..7 u, 8..10 v; gmeta[4*gi..] gives ai/bi; gbuf[11..12] hold clo/chi.
+  (def- fill-cpts-flat ((ctx StepCtx) (gi i64) (oa i64) (ob i64) (flg i64) (used i64) (pi i64) (pend i64)
+                        (gbuf !f64-vec) (cidx !i32-vec) (crow !f64-vec) (st !f64-vec) (ccache !f64-vec)) -> (r/Result World str)
+    (if (fx>= pi pend)
+      (fill-cgroups-flat ctx (fx+ gi 1) gbuf cidx crow st ccache)
+      (let* ((w (stepctx-w ctx)) (bst (world-bstate w)) (cdata (world-cdata w)) (hpts (stepctx-hpts ctx))
+             (dt (stepctx-dt ctx)) (ratio (stepctx-ratio ctx)) (cbase (stepctx-cbase ctx))
+             (mu (f64-vec-ref gbuf 0)) (e (f64-vec-ref gbuf 1))
+             (nx (f64-vec-ref gbuf 2)) (ny (f64-vec-ref gbuf 3)) (nz (f64-vec-ref gbuf 4))
+             (ux (f64-vec-ref gbuf 5)) (uy (f64-vec-ref gbuf 6)) (uz (f64-vec-ref gbuf 7))
+             (vx (f64-vec-ref gbuf 8)) (vy (f64-vec-ref gbuf 9)) (vz (f64-vec-ref gbuf 10))
+             (clo (f64->int (f64-vec-ref gbuf 11))) (chi (f64->int (f64-vec-ref gbuf 12)))
+             (a12 (f64->int (f64-vec-ref gbuf 13))) (b12 (f64->int (f64-vec-ref gbuf 14)))
+             (h4 (fxshl pi 2)) (yx (f64-vec-ref hpts h4)) (yy (f64-vec-ref hpts (fx+ h4 1)))
+             (yz (f64-vec-ref hpts (fx+ h4 2))) (dep (f64-vec-ref hpts (fx+ h4 3)))
+             (rax (f64- yx (f64-vec-ref bst oa))) (ray (f64- yy (f64-vec-ref bst (fx+ oa 1)))) (raz (f64- yz (f64-vec-ref bst (fx+ oa 2))))
+             (rbx (f64- yx (f64-vec-ref bst ob))) (rby (f64- yy (f64-vec-ref bst (fx+ ob 1)))) (rbz (f64- yz (f64-vec-ref bst (fx+ ob 2)))))
+        (unrot-q-m bst (fx+ oa 3) rax ray raz pax pay paz
+          (unrot-q-m bst (fx+ ob 3) rbx rby rbz pbx pby pbz
+            (let* ((ci0 (if (fx< clo 0) -1 (match-cached-flat cdata clo chi used nx ny nz pax pay paz pbx pby pbz clo -1 0.0018)))
+                   (nused (if (fx< ci0 0) used (fxor used (fxshl 1 (fx- ci0 clo)))))
+                   (o (fx* pi 52)) (i3 (fx* pi 3)) (j4 (fx+ cbase (fxshl pi 2))) (c6 (fx* pi 6))
+                   (ima (f64-vec-ref bst (fx+ oa 13))) (imb (f64-vec-ref bst (fx+ ob 13)))
+                   ((ci1 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set cidx i3 a12) (fx+ i3 1) b12) (fx+ i3 2) flg))
+                   ((cr1 !f64-vec) (store-pt-s crow o (fx+ o 47) bst oa ob nx ny nz rax ray raz rbx rby rbz))
+                   ((cr2 !f64-vec) (store-pt-s cr1 (fx+ o 15) (fx+ o 48) bst oa ob ux uy uz rax ray raz rbx rby rbz))
+                   ((cr3 !f64-vec) (store-pt-s cr2 (fx+ o 30) (fx+ o 49) bst oa ob vx vy vz rax ray raz rbx rby rbz))
+                   (mk (inv-km (f64-vec-ref cr3 (fx+ o 47))))
+                   (mt (inv-km (f64+ (f64-vec-ref cr3 (fx+ o 48)) (f64-vec-ref cr3 (fx+ o 49)))))
+                   (tax (f64- (f64* ray nz) (f64* raz ny))) (tay (f64- (f64* raz nx) (f64* rax nz))) (taz (f64- (f64* rax ny) (f64* ray nx)))
+                   (tbx (f64- (f64* rby nz) (f64* rbz ny))) (tby (f64- (f64* rbz nx) (f64* rbx nz))) (tbz (f64- (f64* rbx ny) (f64* rby nx)))
+                   (inc (f64+ (f64+ (f64+ (f64* nx (f64- (f64-vec-ref bst (fx+ ob 7)) (f64-vec-ref bst (fx+ oa 7))))
+                                          (f64* ny (f64- (f64-vec-ref bst (fx+ ob 8)) (f64-vec-ref bst (fx+ oa 8)))))
+                                    (f64* nz (f64- (f64-vec-ref bst (fx+ ob 9)) (f64-vec-ref bst (fx+ oa 9)))))
+                              (f64- (f64+ (f64+ (f64* tbx (f64-vec-ref bst (fx+ ob 10))) (f64* tby (f64-vec-ref bst (fx+ ob 11))))
+                                          (f64* tbz (f64-vec-ref bst (fx+ ob 12))))
+                                    (f64+ (f64+ (f64* tax (f64-vec-ref bst (fx+ oa 10))) (f64* tay (f64-vec-ref bst (fx+ oa 11))))
+                                          (f64* taz (f64-vec-ref bst (fx+ oa 12)))))))
+                   (tgt (if (fx< ci0 0) (f64* e (fmax 0.0 (f64- 0.0 inc))) 0.0))
+                   (bias (if (f64> tgt 0.0) 0.0 (fmin 10.0 (f64/ (f64* 0.22 (fmax 0.0 (f64- dep 0.0001))) dt))))
+                   (cd (if (fx< ci0 0) 0 (fx* ci0 13)))
+                   (jn (if (fx< ci0 0) 0.0 (f64* (f64-vec-ref cdata (fx+ cd 9)) ratio)))
+                   (jtx (if (fx< ci0 0) 0.0 (f64* (f64-vec-ref cdata (fx+ cd 10)) ratio)))
+                   (jty (if (fx< ci0 0) 0.0 (f64* (f64-vec-ref cdata (fx+ cd 11)) ratio)))
+                   (jtz (if (fx< ci0 0) 0.0 (f64* (f64-vec-ref cdata (fx+ cd 12)) ratio)))
+                   (ju0 (f64+ (f64+ (f64* jtx ux) (f64* jty uy)) (f64* jtz uz)))
+                   (jv0 (f64+ (f64+ (f64* jtx vx) (f64* jty vy)) (f64* jtz vz)))
+                   (f (disk-scalem ju0 jv0 (f64* mu jn)))
+                   ((cr4 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set cr3 (fx+ o 45) ima) (fx+ o 46) imb)
+                                     (fx+ o 47) mk) (fx+ o 48) mt))
+                   ((cr5 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set cr4 (fx+ o 49) tgt) (fx+ o 50) bias) (fx+ o 51) mu))
+                   ((st1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set st j4 jn) (fx+ j4 1) (f64* ju0 f)) (fx+ j4 2) (f64* jv0 f)))
+                   ((cc1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set ccache c6 pax) (fx+ c6 1) pay) (fx+ c6 2) paz))
+                   ((cc2 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set cc1 (fx+ c6 3) pbx) (fx+ c6 4) pby) (fx+ c6 5) pbz)))
+              (fill-cpts-flat ctx gi oa ob flg nused (fx+ pi 1) pend gbuf ci1 cr5 st1 cc2)))))))
+
+  ;; Walk all ng contact groups in gmeta linearly (zero tangent V3 allocs, compact 7-arg signature), then launch PGS.
+  (def- fill-cgroups-flat ((ctx StepCtx) (gi i64) (gbuf !f64-vec)
+                           (cidx !i32-vec) (crow !f64-vec) (st !f64-vec) (ccache !f64-vec)) -> (r/Result World str)
+    (if (fx>= gi (stepctx-ng ctx))
+      (run-pgs-flat ctx cidx crow ccache st)
+      (let* ((w (stepctx-w ctx)) (gmeta (stepctx-gmeta ctx)) (hnorm (stepctx-hnorm ctx))
+             (g4 (fxshl gi 2)) (ai (i32-vec-ref gmeta g4)) (bi (i32-vec-ref gmeta (fx+ g4 1)))
+             (plo (i32-vec-ref gmeta (fx+ g4 2))) (phi (i32-vec-ref gmeta (fx+ g4 3)))
+             (bst (world-bstate w)) (oa (fx* ai 36)) (ob (fx* bi 36))
+             (mu (f64sqrt (f64* (f64-vec-ref bst (fx+ oa 15)) (f64-vec-ref bst (fx+ ob 15)))))
+             (e (fmax (f64-vec-ref bst (fx+ oa 14)) (f64-vec-ref bst (fx+ ob 14))))
+             (flg (fx+ (if (f64= (f64-vec-ref bst (fx+ oa 13)) 0.0) 0 1) (if (f64= (f64-vec-ref bst (fx+ ob 13)) 0.0) 0 2)))
+             (n3 (fx* gi 3)) (nx (f64-vec-ref hnorm n3)) (ny (f64-vec-ref hnorm (fx+ n3 1))) (nz (f64-vec-ref hnorm (fx+ n3 2)))
+             (cg (chash-get (world-chash w) ai bi)) (cspan (world-cspan w))
+             (clo (if (fx< cg 0) -1 (i32-vec-ref cspan (fxshl cg 1))))
+             (chi (if (fx< cg 0) -1 (i32-vec-ref cspan (fx+ (fxshl cg 1) 1)))))
+        (with-tangent-m nx ny nz ux uy uz
+          (let* ((vx (f64- (f64* ny uz) (f64* nz uy))) (vy (f64- (f64* nz ux) (f64* nx uz))) (vz (f64- (f64* nx uy) (f64* ny ux)))
+                 ((g1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set gbuf 0 mu) 1 e) 2 nx) 3 ny) 4 nz))
+                 ((g2 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set g1 5 ux) 6 uy) 7 uz) 8 vx) 9 vy))
+                 ((g3 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set g2 10 vz) 11 (f64 clo))
+                                  12 (f64 chi)) 13 (f64 (fx* ai 12))) 14 (f64 (fx* bi 12)))))
+            (fill-cpts-flat ctx gi oa ob flg 0 plo phi g3 cidx crow st ccache))))))
+
+  ;; Allocate exact-sized compact contact buffers (52 lanes/pt) and launch fill-cgroups-flat (skip gbuf when ng=0).
+  (def- fill-cgroups-start ((ctx StepCtx) (st !f64-vec)) -> (r/Result World str)
+    (let ((npts (stepctx-npts ctx)))
+      (if (fx= (stepctx-ng ctx) 0)
+        (run-pgs-flat ctx (i32-vec-make 0 0) (f64-vec-make 0 0.0) (f64-vec-make 0 0.0) st)
+        (fill-cgroups-flat ctx 0 (f64-vec-make 16 0.0)
+          (i32-vec-make (fx* npts 3) 0) (f64-vec-make (fx* npts 52) 0.0) st (f64-vec-make (fx* npts 6) 0.0)))))
+
+  ;; Populate flat mv[12*i..12*i+5] inside st with gravity-kicked physical velocities directly from bstate (#505 BCE + PWF).
+  (def- kick-flat ((bst &f64-vec) (i i64) (n i64) (ux f64) (uy f64) (uz f64) (st !f64-vec)) -> !f64-vec
+    (if (fx>= i n) st
+      (let ((b36 (fx* i 36)))
+        (if (f64= (f64-vec-ref bst (fx+ b36 13)) 0.0)
+          (kick-flat bst (fx+ i 1) n ux uy uz st)
+          (let* ((o (fx* i 12))
+                 ((s1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set st o (f64+ (f64-vec-ref bst (fx+ b36 7)) ux))
+                                  (fx+ o 1) (f64+ (f64-vec-ref bst (fx+ b36 8)) uy))
+                                  (fx+ o 2) (f64+ (f64-vec-ref bst (fx+ b36 9)) uz))))
+            (kick-flat bst (fx+ i 1) n ux uy uz
+              (f64-vec-set (f64-vec-set (f64-vec-set s1 (fx+ o 3) (f64-vec-ref bst (fx+ b36 10)))
+                (fx+ o 4) (f64-vec-ref bst (fx+ b36 11))) (fx+ o 5) (f64-vec-ref bst (fx+ b36 12)))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 100% Zero-Allocation Single-Workspace Self-Recursive PGS Solver (#505 BCE + PWF)
+  ;; Workspace st !f64-vec layout: [mv (12*nb) | jj (njr) | cj (4*npts)]
+  ;; ---------------------------------------------------------------------------
 
   ;; Inline exact-order relative velocity dot product for a 21-lane Row block at arr[o..o+20].
   (defmacro rel-row (arr o vax vay vaz wax way waz vbx vby vbz wbx wby wbz)
@@ -150,592 +882,510 @@
                                (f64* (f64-vec-ref ,arr (fx+ o# 4)) ,way))
                          (f64* (f64-vec-ref ,arr (fx+ o# 5)) ,waz))))))
 
-  ;; Writes gravity-kicked physical velocity of one dynamic body into mv[o..o+5] using typed V3 params (zero float boxing).
-  (def- kick-body-v ((mv !f64-vec) (o i64) (v q/V3) (w q/V3) (ux f64) (uy f64) (uz f64)) -> !f64-vec
-    (let (((m1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set mv o (f64+ (q/v3-x v) ux))
-                           (fx+ o 1) (f64+ (q/v3-y v) uy)) (fx+ o 2) (f64+ (q/v3-z v) uz))))
-      (f64-vec-set (f64-vec-set (f64-vec-set m1 (fx+ o 3) (q/v3-x w)) (fx+ o 4) (q/v3-y w)) (fx+ o 5) (q/v3-z w))))
+  ;; Inline equal-and-opposite impulse s along compact 15-lane Row arr[o..o+14] using ima/imb.
+  (defmacro apply-st-m (st arr o ima imb aoff boff flg s)
+    `(let* (((_m0 !f64-vec) ,st) (_ao ,aoff) (_bo ,boff) (_ro ,o) (_fl ,flg) (_s ,s))
+       (if (f64= _s 0.0) _m0
+         (let* (((_m1 !f64-vec)
+                 (if (fx= (fxand _fl 1) 0) _m0
+                   (let* ((_ns (f64- 0.0 _s))
+                          (_av0 (f64+ (f64-vec-ref _m0 _ao) (f64* (f64* (f64-vec-ref ,arr _ro) ,ima) _ns)))
+                          (_av1 (f64+ (f64-vec-ref _m0 (fx+ _ao 1)) (f64* (f64* (f64-vec-ref ,arr (fx+ _ro 1)) ,ima) _ns)))
+                          (_av2 (f64+ (f64-vec-ref _m0 (fx+ _ao 2)) (f64* (f64* (f64-vec-ref ,arr (fx+ _ro 2)) ,ima) _ns)))
+                          (_aw0 (f64+ (f64-vec-ref _m0 (fx+ _ao 3)) (f64* (f64-vec-ref ,arr (fx+ _ro 9)) _ns)))
+                          (_aw1 (f64+ (f64-vec-ref _m0 (fx+ _ao 4)) (f64* (f64-vec-ref ,arr (fx+ _ro 10)) _ns)))
+                          (_aw2 (f64+ (f64-vec-ref _m0 (fx+ _ao 5)) (f64* (f64-vec-ref ,arr (fx+ _ro 11)) _ns)))
+                          ((_t1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set _m0 _ao _av0) (fx+ _ao 1) _av1) (fx+ _ao 2) _av2)))
+                     (f64-vec-set (f64-vec-set (f64-vec-set _t1 (fx+ _ao 3) _aw0) (fx+ _ao 4) _aw1) (fx+ _ao 5) _aw2)))))
+           (if (fx= (fxand _fl 2) 0) _m1
+             (let* ((_bv0 (f64+ (f64-vec-ref _m1 _bo) (f64* (f64* (f64-vec-ref ,arr _ro) ,imb) _s)))
+                    (_bv1 (f64+ (f64-vec-ref _m1 (fx+ _bo 1)) (f64* (f64* (f64-vec-ref ,arr (fx+ _ro 1)) ,imb) _s)))
+                    (_bv2 (f64+ (f64-vec-ref _m1 (fx+ _bo 2)) (f64* (f64* (f64-vec-ref ,arr (fx+ _ro 2)) ,imb) _s)))
+                    (_bw0 (f64+ (f64-vec-ref _m1 (fx+ _bo 3)) (f64* (f64-vec-ref ,arr (fx+ _ro 12)) _s)))
+                    (_bw1 (f64+ (f64-vec-ref _m1 (fx+ _bo 4)) (f64* (f64-vec-ref ,arr (fx+ _ro 13)) _s)))
+                    (_bw2 (f64+ (f64-vec-ref _m1 (fx+ _bo 5)) (f64* (f64-vec-ref ,arr (fx+ _ro 14)) _s)))
+                    ((_t2 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set _m1 _bo _bv0) (fx+ _bo 1) _bv1) (fx+ _bo 2) _bv2)))
+               (f64-vec-set (f64-vec-set (f64-vec-set _t2 (fx+ _bo 3) _bw0) (fx+ _bo 4) _bw1) (fx+ _bo 5) _bw2)))))))
 
-  ;; Populates flat mv[12*i..12*i+11] with gravity-kicked physical velocities and zero pseudo velocities.
-  (def- kick-flat ((bs (vec Body)) (i i64) (n i64) (ux f64) (uy f64) (uz f64) (mv !f64-vec)) -> !f64-vec
-    (if (fx= i n) mv
-      (let ((b (at bs i)))
-        (if (fixed? b)
-          (kick-flat bs (fx+ i 1) n ux uy uz mv)
-          (kick-flat bs (fx+ i 1) n ux uy uz (kick-body-v mv (fx* i 12) (body-velocity b) (body-omega b) ux uy uz))))))
+  ;; Warm-start pass over compact 19-lane bilateral joint rows (6 params, self-recursive, 4-lane jidx).
+  (def- pgs-warm-joints ((st !f64-vec) (ji i32-vec) (jr f64-vec) (r i64) (njr i64) (jbase i64)) -> !f64-vec
+    (if (fx>= r njr) st
+      (let* ((i4 (fxshl r 2)) (o (fx* r 19))
+             (a12 (i32-vec-ref ji i4)) (b12 (i32-vec-ref ji (fx+ i4 1))) (flg (i32-vec-ref ji (fx+ i4 2)))
+             (d (f64-vec-ref st (fx+ jbase r))) (ima (f64-vec-ref jr (fx+ o 15))) (imb (f64-vec-ref jr (fx+ o 16))))
+        (pgs-warm-joints (apply-st-m st jr o ima imb a12 b12 flg d) ji jr (fx+ r 1) njr jbase))))
 
-  ;; Prepare only immutable pose data for the broad phase.
+  ;; Warm-start pass over compact 52-lane contact points (6 params, self-recursive).
+  (def- pgs-warm-contacts ((st !f64-vec) (ci i32-vec) (cr f64-vec) (p i64) (npts i64) (cbase i64)) -> !f64-vec
+    (if (fx>= p npts) st
+      (let* ((i3 (fx* p 3)) (o (fx* p 52)) (j4 (fx+ cbase (fxshl p 2)))
+             (a12 (i32-vec-ref ci i3)) (b12 (i32-vec-ref ci (fx+ i3 1))) (flg (i32-vec-ref ci (fx+ i3 2)))
+             (ima (f64-vec-ref cr (fx+ o 45))) (imb (f64-vec-ref cr (fx+ o 46)))
+             (jn (f64-vec-ref st j4)) (ju (f64-vec-ref st (fx+ j4 1))) (jv (f64-vec-ref st (fx+ j4 2)))
+             ((s1 !f64-vec) (apply-st-m st cr o ima imb a12 b12 flg jn))
+             ((s2 !f64-vec) (apply-st-m s1 cr (fx+ o 15) ima imb a12 b12 flg ju))
+             ((s3 !f64-vec) (apply-st-m s2 cr (fx+ o 30) ima imb a12 b12 flg jv)))
+        (pgs-warm-contacts s3 ci cr (fx+ p 1) npts cbase))))
+
+  ;; Gauss-Seidel pass for all-ball scenes (every row is axis-aligned linear X/Y/Z): <= 128 blocks -> #505 BCE + PWF!
+  ;; Exact off-axis +0.0 sign preservation: when d < 0 (nd > 0) body A's two off-axis lanes add +0.0 (and B adds -0.0,
+  ;; bit-identical on finite floats); when d > 0 body B's two off-axis lanes add +0.0 (and A adds -0.0, bit-identical).
+  (def- pgs-gs-joints-lin ((st !f64-vec) (ji i32-vec) (jr f64-vec) (r i64) (njr i64) (jbase i64)) -> !f64-vec
+    (if (fx>= r njr) st
+      (let* ((i4 (fxshl r 2)) (o (fx* r 19))
+             (a12 (i32-vec-ref ji i4)) (b12 (i32-vec-ref ji (fx+ i4 1)))
+             (flg (i32-vec-ref ji (fx+ i4 2))) (ax (i32-vec-ref ji (fx+ i4 3)))
+             (aa (fx+ a12 ax)) (ba (fx+ b12 ax))
+             (va (f64-vec-ref st aa)) (vb (f64-vec-ref st ba))
+             (wax (f64-vec-ref st (fx+ a12 3))) (way (f64-vec-ref st (fx+ a12 4))) (waz (f64-vec-ref st (fx+ a12 5)))
+             (wbx (f64-vec-ref st (fx+ b12 3))) (wby (f64-vec-ref st (fx+ b12 4))) (wbz (f64-vec-ref st (fx+ b12 5)))
+             (rel (f64+ (f64- vb va)
+                    (f64- (f64+ (f64+ (f64* (f64-vec-ref jr (fx+ o 6)) wbx) (f64* (f64-vec-ref jr (fx+ o 7)) wby))
+                                (f64* (f64-vec-ref jr (fx+ o 8)) wbz))
+                          (f64+ (f64+ (f64* (f64-vec-ref jr (fx+ o 3)) wax) (f64* (f64-vec-ref jr (fx+ o 4)) way))
+                                (f64* (f64-vec-ref jr (fx+ o 5)) waz)))))
+             (d (f64* (f64-vec-ref jr (fx+ o 17)) (f64- (f64-vec-ref jr (fx+ o 18)) rel)))
+             (jr-slot (fx+ jbase r)) (nj (f64+ (f64-vec-ref st jr-slot) d))
+             ((s1 !f64-vec) (f64-vec-set st jr-slot nj))
+             ((s2 !f64-vec)
+              (if (or (f64= d 0.0) (fx= (fxand flg 1) 0)) s1
+                (let* ((nd (f64- 0.0 d))
+                       ((t1 !f64-vec) (f64-vec-set s1 aa (f64+ va (f64* (f64-vec-ref jr (fx+ o 15)) nd)))))
+                  (f64-vec-set (f64-vec-set (f64-vec-set t1 (fx+ a12 3) (f64+ wax (f64* (f64-vec-ref jr (fx+ o 9)) nd)))
+                    (fx+ a12 4) (f64+ way (f64* (f64-vec-ref jr (fx+ o 10)) nd)))
+                    (fx+ a12 5) (f64+ waz (f64* (f64-vec-ref jr (fx+ o 11)) nd))))))
+             ((s3 !f64-vec)
+              (if (or (f64= d 0.0) (fx= (fxand flg 2) 0)) s2
+                (let (((t2 !f64-vec) (f64-vec-set s2 ba (f64+ vb (f64* (f64-vec-ref jr (fx+ o 16)) d)))))
+                  (f64-vec-set (f64-vec-set (f64-vec-set t2 (fx+ b12 3) (f64+ wbx (f64* (f64-vec-ref jr (fx+ o 12)) d)))
+                    (fx+ b12 4) (f64+ wby (f64* (f64-vec-ref jr (fx+ o 13)) d)))
+                    (fx+ b12 5) (f64+ wbz (f64* (f64-vec-ref jr (fx+ o 14)) d))))))
+             (dneg (f64< d 0.0)) (zb (if dneg a12 b12))
+             ((s4 !f64-vec)
+              (if (or (f64= d 0.0) (fx= (fxand flg (if dneg 1 2)) 0)) s3
+                (let* ((z1 (fx+ zb (if (fx= ax 0) 1 0))) (z2 (fx+ zb (if (fx= ax 2) 1 2)))
+                       (v1 (f64-vec-ref s3 z1)) (v2 (f64-vec-ref s3 z2)))
+                  (f64-vec-set (f64-vec-set s3 z1 (f64+ v1 0.0)) z2 (f64+ v2 0.0))))))
+        (pgs-gs-joints-lin s4 ji jr (fx+ r 1) njr jbase))))
+
+  ;; General Gauss-Seidel pass over compact 19-lane bilateral joint rows (balls and hinges).
+  (def- pgs-gs-joints ((st !f64-vec) (ji i32-vec) (jr f64-vec) (r i64) (njr i64) (jbase i64)) -> !f64-vec
+    (if (fx>= r njr) st
+      (let* ((i4 (fxshl r 2)) (o (fx* r 19))
+             (a12 (i32-vec-ref ji i4)) (b12 (i32-vec-ref ji (fx+ i4 1))) (flg (i32-vec-ref ji (fx+ i4 2)))
+             (nx (f64-vec-ref jr o)) (ny (f64-vec-ref jr (fx+ o 1))) (nz (f64-vec-ref jr (fx+ o 2)))
+             (vax (f64-vec-ref st a12)) (vay (f64-vec-ref st (fx+ a12 1))) (vaz (f64-vec-ref st (fx+ a12 2)))
+             (wax (f64-vec-ref st (fx+ a12 3))) (way (f64-vec-ref st (fx+ a12 4))) (waz (f64-vec-ref st (fx+ a12 5)))
+             (vbx (f64-vec-ref st b12)) (vby (f64-vec-ref st (fx+ b12 1))) (vbz (f64-vec-ref st (fx+ b12 2)))
+             (wbx (f64-vec-ref st (fx+ b12 3))) (wby (f64-vec-ref st (fx+ b12 4))) (wbz (f64-vec-ref st (fx+ b12 5)))
+             (rel (f64+ (f64+ (f64+ (f64* nx (f64- vbx vax)) (f64* ny (f64- vby vay))) (f64* nz (f64- vbz vaz)))
+                    (f64- (f64+ (f64+ (f64* (f64-vec-ref jr (fx+ o 6)) wbx) (f64* (f64-vec-ref jr (fx+ o 7)) wby))
+                                (f64* (f64-vec-ref jr (fx+ o 8)) wbz))
+                          (f64+ (f64+ (f64* (f64-vec-ref jr (fx+ o 3)) wax) (f64* (f64-vec-ref jr (fx+ o 4)) way))
+                                (f64* (f64-vec-ref jr (fx+ o 5)) waz)))))
+             (d (f64* (f64-vec-ref jr (fx+ o 17)) (f64- (f64-vec-ref jr (fx+ o 18)) rel)))
+             (jr-slot (fx+ jbase r)) (nj (f64+ (f64-vec-ref st jr-slot) d))
+             ((s1 !f64-vec) (f64-vec-set st jr-slot nj))
+             ((s2 !f64-vec)
+              (if (or (f64= d 0.0) (fx= (fxand flg 1) 0)) s1
+                (let* ((nd (f64- 0.0 d)) (ima (f64-vec-ref jr (fx+ o 15)))
+                       ((t1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set s1 a12 (f64+ vax (f64* (f64* nx ima) nd)))
+                                        (fx+ a12 1) (f64+ vay (f64* (f64* ny ima) nd)))
+                                        (fx+ a12 2) (f64+ vaz (f64* (f64* nz ima) nd)))))
+                  (f64-vec-set (f64-vec-set (f64-vec-set t1 (fx+ a12 3) (f64+ wax (f64* (f64-vec-ref jr (fx+ o 9)) nd)))
+                    (fx+ a12 4) (f64+ way (f64* (f64-vec-ref jr (fx+ o 10)) nd)))
+                    (fx+ a12 5) (f64+ waz (f64* (f64-vec-ref jr (fx+ o 11)) nd))))))
+             ((s3 !f64-vec)
+              (if (or (f64= d 0.0) (fx= (fxand flg 2) 0)) s2
+                (let* ((imb (f64-vec-ref jr (fx+ o 16)))
+                       ((t2 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set s2 b12 (f64+ vbx (f64* (f64* nx imb) d)))
+                                        (fx+ b12 1) (f64+ vby (f64* (f64* ny imb) d)))
+                                        (fx+ b12 2) (f64+ vbz (f64* (f64* nz imb) d)))))
+                  (f64-vec-set (f64-vec-set (f64-vec-set t2 (fx+ b12 3) (f64+ wbx (f64* (f64-vec-ref jr (fx+ o 12)) d)))
+                    (fx+ b12 4) (f64+ wby (f64* (f64-vec-ref jr (fx+ o 13)) d)))
+                    (fx+ b12 5) (f64+ wbz (f64* (f64-vec-ref jr (fx+ o 14)) d)))))))
+        (pgs-gs-joints s3 ji jr (fx+ r 1) njr jbase))))
+
+  ;; Inline exact-order relative velocity dot product reusing already-loaded axis direction (dx,dy,dz) (saves 6 loads/pt).
+  (defmacro rel-row-dir (arr o dx dy dz vax vay vaz wax way waz vbx vby vbz wbx wby wbz)
+    `(let ((o# ,o))
+       (f64+ (f64+ (f64+ (f64* ,dx (f64- ,vbx ,vax)) (f64* ,dy (f64- ,vby ,vay))) (f64* ,dz (f64- ,vbz ,vaz)))
+             (f64- (f64+ (f64+ (f64* (f64-vec-ref ,arr (fx+ o# 6)) ,wbx)
+                               (f64* (f64-vec-ref ,arr (fx+ o# 7)) ,wby))
+                         (f64* (f64-vec-ref ,arr (fx+ o# 8)) ,wbz))
+                   (f64+ (f64+ (f64* (f64-vec-ref ,arr (fx+ o# 3)) ,wax)
+                               (f64* (f64-vec-ref ,arr (fx+ o# 4)) ,way))
+                         (f64* (f64-vec-ref ,arr (fx+ o# 5)) ,waz))))))
+
+  ;; Exact zero-delta contact velocity/friction step for the slow path where dn == 0, du == 0, or dv == 0 (preserves -0.0).
+  (def- solve-vel-exact ((st !f64-vec) (ci i32-vec) (cr f64-vec) (p i64) (cbase i64)) -> !f64-vec
+    (let* ((i3 (fx* p 3)) (o (fx* p 52)) (ou (fx+ o 15)) (ov (fx+ o 30)) (j4 (fx+ cbase (fxshl p 2)))
+           (a12 (i32-vec-ref ci i3)) (b12 (i32-vec-ref ci (fx+ i3 1))) (flg (i32-vec-ref ci (fx+ i3 2)))
+           (jn (f64-vec-ref st j4)) (ju (f64-vec-ref st (fx+ j4 1))) (jv (f64-vec-ref st (fx+ j4 2)))
+           (ima (f64-vec-ref cr (fx+ o 45))) (imb (f64-vec-ref cr (fx+ o 46)))
+           (mk (f64-vec-ref cr (fx+ o 47))) (mt (f64-vec-ref cr (fx+ o 48)))
+           (tgt (f64-vec-ref cr (fx+ o 49))) (mu (f64-vec-ref cr (fx+ o 51)))
+           (nx (f64-vec-ref cr o)) (ny (f64-vec-ref cr (fx+ o 1))) (nz (f64-vec-ref cr (fx+ o 2)))
+           (vax (f64-vec-ref st a12)) (vay (f64-vec-ref st (fx+ a12 1))) (vaz (f64-vec-ref st (fx+ a12 2)))
+           (wax (f64-vec-ref st (fx+ a12 3))) (way (f64-vec-ref st (fx+ a12 4))) (waz (f64-vec-ref st (fx+ a12 5)))
+           (vbx (f64-vec-ref st b12)) (vby (f64-vec-ref st (fx+ b12 1))) (vbz (f64-vec-ref st (fx+ b12 2)))
+           (wbx (f64-vec-ref st (fx+ b12 3))) (wby (f64-vec-ref st (fx+ b12 4))) (wbz (f64-vec-ref st (fx+ b12 5)))
+           (rn (rel-row-dir cr o nx ny nz vax vay vaz wax way waz vbx vby vbz wbx wby wbz))
+           (nn (fmax 0.0 (f64+ jn (f64* mk (f64- tgt rn)))))
+           (dn (f64- nn jn)) (ndn (f64- 0.0 dn)) (dn0 (f64= dn 0.0))
+           (vax1 (if dn0 vax (f64+ vax (f64* (f64* nx ima) ndn))))
+           (vay1 (if dn0 vay (f64+ vay (f64* (f64* ny ima) ndn))))
+           (vaz1 (if dn0 vaz (f64+ vaz (f64* (f64* nz ima) ndn))))
+           (wax1 (if dn0 wax (f64+ wax (f64* (f64-vec-ref cr (fx+ o 9)) ndn))))
+           (way1 (if dn0 way (f64+ way (f64* (f64-vec-ref cr (fx+ o 10)) ndn))))
+           (waz1 (if dn0 waz (f64+ waz (f64* (f64-vec-ref cr (fx+ o 11)) ndn))))
+           (vbx1 (if dn0 vbx (f64+ vbx (f64* (f64* nx imb) dn))))
+           (vby1 (if dn0 vby (f64+ vby (f64* (f64* ny imb) dn))))
+           (vbz1 (if dn0 vbz (f64+ vbz (f64* (f64* nz imb) dn))))
+           (wbx1 (if dn0 wbx (f64+ wbx (f64* (f64-vec-ref cr (fx+ o 12)) dn))))
+           (wby1 (if dn0 wby (f64+ wby (f64* (f64-vec-ref cr (fx+ o 13)) dn))))
+           (wbz1 (if dn0 wbz (f64+ wbz (f64* (f64-vec-ref cr (fx+ o 14)) dn))))
+           (ux (f64-vec-ref cr ou)) (uy (f64-vec-ref cr (fx+ ou 1))) (uz (f64-vec-ref cr (fx+ ou 2)))
+           (vx (f64-vec-ref cr ov)) (vy (f64-vec-ref cr (fx+ ov 1))) (vz (f64-vec-ref cr (fx+ ov 2)))
+           (u0 (if (f64= mu 0.0) 0.0
+                 (f64- ju (f64* mt (rel-row-dir cr ou ux uy uz vax1 vay1 vaz1 wax1 way1 waz1 vbx1 vby1 vbz1 wbx1 wby1 wbz1)))))
+           (v0 (if (f64= mu 0.0) 0.0
+                 (f64- jv (f64* mt (rel-row-dir cr ov vx vy vz vax1 vay1 vaz1 wax1 way1 waz1 vbx1 vby1 vbz1 wbx1 wby1 wbz1)))))
+           (sc (disk-scalem u0 v0 (f64* mu nn))) (nu (f64* sc u0)) (nv (f64* sc v0))
+           (du (f64- nu ju)) (ndu (f64- 0.0 du)) (du0 (f64= du 0.0))
+           (dv (f64- nv jv)) (ndv (f64- 0.0 dv)) (dv0 (f64= dv 0.0))
+           (dirty (or (not dn0) (not du0) (not dv0)))
+           ((s1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set st j4 nn) (fx+ j4 1) nu) (fx+ j4 2) nv))
+           ((s2 !f64-vec)
+            (if (or (not dirty) (fx= (fxand flg 1) 0)) s1
+              (let* ((a0u (if du0 vax1 (f64+ vax1 (f64* (f64* ux ima) ndu))))
+                     (a1u (if du0 vay1 (f64+ vay1 (f64* (f64* uy ima) ndu))))
+                     (a2u (if du0 vaz1 (f64+ vaz1 (f64* (f64* uz ima) ndu))))
+                     (a3u (if du0 wax1 (f64+ wax1 (f64* (f64-vec-ref cr (fx+ ou 9)) ndu))))
+                     (a4u (if du0 way1 (f64+ way1 (f64* (f64-vec-ref cr (fx+ ou 10)) ndu))))
+                     (a5u (if du0 waz1 (f64+ waz1 (f64* (f64-vec-ref cr (fx+ ou 11)) ndu))))
+                     (a0 (if dv0 a0u (f64+ a0u (f64* (f64* vx ima) ndv))))
+                     (a1 (if dv0 a1u (f64+ a1u (f64* (f64* vy ima) ndv))))
+                     (a2 (if dv0 a2u (f64+ a2u (f64* (f64* vz ima) ndv))))
+                     (a3 (if dv0 a3u (f64+ a3u (f64* (f64-vec-ref cr (fx+ ov 9)) ndv))))
+                     (a4 (if dv0 a4u (f64+ a4u (f64* (f64-vec-ref cr (fx+ ov 10)) ndv))))
+                     (a5 (if dv0 a5u (f64+ a5u (f64* (f64-vec-ref cr (fx+ ov 11)) ndv))))
+                     ((t1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set s1 a12 a0) (fx+ a12 1) a1) (fx+ a12 2) a2)))
+                (f64-vec-set (f64-vec-set (f64-vec-set t1 (fx+ a12 3) a3) (fx+ a12 4) a4) (fx+ a12 5) a5)))))
+      (if (or (not dirty) (fx= (fxand flg 2) 0)) s2
+        (let* ((b0u (if du0 vbx1 (f64+ vbx1 (f64* (f64* ux imb) du))))
+               (b1u (if du0 vby1 (f64+ vby1 (f64* (f64* uy imb) du))))
+               (b2u (if du0 vbz1 (f64+ vbz1 (f64* (f64* uz imb) du))))
+               (b3u (if du0 wbx1 (f64+ wbx1 (f64* (f64-vec-ref cr (fx+ ou 12)) du))))
+               (b4u (if du0 wby1 (f64+ wby1 (f64* (f64-vec-ref cr (fx+ ou 13)) du))))
+               (b5u (if du0 wbz1 (f64+ wbz1 (f64* (f64-vec-ref cr (fx+ ou 14)) du))))
+               (b0 (if dv0 b0u (f64+ b0u (f64* (f64* vx imb) dv))))
+               (b1 (if dv0 b1u (f64+ b1u (f64* (f64* vy imb) dv))))
+               (b2 (if dv0 b2u (f64+ b2u (f64* (f64* vz imb) dv))))
+               (b3 (if dv0 b3u (f64+ b3u (f64* (f64-vec-ref cr (fx+ ov 12)) dv))))
+               (b4 (if dv0 b4u (f64+ b4u (f64* (f64-vec-ref cr (fx+ ov 13)) dv))))
+               (b5 (if dv0 b5u (f64+ b5u (f64* (f64-vec-ref cr (fx+ ov 14)) dv))))
+               ((t2 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set s2 b12 b0) (fx+ b12 1) b1) (fx+ b12 2) b2)))
+          (f64-vec-set (f64-vec-set (f64-vec-set t2 (fx+ b12 3) b3) (fx+ b12 4) b4) (fx+ b12 5) b5)))))
+
+  ;; Physical velocity + circular Coulomb friction PGS pass over compact 52-lane crow.
+  ;; Fast path keeps ~260 blocks for full graph-coloring RA when dn/du/dv are all non-zero; any zero delta
+  ;; delegates cleanly to solve-vel-exact for 100% IEEE-754 -0.0 bit parity.
+  (def- pgs-contacts-vel ((st !f64-vec) (ci i32-vec) (cr f64-vec) (p i64) (npts i64) (cbase i64)) -> !f64-vec
+    (if (fx>= p npts) st
+      (let* ((i3 (fx* p 3)) (o (fx* p 52)) (ou (fx+ o 15)) (ov (fx+ o 30)) (j4 (fx+ cbase (fxshl p 2)))
+             (a12 (i32-vec-ref ci i3)) (b12 (i32-vec-ref ci (fx+ i3 1))) (flg (i32-vec-ref ci (fx+ i3 2)))
+             (jn (f64-vec-ref st j4)) (ju (f64-vec-ref st (fx+ j4 1))) (jv (f64-vec-ref st (fx+ j4 2)))
+             (ima (f64-vec-ref cr (fx+ o 45))) (imb (f64-vec-ref cr (fx+ o 46)))
+             (mk (f64-vec-ref cr (fx+ o 47))) (mt (f64-vec-ref cr (fx+ o 48)))
+             (tgt (f64-vec-ref cr (fx+ o 49))) (mu (f64-vec-ref cr (fx+ o 51)))
+             (nx (f64-vec-ref cr o)) (ny (f64-vec-ref cr (fx+ o 1))) (nz (f64-vec-ref cr (fx+ o 2)))
+             (vax (f64-vec-ref st a12)) (vay (f64-vec-ref st (fx+ a12 1))) (vaz (f64-vec-ref st (fx+ a12 2)))
+             (wax (f64-vec-ref st (fx+ a12 3))) (way (f64-vec-ref st (fx+ a12 4))) (waz (f64-vec-ref st (fx+ a12 5)))
+             (vbx (f64-vec-ref st b12)) (vby (f64-vec-ref st (fx+ b12 1))) (vbz (f64-vec-ref st (fx+ b12 2)))
+             (wbx (f64-vec-ref st (fx+ b12 3))) (wby (f64-vec-ref st (fx+ b12 4))) (wbz (f64-vec-ref st (fx+ b12 5)))
+             (rn (rel-row-dir cr o nx ny nz vax vay vaz wax way waz vbx vby vbz wbx wby wbz))
+             (nn (fmax 0.0 (f64+ jn (f64* mk (f64- tgt rn)))))
+             (dn (f64- nn jn)))
+        (if (f64= dn 0.0)
+          (pgs-contacts-vel (solve-vel-exact st ci cr p cbase) ci cr (fx+ p 1) npts cbase)
+          (let* ((ndn (f64- 0.0 dn))
+                 (vax1 (f64+ vax (f64* (f64* nx ima) ndn))) (vay1 (f64+ vay (f64* (f64* ny ima) ndn)))
+                 (vaz1 (f64+ vaz (f64* (f64* nz ima) ndn)))
+                 (wax1 (f64+ wax (f64* (f64-vec-ref cr (fx+ o 9)) ndn)))
+                 (way1 (f64+ way (f64* (f64-vec-ref cr (fx+ o 10)) ndn)))
+                 (waz1 (f64+ waz (f64* (f64-vec-ref cr (fx+ o 11)) ndn)))
+                 (vbx1 (f64+ vbx (f64* (f64* nx imb) dn))) (vby1 (f64+ vby (f64* (f64* ny imb) dn)))
+                 (vbz1 (f64+ vbz (f64* (f64* nz imb) dn)))
+                 (wbx1 (f64+ wbx (f64* (f64-vec-ref cr (fx+ o 12)) dn)))
+                 (wby1 (f64+ wby (f64* (f64-vec-ref cr (fx+ o 13)) dn)))
+                 (wbz1 (f64+ wbz (f64* (f64-vec-ref cr (fx+ o 14)) dn)))
+                 (ux (f64-vec-ref cr ou)) (uy (f64-vec-ref cr (fx+ ou 1))) (uz (f64-vec-ref cr (fx+ ou 2)))
+                 (vx (f64-vec-ref cr ov)) (vy (f64-vec-ref cr (fx+ ov 1))) (vz (f64-vec-ref cr (fx+ ov 2)))
+                 (u0 (if (f64= mu 0.0) 0.0
+                       (f64- ju (f64* mt (rel-row-dir cr ou ux uy uz vax1 vay1 vaz1 wax1 way1 waz1 vbx1 vby1 vbz1 wbx1 wby1 wbz1)))))
+                 (v0 (if (f64= mu 0.0) 0.0
+                       (f64- jv (f64* mt (rel-row-dir cr ov vx vy vz vax1 vay1 vaz1 wax1 way1 waz1 vbx1 vby1 vbz1 wbx1 wby1 wbz1)))))
+                 (sc (disk-scalem u0 v0 (f64* mu nn))) (nu (f64* sc u0)) (nv (f64* sc v0))
+                 (du (f64- nu ju)) (dv (f64- nv jv)))
+            (if (or (f64= du 0.0) (f64= dv 0.0))
+              (pgs-contacts-vel (solve-vel-exact st ci cr p cbase) ci cr (fx+ p 1) npts cbase)
+              (let* ((ndu (f64- 0.0 du)) (ndv (f64- 0.0 dv))
+                     ((s1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set st j4 nn) (fx+ j4 1) nu) (fx+ j4 2) nv))
+                     ((s2 !f64-vec)
+                      (if (fx= (fxand flg 1) 0) s1
+                        (let* ((a0 (f64+ (f64+ vax1 (f64* (f64* ux ima) ndu)) (f64* (f64* vx ima) ndv)))
+                               (a1 (f64+ (f64+ vay1 (f64* (f64* uy ima) ndu)) (f64* (f64* vy ima) ndv)))
+                               (a2 (f64+ (f64+ vaz1 (f64* (f64* uz ima) ndu)) (f64* (f64* vz ima) ndv)))
+                               (a3 (f64+ (f64+ wax1 (f64* (f64-vec-ref cr (fx+ ou 9)) ndu)) (f64* (f64-vec-ref cr (fx+ ov 9)) ndv)))
+                               (a4 (f64+ (f64+ way1 (f64* (f64-vec-ref cr (fx+ ou 10)) ndu)) (f64* (f64-vec-ref cr (fx+ ov 10)) ndv)))
+                               (a5 (f64+ (f64+ waz1 (f64* (f64-vec-ref cr (fx+ ou 11)) ndu)) (f64* (f64-vec-ref cr (fx+ ov 11)) ndv)))
+                               ((t1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set s1 a12 a0) (fx+ a12 1) a1) (fx+ a12 2) a2)))
+                          (f64-vec-set (f64-vec-set (f64-vec-set t1 (fx+ a12 3) a3) (fx+ a12 4) a4) (fx+ a12 5) a5))))
+                     ((s3 !f64-vec)
+                      (if (fx= (fxand flg 2) 0) s2
+                        (let* ((b0 (f64+ (f64+ vbx1 (f64* (f64* ux imb) du)) (f64* (f64* vx imb) dv)))
+                               (b1 (f64+ (f64+ vby1 (f64* (f64* uy imb) du)) (f64* (f64* vy imb) dv)))
+                               (b2 (f64+ (f64+ vbz1 (f64* (f64* uz imb) du)) (f64* (f64* vz imb) dv)))
+                               (b3 (f64+ (f64+ wbx1 (f64* (f64-vec-ref cr (fx+ ou 12)) du)) (f64* (f64-vec-ref cr (fx+ ov 12)) dv)))
+                               (b4 (f64+ (f64+ wby1 (f64* (f64-vec-ref cr (fx+ ou 13)) du)) (f64* (f64-vec-ref cr (fx+ ov 13)) dv)))
+                               (b5 (f64+ (f64+ wbz1 (f64* (f64-vec-ref cr (fx+ ou 14)) du)) (f64* (f64-vec-ref cr (fx+ ov 14)) dv)))
+                               ((t2 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set s2 b12 b0) (fx+ b12 1) b1) (fx+ b12 2) b2)))
+                          (f64-vec-set (f64-vec-set (f64-vec-set t2 (fx+ b12 3) b3) (fx+ b12 4) b4) (fx+ b12 5) b5)))))
+                (pgs-contacts-vel s3 ci cr (fx+ p 1) npts cbase))))))))
+
+  ;; Split pseudo-velocity PGS pass over compact 52-lane crow (<128 blocks -> #505 BCE + PWF!, skips zero-bias contacts).
+  (def- pgs-contacts-pos ((st !f64-vec) (ci i32-vec) (cr f64-vec) (p i64) (npts i64) (cbase i64)) -> !f64-vec
+    (if (fx>= p npts) st
+      (let* ((o (fx* p 52)) (bias (f64-vec-ref cr (fx+ o 50))) (j4 (fx+ cbase (fxshl p 2))) (jp (f64-vec-ref st (fx+ j4 3))))
+        (if (and (f64= bias 0.0) (f64= jp 0.0))
+          (pgs-contacts-pos st ci cr (fx+ p 1) npts cbase)
+          (let* ((i3 (fx* p 3)) (pa (fx+ (i32-vec-ref ci i3) 6)) (pb (fx+ (i32-vec-ref ci (fx+ i3 1)) 6))
+                 (flg (i32-vec-ref ci (fx+ i3 2)))
+                 (nx (f64-vec-ref cr o)) (ny (f64-vec-ref cr (fx+ o 1))) (nz (f64-vec-ref cr (fx+ o 2)))
+                 (vax (f64-vec-ref st pa)) (vay (f64-vec-ref st (fx+ pa 1))) (vaz (f64-vec-ref st (fx+ pa 2)))
+                 (wax (f64-vec-ref st (fx+ pa 3))) (way (f64-vec-ref st (fx+ pa 4))) (waz (f64-vec-ref st (fx+ pa 5)))
+                 (vbx (f64-vec-ref st pb)) (vby (f64-vec-ref st (fx+ pb 1))) (vbz (f64-vec-ref st (fx+ pb 2)))
+                 (wbx (f64-vec-ref st (fx+ pb 3))) (wby (f64-vec-ref st (fx+ pb 4))) (wbz (f64-vec-ref st (fx+ pb 5)))
+                 (rel (f64+ (f64+ (f64+ (f64* nx (f64- vbx vax)) (f64* ny (f64- vby vay))) (f64* nz (f64- vbz vaz)))
+                        (f64- (f64+ (f64+ (f64* (f64-vec-ref cr (fx+ o 6)) wbx) (f64* (f64-vec-ref cr (fx+ o 7)) wby))
+                                    (f64* (f64-vec-ref cr (fx+ o 8)) wbz))
+                              (f64+ (f64+ (f64* (f64-vec-ref cr (fx+ o 3)) wax) (f64* (f64-vec-ref cr (fx+ o 4)) way))
+                                    (f64* (f64-vec-ref cr (fx+ o 5)) waz)))))
+                 (np (if (f64= bias 0.0) 0.0 (fmax 0.0 (f64+ jp (f64* (f64-vec-ref cr (fx+ o 47)) (f64- bias rel))))))
+                 (dp (f64- np jp))
+                 ((s1 !f64-vec) (f64-vec-set st (fx+ j4 3) np))
+                 ((s2 !f64-vec)
+                  (if (or (f64= dp 0.0) (fx= (fxand flg 1) 0)) s1
+                    (let* ((ndp (f64- 0.0 dp)) (ima (f64-vec-ref cr (fx+ o 45)))
+                           ((t1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set s1 pa (f64+ vax (f64* (f64* nx ima) ndp)))
+                                            (fx+ pa 1) (f64+ vay (f64* (f64* ny ima) ndp)))
+                                            (fx+ pa 2) (f64+ vaz (f64* (f64* nz ima) ndp)))))
+                      (f64-vec-set (f64-vec-set (f64-vec-set t1 (fx+ pa 3) (f64+ wax (f64* (f64-vec-ref cr (fx+ o 9)) ndp)))
+                        (fx+ pa 4) (f64+ way (f64* (f64-vec-ref cr (fx+ o 10)) ndp)))
+                        (fx+ pa 5) (f64+ waz (f64* (f64-vec-ref cr (fx+ o 11)) ndp))))))
+                 ((s3 !f64-vec)
+                  (if (or (f64= dp 0.0) (fx= (fxand flg 2) 0)) s2
+                    (let* ((imb (f64-vec-ref cr (fx+ o 46)))
+                           ((t2 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set s2 pb (f64+ vbx (f64* (f64* nx imb) dp)))
+                                            (fx+ pb 1) (f64+ vby (f64* (f64* ny imb) dp)))
+                                            (fx+ pb 2) (f64+ vbz (f64* (f64* nz imb) dp)))))
+                      (f64-vec-set (f64-vec-set (f64-vec-set t2 (fx+ pb 3) (f64+ wbx (f64* (f64-vec-ref cr (fx+ o 12)) dp)))
+                        (fx+ pb 4) (f64+ wby (f64* (f64-vec-ref cr (fx+ o 13)) dp)))
+                        (fx+ pb 5) (f64+ wbz (f64* (f64-vec-ref cr (fx+ o 14)) dp)))))))
+            (pgs-contacts-pos s3 ci cr (fx+ p 1) npts cbase))))))
+
+  ;; Run iters full Gauss-Seidel passes on st, using BCE-verified pgs-gs-joints-lin for all-ball worlds.
+  (def- pgs-iters ((st !f64-vec) (ji i32-vec) (jr f64-vec) (njr i64) (jbase i64) (all-ball bool)
+                   (ci i32-vec) (cr f64-vec) (npts i64) (cbase i64) (iters i64)) -> !f64-vec
+    (if (fx<= iters 0) st
+      (let* (((s1 !f64-vec) (cond ((fx= njr 0) st)
+                              (all-ball (pgs-gs-joints-lin st ji jr 0 njr jbase))
+                              (t (pgs-gs-joints st ji jr 0 njr jbase))))
+             ((s2 !f64-vec) (if (fx= npts 0) s1 (pgs-contacts-vel s1 ci cr 0 npts cbase)))
+             ((s3 !f64-vec) (if (fx= npts 0) s2 (pgs-contacts-pos s2 ci cr 0 npts cbase))))
+        (pgs-iters s3 ji jr njr jbase all-ball ci cr npts cbase (fx- iters 1)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Pose integration, bstate update, and step orchestration
+  ;; ---------------------------------------------------------------------------
+
+  ;; Inline three-product dot in exact accumulation order for world tensor R D R^T.
+  (defmacro lin3m (ux uy uz x y z) `(f64+ (f64+ (f64* ,ux ,x) (f64* ,uy ,y)) (f64* ,uz ,z)))
+
+  ;; Write dynamic body's 36 bstate lanes directly from unboxed scalars and bst0 (zero V3/M3 float boxing).
+  (def- write-dyn-bstate ((nbst !f64-vec) (bst0 &f64-vec) (o i64) (px f64) (py f64) (pz f64)
+                          (q1 q/Quat) (vx f64) (vy f64) (vz f64) (w1 q/V3) (same-q bool)) -> !f64-vec
+    (let* ((qw (q/quat-w q1)) (qx (q/quat-x q1)) (qy (q/quat-y q1)) (qz (q/quat-z q1))
+           ((n1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set nbst o px) (fx+ o 1) py) (fx+ o 2) pz))
+           ((n2 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set n1 (fx+ o 3) qw) (fx+ o 4) qx) (fx+ o 5) qy) (fx+ o 6) qz))
+           ((n3 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set n2 (fx+ o 7) vx) (fx+ o 8) vy) (fx+ o 9) vz))
+           ((n4 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set n3 (fx+ o 10) (q/v3-x w1)) (fx+ o 11) (q/v3-y w1)) (fx+ o 12) (q/v3-z w1)))
+           ((n5 !f64-vec) (copy-lanes-loop bst0 n4 (fx+ o 13) (fx+ o 22)))
+           ((n6 !f64-vec) (copy-lanes-loop bst0 n5 (fx+ o 31) (fx+ o 36))))
+      (if same-q
+        (copy-lanes-loop bst0 n6 (fx+ o 22) (fx+ o 31))
+        (let* ((t0y (f64* qz 2.0)) (t0z (f64* (f64- 0.0 qy) 2.0))
+               (r00 (f64+ 1.0 (f64- (f64* qy t0z) (f64* qz t0y))))
+               (r10 (f64+ (f64* t0y qw) (f64- 0.0 (f64* qx t0z))))
+               (r20 (f64+ (f64* t0z qw) (f64* qx t0y)))
+               (t1x (f64* (f64- 0.0 qz) 2.0)) (t1z (f64* qx 2.0))
+               (r01 (f64+ (f64* t1x qw) (f64* qy t1z)))
+               (r11 (f64+ 1.0 (f64- (f64* qz t1x) (f64* qx t1z))))
+               (r21 (f64+ (f64* t1z qw) (f64- 0.0 (f64* qy t1x))))
+               (t2x (f64* qy 2.0)) (t2y (f64* (f64- 0.0 qx) 2.0))
+               (r02 (f64+ (f64* t2x qw) (f64- 0.0 (f64* qz t2y))))
+               (r12 (f64+ (f64* t2y qw) (f64* qz t2x)))
+               (r22 (f64+ 1.0 (f64- (f64* qx t2y) (f64* qy t2x))))
+               (dx (f64-vec-ref bst0 (fx+ o 19))) (dy (f64-vec-ref bst0 (fx+ o 20))) (dz (f64-vec-ref bst0 (fx+ o 21)))
+               (c0x (f64* dx r00)) (c0y (f64* dy r01)) (c0z (f64* dz r02))
+               (c1x (f64* dx r10)) (c1y (f64* dy r11)) (c1z (f64* dz r12))
+               (c2x (f64* dx r20)) (c2y (f64* dy r21)) (c2z (f64* dz r22))
+               ((n7 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set n6 (fx+ o 22) (lin3m r00 r01 r02 c0x c0y c0z))
+                                (fx+ o 23) (lin3m r10 r11 r12 c0x c0y c0z)) (fx+ o 24) (lin3m r20 r21 r22 c0x c0y c0z)))
+               ((n8 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set n7 (fx+ o 25) (lin3m r00 r01 r02 c1x c1y c1z))
+                                (fx+ o 26) (lin3m r10 r11 r12 c1x c1y c1z)) (fx+ o 27) (lin3m r20 r21 r22 c1x c1y c1z))))
+          (f64-vec-set (f64-vec-set (f64-vec-set n8 (fx+ o 28) (lin3m r00 r01 r02 c2x c2y c2z))
+            (fx+ o 29) (lin3m r10 r11 r12 c2x c2y c2z)) (fx+ o 30) (lin3m r20 r21 r22 c2x c2y c2z))))))
+
+  ;; Validates and integrates every body from flat st into the next body vector and flat bstate (zero pack-body-lanes boxing).
+  (def- drift-flat ((bs (vec Body)) (bst0 f64-vec) (st f64-vec) (dt f64) (i i64) (n i64)
+                    (out (!vec Body)) (nbst !f64-vec)) -> (r/Result (pair (vec Body) f64-vec) str)
+    (if (fx>= i n) (r/Ok (cons out nbst))
+      (let ((b0 (at bs i)) (b36 (fx* i 36)))
+        (if (fixed? b0)
+          (drift-flat bs bst0 st dt (fx+ i 1) n (put out i b0) (copy-lanes-loop bst0 nbst b36 (fx+ b36 36)))
+          (let* ((o (fx* i 12))
+                 (vx (f64-vec-ref st o)) (vy (f64-vec-ref st (fx+ o 1))) (vz (f64-vec-ref st (fx+ o 2)))
+                 (wx (f64-vec-ref st (fx+ o 3))) (wy (f64-vec-ref st (fx+ o 4))) (wz (f64-vec-ref st (fx+ o 5)))
+                 (pvx (f64-vec-ref st (fx+ o 6))) (pvy (f64-vec-ref st (fx+ o 7))) (pvz (f64-vec-ref st (fx+ o 8)))
+                 (pwx (f64-vec-ref st (fx+ o 9))) (pwy (f64-vec-ref st (fx+ o 10))) (pwz (f64-vec-ref st (fx+ o 11)))
+                 (sx (f64+ wx pwx)) (sy (f64+ wy pwy)) (sz (f64+ wz pwz))
+                 (px (f64+ (f64-vec-ref bst0 b36) (f64* (f64+ vx pvx) dt)))
+                 (py (f64+ (f64-vec-ref bst0 (fx+ b36 1)) (f64* (f64+ vy pvy) dt)))
+                 (pz (f64+ (f64-vec-ref bst0 (fx+ b36 2)) (f64* (f64+ vz pvz) dt)))
+                 (dsx (f64* sx dt)) (dsy (f64* sy dt)) (dsz (f64* sz dt))
+                 (ds2 (f64+ (f64+ (f64* dsx dsx) (f64* dsy dsy)) (f64* dsz dsz))))
+            (if (not (and (fle (fabs vx) 1.0e9) (fle (fabs vy) 1.0e9) (fle (fabs vz) 1.0e9)
+                          (fle (fabs wx) 1.0e9) (fle (fabs wy) 1.0e9) (fle (fabs wz) 1.0e9)
+                          (fle (fabs sx) 1.0e9) (fle (fabs sy) 1.0e9) (fle (fabs sz) 1.0e9)
+                          (fle ds2 1.0)
+                          (fle (fabs px) 1.0e9) (fle (fabs py) 1.0e9) (fle (fabs pz) 1.0e9)))
+              (r/Err "physics3d: integration exceeds numeric or angular step domain")
+              (let* ((q0 (orientation b0)) (ii (body-inertia b0)) (inv (body-inverse b0))
+                     (v (q/make-v3 vx vy vz)) (w (q/make-v3 wx wy wz))
+                     (same-w (and (f64= pwx 0.0) (f64= pwy 0.0) (f64= pwz 0.0)))
+                     (momentum (q/angular-momentum q0 ii w))
+                     (combined (if same-w momentum (q/angular-momentum q0 ii (q/make-v3 sx sy sz))))
+                     (q1 (q/advance-rotation q0 inv combined dt))
+                     (w1 (q/angular-momentum q1 inv momentum)))
+                (if (not (q/bounded-v? w1 1.0e9)) (r/Err "physics3d: angular motion exceeds numeric domain")
+                  (match (c/place (c/collider-shape (body-collider b0)) (q/make-v3 px py pz) q1)
+                    ((r/Err e) (r/Err e))
+                    ((r/Ok co)
+                     (let* ((same-q (eq q1 q0))
+                            (b1 (make-body co v w1 (body-mass b0) (body-im b0) ii inv
+                                  (if same-q (body-iw b0) (q/world-tensor q1 inv))
+                                  (body-restitution b0) (body-friction b0))))
+                       (drift-flat bs bst0 st dt (fx+ i 1) n (put out i b1)
+                         (write-dyn-bstate nbst bst0 b36 px py pz q1 vx vy vz w1 same-q)))))))))))))
+
+  ;; Linear lane copy from src[i..end-1] to dst[i..end-1] (#505 BCE + PWF).
+  (def- copy-lanes-loop ((src &f64-vec) (dst !f64-vec) (i i64) (end i64)) -> !f64-vec
+    (if (fx>= i end) dst (copy-lanes-loop src (f64-vec-set dst i (f64-vec-ref src i)) (fx+ i 1) end)))
+
+  ;; Freeze prepared constraint rows, run zero-alloc single-workspace PGS, integrate poses, and save flat caches.
+  (def- run-pgs-flat ((ctx StepCtx) (cidx i32-vec) (crow f64-vec) (ccache f64-vec) (st !f64-vec)) -> (r/Result World str)
+    (let* ((w (stepctx-w ctx)) (dt (stepctx-dt ctx)) (iters (stepctx-iters ctx))
+           (ng (stepctx-ng ctx)) (npts (stepctx-npts ctx)) (gmeta (stepctx-gmeta ctx))
+           (nj (stepctx-nj ctx)) (njr (stepctx-njr ctx)) (jbase (stepctx-jbase ctx)) (cbase (stepctx-cbase ctx))
+           (jidx (stepctx-jidx ctx)) (jrow (stepctx-jrow ctx)) (jspan (stepctx-jspan ctx))
+           (bs (world-flat w)) (nb (len bs)) (bst (world-bstate w)) (g (world-gravity w))
+           ((st3 !f64-vec) (if (fx= njr 0) st (pgs-warm-joints st jidx jrow 0 njr jbase)))
+           ((st4 !f64-vec) (if (fx= npts 0) st3 (pgs-warm-contacts st3 cidx crow 0 npts cbase)))
+           (st-fin (if (and (fx= njr 0) (fx= npts 0)) st4
+                     (pgs-iters st4 jidx jrow njr jbase (world-all-ball w) cidx crow npts cbase iters))))
+      (match (if (fx= nb 0) (r/Ok (cons bs bst))
+               (drift-flat bs bst st-fin dt 0 nb (vec-make nb (at bs 0)) (f64-vec-make (fx* nb 36) 0.0)))
+        ((r/Err e) (r/Err e))
+        ((r/Ok res)
+         (let* ((next (car res)) (nbst (cdr res))
+                (chash (if (fx= ng 0) (i64-vec-make 0 0)
+                         (let ((cap (next-pow2 8 (fxshl ng 1))))
+                           (build-chash gmeta 0 ng (fx- cap 1) cap (i64-vec-make cap 0)))))
+                (cspan (if (fx= ng 0) (i32-vec-make 0 0) (build-cspan gmeta 0 ng (i32-vec-make (fxshl ng 1) 0))))
+                (cdata (if (fx= npts 0) (f64-vec-make 0 0.0) (build-cdata crow st-fin cbase ccache 0 npts (f64-vec-make (fx* npts 13) 0.0))))
+                (jcdata (if (fx= nj 0) (f64-vec-make 0 0.0) (build-jcdata jspan jrow st-fin jbase 0 nj (f64-vec-make (fx* nj 6) 0.0)))))
+           (r/Ok (make-world (freeze next 0 (pvec-empty)) (world-joints w) g (world-limits w)
+                   chash cspan cdata jcdata dt next nbst (world-skind w) (world-jmeta w) (world-jgeo w)
+                   (world-all-ball w))))))))
+
+  ;; Allocate single packed workspace st, kick body velocities, and chain into flat joint and contact preparation.
+  (def- prep-and-solve ((w World) (dt f64) (ratio f64) (iters i64) (ng i64) (npts i64)
+                        (gmeta i32-vec) (hnorm f64-vec) (hpts f64-vec)) -> (r/Result World str)
+    (let* ((nb (len (world-flat w))) (bst (world-bstate w)) (g (world-gravity w))
+           (js (world-joints w)) (nj (len js))
+           (jm0 (world-jmeta w)) (jg0 (world-jgeo w))
+           (jm (if (and (fx> nj 0) (fx= (len jm0) 0)) (pack-jmeta js 0 nj (i32-vec-make (fx* nj 3) 0)) jm0))
+           (jg (if (and (fx> nj 0) (fx= (len jg0) 0)) (pack-jgeo js 0 nj (f64-vec-make (fx* nj 12) 0.0)) jg0))
+           (njr (count-jrows jm 0 nj 0))
+           (jbase (fx* nb 12)) (cbase (fx+ jbase njr)) (st-len (fx+ cbase (fxshl npts 2)))
+           ((st0 !f64-vec) (kick-flat bst 0 nb (f64* (q/v3-x g) dt) (f64* (q/v3-y g) dt) (f64* (q/v3-z g) dt)
+                             (f64-vec-make st-len 0.0))))
+      (fill-joints-flat w jm jg dt ratio iters ng npts gmeta hnorm hpts nj njr jbase cbase 0 0
+        (i32-vec-make (fxshl njr 2) 0) (f64-vec-make (fx* njr 19) 0.0) st0 (i32-vec-make (fxshl nj 1) 0))))
+
+  ;; Large timestep changes cold-start instead of amplifying old constraint impulses.
+  (def- warm-ratio ((dt f64) (prev f64)) -> f64
+    (if (f64= prev 0.0) 0.0 (let ((r0 (f64/ dt prev))) (if (and (fle 0.5 r0) (fle r0 2.0)) r0 0.0))))
+
+  ;; Charge the worst-case row count for each pass, including warm-start, before preparing rows.
+  (def- solve-room? ((nc i64) (w World) (iters i64)) -> bool
+    (fx<= (fx+ (fx* 4 nc) (fx* 5 (len (world-joints w)))) (fx/ 33554432 (fx+ iters 1))))
+
+  ;; Advance a discrete step or return an error without invalidating the input world.
+  (def p3d-step ((w World) (dt f64) (iters int)) -> (r/Result World str)
+    (cond ((not (and (fle 1.0e-9 dt) (fle dt 1.0) (fixnump iters) (fx> iters 0)
+                     (<= iters (c/physics3dlimits-iterations (world-limits w)))))
+           (r/Err "physics3d: invalid timestep or iteration count"))
+      (t (match (flat-broadphase w)
+           ((r/Err e) (r/Err e))
+           ((r/Ok pairs)
+            (let ((n (narrow iters)) (nc (i32-vec-ref pairs 0)))
+              (if (not (solve-room? nc w n))
+                (r/Err "physics3d: solve work limit")
+                (let ((cap (if (fx< nc 4) 4 nc)))
+                  (narrow-flat w pairs nc dt (warm-ratio dt (world-previous-dt w)) n 0 0 0
+                    (i32-vec-make (fxshl cap 2) 0) (f64-vec-make (fx* cap 3) 0.0) (f64-vec-make (fxshl cap 2) 0.0))))))))))
+
+  ;; Prepare only immutable pose data for diagnostics sharing c/broadphase.
   (def- broad-items ((bs (vec Body)) (i i64) (out (pvec c/BroadItem))) -> (pvec c/BroadItem)
     (if (fx= i (len bs)) out
       (let ((b (at bs i)))
         (broad-items bs (fx+ i 1) (pvec-push out (c/make-broaditem (body-collider b) (fixed? b)))))))
 
-  ;; Choose a reproducible tangent independent of the slip direction, which can vanish at rest.
-  (def- tangent ((n q/V3)) -> q/V3
-    (q/unit-or (q/cross n (if (f64< (fabs (q/v3-x n)) 0.5773502691896258) (q/ex) (q/ey))) (q/ez)))
-
-  ;; Inline unboxed max macro avoiding function-call spills inside hot PGS loops.
-  (defmacro fmaxm (a b) `(let ((a# ,a) (b# ,b)) (if (f64> a# b#) a# b#)))
-  ;; Inline unboxed circular Coulomb disk projection avoiding calls inside solve-contact-one.
-  (defmacro disk-scalem (u v cap)
-    `(let* ((u# ,u) (v# ,v) (c# ,cap) (rr# (f64+ (f64* u# u#) (f64* v# v#))))
-       (if (f64> rr# (f64* c# c#)) (f64/ c# (f64sqrt rr#)) 1.0)))
-
-  ;; Writes a 21-lane Row block into buf[o..o+20] and its raw effective mass k into buf[kslot] with typed V3 inertia cols (0 float boxes).
-  (defmacro store-axis-cols (buf o kslot ima imb ax ay az bx by bz nx ny nz tax tay taz tbx tby tbz)
-    `(let* (((b0# !f64-vec) ,buf) (o# ,o) (ima# ,ima) (imb# ,imb)
-            (nx# ,nx) (ny# ,ny) (nz# ,nz)
-            (tax# ,tax) (tay# ,tay) (taz# ,taz) (tbx# ,tbx) (tby# ,tby) (tbz# ,tbz)
-            (vax# (f64* nx# ima#)) (vay# (f64* ny# ima#)) (vaz# (f64* nz# ima#))
-            (vbx# (f64* nx# imb#)) (vby# (f64* ny# imb#)) (vbz# (f64* nz# imb#))
-            (wax# (f64+ (f64+ (f64* (q/v3-x ,ax) tax#) (f64* (q/v3-x ,ay) tay#)) (f64* (q/v3-x ,az) taz#)))
-            (way# (f64+ (f64+ (f64* (q/v3-y ,ax) tax#) (f64* (q/v3-y ,ay) tay#)) (f64* (q/v3-y ,az) taz#)))
-            (waz# (f64+ (f64+ (f64* (q/v3-z ,ax) tax#) (f64* (q/v3-z ,ay) tay#)) (f64* (q/v3-z ,az) taz#)))
-            (wbx# (f64+ (f64+ (f64* (q/v3-x ,bx) tbx#) (f64* (q/v3-x ,by) tby#)) (f64* (q/v3-x ,bz) tbz#)))
-            (wby# (f64+ (f64+ (f64* (q/v3-y ,bx) tbx#) (f64* (q/v3-y ,by) tby#)) (f64* (q/v3-y ,bz) tbz#)))
-            (wbz# (f64+ (f64+ (f64* (q/v3-z ,bx) tbx#) (f64* (q/v3-z ,by) tby#)) (f64* (q/v3-z ,bz) tbz#)))
-            (k# (f64+ (f64+ (f64+ (f64* nx# (f64+ vax# vbx#)) (f64* ny# (f64+ vay# vby#))) (f64* nz# (f64+ vaz# vbz#)))
-                  (f64+ (f64+ (f64+ (f64* tax# wax#) (f64* tay# way#)) (f64* taz# waz#))
-                        (f64+ (f64+ (f64* tbx# wbx#) (f64* tby# wby#)) (f64* tbz# wbz#)))))
-            ((b1# !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set b0# o# nx#) (fx+ o# 1) ny#) (fx+ o# 2) nz#))
-            ((b2# !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set b1# (fx+ o# 3) tax#) (fx+ o# 4) tay#) (fx+ o# 5) taz#))
-            ((b3# !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set b2# (fx+ o# 6) tbx#) (fx+ o# 7) tby#) (fx+ o# 8) tbz#))
-            ((b4# !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set b3# (fx+ o# 9) vax#) (fx+ o# 10) vay#) (fx+ o# 11) vaz#))
-            ((b5# !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set b4# (fx+ o# 12) vbx#) (fx+ o# 13) vby#) (fx+ o# 14) vbz#))
-            ((b6# !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set b5# (fx+ o# 15) wax#) (fx+ o# 16) way#) (fx+ o# 17) waz#))
-            ((b7# !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set b6# (fx+ o# 18) wbx#) (fx+ o# 19) wby#) (fx+ o# 20) wbz#)))
-       (f64-vec-set b7# ,kslot k#)))
-
-  ;; Writes a point-constraint axis with all V3s as typed params and only 2 f64 params (zero float boxing).
-  (def- store-pt-v ((buf !f64-vec) (o i64) (kslot i64) (ima f64) (imb f64) (n q/V3) (ra q/V3) (rb q/V3)
-                    (ax q/V3) (ay q/V3) (az q/V3) (bx q/V3) (by q/V3) (bz q/V3)) -> !f64-vec
-    (let ((nx (q/v3-x n)) (ny (q/v3-y n)) (nz (q/v3-z n))
-          (rax (q/v3-x ra)) (ray (q/v3-y ra)) (raz (q/v3-z ra))
-          (rbx (q/v3-x rb)) (rby (q/v3-y rb)) (rbz (q/v3-z rb)))
-      (store-axis-cols buf o kslot ima imb ax ay az bx by bz nx ny nz
-        (f64- (f64* ray nz) (f64* raz ny)) (f64- (f64* raz nx) (f64* rax nz)) (f64- (f64* rax ny) (f64* ray nx))
-        (f64- (f64* rby nz) (f64* rbz ny)) (f64- (f64* rbz nx) (f64* rbx nz)) (f64- (f64* rbx ny) (f64* rby nx)))))
-
-  ;; Writes an angular-only hinge swing axis with typed V3 params and only 2 f64 params (zero float boxing).
-  (def- store-ang-v ((buf !f64-vec) (o i64) (kslot i64) (ima f64) (imb f64) (u q/V3)
-                     (ax q/V3) (ay q/V3) (az q/V3) (bx q/V3) (by q/V3) (bz q/V3)) -> !f64-vec
-    (let ((ux (q/v3-x u)) (uy (q/v3-y u)) (uz (q/v3-z u)))
-      (store-axis-cols buf o kslot ima imb ax ay az bx by bz 0.0 0.0 0.0 ux uy uz ux uy uz)))
-
-  ;; Dispatches store-pt-v unpacking M3 columns into typed V3 parameters.
-  (def- store-point-axis ((buf !f64-vec) (o i64) (kslot i64) (a Body) (b Body) (n q/V3) (ra q/V3) (rb q/V3)) -> !f64-vec
-    (let ((iwa (body-iw a)) (iwb (body-iw b)))
-      (store-pt-v buf o kslot (body-im a) (body-im b) n ra rb
-        (q/m3-x iwa) (q/m3-y iwa) (q/m3-z iwa) (q/m3-x iwb) (q/m3-y iwb) (q/m3-z iwb))))
-
-  ;; Dispatches store-ang-v unpacking M3 columns into typed V3 parameters.
-  (def- store-ang-axis ((buf !f64-vec) (o i64) (kslot i64) (a Body) (b Body) (u q/V3)) -> !f64-vec
-    (let ((iwa (body-iw a)) (iwb (body-iw b)))
-      (store-ang-v buf o kslot (body-im a) (body-im b) u
-        (q/m3-x iwa) (q/m3-y iwa) (q/m3-z iwa) (q/m3-x iwb) (q/m3-y iwb) (q/m3-z iwb))))
-
-  ;; Warm-start points only when both local anchors remain close and the normal has not rotated much.
-  (def- cache-distance ((c0 Cached) (n q/V3) (pa q/V3) (pb q/V3)) -> f64
-    (if (f64< (q/dot n (cached-normal c0)) 0.95) 1.0e300
-      (f64+ (q/norm2 (q/v- pa (cached-pa c0))) (q/norm2 (q/v- pb (cached-pb c0))))))
-  ;; Select the nearest cached point, with deterministic ties, at most four comparisons.
-  (def- nearest ((xs (list Cached)) (n q/V3) (pa q/V3) (pb q/V3) (best (r/Option Cached)) (d f64)) -> (r/Option Cached)
-    (if (null xs) best
-      (let* ((x (car xs)) (s (cache-distance x n pa pb)))
-        (if (f64< s d) (nearest (cdr xs) n pa pb (r/Some x) s) (nearest (cdr xs) n pa pb best d)))))
-  ;; A cached impulse can seed at most one of the new witnesses.
-  (def- remove-cached ((xs (list Cached)) (c0 Cached)) -> (list Cached)
-    (cond ((null xs) nil) ((eq (car xs) c0) (cdr xs)) (t (cons (car xs) (remove-cached (cdr xs) c0)))))
-
-  ;; Collides every candidate once, collecting non-empty HitPairs and counting exact points and groups.
-  (def- collect-hits ((cs (list c/Candidate)) (hits (list HitPair)) (ng i64) (npts i64)) -> (pair (list HitPair) (pair i64 i64))
-    (if (null cs) (cons (reverse hits) (cons ng npts))
-      (let* ((c0 (car cs)) (m (c/collide (c/candidate-ca c0) (c/candidate-cb c0))) (ps (c/manifold-points m)))
-        (if (null ps) (collect-hits (cdr cs) hits ng npts)
-          (collect-hits (cdr cs) (cons (make-hitpair (narrow (c/candidate-a c0)) (narrow (c/candidate-b c0)) m) hits)
-            (fx+ ng 1) (fx+ npts (len ps)))))))
-
-  ;; Counts exact total bilateral joint rows across all joints in the world.
-  (def- count-joint-rows ((js (vec Joint)) (i i64) (n i64) (acc i64)) -> i64
-    (if (fx= i n) acc
-      (count-joint-rows js (fx+ i 1) n (fx+ acc (if (joint-hinge (at js i)) 5 3)))))
-
-  ;; Correct angular error in the tangent plane; exactly antiparallel axes get a deterministic swing axis.
-  (def- hinge-error ((ua q/V3) (ub q/V3) (t0 q/V3)) -> q/V3
-    (let* ((x (q/cross ua ub)) (d (q/dot ua ub)))
-      (if (f64< d 0.0) (q/unit-or x t0) x)))
-
-  ;; Writes the 3 Cartesian anchor rows of joint i into jrow using typed V3 params (zero float boxing).
-  (def- fill-joint-lin ((jrow !f64-vec) (o0 i64) (a Body) (b Body) (ca q/V3) (cb q/V3) (ra q/V3) (rb q/V3) (dt f64))
-    -> !f64-vec
-    (let* ((o1 (fx+ o0 23)) (o2 (fx+ o1 23))
-           (ex (f64+ (f64- (q/v3-x cb) (q/v3-x ca)) (f64- (q/v3-x rb) (q/v3-x ra))))
-           (ey (f64+ (f64- (q/v3-y cb) (q/v3-y ca)) (f64- (q/v3-y rb) (q/v3-y ra))))
-           (ez (f64+ (f64- (q/v3-z cb) (q/v3-z ca)) (f64- (q/v3-z rb) (q/v3-z ra))))
-           ((jr0 !f64-vec) (store-point-axis jrow o0 (fx+ o0 21) a b (q/ex) ra rb))
-           (mk0 (inv-k (f64-vec-ref jr0 (fx+ o0 21))))
-           ((jr1 !f64-vec) (f64-vec-set (f64-vec-set jr0 (fx+ o0 21) mk0)
-                             (fx+ o0 22) (fclamp (f64/ (f64* -0.25 ex) dt) -20.0 20.0)))
-           ((jr2 !f64-vec) (store-point-axis jr1 o1 (fx+ o1 21) a b (q/ey) ra rb))
-           (mk1 (inv-k (f64-vec-ref jr2 (fx+ o1 21))))
-           ((jr3 !f64-vec) (f64-vec-set (f64-vec-set jr2 (fx+ o1 21) mk1)
-                             (fx+ o1 22) (fclamp (f64/ (f64* -0.25 ey) dt) -20.0 20.0)))
-           ((jr4 !f64-vec) (store-point-axis jr3 o2 (fx+ o2 21) a b (q/ez) ra rb))
-           (mk2 (inv-k (f64-vec-ref jr4 (fx+ o2 21)))))
-      (f64-vec-set (f64-vec-set jr4 (fx+ o2 21) mk2) (fx+ o2 22) (fclamp (f64/ (f64* -0.25 ez) dt) -20.0 20.0))))
-
-  ;; Writes the 3 linear warm-start impulses of joint i into jj using typed V3 clin (zero float boxing).
-  (def- fill-joint-jj ((jj !f64-vec) (r i64) (has-c bool) (clin q/V3) (ratio f64)) -> !f64-vec
-    (let ((sx (if has-c (f64* (q/v3-x clin) ratio) 0.0))
-          (sy (if has-c (f64* (q/v3-y clin) ratio) 0.0))
-          (sz (if has-c (f64* (q/v3-z clin) ratio) 0.0)))
-      (f64-vec-set (f64-vec-set (f64-vec-set jj r sx) (fx+ r 1) sy) (fx+ r 2) sz)))
-
-  ;; Packs all 3 (ball) or 5 (hinge) rows of joint i into flat (jidx, jrow, jj, jspan), then chains to contacts.
-  (def- fill-joints ((w World) (hits (list HitPair)) (ng i64) (npts i64) (dt f64) (ratio f64) (iters i64)
-                     (i i64) (nj i64) (r i64) (jcache (list JointCache))
-                     (jidx !i32-vec) (jrow !f64-vec) (jj !f64-vec) (jspan !i32-vec) (njr i64))
-    -> (r/Result World str)
-    (if (fx= i nj)
-      (fill-contacts-start w hits ng npts dt ratio iters jidx jrow jj jspan njr)
-      (let* ((j (at (world-joints w) i)) (ai (narrow (joint-a j))) (bi (narrow (joint-b j)))
-             (bs (world-flat w)) (a (at bs ai)) (b (at bs bi))
-             (a12 (fx* ai 12)) (b12 (fx* bi 12))
-             (flg (fx+ (if (fixed? a) 0 1) (if (fixed? b) 0 2)))
-             (qa (orientation a)) (qb (orientation b))
-             (ra (q/rotate qa (joint-pa j))) (rb (q/rotate qb (joint-pb j)))
-             (has-c (not (null jcache))) (c0 (if has-c (car jcache) (make-jointcache (q/zero) (q/zero))))
-             (i3 (fx* r 3)) (o0 (fx* r 23))
-             ((ji1 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set jidx i3 a12) (fx+ i3 1) b12) (fx+ i3 2) flg))
-             ((ji2 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set ji1 (fx+ i3 3) a12) (fx+ i3 4) b12) (fx+ i3 5) flg))
-             ((ji3 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set ji2 (fx+ i3 6) a12) (fx+ i3 7) b12) (fx+ i3 8) flg))
-             ((jr5 !f64-vec) (fill-joint-lin jrow o0 a b (center a) (center b) ra rb dt))
-             ((jj1 !f64-vec) (fill-joint-jj jj r has-c (jointcache-linear c0) ratio))
-             (next-c (if has-c (cdr jcache) nil)) (i2 (fxshl i 1)))
-        (if (not (joint-hinge j))
-          (fill-joints w hits ng npts dt ratio iters (fx+ i 1) nj (fx+ r 3) next-c
-            ji3 jr5 jj1 (i32-vec-set (i32-vec-set jspan i2 r) (fx+ i2 1) (fx+ r 3)) njr)
-          (let* ((ua (q/rotate qa (joint-ua j))) (ub (q/rotate qb (joint-ub j)))
-                 (u (tangent ua)) (v (q/cross ua u)) (e (hinge-error ua ub u))
-                 (csw (jointcache-swing c0))
-                 (su (if has-c (f64* (q/dot csw u) ratio) 0.0))
-                 (sv (if has-c (f64* (q/dot csw v) ratio) 0.0))
-                 (o3 (fx+ o0 69)) (o4 (fx+ o3 23))
-                 ((ji4 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set ji3 (fx+ i3 9) a12) (fx+ i3 10) b12) (fx+ i3 11) flg))
-                 ((ji5 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set ji4 (fx+ i3 12) a12) (fx+ i3 13) b12) (fx+ i3 14) flg))
-                 ((jr6 !f64-vec) (store-ang-axis jr5 o3 (fx+ o3 21) a b u))
-                 (mk3 (inv-k (f64-vec-ref jr6 (fx+ o3 21))))
-                 ((jr7 !f64-vec) (f64-vec-set (f64-vec-set jr6 (fx+ o3 21) mk3)
-                                   (fx+ o3 22) (fclamp (f64/ (f64* -0.25 (q/dot e u)) dt) -20.0 20.0)))
-                 ((jr8 !f64-vec) (store-ang-axis jr7 o4 (fx+ o4 21) a b v))
-                 (mk4 (inv-k (f64-vec-ref jr8 (fx+ o4 21))))
-                 ((jr9 !f64-vec) (f64-vec-set (f64-vec-set jr8 (fx+ o4 21) mk4)
-                                   (fx+ o4 22) (fclamp (f64/ (f64* -0.25 (q/dot e v)) dt) -20.0 20.0)))
-                 ((jj2 !f64-vec) (f64-vec-set (f64-vec-set jj1 (fx+ r 3) su) (fx+ r 4) sv)))
-            (fill-joints w hits ng npts dt ratio iters (fx+ i 1) nj (fx+ r 5) next-c
-              ji5 jr9 jj2 (i32-vec-set (i32-vec-set jspan i2 r) (fx+ i2 1) (fx+ r 5)) njr))))))
-
-  ;; Allocates exact-sized flat contact buffers and fills them from the collected HitPairs.
-  (def- fill-contacts-start ((w World) (hits (list HitPair)) (ng i64) (npts i64) (dt f64) (ratio f64) (iters i64)
-                             (jidx i32-vec) (jrow f64-vec) (jj !f64-vec) (jspan i32-vec) (njr i64))
-    -> (r/Result World str)
-    (fill-hit-groups w hits dt ratio iters jidx jrow jj jspan njr ng npts 0 0
-      (i32-vec-make (fx* npts 3) 0) (f64-vec-make (fx* npts 68) 0.0) (f64-vec-make (fxshl npts 2) 0.0)
-      (f64-vec-make (fx* npts 6) 0.0) (i32-vec-make (fxshl ng 2) 0)))
-
-  ;; Evaluates relative incoming point velocity along n with typed V3 parameters (zero float boxing, does not consume cr3).
-  (def- rel-vel-v ((n q/V3) (ra q/V3) (rb q/V3) (va q/V3) (wa q/V3) (vb q/V3) (wb q/V3)) -> f64
-    (let* ((nx (q/v3-x n)) (ny (q/v3-y n)) (nz (q/v3-z n))
-           (rax (q/v3-x ra)) (ray (q/v3-y ra)) (raz (q/v3-z ra))
-           (rbx (q/v3-x rb)) (rby (q/v3-y rb)) (rbz (q/v3-z rb))
-           (tax (f64- (f64* ray nz) (f64* raz ny))) (tay (f64- (f64* raz nx) (f64* rax nz))) (taz (f64- (f64* rax ny) (f64* ray nx)))
-           (tbx (f64- (f64* rby nz) (f64* rbz ny))) (tby (f64- (f64* rbz nx) (f64* rbx nz))) (tbz (f64- (f64* rbx ny) (f64* rby nx))))
-      (f64+ (f64+ (f64+ (f64* nx (f64- (q/v3-x vb) (q/v3-x va)))
-                        (f64* ny (f64- (q/v3-y vb) (q/v3-y va))))
-                  (f64* nz (f64- (q/v3-z vb) (q/v3-z va))))
-            (f64- (f64+ (f64+ (f64* tbx (q/v3-x wb)) (f64* tby (q/v3-y wb))) (f64* tbz (q/v3-z wb)))
-                  (f64+ (f64+ (f64* tax (q/v3-x wa)) (f64* tay (q/v3-y wa))) (f64* taz (q/v3-z wa)))))))
-
-  ;; Writes local contact anchor coordinates (pa, pb) into ccache[c6..c6+5] using typed V3 params (zero float boxing).
-  (def- store-ccache-v ((ccache !f64-vec) (c6 i64) (pa q/V3) (pb q/V3)) -> !f64-vec
-    (let (((cc1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set ccache c6 (q/v3-x pa))
-                            (fx+ c6 1) (q/v3-y pa)) (fx+ c6 2) (q/v3-z pa))))
-      (f64-vec-set (f64-vec-set (f64-vec-set cc1 (fx+ c6 3) (q/v3-x pb)) (fx+ c6 4) (q/v3-y pb)) (fx+ c6 5) (q/v3-z pb))))
-
-  ;; Packs all points of one HitPair into flat contact arrays, matching cached anchors one-to-one.
-  (def- fill-hit-pts ((w World) (rest (list HitPair)) (ps (list c/Contact))
-                      (a Body) (b Body) (a12 i64) (b12 i64) (flg i64)
-                      (n q/V3) (u q/V3) (v q/V3) (mu f64) (e f64)
-                      (dt f64) (ratio f64) (iters i64) (cache (list Cached))
-                      (jidx i32-vec) (jrow f64-vec) (jj !f64-vec) (jspan i32-vec) (njr i64)
-                      (ng i64) (npts i64) (gi i64) (pi i64)
-                      (cidx !i32-vec) (crow !f64-vec) (cj !f64-vec) (ccache !f64-vec) (gmeta !i32-vec))
-    -> (r/Result World str)
-    (if (null ps)
-      (fill-hit-groups w rest dt ratio iters jidx jrow jj jspan njr ng npts gi pi cidx crow cj ccache gmeta)
-      (let* ((x (car ps)) (y (c/contact-point x))
-             (ra (q/v- y (center a))) (rb (q/v- y (center b)))
-             (pa (q/unrotate (orientation a) ra)) (pb (q/unrotate (orientation b) rb))
-             (seed (nearest cache n pa pb (r/None) 0.0018))
-             (next-cache (match seed ((r/None) cache) ((r/Some h) (remove-cached cache h))))
-             (o (fx* pi 68)) (i3 (fx* pi 3)) (j4 (fxshl pi 2)) (c6 (fx* pi 6))
-             ((ci1 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set cidx i3 a12) (fx+ i3 1) b12) (fx+ i3 2) flg))
-             ((cr1 !f64-vec) (store-point-axis crow o (fx+ o 63) a b n ra rb))
-             ((cr2 !f64-vec) (store-point-axis cr1 (fx+ o 21) (fx+ o 64) a b u ra rb))
-             ((cr3 !f64-vec) (store-point-axis cr2 (fx+ o 42) (fx+ o 65) a b v ra rb))
-             (kn (f64-vec-ref cr3 (fx+ o 63))) (ku (f64-vec-ref cr3 (fx+ o 64))) (kv (f64-vec-ref cr3 (fx+ o 65)))
-             (mk (inv-k kn)) (mt (inv-k (f64+ ku kv)))
-             (inc (rel-vel-v n ra rb (body-velocity a) (body-omega a) (body-velocity b) (body-omega b)))
-             (tgt (match seed ((r/None) (f64* e (fmax 0.0 (f64- 0.0 inc)))) ((r/Some _) 0.0)))
-             (bias (if (f64> tgt 0.0) 0.0 (fmin 10.0 (f64/ (f64* 0.22 (fmax 0.0 (f64- (c/contact-depth x) 0.0001))) dt))))
-             (jn (match seed ((r/None) 0.0) ((r/Some h) (f64* (cached-jn h) ratio))))
-             (jt (match seed ((r/None) (q/zero)) ((r/Some h) (q/scale (cached-jt h) ratio))))
-             (ju0 (q/dot jt u)) (jv0 (q/dot jt v)) (f (disk-scale ju0 jv0 (f64* mu jn)))
-             ((cr4 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set cr3 (fx+ o 63) mk) (fx+ o 64) mt) (fx+ o 65) tgt))
-             ((cr5 !f64-vec) (f64-vec-set (f64-vec-set cr4 (fx+ o 66) bias) (fx+ o 67) mu))
-             ((cj1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set cj j4 jn) (fx+ j4 1) (f64* ju0 f)) (fx+ j4 2) (f64* jv0 f)))
-             ((cc2 !f64-vec) (store-ccache-v ccache c6 pa pb)))
-        (fill-hit-pts w rest (cdr ps) a b a12 b12 flg n u v mu e dt ratio iters next-cache
-          jidx jrow jj jspan njr ng npts gi (fx+ pi 1) ci1 cr5 cj1 cc2 gmeta))))
-
-  ;; Packs all HitPairs into flat contact arrays, then launches the zero-allocation PGS solver.
-  (def- fill-hit-groups ((w World) (hits (list HitPair)) (dt f64) (ratio f64) (iters i64)
-                         (jidx i32-vec) (jrow f64-vec) (jj !f64-vec) (jspan i32-vec) (njr i64)
-                         (ng i64) (npts i64) (gi i64) (pi i64)
-                         (cidx !i32-vec) (crow !f64-vec) (cj !f64-vec) (ccache !f64-vec) (gmeta !i32-vec))
-    -> (r/Result World str)
-    (if (null hits)
-      (run-pgs-and-finish w dt iters jidx jrow jj jspan njr ng npts cidx crow cj ccache gmeta)
-      (let* ((hp (car hits)) (ai (hitpair-a hp)) (bi (hitpair-b hp)) (m (hitpair-m hp)) (ps (c/manifold-points m))
-             (bs (world-flat w)) (a (at bs ai)) (b (at bs bi))
-             (k (pair-key ai bi)) (n (c/manifold-normal m)) (u (tangent n)) (v (q/cross n u))
-             (mu (f64sqrt (f64* (body-friction a) (body-friction b))))
-             (e (fmax (body-restitution a) (body-restitution b)))
-             (flg (fx+ (if (fixed? a) 0 1) (if (fixed? b) 0 2)))
-             (g4 (fxshl gi 2)) (end-pt (fx+ pi (len ps)))
-             ((gm0 !i32-vec) (i32-vec-set (i32-vec-set gmeta g4 ai) (fx+ g4 1) bi))
-             ((gm1 !i32-vec) (i32-vec-set (i32-vec-set gm0 (fx+ g4 2) pi) (fx+ g4 3) end-pt)))
-        (fill-hit-pts w (cdr hits) ps a b (fx* ai 12) (fx* bi 12) flg n u v mu e dt ratio iters
-          (get-or (world-cache w) k nil) jidx jrow jj jspan njr ng npts (fx+ gi 1) pi cidx crow cj ccache gm1))))
-
-  ;; ---------------------------------------------------------------------------
-  ;; 100% Zero-Allocation In-Place Projected Gauss-Seidel (PGS) Solver
-  ;; ---------------------------------------------------------------------------
-
-  ;; Applies equal and opposite impulse s along 21-lane Row arr[o..] to mv[aoff..aoff+5] and mv[boff..boff+5].
-  (def- apply-mv ((mv !f64-vec) (arr f64-vec) (o i64) (aoff i64) (boff i64) (flg i64) (s f64)) -> !f64-vec
-    (if (f64= s 0.0) mv
-      (let* (((m1 !f64-vec)
-              (if (fx= (fxand flg 1) 0) mv
-                (let* ((ns (f64- 0.0 s))
-                       (v0 (f64+ (f64-vec-ref mv aoff) (f64* (f64-vec-ref arr (fx+ o 9)) ns)))
-                       (v1 (f64+ (f64-vec-ref mv (fx+ aoff 1)) (f64* (f64-vec-ref arr (fx+ o 10)) ns)))
-                       (v2 (f64+ (f64-vec-ref mv (fx+ aoff 2)) (f64* (f64-vec-ref arr (fx+ o 11)) ns)))
-                       (w0 (f64+ (f64-vec-ref mv (fx+ aoff 3)) (f64* (f64-vec-ref arr (fx+ o 15)) ns)))
-                       (w1 (f64+ (f64-vec-ref mv (fx+ aoff 4)) (f64* (f64-vec-ref arr (fx+ o 16)) ns)))
-                       (w2 (f64+ (f64-vec-ref mv (fx+ aoff 5)) (f64* (f64-vec-ref arr (fx+ o 17)) ns)))
-                       ((t1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set mv aoff v0) (fx+ aoff 1) v1) (fx+ aoff 2) v2)))
-                  (f64-vec-set (f64-vec-set (f64-vec-set t1 (fx+ aoff 3) w0) (fx+ aoff 4) w1) (fx+ aoff 5) w2)))))
-        (if (fx= (fxand flg 2) 0) m1
-          (let* ((v0 (f64+ (f64-vec-ref m1 boff) (f64* (f64-vec-ref arr (fx+ o 12)) s)))
-                 (v1 (f64+ (f64-vec-ref m1 (fx+ boff 1)) (f64* (f64-vec-ref arr (fx+ o 13)) s)))
-                 (v2 (f64+ (f64-vec-ref m1 (fx+ boff 2)) (f64* (f64-vec-ref arr (fx+ o 14)) s)))
-                 (w0 (f64+ (f64-vec-ref m1 (fx+ boff 3)) (f64* (f64-vec-ref arr (fx+ o 18)) s)))
-                 (w1 (f64+ (f64-vec-ref m1 (fx+ boff 4)) (f64* (f64-vec-ref arr (fx+ o 19)) s)))
-                 (w2 (f64+ (f64-vec-ref m1 (fx+ boff 5)) (f64* (f64-vec-ref arr (fx+ o 20)) s)))
-                 ((t1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set m1 boff v0) (fx+ boff 1) v1) (fx+ boff 2) v2)))
-            (f64-vec-set (f64-vec-set (f64-vec-set t1 (fx+ boff 3) w0) (fx+ boff 4) w1) (fx+ boff 5) w2))))))
-
-  ;; Warm-start pass (iter = -1) applying cached bilateral joint impulses in place.
-  (def- pgs-warm-joints ((pgs PgsData) (mv !f64-vec) (jj !f64-vec) (cj !f64-vec) (r i64) (i3 i64) (o i64)) -> PgsOut
-    (if (fx= r (pgsdata-njr pgs))
-      (pgs-warm-contacts pgs mv jj cj 0 0 0 0)
-      (let* ((ji (pgsdata-jidx pgs)) (a12 (i32-vec-ref ji i3)) (b12 (i32-vec-ref ji (fx+ i3 1)))
-             (flg (i32-vec-ref ji (fx+ i3 2))) (d (f64-vec-ref jj r)))
-        (pgs-warm-joints pgs (apply-mv mv (pgsdata-jrow pgs) o a12 b12 flg d) jj cj
-          (fx+ r 1) (fx+ i3 3) (fx+ o 23)))))
-
-  ;; Warm-start pass (iter = -1) applying cached normal and tangent contact impulses in place.
-  (def- pgs-warm-contacts ((pgs PgsData) (mv !f64-vec) (jj !f64-vec) (cj !f64-vec)
-                           (p i64) (i3 i64) (o i64) (j4 i64)) -> PgsOut
-    (if (fx= p (pgsdata-npts pgs))
-      (pgs-gs-joints pgs mv jj cj 0 0 0 0)
-      (let* ((ci (pgsdata-cidx pgs)) (cr (pgsdata-crow pgs))
-             (a12 (i32-vec-ref ci i3)) (b12 (i32-vec-ref ci (fx+ i3 1))) (flg (i32-vec-ref ci (fx+ i3 2)))
-             (jn (f64-vec-ref cj j4)) (ju (f64-vec-ref cj (fx+ j4 1))) (jv (f64-vec-ref cj (fx+ j4 2)))
-             ((m1 !f64-vec) (apply-mv mv cr o a12 b12 flg jn))
-             ((m2 !f64-vec) (apply-mv m1 cr (fx+ o 21) a12 b12 flg ju))
-             ((m3 !f64-vec) (apply-mv m2 cr (fx+ o 42) a12 b12 flg jv)))
-        (pgs-warm-contacts pgs m3 jj cj (fx+ p 1) (fx+ i3 3) (fx+ o 68) (fx+ j4 4)))))
-
-  ;; Gauss-Seidel pass over all bilateral joint rows in place (zero allocations).
-  (def- pgs-gs-joints ((pgs PgsData) (mv !f64-vec) (jj !f64-vec) (cj !f64-vec)
-                       (it i64) (r i64) (i3 i64) (o i64)) -> PgsOut
-    (cond
-      ((fx= it (pgsdata-iters pgs)) (make-pgsout mv jj cj))
-      ((fx= r (pgsdata-njr pgs)) (pgs-gs-contacts pgs mv jj cj it 0 0 0 0))
-      (t (let* ((ji (pgsdata-jidx pgs)) (jr (pgsdata-jrow pgs))
-                (a12 (i32-vec-ref ji i3)) (b12 (i32-vec-ref ji (fx+ i3 1))) (flg (i32-vec-ref ji (fx+ i3 2)))
-                (rel (rel-row jr o
-                       (f64-vec-ref mv a12) (f64-vec-ref mv (fx+ a12 1)) (f64-vec-ref mv (fx+ a12 2))
-                       (f64-vec-ref mv (fx+ a12 3)) (f64-vec-ref mv (fx+ a12 4)) (f64-vec-ref mv (fx+ a12 5))
-                       (f64-vec-ref mv b12) (f64-vec-ref mv (fx+ b12 1)) (f64-vec-ref mv (fx+ b12 2))
-                       (f64-vec-ref mv (fx+ b12 3)) (f64-vec-ref mv (fx+ b12 4)) (f64-vec-ref mv (fx+ b12 5))))
-                (d (f64* (f64-vec-ref jr (fx+ o 21)) (f64- (f64-vec-ref jr (fx+ o 22)) rel)))
-                (nj (f64+ (f64-vec-ref jj r) d)))
-           (pgs-gs-joints pgs (apply-mv mv jr o a12 b12 flg d) (f64-vec-set jj r nj) cj
-             it (fx+ r 1) (fx+ i3 3) (fx+ o 23))))))
-
-  ;; Solves one contact point's normal + circular Coulomb friction + split pseudo-velocity in place (zero allocs).
-  (def- solve-contact-one ((mv !f64-vec) (cr f64-vec) (cj !f64-vec)
-                           (a12 i64) (b12 i64) (flg i64) (o i64) (j4 i64)
-                           (pgs PgsData) (jj !f64-vec) (it i64) (p i64) (i3 i64)) -> PgsOut
-    (let* ((jn (f64-vec-ref cj j4)) (ju (f64-vec-ref cj (fx+ j4 1)))
-           (jv (f64-vec-ref cj (fx+ j4 2))) (jp (f64-vec-ref cj (fx+ j4 3)))
-           (mk (f64-vec-ref cr (fx+ o 63))) (mt (f64-vec-ref cr (fx+ o 64)))
-           (tgt (f64-vec-ref cr (fx+ o 65))) (bias (f64-vec-ref cr (fx+ o 66))) (mu (f64-vec-ref cr (fx+ o 67)))
-           (vax (f64-vec-ref mv a12)) (vay (f64-vec-ref mv (fx+ a12 1))) (vaz (f64-vec-ref mv (fx+ a12 2)))
-           (wax (f64-vec-ref mv (fx+ a12 3))) (way (f64-vec-ref mv (fx+ a12 4))) (waz (f64-vec-ref mv (fx+ a12 5)))
-           (vbx (f64-vec-ref mv b12)) (vby (f64-vec-ref mv (fx+ b12 1))) (vbz (f64-vec-ref mv (fx+ b12 2)))
-           (wbx (f64-vec-ref mv (fx+ b12 3))) (wby (f64-vec-ref mv (fx+ b12 4))) (wbz (f64-vec-ref mv (fx+ b12 5)))
-           (rn (rel-row cr o vax vay vaz wax way waz vbx vby vbz wbx wby wbz))
-           (nn (fmaxm 0.0 (f64+ jn (f64* mk (f64- tgt rn)))))
-           (dn (f64- nn jn)) (ndn (f64- 0.0 dn)) (dn0 (f64= dn 0.0))
-           (vax1 (if dn0 vax (f64+ vax (f64* (f64-vec-ref cr (fx+ o 9)) ndn))))
-           (vay1 (if dn0 vay (f64+ vay (f64* (f64-vec-ref cr (fx+ o 10)) ndn))))
-           (vaz1 (if dn0 vaz (f64+ vaz (f64* (f64-vec-ref cr (fx+ o 11)) ndn))))
-           (wax1 (if dn0 wax (f64+ wax (f64* (f64-vec-ref cr (fx+ o 15)) ndn))))
-           (way1 (if dn0 way (f64+ way (f64* (f64-vec-ref cr (fx+ o 16)) ndn))))
-           (waz1 (if dn0 waz (f64+ waz (f64* (f64-vec-ref cr (fx+ o 17)) ndn))))
-           (vbx1 (if dn0 vbx (f64+ vbx (f64* (f64-vec-ref cr (fx+ o 12)) dn))))
-           (vby1 (if dn0 vby (f64+ vby (f64* (f64-vec-ref cr (fx+ o 13)) dn))))
-           (vbz1 (if dn0 vbz (f64+ vbz (f64* (f64-vec-ref cr (fx+ o 14)) dn))))
-           (wbx1 (if dn0 wbx (f64+ wbx (f64* (f64-vec-ref cr (fx+ o 18)) dn))))
-           (wby1 (if dn0 wby (f64+ wby (f64* (f64-vec-ref cr (fx+ o 19)) dn))))
-           (wbz1 (if dn0 wbz (f64+ wbz (f64* (f64-vec-ref cr (fx+ o 20)) dn))))
-           (ou (fx+ o 21)) (ov (fx+ o 42))
-           (u0 (if (f64= mu 0.0) 0.0
-                 (f64- ju (f64* mt (rel-row cr ou vax1 vay1 vaz1 wax1 way1 waz1 vbx1 vby1 vbz1 wbx1 wby1 wbz1)))))
-           (v0 (if (f64= mu 0.0) 0.0
-                 (f64- jv (f64* mt (rel-row cr ov vax1 vay1 vaz1 wax1 way1 waz1 vbx1 vby1 vbz1 wbx1 wby1 wbz1)))))
-           (sc (disk-scalem u0 v0 (f64* mu nn))) (nu (f64* sc u0)) (nv (f64* sc v0))
-           (du (f64- nu ju)) (ndu (f64- 0.0 du)) (du0 (f64= du 0.0))
-           (vax2 (if du0 vax1 (f64+ vax1 (f64* (f64-vec-ref cr (fx+ ou 9)) ndu))))
-           (vay2 (if du0 vay1 (f64+ vay1 (f64* (f64-vec-ref cr (fx+ ou 10)) ndu))))
-           (vaz2 (if du0 vaz1 (f64+ vaz1 (f64* (f64-vec-ref cr (fx+ ou 11)) ndu))))
-           (wax2 (if du0 wax1 (f64+ wax1 (f64* (f64-vec-ref cr (fx+ ou 15)) ndu))))
-           (way2 (if du0 way1 (f64+ way1 (f64* (f64-vec-ref cr (fx+ ou 16)) ndu))))
-           (waz2 (if du0 waz1 (f64+ waz1 (f64* (f64-vec-ref cr (fx+ ou 17)) ndu))))
-           (vbx2 (if du0 vbx1 (f64+ vbx1 (f64* (f64-vec-ref cr (fx+ ou 12)) du))))
-           (vby2 (if du0 vby1 (f64+ vby1 (f64* (f64-vec-ref cr (fx+ ou 13)) du))))
-           (vbz2 (if du0 vbz1 (f64+ vbz1 (f64* (f64-vec-ref cr (fx+ ou 14)) du))))
-           (wbx2 (if du0 wbx1 (f64+ wbx1 (f64* (f64-vec-ref cr (fx+ ou 18)) du))))
-           (wby2 (if du0 wby1 (f64+ wby1 (f64* (f64-vec-ref cr (fx+ ou 19)) du))))
-           (wbz2 (if du0 wbz1 (f64+ wbz1 (f64* (f64-vec-ref cr (fx+ ou 20)) du))))
-           (dv (f64- nv jv)) (ndv (f64- 0.0 dv)) (dv0 (f64= dv 0.0))
-           (vax3 (if dv0 vax2 (f64+ vax2 (f64* (f64-vec-ref cr (fx+ ov 9)) ndv))))
-           (vay3 (if dv0 vay2 (f64+ vay2 (f64* (f64-vec-ref cr (fx+ ov 10)) ndv))))
-           (vaz3 (if dv0 vaz2 (f64+ vaz2 (f64* (f64-vec-ref cr (fx+ ov 11)) ndv))))
-           (wax3 (if dv0 wax2 (f64+ wax2 (f64* (f64-vec-ref cr (fx+ ov 15)) ndv))))
-           (way3 (if dv0 way2 (f64+ way2 (f64* (f64-vec-ref cr (fx+ ov 16)) ndv))))
-           (waz3 (if dv0 waz2 (f64+ waz2 (f64* (f64-vec-ref cr (fx+ ov 17)) ndv))))
-           (vbx3 (if dv0 vbx2 (f64+ vbx2 (f64* (f64-vec-ref cr (fx+ ov 12)) dv))))
-           (vby3 (if dv0 vby2 (f64+ vby2 (f64* (f64-vec-ref cr (fx+ ov 13)) dv))))
-           (vbz3 (if dv0 vbz2 (f64+ vbz2 (f64* (f64-vec-ref cr (fx+ ov 14)) dv))))
-           (wbx3 (if dv0 wbx2 (f64+ wbx2 (f64* (f64-vec-ref cr (fx+ ov 18)) dv))))
-           (wby3 (if dv0 wby2 (f64+ wby2 (f64* (f64-vec-ref cr (fx+ ov 19)) dv))))
-           (wbz3 (if dv0 wbz2 (f64+ wbz2 (f64* (f64-vec-ref cr (fx+ ov 20)) dv))))
-           (dirty (or (not dn0) (not du0) (not dv0)))
-           ((m3 !f64-vec)
-            (if (not dirty) mv
-              (let (((ma !f64-vec)
-                     (if (fx= (fxand flg 1) 0) mv
-                       (let (((t1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set mv a12 vax3) (fx+ a12 1) vay3) (fx+ a12 2) vaz3)))
-                         (f64-vec-set (f64-vec-set (f64-vec-set t1 (fx+ a12 3) wax3) (fx+ a12 4) way3) (fx+ a12 5) waz3)))))
-                (if (fx= (fxand flg 2) 0) ma
-                  (let (((t2 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set ma b12 vbx3) (fx+ b12 1) vby3) (fx+ b12 2) vbz3)))
-                    (f64-vec-set (f64-vec-set (f64-vec-set t2 (fx+ b12 3) wbx3) (fx+ b12 4) wby3) (fx+ b12 5) wbz3))))))
-           (pa (fx+ a12 6)) (pb (fx+ b12 6))
-           (np (if (f64= bias 0.0) 0.0
-                 (fmaxm 0.0 (f64+ jp (f64* mk (f64- bias
-                   (rel-row cr o
-                     (f64-vec-ref m3 pa) (f64-vec-ref m3 (fx+ pa 1)) (f64-vec-ref m3 (fx+ pa 2))
-                     (f64-vec-ref m3 (fx+ pa 3)) (f64-vec-ref m3 (fx+ pa 4)) (f64-vec-ref m3 (fx+ pa 5))
-                     (f64-vec-ref m3 pb) (f64-vec-ref m3 (fx+ pb 1)) (f64-vec-ref m3 (fx+ pb 2))
-                     (f64-vec-ref m3 (fx+ pb 3)) (f64-vec-ref m3 (fx+ pb 4)) (f64-vec-ref m3 (fx+ pb 5)))))))))
-           ((m4 !f64-vec) (apply-mv m3 cr o pa pb flg (f64- np jp)))
-           ((cj1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set cj j4 nn) (fx+ j4 1) nu) (fx+ j4 2) nv) (fx+ j4 3) np)))
-      (pgs-gs-contacts pgs m4 jj cj1 it (fx+ p 1) (fx+ i3 3) (fx+ o 68) (fx+ j4 4))))
-
-  ;; Gauss-Seidel pass over all contact points in deterministic broad-phase order (zero allocations).
-  (def- pgs-gs-contacts ((pgs PgsData) (mv !f64-vec) (jj !f64-vec) (cj !f64-vec)
-                         (it i64) (p i64) (i3 i64) (o i64) (j4 i64)) -> PgsOut
-    (if (fx= p (pgsdata-npts pgs))
-      (pgs-gs-joints pgs mv jj cj (fx+ it 1) 0 0 0)
-      (let* ((ci (pgsdata-cidx pgs))
-             (a12 (i32-vec-ref ci i3)) (b12 (i32-vec-ref ci (fx+ i3 1))) (flg (i32-vec-ref ci (fx+ i3 2))))
-        (solve-contact-one mv (pgsdata-crow pgs) cj a12 b12 flg o j4 pgs jj it p i3))))
-
-  ;; ---------------------------------------------------------------------------
-  ;; Warm-start cache rebuild and pose integration from flat PgsOut buffers
-  ;; ---------------------------------------------------------------------------
-
-  ;; Rebuilds one contact group's Cached list in ascending point order from flat solver buffers.
-  (def- rebuild-group-pts ((crow f64-vec) (cj f64-vec) (ccache f64-vec) (p i64) (end i64) (out (list Cached)))
-    -> (list Cached)
-    (if (fx= p end) (reverse out)
-      (let* ((o (fx* p 68)) (j4 (fxshl p 2)) (c6 (fx* p 6))
-             (jn (f64-vec-ref cj j4)) (ju (f64-vec-ref cj (fx+ j4 1))) (jv (f64-vec-ref cj (fx+ j4 2)))
-             (ou (fx+ o 21)) (ov (fx+ o 42))
-             (pa (q/make-v3 (f64-vec-ref ccache c6) (f64-vec-ref ccache (fx+ c6 1)) (f64-vec-ref ccache (fx+ c6 2))))
-             (pb (q/make-v3 (f64-vec-ref ccache (fx+ c6 3)) (f64-vec-ref ccache (fx+ c6 4)) (f64-vec-ref ccache (fx+ c6 5))))
-             (n (q/make-v3 (f64-vec-ref crow o) (f64-vec-ref crow (fx+ o 1)) (f64-vec-ref crow (fx+ o 2))))
-             (jt (q/make-v3
-                   (f64+ (f64* (f64-vec-ref crow ou) ju) (f64* (f64-vec-ref crow ov) jv))
-                   (f64+ (f64* (f64-vec-ref crow (fx+ ou 1)) ju) (f64* (f64-vec-ref crow (fx+ ov 1)) jv))
-                   (f64+ (f64* (f64-vec-ref crow (fx+ ou 2)) ju) (f64* (f64-vec-ref crow (fx+ ov 2)) jv)))))
-        (rebuild-group-pts crow cj ccache (fx+ p 1) end (cons (make-cached pa pb n jn jt) out)))))
-
-  ;; Rebuilds World.cache map from flat gmeta/crow/cj/ccache buffers, reconstructing 64-bit pair keys safely.
-  (def- rebuild-cache ((gmeta i32-vec) (crow f64-vec) (cj f64-vec) (ccache f64-vec) (gi i64) (ng i64)
-                       (out (map i64 (list Cached)))) -> (map i64 (list Cached))
-    (if (fx= gi ng) out
-      (let* ((g4 (fxshl gi 2))
-             (k (pair-key (i32-vec-ref gmeta g4) (i32-vec-ref gmeta (fx+ g4 1))))
-             (lo (i32-vec-ref gmeta (fx+ g4 2))) (hi (i32-vec-ref gmeta (fx+ g4 3))))
-        (rebuild-cache gmeta crow cj ccache (fx+ gi 1) ng
-          (put out k (rebuild-group-pts crow cj ccache lo hi nil))))))
-
-  ;; Accumulates world-space hinge swing impulse from flat jrow/jj buffers for rows [r, end).
-  (def- rebuild-swing ((jrow f64-vec) (jj f64-vec) (r i64) (end i64) (sx f64) (sy f64) (sz f64)) -> q/V3
-    (if (fx>= r end) (q/make-v3 sx sy sz)
-      (let ((o (fx* r 23)) (s (f64-vec-ref jj r)))
-        (rebuild-swing jrow jj (fx+ r 1) end
-          (f64+ sx (f64* (f64-vec-ref jrow (fx+ o 3)) s))
-          (f64+ sy (f64* (f64-vec-ref jrow (fx+ o 4)) s))
-          (f64+ sz (f64* (f64-vec-ref jrow (fx+ o 5)) s))))))
-
-  ;; Rebuilds World.joint-cache list from flat jspan/jrow/jj buffers.
-  (def- rebuild-jcache ((jspan i32-vec) (jrow f64-vec) (jj f64-vec) (i i64) (nj i64) (out (list JointCache)))
-    -> (list JointCache)
-    (if (fx= i nj) (reverse out)
-      (let* ((i2 (fxshl i 1)) (lo (i32-vec-ref jspan i2)) (hi (i32-vec-ref jspan (fx+ i2 1)))
-             (lin (q/make-v3 (f64-vec-ref jj lo) (f64-vec-ref jj (fx+ lo 1)) (f64-vec-ref jj (fx+ lo 2))))
-             (sw (rebuild-swing jrow jj (fx+ lo 3) hi 0.0 0.0 0.0)))
-        (rebuild-jcache jspan jrow jj (fx+ i 1) nj (cons (make-jointcache lin sw) out)))))
-
-  ;; Integrates body i with typed center V3 parameter c0 (zero float boxing on center reads).
-  (def- drift-body-v ((b Body) (c0 q/V3) (mv f64-vec) (o i64) (dt f64)) -> (r/Result Body str)
-    (let* ((vx (f64-vec-ref mv o)) (vy (f64-vec-ref mv (fx+ o 1))) (vz (f64-vec-ref mv (fx+ o 2)))
-           (wx (f64-vec-ref mv (fx+ o 3))) (wy (f64-vec-ref mv (fx+ o 4))) (wz (f64-vec-ref mv (fx+ o 5)))
-           (pvx (f64-vec-ref mv (fx+ o 6))) (pvy (f64-vec-ref mv (fx+ o 7))) (pvz (f64-vec-ref mv (fx+ o 8)))
-           (pwx (f64-vec-ref mv (fx+ o 9))) (pwy (f64-vec-ref mv (fx+ o 10))) (pwz (f64-vec-ref mv (fx+ o 11)))
-           (sx (f64+ wx pwx)) (sy (f64+ wy pwy)) (sz (f64+ wz pwz))
-           (px (f64+ (q/v3-x c0) (f64* (f64+ vx pvx) dt)))
-           (py (f64+ (q/v3-y c0) (f64* (f64+ vy pvy) dt)))
-           (pz (f64+ (q/v3-z c0) (f64* (f64+ vz pvz) dt)))
-           (dsx (f64* sx dt)) (dsy (f64* sy dt)) (dsz (f64* sz dt))
-           (ds2 (f64+ (f64+ (f64* dsx dsx) (f64* dsy dsy)) (f64* dsz dsz))))
-      (if (not (and (fle (fabs vx) 1.0e9) (fle (fabs vy) 1.0e9) (fle (fabs vz) 1.0e9)
-                    (fle (fabs wx) 1.0e9) (fle (fabs wy) 1.0e9) (fle (fabs wz) 1.0e9)
-                    (fle (fabs sx) 1.0e9) (fle (fabs sy) 1.0e9) (fle (fabs sz) 1.0e9)
-                    (fle ds2 1.0)
-                    (fle (fabs px) 1.0e9) (fle (fabs py) 1.0e9) (fle (fabs pz) 1.0e9)))
-        (r/Err "physics3d: integration exceeds numeric or angular step domain")
-        (let* ((q0 (orientation b)) (ii (body-inertia b)) (inv (body-inverse b))
-               (v (q/make-v3 vx vy vz)) (w (q/make-v3 wx wy wz))
-               (same-w (and (f64= pwx 0.0) (f64= pwy 0.0) (f64= pwz 0.0)))
-               (momentum (q/angular-momentum q0 ii w))
-               (combined (if same-w momentum (q/angular-momentum q0 ii (q/make-v3 sx sy sz))))
-               (q1 (q/advance-rotation q0 inv combined dt))
-               (w1 (q/angular-momentum q1 inv momentum)))
-          (if (not (q/bounded-v? w1 1.0e9)) (r/Err "physics3d: angular motion exceeds numeric domain")
-            (match (c/place (c/collider-shape (body-collider b)) (q/make-v3 px py pz) q1)
-              ((r/Err e) (r/Err e))
-              ((r/Ok co) (r/Ok (make-body co v w1 (body-mass b) (body-im b) ii inv
-                                 (if (eq q1 q0) (body-iw b) (q/world-tensor q1 inv))
-                                 (body-restitution b) (body-friction b))))))))))
-
-  ;; Integrates body i directly from flat mv[12*i..12*i+11] with bounded angular displacement.
-  (def- drift-one ((b Body) (mv f64-vec) (o i64) (dt f64)) -> (r/Result Body str)
-    (if (fixed? b) (r/Ok b) (drift-body-v b (center b) mv o dt)))
-
-  ;; Validates and integrates every body from flat mv into the next index-ordered body vector.
-  (def- drift-flat ((bs (vec Body)) (mv f64-vec) (dt f64) (i i64) (n i64) (out (!vec Body))) -> (r/Result (vec Body) str)
-    (if (fx= i n) (r/Ok out)
-      (match (drift-one (at bs i) mv (fx* i 12) dt)
-        ((r/Err e) (r/Err e))
-        ((r/Ok b) (drift-flat bs mv dt (fx+ i 1) n (put out i b))))))
-
-  ;; Freezes contact metadata, runs zero-alloc in-place PGS, integrates poses, and rebuilds caches.
-  (def- run-pgs-and-finish ((w World) (dt f64) (iters i64)
-                            (jidx i32-vec) (jrow f64-vec) (jj !f64-vec) (jspan i32-vec) (njr i64)
-                            (ng i64) (npts i64)
-                            (cidx i32-vec) (crow f64-vec) (cj !f64-vec) (ccache f64-vec) (gmeta i32-vec))
-    -> (r/Result World str)
-    (let* ((bs (world-flat w)) (nb (len bs)) (g (world-gravity w))
-           ((mv0 !f64-vec) (kick-flat bs 0 nb (f64* (q/v3-x g) dt) (f64* (q/v3-y g) dt) (f64* (q/v3-z g) dt)
-                             (f64-vec-make (fx* nb 12) 0.0)))
-           (pgs (make-pgsdata jidx jrow cidx crow njr npts iters))
-           (out (if (and (fx= njr 0) (fx= npts 0))
-                  (make-pgsout mv0 jj cj)
-                  (pgs-warm-joints pgs mv0 jj cj 0 0 0))))
-      (match (if (fx= nb 0) (r/Ok bs) (drift-flat bs (pgsout-mv out) dt 0 nb (vec-make nb (at bs 0))))
-        ((r/Err e) (r/Err e))
-        ((r/Ok next)
-         (r/Ok (make-world (freeze next 0 (pvec-empty)) (world-joints w) g (world-limits w)
-                 (rebuild-cache gmeta crow (pgsout-cj out) ccache 0 ng (map))
-                 (rebuild-jcache jspan jrow (pgsout-jj out) 0 (len (world-joints w)) nil) dt next))))))
-
-  ;; Large timestep changes cold-start instead of amplifying old constraint impulses.
-  (def- warm-ratio ((dt f64) (prev f64)) -> f64
-    (if (f64= prev 0.0) 0.0 (let ((r0 (f64/ dt prev))) (if (and (fle 0.5 r0) (fle r0 2.0)) r0 0.0))))
-  ;; Collision detection has no side effects and shares the same hard budgets as diagnostics.
-  (def- pairs ((w World)) -> (r/Result (list c/Candidate) str)
-    (c/broadphase (broad-items (world-flat w) 0 (pvec-empty)) (world-limits w)))
-  ;; Charge the worst-case row count for each pass, including warm-start, before preparing rows.
-  (def- solve-room? ((cs (list c/Candidate)) (w World) (iters i64)) -> bool
-    (fx<= (fx+ (fx* 4 (len cs)) (fx* 5 (len (world-joints w)))) (fx/ 33554432 (fx+ iters 1))))
-  ;; Solve one admitted candidate set via flat zero-alloc PGS, then publish the next world and caches.
-  (def- advance ((w World) (cs (list c/Candidate)) (dt f64) (iters i64)) -> (r/Result World str)
-    (let* ((ratio (warm-ratio dt (world-previous-dt w)))
-           (ch (collect-hits cs nil 0 0)) (hits (car ch)) (ng (car (cdr ch))) (npts (cdr (cdr ch)))
-           (js (world-joints w)) (nj (len js)) (njr (count-joint-rows js 0 nj 0)))
-      (fill-joints w hits ng npts dt ratio iters 0 nj 0 (world-joint-cache w)
-        (i32-vec-make (fx* njr 3) 0) (f64-vec-make (fx* njr 23) 0.0) (f64-vec-make njr 0.0)
-        (i32-vec-make (fxshl nj 1) 0) njr)))
-  ;; Advance a discrete step or return an error without invalidating the input world.
-  (def p3d-step ((w World) (dt f64) (iters int)) -> (r/Result World str)
-    (cond ((not (and (fle 1.0e-9 dt) (fle dt 1.0) (fixnump iters) (fx> iters 0)
-                    (<= iters (c/physics3dlimits-iterations (world-limits w)))))
-           (r/Err "physics3d: invalid timestep or iteration count"))
-      (t (match (pairs w)
-           ((r/Err e) (r/Err e))
-           ((r/Ok cs) (let ((n (narrow iters)))
-                        (if (solve-room? cs w n) (advance w cs dt n) (r/Err "physics3d: solve work limit"))))))))
-
   ;; Fold linear momentum, optionally adding translational and spin angular momentum about the origin.
-  (def- momentum ((bs (pvec Body)) (i i64) (angular bool) (out q/V3)) -> q/V3
-    (if (fx= i (pvec-len bs)) out
-      (let* ((b (pvec-ref bs i)) (p (q/scale (body-velocity b) (body-mass b)))
+  (def- momentum ((bs (vec Body)) (i i64) (angular bool) (out q/V3)) -> q/V3
+    (if (fx= i (len bs)) out
+      (let* ((b (at bs i)) (p (q/scale (body-velocity b) (body-mass b)))
              (value (if angular (q/v+ (q/cross (center b) p) (q/angular-momentum (orientation b) (body-inertia b) (body-omega b))) p)))
         (momentum bs (fx+ i 1) angular (q/v+ out value)))))
   ;; Sum mass times velocity over dynamic bodies only (fixtures have zero mass).
-  (def p3d-total-momentum ((w World)) -> q/V3 (momentum (world-bodies w) 0 nil (q/zero)))
+  (def p3d-total-momentum ((w World)) -> q/V3 (momentum (world-flat w) 0 nil (q/zero)))
   ;; Sum r cross mv and I_world omega about the world origin.
-  (def p3d-angular-momentum ((w World)) -> q/V3 (momentum (world-bodies w) 0 t (q/zero)))
+  (def p3d-angular-momentum ((w World)) -> q/V3 (momentum (world-flat w) 0 t (q/zero)))
   ;; Energy diagnostics share an indexed fold and a deterministic sum order.
-  (def- energy ((bs (pvec Body)) (i i64) (g q/V3) (potential bool) (out f64)) -> f64
-    (if (fx= i (pvec-len bs)) out
-      (let* ((b (pvec-ref bs i)) (m (body-mass b))
+  (def- energy ((bs (vec Body)) (i i64) (g q/V3) (potential bool) (out f64)) -> f64
+    (if (fx= i (len bs)) out
+      (let* ((b (at bs i)) (m (body-mass b))
              (e (if potential (f64* (f64- 0.0 m) (q/dot g (center b)))
                   (f64+ (f64* (f64* m 0.5) (q/norm2 (body-velocity b)))
                     (q/rotational-energy (orientation b) (body-inertia b) (body-omega b))))))
         (energy bs (fx+ i 1) g potential (f64+ out e)))))
   ;; Include both translational and rotational kinetic energy.
-  (def p3d-kinetic-energy ((w World)) -> f64 (energy (world-bodies w) 0 (q/zero) nil 0.0))
+  (def p3d-kinetic-energy ((w World)) -> f64 (energy (world-flat w) 0 (q/zero) nil 0.0))
   ;; Gravitational potential energy relative to the world origin under uniform gravity.
-  (def p3d-potential-energy ((w World)) -> f64 (energy (world-bodies w) 0 (world-gravity w) t 0.0))
+  (def p3d-potential-energy ((w World)) -> f64 (energy (world-flat w) 0 (world-gravity w) t 0.0))
   ;; Find the greatest penetration among a manifold's witnesses.
   (def- point-depth ((xs (list c/Contact)) (m f64)) -> f64
     (if (null xs) m (point-depth (cdr xs) (fmax m (c/contact-depth (car xs))))))
@@ -746,4 +1396,5 @@
         (max-depth (cdr xs) (point-depth (c/manifold-points g) m)))))
   ;; Report the current largest dynamic penetration, or the error from the bounded broad phase.
   (def p3d-max-penetration ((w World)) -> (r/Result f64 str)
-    (match (pairs w) ((r/Err e) (r/Err e)) ((r/Ok xs) (r/Ok (max-depth xs 0.0))))))
+    (match (c/broadphase (broad-items (world-flat w) 0 (pvec-empty)) (world-limits w))
+      ((r/Err e) (r/Err e)) ((r/Ok xs) (r/Ok (max-depth xs 0.0))))))
