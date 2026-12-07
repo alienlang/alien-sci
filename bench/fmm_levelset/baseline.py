@@ -132,9 +132,10 @@ def sweep(f, w):
 
 def weno(a, b, c, d, e):
     sq = np.square
-    s0 = 1e-6 + (1.0833333333333333*sq((a-2*b)+c) + 0.25*sq((a-4*b)+3*c))
-    s1 = 1e-6 + (1.0833333333333333*sq((b-2*c)+d) + 0.25*sq(b-d))
-    s2 = 1e-6 + (1.0833333333333333*sq((c-2*d)+e) + 0.25*sq((3*c-4*d)+e))
+    eps = 1e-99 + 1e-6*np.maximum(np.maximum(np.maximum(sq(a), sq(b)), np.maximum(sq(c), sq(d))), sq(e))
+    s0 = eps + (1.0833333333333333*sq((a-2*b)+c) + 0.25*sq((a-4*b)+3*c))
+    s1 = eps + (1.0833333333333333*sq((b-2*c)+d) + 0.25*sq(b-d))
+    s2 = eps + (1.0833333333333333*sq((c-2*d)+e) + 0.25*sq((3*c-4*d)+e))
     m = np.minimum(np.minimum(s0, s1), s2)
     w0, w1, w2 = 0.1*sq(m/s0), 0.6*sq(m/s1), 0.3*sq(m/s2)
     p0, p1, p2 = (2*a-7*b)+11*c, (-b+5*c)+2*d, (2*c+5*d)-e
