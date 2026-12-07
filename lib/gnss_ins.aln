@@ -1,0 +1,393 @@
+;;; Carrier smoothing and loosely coupled GPS/IMU estimation in fixed local NED.
+;;; Position and velocity are expressed in an Earth-fixed tangent frame at a known origin.
+(module gnss_ins
+  (import result :as r)
+  (import gnss_ephem :as ep)
+  (import kalman_num :as k)
+  (import ml.math_pure :as m)
+  (export GnssEskf gnss-eskf-init gnss-eskf-read gnss-eskf-step gnss-eskf-track
+          gnss-hatch-smooth gnss-somigliana-g)
+
+  ;; Keeps the immutable nominal state and row-major covariance together.
+  (struct GnssEskf (dimension int) (nominal f64-vec) (covariance f64-vec))
+
+  ;; Refines a checked runtime representation at the typed boundary.
+  (def- (narrow a b) ((x a)) -> b (let ((i 1)) (at (vec 0 x) i)))
+
+  ;; Packs a fixed-width numerical record.
+  (defmacro packed (&rest xs) `(f64-vec-from-list (list ,@xs)))
+
+  ;; Reads only workspaces whose extent is proved by the caller.
+  (defmacro lane (a i) `(f64-vec-ref ,a ,i))
+
+  ;; Squares without evaluating an argument twice.
+  (defmacro sq (x) `(let ((v# ,x)) (f64* v# v#)))
+
+  ;; Inclusive ordered comparison rejects NaN.
+  (defmacro le (a b) `(let ((x# ,a) (y# ,b)) (or (f64< x# y#) (f64= x# y#))))
+
+  ;; Symmetric finite magnitude bound for vectors and scalars.
+  (def- bounded? ((x f64) (b f64)) -> bool (and (le (f64- 0.0 b) x) (le x b)))
+
+  ;; Scans bounded finite lanes before entering unguarded numeric kernels.
+  (def- lanes? ((v f64-vec) (i i64) (end i64) (bound f64)) -> bool
+    (or (fx= i end) (and (bounded? (lane v i) bound) (lanes? v (fx+ i 1) end bound))))
+
+  ;; Checks packed code, unwrapped carrier meters and a binary cycle-slip flag.
+  (def- hatch-rows? ((v f64-vec) (i i64) (end i64)) -> bool
+    (or (fx= i end)
+        (let ((p (lane v i)) (c (lane v (fx+ i 1))) (reset (lane v (fx+ i 2))))
+          (and (f64> p 0.0) (le p 1.0e9) (bounded? c 1.0e12) (or (f64= reset 0.0) (f64= reset 1.0))
+               (hatch-rows? v (fx+ i 3) end)))))
+
+  ;; Carries the previous smoothed code forward by carrier change, then blends the innovation.
+  (def- hatch ((v f64-vec) (i i64) (j i64) (depth i64) (win i64) (prev f64) (smooth f64) (out !f64-vec)) -> f64-vec
+    (if (fx= j (f64-vec-len out))
+      out
+      (let* ((code (lane v i))
+             (phase (lane v (fx+ i 1)))
+             (reset (or (fx= j 0) (f64= (lane v (fx+ i 2)) 1.0)))
+             (n
+               (cond
+                 (reset 1)
+                 ((fx< depth win) (fx+ depth 1))
+                 (t win)))
+             (pred (f64+ smooth (f64- phase prev)))
+             (s (if (fx= n 1) code (f64+ pred (f64/ (f64- code pred) (f64 n))))))
+        (hatch v (fx+ i 3) (fx+ j 1) n win phase s (f64-vec-set out j s)))))
+
+  ;; Smooths packed [code meters, carrier meters, cycle-slip flag] observations.
+  (def (gnss-hatch-smooth a b) ((raw a) (window int) (lim b)) -> (r/Result f64-vec str)
+    (if (and (fixnump window) (fx>= window 1) (ep/gnss-fits? lim window 1) (f64-vecp raw))
+      (let* (((v f64-vec) (narrow raw)) (n (f64-vec-len v)) (rows (fx/ n 3)))
+        (if (and (fx= n (fx* rows 3)) (ep/gnss-fits? lim rows 3) (hatch-rows? v 0 n))
+          (r/Ok (hatch v 0 0 0 window 0.0 0.0 (f64-vec-make rows 0.0)))
+          (r/Err "gnss: invalid or oversized Hatch observations")))
+      (r/Err "gnss: invalid Hatch window, observations, or limits")))
+
+  ;; Defines the local domain for WGS-84 normal gravity and its height series.
+  (def- site? ((lat f64) (h f64)) -> bool (and (bounded? lat 1.5707963267948966) (le -10000.0 h) (le h 100000.0)))
+
+  ;; Somigliana uses WGS-84 ge and gp; k = gp*sqrt(1-e²)/ge - 1, using the same endpoint precision.
+  ;; Applies the WGS-84 second-order height correction above the ellipsoid.
+  (def- gravity ((s f64) (h f64)) -> f64
+    (let* ((ss (sq s)) (g0 (f64/ (f64* 9.7803253359 (f64+ 1.0 (f64* 0.0019318526463962407 ss)))
+                                (f64sqrt (f64- 1.0 (f64* 0.0066943799901413165 ss)))))
+           (p (f64/ h 6378137.0)) (c (f64- 1.0068025971715883 (f64* 0.006705621329494961 ss))))
+      (f64* g0 (f64+ (f64- 1.0 (f64* (f64* 2.0 c) p)) (f64* 3.0 (sq p))))))
+
+  ;; Returns downward normal gravity in m/s² at geodetic latitude and ellipsoidal height.
+  (def gnss-somigliana-g ((lat f64) (h f64)) -> (r/Result f64 str)
+    (if (site? lat h) (r/Ok (gravity (m/sin lat) h)) (r/Err "gnss: invalid gravity location")))
+
+  ;; Normalizes the quaternion after every injection and mechanization step.
+  (def- quat-unit ((w f64) (x f64) (y f64) (z f64)) -> f64-vec
+    (let ((d (f64sqrt (f64+ (f64+ (sq w) (sq x)) (f64+ (sq y) (sq z))))))
+      (packed (f64/ w d) (f64/ x d) (f64/ y d) (f64/ z d))))
+
+  ;; Scalar-first exponential map, using continuous small-angle series.
+  (def- q-exp ((x f64) (y f64) (z f64)) -> f64-vec
+    (let* ((t2 (f64+ (f64+ (sq x) (sq y)) (sq z))) (half (f64* 0.5 (f64sqrt t2)))
+           (s (if (f64< t2 1.0e-12) (f64- 0.5 (f64/ t2 48.0)) (f64/ (m/sin half) (f64* 2.0 half)))))
+      (packed (m/cos half) (f64* s x) (f64* s y) (f64* s z))))
+
+  ;; Composes rotations in Hamilton order and removes accumulated norm error.
+  (def- q-mul ((a f64-vec) (i i64) (b f64-vec) (j i64)) -> f64-vec
+    (let ((w (lane a i)) (x (lane a (fx+ i 1))) (y (lane a (fx+ i 2))) (z (lane a (fx+ i 3)))
+          (v (lane b j)) (p (lane b (fx+ j 1))) (q (lane b (fx+ j 2))) (s (lane b (fx+ j 3))))
+      (quat-unit
+        (f64- (f64- (f64- (f64* w v) (f64* x p)) (f64* y q)) (f64* z s))
+        (f64+ (f64+ (f64* w p) (f64* x v)) (f64- (f64* y s) (f64* z q)))
+        (f64+ (f64+ (f64* w q) (f64* y v)) (f64- (f64* z p) (f64* x s)))
+        (f64+ (f64+ (f64* w s) (f64* z v)) (f64- (f64* x q) (f64* y p))))))
+
+  ;; Gives the direction cosine matrix for rotating body measurements into NED.
+  (def- q-matrix ((q f64-vec)) -> f64-vec
+    (let* ((w (lane q 0)) (x (lane q 1)) (y (lane q 2)) (z (lane q 3))
+           (xx (f64* 2.0 (sq x))) (yy (f64* 2.0 (sq y))) (zz (f64* 2.0 (sq z)))
+           (xy (f64* 2.0 (f64* x y))) (xz (f64* 2.0 (f64* x z))) (yz (f64* 2.0 (f64* y z)))
+           (wx (f64* 2.0 (f64* w x))) (wy (f64* 2.0 (f64* w y))) (wz (f64* 2.0 (f64* w z))))
+      (packed (f64- 1.0 (f64+ yy zz)) (f64- xy wz) (f64+ xz wy)
+              (f64+ xy wz) (f64- 1.0 (f64+ xx zz)) (f64- yz wx)
+              (f64- xz wy) (f64+ yz wx) (f64- 1.0 (f64+ xx yy)))))
+
+  ;; Requires finite state and a reasonable initial quaternion norm before normalization.
+  (def- nominal? ((s f64-vec) (n i64)) -> bool
+    (and (fx= (f64-vec-len s) 16) (lanes? s 0 3 1.0e6) (lanes? s 3 6 1.0e5)
+         (lanes? s 6 10 2.0) (lanes? s 10 16 (if (fx= n 9) 0.0 1.0e3))
+         (let ((q (f64+ (f64+ (sq (lane s 6)) (sq (lane s 7))) (f64+ (sq (lane s 8)) (sq (lane s 9))))))
+           (and (le 0.25 q) (le q 4.0)))))
+
+  ;; Excludes wrong shape, loss of symmetry and any nonpositive Cholesky pivot.
+  (def- spd? ((p f64-vec) (n i64)) -> bool
+    (and (fx= (f64-vec-len p) (fx* n n)) (lanes? p 0 (fx* n n) 1.0e18)
+         (k/symmetric? p n) (k/chol-ok? (k/chol p n t))))
+
+  ;; Replaces the initialized quaternion while leaving position, velocity and biases unchanged.
+  (def- normalize-state ((s f64-vec)) -> f64-vec
+    (let ((q (quat-unit (lane s 6) (lane s 7) (lane s 8) (lane s 9))))
+      (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set s 6 (lane q 0)) 7 (lane q 1)) 8 (lane q 2)) 9 (lane q 3))))
+
+  ;; Identifies only the two supported error-state layouts, without narrowing wide integers.
+  (def- (dimension? a) ((x a)) -> bool
+    (and (fixnump x) (let (((n int) (narrow x))) (and (fixnump n) (or (fx= n 9) (fx= n 15))))))
+
+  ;; Checks every dimension before allocating, including the largest individual scratch buffer.
+  (def- (room? a) ((lim a) (n i64)) -> bool (ep/gnss-fits? lim 1 (fx* n n)))
+
+  ;; Initializes a 9- or 15-error-state filter from a nominal state and SPD covariance.
+  (def (gnss-eskf-init a b c) ((n int) (state a) (cov b) (lim c)) -> (r/Result GnssEskf str)
+    (if (and (fixnump n) (dimension? n) (room? lim n) (f64-vecp state) (f64-vecp cov))
+      (let (((s f64-vec) (narrow state)) ((p f64-vec) (narrow cov)))
+        (if (and (nominal? s n) (spd? p n)) (r/Ok (make-gnsseskf n (normalize-state s) p))
+          (r/Err "gnss: invalid nominal state or non-SPD covariance")))
+      (r/Err "gnss: invalid ESKF initialization or limits")))
+
+  ;; Checks representation and extent before touching any typed struct field or allocating a factor.
+  (def- (valid-state? a b) ((x a) (lim b)) -> bool
+    (and (vecp x) (gnsseskf-p x)
+         (let (((v (vec a)) (narrow x)))
+           (and (fx= (len v) 4) (dimension? (at v 1)) (f64-vecp (at v 2)) (f64-vecp (at v 3))
+                (let (((n int) (narrow (at v 1))) ((s f64-vec) (narrow (at v 2))) ((p f64-vec) (narrow (at v 3))))
+                  (and (fixnump n) (room? lim n) (nominal? s n) (spd? p n)
+                       (let ((q2 (f64+ (f64+ (sq (lane s 6)) (sq (lane s 7))) (f64+ (sq (lane s 8)) (sq (lane s 9))))))
+                         (bounded? (f64- q2 1.0) 2.0e-15))))))))
+
+  ;; Provides a checked snapshot as the immutable nominal and covariance buffers.
+  (def (gnss-eskf-read a b) ((state a) (lim b)) -> (r/Result (pair f64-vec f64-vec) str)
+    (if (valid-state? state lim)
+      (let (((s GnssEskf) (narrow state))) (r/Ok (cons (gnsseskf-nominal s) (gnsseskf-covariance s))))
+      (r/Err "gnss: invalid ESKF state")))
+
+  ;; Models held per-step inertial increments in a bounded local tangent frame.
+  (def- dt? ((dt f64)) -> bool (and (le 1.0e-6 dt) (le dt 10.0)))
+
+  ;; Process PSDs are [specific force, angular rate, accel bias walk, gyro bias walk].
+  (def- noise? ((q f64-vec) (i i64)) -> bool
+    (or (fx= i 4) (and (le 0.0 (lane q i)) (le (lane q i) 1.0e6) (noise? q (fx+ i 1)))))
+
+  ;; Copies the optional measurement covariance from the packed position/velocity update.
+  (def- copy-offset ((v f64-vec) (start i64) (i i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i (f64-vec-len out)) out
+      (copy-offset v start (fx+ i 1) (f64-vec-set out i (lane v (fx+ start i))))))
+
+  ;; Rejects malformed or non-SPD position/velocity measurement noise.
+  (def- measurement? ((v f64-vec)) -> bool
+    (and (fx= (f64-vec-len v) 42) (lanes? v 0 6 1.0e7)
+         (spd? (copy-offset v 6 0 (f64-vec-make 36 0.0)) 6)))
+
+  ;; Evaluates cross product matrix [v]x, including negative off-diagonal lanes.
+  (def- skew ((i i64) (j i64) (x f64) (y f64) (z f64)) -> f64
+    (cond ((fx= i j) 0.0)
+          ((fx= i 0) (if (fx= j 1) (f64- 0.0 z) y))
+          ((fx= i 1) (if (fx= j 0) z (f64- 0.0 x)))
+          (t (if (fx= j 0) (f64- 0.0 y) x))))
+
+  ;; Propagates attitude exactly for constant body rate and fixed navigation-frame Earth rate.
+  (def- q-prop ((s f64-vec) (x f64) (y f64) (z f64) (wn f64) (wd f64) (dt f64)) -> f64-vec
+    (let ((local (q-exp (f64* -1.0 (f64* wn dt)) 0.0 (f64* -1.0 (f64* wd dt))))
+          (body (q-exp (f64* x dt) (f64* y dt) (f64* z dt))))
+      (q-mul local 0 (q-mul s 6 body 0) 0)))
+
+  ;; Integrates the NED position and velocity and retains nominal bias during mechanization.
+  (def- move ((s f64-vec) (q f64-vec) (x f64) (y f64) (z f64) (dt f64)) -> f64-vec
+    (let* ((dn (f64* x dt)) (de (f64* y dt)) (dd (f64* z dt))
+           (vn (lane s 3)) (ve (lane s 4)) (vd (lane s 5)))
+      (packed (f64+ (lane s 0) (f64* dt (f64+ vn (f64* 0.5 dn))))
+              (f64+ (lane s 1) (f64* dt (f64+ ve (f64* 0.5 de))))
+              (f64+ (lane s 2) (f64* dt (f64+ vd (f64* 0.5 dd))))
+              (f64+ vn dn) (f64+ ve de) (f64+ vd dd)
+              (lane q 0) (lane q 1) (lane q 2) (lane q 3)
+              (lane s 10) (lane s 11) (lane s 12) (lane s 13) (lane s 14) (lane s 15))))
+
+  ;; Dot product of a direction cosine matrix row and a body-frame measured vector.
+  (def- body-row ((c f64-vec) (i i64) (x f64) (y f64) (z f64)) -> f64
+    (f64+ (f64+ (f64* (lane c i) x) (f64* (lane c (fx+ i 1)) y)) (f64* (lane c (fx+ i 2)) z)))
+
+  ;; Adds gravity and Earth-rate Coriolis in NED; velocity is evaluated at a midpoint.
+  (def- local-acc ((vn f64) (ve f64) (vd f64) (fn f64) (fe f64) (fd f64) (wn f64) (wd f64) (g f64)) -> (values f64 f64 f64)
+    (values (f64+ fn (f64* 2.0 (f64* wd ve)))
+            (f64+ fe (f64* 2.0 (f64- (f64* wn vd) (f64* wd vn))))
+            (f64+ (f64+ fd g) (f64* -2.0 (f64* wn ve)))))
+
+  ;; Uses midpoint specific force, Coriolis and gravity for the nominal fixed-frame update.
+  (def- mechanize ((s f64-vec) (imu f64-vec) (i i64) (dt f64) (sl f64) (h f64) (wn f64) (wd f64))
+    -> (values f64-vec f64-vec f64 f64 f64 f64)
+    (let* ((gx (f64- (lane imu (fx+ i 3)) (lane s 13))) (gy (f64- (lane imu (fx+ i 4)) (lane s 14)))
+           (gz (f64- (lane imu (fx+ i 5)) (lane s 15))) (half (f64* 0.5 dt))
+           (c (q-matrix (q-prop s gx gy gz wn wd half))) (q (q-prop s gx gy gz wn wd dt))
+           (x (f64- (lane imu i) (lane s 10))) (y (f64- (lane imu (fx+ i 1)) (lane s 11)))
+           (z (f64- (lane imu (fx+ i 2)) (lane s 12))) (fn (body-row c 0 x y z)) (fe (body-row c 3 x y z))
+           (fd (body-row c 6 x y z)) (vn (lane s 3)) (ve (lane s 4)) (vd (lane s 5))
+           (h0 (f64- h (lane s 2))) (gh (f64- h0 (f64* half vd))) (g (gravity sl gh))
+           (dg (f64* 0.5 (f64- (gravity sl (f64- gh 1.0)) (gravity sl (f64+ gh 1.0))))))
+      (bind (an ae ad) (local-acc vn ve vd fn fe fd wn wd g)
+        (bind (nn ee dd) (local-acc (f64+ vn (f64* half an)) (f64+ ve (f64* half ae)) (f64+ vd (f64* half ad)) fn fe fd wn wd g)
+          (values (move s q nn ee dd dt) c fn fe fd dg)))))
+
+  ;; Linearizes the fixed-frame velocity and left-attitude errors at the midpoint.
+  (def- dynamics ((i i64) (j i64) (c f64-vec) (x f64) (y f64) (z f64) (wn f64) (wd f64) (dg f64)) -> f64
+    (cond
+      ((fx< i 3) (if (fx= (fx+ i 3) j) 1.0 0.0))
+      ((fx< i 6)
+       (cond ((and (fx= i 5) (fx= j 2)) dg) ((fx< j 3) 0.0)
+             ((fx< j 6) (f64* -2.0 (skew (fx- i 3) (fx- j 3) wn 0.0 wd)))
+             ((fx< j 9) (f64- 0.0 (skew (fx- i 3) (fx- j 6) x y z)))
+             ((fx< j 12) (f64- 0.0 (lane c (fx+ (fx* (fx- i 3) 3) (fx- j 9))))) (t 0.0)))
+      ((and (fx< i 9) (fx>= j 6) (fx< j 9)) (f64- 0.0 (skew (fx- i 6) (fx- j 6) wn 0.0 wd)))
+      ((and (fx< i 9) (fx>= j 12)) (f64- 0.0 (lane c (fx+ (fx* (fx- i 6) 3) (fx- j 12)))))
+      (t 0.0)))
+
+  ;; Constructs the first-order discrete transition. The position block also integrates velocity error rate.
+  (def- transition ((n i64) (i i64) (j i64) (dt f64) (c f64-vec) (x f64) (y f64) (z f64)
+                     (wn f64) (wd f64) (dg f64) (out !f64-vec)) -> f64-vec
+    (cond ((fx= i n) out) ((fx= j n) (transition n (fx+ i 1) 0 dt c x y z wn wd dg out))
+          (t (let* ((d (dynamics i j c x y z wn wd dg))
+                    (dp (if (fx< i 3) (f64* (f64* 0.5 dt) (dynamics (fx+ i 3) j c x y z wn wd dg)) 0.0))
+                    (v (f64+ (if (fx= i j) 1.0 0.0) (f64* dt (f64+ d dp)))))
+               (transition n i (fx+ j 1) dt c x y z wn wd dg (f64-vec-set out (fx+ (fx* i n) j) v))))))
+
+  ;; Congruence with deterministic accumulation order, shared by propagation, correction and reset.
+  (def- congruence ((a f64-vec) (p f64-vec) (rows i64) (cols i64)) -> f64-vec
+    (k/mt (k/mm a p rows cols cols) a rows cols rows))
+
+  ;; Exactly integrates white acceleration through the free-position block; other PSDs use dt scaling.
+  (def- q-cell ((i i64) (j i64) (dt f64) (q f64-vec)) -> f64
+    (cond ((fx= i j) (let ((a (f64* dt (lane q (cond ((fx< i 6) 0) ((fx< i 9) 1) ((fx< i 12) 2) (t 3))))))
+                       (if (fx< i 3) (f64* a (f64/ (sq dt) 3.0)) a)))
+          ((or (and (fx< i 3) (fx= (fx+ i 3) j)) (and (fx< j 3) (fx= (fx+ j 3) i)))
+           (f64* (f64* 0.5 (sq dt)) (lane q 0))) (t 0.0)))
+
+  ;; Adds integrated process noise and writes one triangle into both halves.
+  (def- process-cov ((p f64-vec) (n i64) (i i64) (j i64) (dt f64) (q f64-vec) (out !f64-vec)) -> f64-vec
+    (cond ((fx= i n) out) ((fx> j i) (process-cov p n (fx+ i 1) 0 dt q out))
+          (t (let* ((a (fx+ (fx* i n) j)) (b (fx+ (fx* j n) i))
+                    (base (if (fx= i j) (lane p a) (f64+ (f64* 0.5 (lane p a)) (f64* 0.5 (lane p b)))))
+                    (v (f64+ base (q-cell i j dt q))))
+               (process-cov p n i (fx+ j 1) dt q (f64-vec-set (f64-vec-set out a v) b v))))))
+
+  ;; Returns a valid published state and its NIS (-1 when no GNSS measurement was used).
+  (def- output ((n i64) (s f64-vec) (p f64-vec) (nis f64)) -> (r/Result (pair GnssEskf f64) str)
+    (if (and (nominal? s n) (spd? p n) (bounded? nis 1.0e100))
+      (r/Ok (cons (make-gnsseskf n s p) nis)) (r/Err "gnss: ESKF left the finite SPD domain")))
+
+  ;; Constructs P*H^T or H*P*H^T + R by selecting the observed first six error lanes.
+  (def- select-cov ((p f64-vec) (noise f64-vec) (n i64) (i i64) (rows i64) (add-noise bool) (out !f64-vec)) -> f64-vec
+    (if (fx= i (fx* rows 6)) out
+      (let* ((j (fx/ i 6)) (col (fx- i (fx* j 6))) (v (lane p (fx+ (fx* j n) col))))
+        (select-cov p noise n (fx+ i 1) rows add-noise
+          (f64-vec-set out i (if add-noise (f64+ v (lane noise i)) v))))))
+
+  ;; Builds I-KH for a position/velocity selection observation.
+  (def- correction ((gain f64-vec) (n i64) (i i64) (j i64) (out !f64-vec)) -> f64-vec
+    (cond ((fx= i n) out) ((fx= j n) (correction gain n (fx+ i 1) 0 out))
+          (t (let ((d (if (fx= i j) 1.0 0.0)) (v (if (fx< j 6) (lane gain (fx+ (fx* i 6) j)) 0.0)))
+               (correction gain n i (fx+ j 1) (f64-vec-set out (fx+ (fx* i n) j) (f64- d v)))))))
+
+  ;; Forms the SO(3) reset Jacobian for the exact left multiplicative injection.
+  (def- reset-row ((eta f64-vec) (n i64) (i i64) (j i64) (a f64) (b f64) (t2 f64) (out !f64-vec)) -> f64-vec
+    (cond ((fx= i n) out) ((fx= j n) (reset-row eta n (fx+ i 1) 0 a b t2 out))
+          (t (let* ((d (if (fx= i j) 1.0 0.0))
+                    (v (if (and (fx>= i 6) (fx< i 9) (fx>= j 6) (fx< j 9))
+                         (f64+ d (f64+ (f64* a (skew (fx- i 6) (fx- j 6) (lane eta 6) (lane eta 7) (lane eta 8)))
+                              (f64* b (f64- (f64* (lane eta i) (lane eta j)) (f64* t2 d))))) d)))
+               (reset-row eta n i (fx+ j 1) a b t2 (f64-vec-set out (fx+ (fx* i n) j) v))))))
+
+  ;; Transports Joseph covariance to the tangent space of the injected attitude.
+  (def- reset-cov ((p f64-vec) (eta f64-vec) (n i64)) -> f64-vec
+    (let* ((s (f64+ (f64+ (sq (lane eta 6)) (sq (lane eta 7))) (sq (lane eta 8))))
+           (v (f64sqrt s)) (small (f64< s 1.0e-8))
+           (a (if small (f64- 0.5 (f64/ s 24.0)) (f64/ (f64- 1.0 (m/cos v)) s)))
+           (b (if small (f64- 0.16666666666666666 (f64/ s 120.0)) (f64/ (f64- v (m/sin v)) (f64* v s))))
+           (g (reset-row eta n 0 0 a b s (f64-vec-make (fx* n n) 0.0))))
+      (k/symmetrize (congruence g p n n) n)))
+
+  ;; Injects the NED and body bias components, using left multiplication for the attitude error.
+  (def- inject ((s f64-vec) (eta f64-vec) (n i64) (q f64-vec) (i i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i 16) out
+      (let ((v (cond ((fx< i 6) (f64+ (lane s i) (lane eta i))) ((fx< i 10) (lane q (fx- i 6)))
+                     ((fx= n 15) (f64+ (lane s i) (lane eta (fx- i 1)))) (t 0.0))))
+        (inject s eta n q (fx+ i 1) (f64-vec-set out i v)))))
+
+  ;; Updates only through a strictly SPD innovation solve and an explicit Joseph congruence.
+  (def- correct ((s f64-vec) (p f64-vec) (obs f64-vec) (n i64)) -> (r/Result (pair GnssEskf f64) str)
+    (let* ((rr (copy-offset obs 6 0 (f64-vec-make 36 0.0)))
+           (ss (select-cov p rr n 0 6 t (f64-vec-make 36 0.0))) (ll (k/chol ss 6 t)))
+      (if (not (k/chol-ok? ll)) (r/Err "gnss: singular GNSS innovation")
+        (let* ((v (packed (f64- (lane obs 0) (lane s 0)) (f64- (lane obs 1) (lane s 1)) (f64- (lane obs 2) (lane s 2))
+                          (f64- (lane obs 3) (lane s 3)) (f64- (lane obs 4) (lane s 4)) (f64- (lane obs 5) (lane s 5))))
+               (nis (k/dot v (k/right-solve v ll 6)))
+               (gain (k/right-solve (select-cov p rr n 0 n nil (f64-vec-make (fx* n 6) 0.0)) ll 6))
+               (eta (k/mm gain v n 6 1)) (theta (q-exp (lane eta 6) (lane eta 7) (lane eta 8)))
+               (state (inject s eta n (q-mul theta 0 s 6) 0 (f64-vec-make 16 0.0)))
+               (a (correction gain n 0 0 (f64-vec-make (fx* n n) 0.0)))
+               (j (k/combine (congruence a p n n) (congruence gain rr n 6) nil)))
+          (if (le 0.0 nis) (output n state (reset-cov j eta n) nis) (r/Err "gnss: invalid innovation statistic"))))))
+
+  ;; Runs a validated epoch; no GNSS record means propagate only.
+  (def- advance ((state GnssEskf) (imu f64-vec) (i i64) (dt f64) (lat f64) (h f64) (noise f64-vec) (obs f64-vec))
+    -> (r/Result (pair GnssEskf f64) str)
+    (let* ((n0 (gnsseskf-dimension state)) (s (gnsseskf-nominal state)) (p (gnsseskf-covariance state))
+           (sl (m/sin lat)) (wn (f64* 7.292115e-5 (m/cos lat))) (wd (f64* -7.292115e-5 sl)))
+      (if (and (fixnump n0) (site? lat (f64- h (lane s 2))))
+        (bind (next c x y z dg) (mechanize s imu i dt sl h wn wd)
+          (let* ((a (transition n0 0 0 dt c x y z wn wd dg (f64-vec-make (fx* n0 n0) 0.0)))
+                 (cov (process-cov (congruence a p n0 n0) n0 0 0 dt noise (f64-vec-make (fx* n0 n0) 0.0))))
+            (if (fx= (f64-vec-len obs) 0) (output n0 next cov -1.0) (correct next cov obs n0))))
+        (r/Err "gnss: invalid active NED height or dimension"))))
+
+  ;; Advances one IMU sample and optionally incorporates a GNSS position/velocity fix.
+  (def (gnss-eskf-step a b c d e) ((state a) (raw-imu b) (dt f64) (lat f64) (h f64) (raw-noise c) (raw-fix d) (lim e))
+    -> (r/Result (pair GnssEskf f64) str)
+    (if (and (dt? dt) (site? lat h) (f64-vecp raw-imu) (f64-vecp raw-noise) (f64-vecp raw-fix) (valid-state? state lim))
+      (let (((s GnssEskf) (narrow state)) ((imu f64-vec) (narrow raw-imu)) ((q f64-vec) (narrow raw-noise))
+            ((obs f64-vec) (narrow raw-fix)))
+        (if (and (fx= (f64-vec-len imu) 6) (lanes? imu 0 6 1.0e4) (fx= (f64-vec-len q) 4) (noise? q 0)
+                 (or (fx= (f64-vec-len obs) 0) (measurement? obs)))
+          (advance s imu 0 dt lat h q obs) (r/Err "gnss: invalid IMU, process PSD, or GNSS fix")))
+      (r/Err "gnss: invalid ESKF step inputs")))
+
+  ;; Checks every packed IMU row before allocating the trajectory.
+  (def- imu-log? ((v f64-vec) (i i64) (end i64)) -> bool
+    (or (fx= i end) (and (dt? (lane v i)) (lanes? v (fx+ i 1) (fx+ i 7) 1.0e4) (imu-log? v (fx+ i 7) end))))
+
+  ;; Accepts only proper, strictly ordered lists of (index . fix-vector) observations.
+  (def- (fix-log? a) ((xs a) (prev i64) (n i64)) -> bool
+    (cond ((null xs) t) ((not (pairp xs)) nil)
+          (t (let* (((spine (pair a a)) (narrow xs)) (first (car spine)))
+               (and (pairp first)
+                    (let* (((row (pair a a)) (narrow first)) (ix (car row)) (fix (cdr row)))
+                      (and (fixnump ix) (f64-vecp fix)
+                           (let (((i int) (narrow ix)) ((v f64-vec) (narrow fix)))
+                             (and (fixnump i) (fx> i prev) (fx< i n) (measurement? v) (fix-log? (cdr spine) i n))))))))))
+
+  ;; Appends one nominal state plus its innovation statistic to the affine output buffer.
+  (def- track-row ((s f64-vec) (nis f64) (base i64) (i i64) (out !f64-vec)) -> !f64-vec
+    (if (fx= i 16) (f64-vec-set out (fx+ base i) nis)
+      (track-row s nis base (fx+ i 1) (f64-vec-set out (fx+ base i) (lane s i)))))
+
+  ;; Streams validated IMU rows and sparse GNSS records in chronological order.
+  (def- track ((s GnssEskf) (imu f64-vec) (i i64) (n i64) (lat f64) (h f64) (q f64-vec)
+               (fixes (list (pair int f64-vec))) (empty f64-vec) (out !f64-vec)) -> (r/Result (pair GnssEskf f64-vec) str)
+    (if (fx= i n) (r/Ok (cons s out))
+      (let* ((ix (if (pairp fixes) (car (car fixes)) -1))
+             (here (and (fixnump ix) (fx= ix i))) (at0 (fx* i 7)))
+        (match (advance s imu (fx+ at0 1) (lane imu at0) lat h q (if here (cdr (car fixes)) empty))
+          ((r/Err why) (r/Err why))
+          ((r/Ok res)
+           (let ((next (car res)))
+             (track next imu (fx+ i 1) n lat h q (if here (cdr fixes) fixes) empty
+               (track-row (gnsseskf-nominal next) (cdr res) (fx* i 17) 0 out))))))))
+
+  ;; Returns the final filter and packed post-step [nominal state, NIS] rows.
+  (def (gnss-eskf-track a b c d e) ((state a) (raw-imu b) (lat f64) (h f64) (raw-noise c) (fixes d) (lim e))
+    -> (r/Result (pair GnssEskf f64-vec) str)
+    (if (and (site? lat h) (f64-vecp raw-imu) (f64-vecp raw-noise) (valid-state? state lim))
+      (let* (((imu f64-vec) (narrow raw-imu)) ((q f64-vec) (narrow raw-noise)) ((s GnssEskf) (narrow state))
+             (size (f64-vec-len imu)) (n (fx/ size 7)))
+        (if (and (fx= size (fx* n 7)) (ep/gnss-fits? lim n 17) (fx= (f64-vec-len q) 4) (noise? q 0)
+                 (imu-log? imu 0 size) (fix-log? fixes -1 n))
+          (let (((obs (list (pair int f64-vec))) (narrow fixes)))
+            (track s imu 0 n lat h q obs (f64-vec-make 0 0.0) (f64-vec-make (fx* n 17) 0.0)))
+          (r/Err "gnss: invalid or oversized IMU/GNSS track")))
+      (r/Err "gnss: invalid ESKF track inputs"))))
