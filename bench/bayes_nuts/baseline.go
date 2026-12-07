@@ -275,7 +275,7 @@ func chain(f []float64, id int, c *chainResult) {
 				count, da = 0, 0
 				span := 2 * (hi - lo)
 				lo = hi
-				if lo+3*span >= 450 {
+				if lo+3*span > 450 {
 					hi = 450
 				} else {
 					hi = lo + span
