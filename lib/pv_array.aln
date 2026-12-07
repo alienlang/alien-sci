@@ -1,0 +1,363 @@
+;;; Operating-condition translation and piecewise-concave PV string/array models.
+(module pv_array
+  (import result :as r)
+  (import ml.math_pure :as m)
+  (import pv_diode :as d)
+  (export PvLimits PvString pv-limits pv-default-limits pv-desoto-translate pv-string
+    pv-string-voltage pv-string-current pv-string-mpp pv-array-current pv-array-mpp)
+
+  ;; Magnitude with no allocation or narrowing.
+  (def- abs-f ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+
+  ;; Caps cells per array, string count, and the number of candidate sample locations.
+  (struct PvLimits (cells int) (strings int) (samples int))
+
+  ;; A branch per substring: each drop is zero, a fixed forward drop, or -1 for no bypass.
+  (struct PvString (cells (vec d/Sde)) (drops f64-vec))
+
+  ;; Internal cache of the bypass activation currents and operating-quadrant bracket.
+  (struct Prepared (string PvString) (knees f64-vec) (upper f64) (oc f64))
+
+  ;; Ordered range comparisons cannot turn NaN into a valid input.
+  (defmacro le (a b) `(let ((x# ,a) (y# ,b)) (or (f64< x# y#) (f64= x# y#))))
+  ;; Reverses the ordered test for lower bounds.
+  (defmacro ge (a b) `(le ,b ,a))
+
+  ;; Changes only the static type after the caller checks the actual representation.
+  (def- (narrow a b) ((x a)) -> b (let ((i 1)) (at (vec 0 x) i)))
+
+  ;; Takes the smaller bounded count without widening it back to a generic integer.
+  (def- min2 ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
+
+  ;; The runtime vector limit bounds every allocation budget before any indexing.
+  (def- (count? a) ((n a)) -> bool (and (fixnump n) (fx> n 0) (fx<= n 33554432)))
+
+  ;; Builds an explicit preallocation budget; wide exact integers are rejected safely.
+  (def pv-limits ((cells int) (strings int) (samples int)) -> (r/Result PvLimits str)
+    (if (and (fixnump cells) (fixnump strings) (fixnump samples) (count? cells) (count? strings) (count? samples))
+      (r/Ok (make-pvlimits cells strings samples)) (r/Err "pv: invalid array limits")))
+
+  ;; Gives small engineering arrays ample room without an unbounded default.
+  (def pv-default-limits () -> PvLimits (make-pvlimits 4096 128 8192))
+
+  ;; Revalidates even a reader-forged or vec-set-modified budget before using any slot.
+  (def- (budget a) ((x a)) -> (values i64 i64 i64)
+    (if (and (vecp x) (fx= (len x) 4) (eq (at x 0) '__struct_pv_array/pvlimits))
+      (let ((c (at x 1)) (s (at x 2)) (p (at x 3)))
+        (if (and (fixnump c) (fixnump s) (fixnump p) (count? c) (count? s) (count? p)) (values c s p) (values 0 0 0)))
+      (values 0 0 0)))
+
+  ;; Disallows infinity and NaN in operating output but permits the no-shunt model.
+  (def- finite? ((x f64)) -> bool (f64= (f64- x x) 0.0))
+
+  ;; Translates a reference diode at STC. Temperatures are K, bandgap is eV, G is W/m².
+  ;; Rsh scales as 1000/G and the dark limit has no light current or shunt conductance.
+  (def (pv-desoto-translate a) ((ref a) (g f64) (tc f64) (alpha f64) (eg0 f64) (eg-slope f64)) -> (r/Result d/Sde str)
+    (match (d/pv-sde-parameters ref)
+      ((r/Err e) (r/Err e))
+      ((r/Ok s)
+       (cond ((not (and (ge g 0.0) (le g 1e6) (ge tc 100.0) (le tc 1000.0)
+                       (finite? alpha) (ge eg0 0.01) (le eg0 20.0) (finite? eg-slope)))
+              (r/Err "pv: invalid De Soto conditions"))
+         ((and (f64= g 1000.0) (f64= tc 298.15)) (d/pv-sde-data ref))
+         (t (let* ((dt (f64- tc 298.15)) (tr (f64/ tc 298.15)) (gr (f64/ g 1000.0))
+                   (eg (f64* eg0 (f64+ 1.0 (f64* eg-slope dt))))
+                   (ex (f64/ (f64- (f64/ eg0 298.15) (f64/ eg tc)) 8.617333262145179e-5))
+                   (io (f64* (f64-vec-ref s 1) (f64* (f64* tr (f64* tr tr)) (m/exp ex))))
+                   (il (if (f64= gr 0.0) 0.0 (f64* gr (f64+ (f64-vec-ref s 0) (f64* alpha dt)))))
+                   (sh (f64/ 1.0 (f64* (f64-vec-ref s 3) gr))))
+              (if (and (f64> eg 0.0) (finite? eg))
+                (d/pv-sde il io (f64-vec-ref s 2) sh (f64* (f64-vec-ref s 4) tr))
+                (r/Err "pv: invalid translated bandgap"))))))))
+
+  ;; Checks all cells and bypass drops before any workspace is allocated.
+  (def- (cells? a) ((cells (vec a)) (drops f64-vec) (j i64) (n i64)) -> bool
+    (or (fx= j n)
+      (let ((v (f64-vec-ref drops j)))
+        (and (or (f64= v -1.0) (and (ge v 0.0) (le v 1e6)))
+             (r/ok-p (d/pv-sde-data (at cells j))) (cells? cells drops (fx+ j 1) n)))))
+
+  ;; Validates container extent before cell iteration and returns zero on malformed inputs.
+  (def- (shape a b) ((cs a) (ds b) (cap i64)) -> i64
+    (if (and (vecp cs) (f64-vecp ds))
+      (let ((n (len cs))) (if (and (fx> n 0) (fx<= n cap) (fx= n (len ds))) n 0)) 0))
+
+  ;; Creates a validated string from a vector of checked SDEs and equal-length drop lanes.
+  (def (pv-string a b c) ((cells a) (drops b) (limits c)) -> (r/Result PvString str)
+    (bind ((cap i64) (_s i64) (_p i64)) (budget limits)
+      (let ((n (shape cells drops cap)))
+        (if (and (fx> n 0) (cells? (narrow cells) (narrow drops) 0 n))
+          (r/Ok (make-pvstring (narrow cells) (narrow drops))) (r/Err "pv: invalid string or cell budget")))))
+
+  ;; Checks raw tag and both fields, then reconstructs the private record safely.
+  (def- (read-string a) ((x a) (cap i64)) -> (r/Result PvString str)
+    (if (and (vecp x) (fx= (len x) 3) (eq (at x 0) '__struct_pv_array/pvstring))
+      (let* ((cs (at x 1)) (ds (at x 2)) (n (shape cs ds cap)))
+        (if (and (fx> n 0) (cells? (narrow cs) (narrow ds) 0 n))
+          (r/Ok (make-pvstring (narrow cs) (narrow ds))) (r/Err "pv: invalid string fields or cell budget")))
+      (r/Err "pv: malformed PV string")))
+
+  ;; An unbypassed diode without a shunt has no finite state at or above IL + I0.
+  (def- at-most ((x f64) (hi f64)) -> f64 (if (f64< x hi) x hi))
+
+  ;; Scans bypass knees and intersects the current bracket with every unclamped no-shunt domain.
+  (def- prepare-cells ((s PvString) (n i64) (j i64) (ks !f64-vec) (hi f64) (oc f64) (cap f64)) -> (r/Result Prepared str)
+    (if (fx= j n)
+      (if (finite? oc) (r/Ok (make-prepared s ks (at-most hi cap) oc)) (r/Err "pv: nonfinite string open circuit"))
+      (let* ((cell (at (pvstring-cells s) j)) (drop (f64-vec-ref (pvstring-drops s) j)))
+        (match (d/pv-sde-current cell 0.0)
+          ((r/Err e) (r/Err e))
+          ((r/Ok isc)
+            (match (d/pv-sde-voltage cell 0.0)
+              ((r/Err e) (r/Err e))
+              ((r/Ok voc)
+               (let ((h (if (f64> isc hi) isc hi)) (v (f64+ oc voc)))
+                 (if (f64< drop 0.0)
+                   (match (d/pv-sde-parameters cell)
+                     ((r/Err e) (r/Err e))
+                     ((r/Ok x)
+                      (let ((c (if (f64= (f64-vec-ref x 3) 0.0)
+                                 (at-most cap (f64+ (f64-vec-ref x 0) (f64-vec-ref x 1))) cap)))
+                        (prepare-cells s n (fx+ j 1) ks h v c))))
+                   (match (if (f64= drop 0.0) (r/Ok isc) (d/pv-sde-current cell (f64- 0.0 drop)))
+                     ((r/Err e) (r/Err e))
+                     ((r/Ok k) (prepare-cells s n (fx+ j 1) (f64-vec-set ks j k) h v cap))))))))))))
+
+  ;; Prepares bounded scratch for an already validated string.
+  (def- prepare ((s PvString)) -> (r/Result Prepared str)
+    (let ((n (len (pvstring-cells s)))) (prepare-cells s n 0 (f64-vec-make n -1.0) 0.0 0.0 1e12)))
+
+  ;; Sums the exact piecewise voltage and its one-sided slope at a given current.
+  (def- curve ((s PvString) (k f64-vec) (i f64) (right bool) (j i64) (v f64) (dv f64)) -> (values f64 f64)
+    (if (fx= j (len k)) (values v dv)
+      (let ((knee (f64-vec-ref k j)) (drop (f64-vec-ref (pvstring-drops s) j)))
+        (if (and (ge knee 0.0) (or (f64> i knee) (and right (f64= i knee))))
+          (curve s k i right (fx+ j 1) (f64- v drop) dv)
+          (match (d/pv-sde-voltage-slope (at (pvstring-cells s) j) i)
+            ((r/Ok vd) (curve s k i right (fx+ j 1) (f64+ v (car vd)) (f64+ dv (cdr vd))))
+            ((r/Err _) (if (ge knee 0.0)
+                         (curve s k i right (fx+ j 1) (f64- v drop) dv)
+                         (values (f64/ -1.0 0.0) (f64/ -1.0 0.0)))))))))
+
+  ;; Validates a string before a direct electrical query or MPP setup.
+  (def- (prepare-raw a b) ((raw a) (lim b)) -> (r/Result Prepared str)
+    (bind ((cap i64) (_s i64) (_p i64)) (budget lim)
+      (match (read-string raw cap) ((r/Ok s) (prepare s)) ((r/Err e) (r/Err e)))))
+
+  ;; Returns terminal voltage of the string, including the bypassed reverse quadrant.
+  (def (pv-string-voltage a b) ((raw a) (i f64) (limits b)) -> (r/Result f64 str)
+    (if (not (and (ge i 0.0) (le i 1e12))) (r/Err "pv: invalid string current")
+      (match (prepare-raw raw limits)
+        ((r/Err e) (r/Err e))
+        ((r/Ok p)
+         (bind ((v f64) (_ f64)) (curve (prepared-string p) (prepared-knees p) i t 0 0.0 0.0)
+           (if (finite? v) (r/Ok v) (r/Err "pv: no finite string voltage")))))))
+
+  ;; Inverts the decreasing string curve with bracketed Newton, including flat bypass tails.
+  (def- invert ((p Prepared) (v f64) (lo f64) (hi f64) (x f64) (steps i64)) -> f64
+    (if (or (fx= steps 0) (f64= x lo) (f64= x hi)) hi
+      (bind ((vx f64) (dv f64)) (curve (prepared-string p) (prepared-knees p) x nil 0 0.0 0.0)
+        (if (and (f64= vx v) (f64< dv 0.0)) x
+          (let* ((l (if (f64> vx v) x lo)) (h (if (f64> vx v) hi x))
+                 (half (f64+ l (f64* 0.5 (f64- h l)))) (nx (f64+ x (f64/ (f64- v vx) dv)))
+                 (use (and (f64> nx l) (f64< nx h) (f64< (abs-f (f64- nx x)) (f64* 0.75 (f64- h l))))))
+            (invert p v l h (if use nx half) (fx- steps 1)))))))
+
+  ;; A parallel input has ideal blocking: no negative current above its open circuit.
+  (def- current ((p Prepared) (v f64)) -> f64
+    (let ((hi (prepared-upper p)))
+      (if (or (ge v (prepared-oc p)) (f64= hi 0.0)) 0.0
+        (invert p v 0.0 hi (f64* hi 0.5) 100))))
+
+  ;; Returns the operating-quadrant string current, with ideal reverse blocking.
+  (def (pv-string-current a b) ((raw a) (v f64) (limits b)) -> (r/Result f64 str)
+    (if (not (and (ge v 0.0) (le v 1e15))) (r/Err "pv: invalid string voltage")
+      (match (prepare-raw raw limits) ((r/Ok p) (r/Ok (current p v))) ((r/Err e) (r/Err e)))))
+
+  ;; Returns a compact electrical peak tuple for both string and array search.
+  (def- point ((v f64) (i f64)) -> f64-vec
+    (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 3 0.0) 0 v) 1 i) 2 (f64* v i)))
+
+  ;; Extends a peak tuple to [Vmp, Imp, Pmp, Voc, Isc, FF].
+  (def- summary ((peak f64-vec) (oc f64) (sc f64)) -> f64-vec
+    (let ((v (f64-vec-ref peak 0)) (i (f64-vec-ref peak 1)) (p (f64-vec-ref peak 2)))
+      (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 6 0.0)
+        0 v) 1 i) 2 p) 3 oc) 4 sc) 5 (if (and (f64> oc 0.0) (f64> sc 0.0)) (f64* (f64/ v oc) (f64/ i sc)) 0.0))))
+
+  ;; Picks the next distinct bypass current without sorting or mutating caller data.
+  (def- next-knee ((ks f64-vec) (j i64) (lo f64) (hi f64)) -> f64
+    (if (fx= j (len ks)) hi
+      (let ((x (f64-vec-ref ks j)))
+        (next-knee ks (fx+ j 1) lo (if (and (f64> x lo) (f64< x hi)) x hi)))))
+
+  ;; On an active set, V(I) is decreasing and concave, hence P(I) is strictly concave.
+  (def- string-deriv ((p Prepared) (i f64) (right bool)) -> f64
+    (bind ((v f64) (dv f64)) (curve (prepared-string p) (prepared-knees p) i right 0 0.0 0.0)
+      (if (finite? v) (f64+ v (f64* i dv)) (f64/ -1.0 0.0))))
+
+  ;; Finds the single stationary point on a string active-set interval.
+  (def- string-root ((p Prepared) (lo f64) (hi f64) (steps i64)) -> f64
+    (let ((x (f64+ lo (f64* 0.5 (f64- hi lo)))))
+      (cond
+        ((or (fx= steps 0) (f64= x lo) (f64= x hi))
+         (bind ((v f64) (_ f64)) (curve (prepared-string p) (prepared-knees p) x nil 0 0.0 0.0)
+           (if (finite? v) x lo)))
+        ((f64> (string-deriv p x nil) 0.0) (string-root p x hi (fx- steps 1)))
+        (t (string-root p lo x (fx- steps 1))))))
+
+  ;; At a bypass kink the power derivative jumps upwards, so no interior peak is missed.
+  (def- string-peaks ((p Prepared) (lo f64) (sc f64) (best f64-vec) (peaks (list f64-vec)))
+    -> (pair f64-vec (list f64-vec))
+    (if (not (f64< lo sc)) (cons best (reverse peaks))
+      (let ((hi (next-knee (prepared-knees p) 0 lo sc)))
+        (if (and (f64> (string-deriv p lo t) 0.0) (f64< (string-deriv p hi nil) 0.0))
+          (let ((i (string-root p lo hi 82)))
+            (bind ((v f64) (_ f64)) (curve (prepared-string p) (prepared-knees p) i nil 0 0.0 0.0)
+              (let ((x (point v i)))
+                (string-peaks p hi sc (if (f64> (f64-vec-ref x 2) (f64-vec-ref best 2)) x best) (cons x peaks)))))
+          (string-peaks p hi sc best peaks)))))
+
+  ;; Identical cells cannot hit any bypass knee before their common short circuit.
+  (def- identical-cells? ((cs (vec d/Sde)) (c d/Sde) (i i64)) -> bool
+    (or (fx= i (len cs)) (and (equal c (at cs i)) (identical-cells? cs c (fx+ i 1)))))
+
+  ;; Uses direct dimensional scaling rather than re-solving a numerically identical diode.
+  (def- uniform-report ((mp f64-vec) (ns f64) (np f64)) -> f64-vec
+    (let* ((v (f64* ns (f64-vec-ref mp 0))) (i (f64* np (f64-vec-ref mp 1)))
+           (p (f64* (f64* ns np) (f64-vec-ref mp 2))) (oc (f64* ns (f64-vec-ref mp 3)))
+           (sc (f64* np (f64-vec-ref mp 4))))
+      (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 6 0.0)
+        0 v) 1 i) 2 p) 3 oc) 4 sc) 5 (f64-vec-ref mp 5))))
+
+  ;; Searches a prepared string and preserves all positive stationary points.
+  (def- string-report ((p Prepared)) -> (pair f64-vec (list f64-vec))
+    (let* ((oc (prepared-oc p)) (sc (current p 0.0)) (ps (string-peaks p 0.0 sc (point 0.0 0.0) nil)))
+      (cons (summary (car ps) oc sc) (cdr ps))))
+
+  ;; Ensures no sentinel value in an internal curve becomes an externally successful report.
+  (def- finite-lanes? ((v f64-vec) (i i64)) -> bool
+    (or (fx= i (len v)) (and (finite? (f64-vec-ref v i)) (finite-lanes? v (fx+ i 1)))))
+
+  ;; Checks all reported local peaks, including those that are not the global optimum.
+  (def- finite-peaks? ((peaks (list f64-vec))) -> bool
+    (or (null peaks) (and (finite-lanes? (car peaks) 0) (finite-peaks? (cdr peaks)))))
+
+  ;; Rejects any unrepresentable string summary or peak.
+  (def- checked-string ((v (pair f64-vec (list f64-vec)))) -> (r/Result (pair f64-vec (list f64-vec)) str)
+    (if (and (finite-lanes? (car v) 0) (finite-peaks? (cdr v))) (r/Ok v) (r/Err "pv: nonfinite string MPP")))
+
+  ;; Applies the report invariant to identical and mismatched parallel arrays.
+  (def- checked-array ((v f64-vec)) -> (r/Result f64-vec str)
+    (if (finite-lanes? v 0) (r/Ok v) (r/Err "pv: nonfinite array MPP")))
+
+  ;; Returns the global six-lane summary and all local [Vmp, Imp, Pmp] peaks in current order.
+  (def (pv-string-mpp a b) ((raw a) (lim b)) -> (r/Result (pair f64-vec (list f64-vec)) str)
+    (bind ((cap i64) (_s i64) (samples i64)) (budget lim)
+      (match (read-string raw (min2 cap (min2 (fx- samples 2) 1024)))
+        ((r/Err e) (r/Err e))
+        ((r/Ok s)
+         (let* ((cs (pvstring-cells s)) (c (at cs 0)))
+           (if (identical-cells? cs c 1)
+             (match (d/pv-sde-mpp c)
+               ((r/Err e) (r/Err e))
+               ((r/Ok mp)
+                (let* ((u (uniform-report mp (f64 (len cs)) 1.0)) (v (point (f64-vec-ref u 0) (f64-vec-ref u 1))))
+                  (checked-string (cons u (if (f64> (f64-vec-ref u 2) 0.0)
+                    (list (f64-vec-set v 2 (f64-vec-ref u 2))) nil))))))
+             (match (prepare s) ((r/Err e) (r/Err e)) ((r/Ok p) (checked-string (string-report p))))))))))
+
+  ;; Validates every string and the aggregate cell count before allocating numerical scratch.
+  (def- (array-models a) ((xs (vec a)) (j i64) (n i64) (cap i64) (acc (list PvString))) -> (r/Result (list PvString) str)
+    (if (fx= j n) (r/Ok (reverse acc))
+      (match (read-string (at xs j) cap)
+        ((r/Err e) (r/Err e))
+        ((r/Ok s) (array-models xs (fx+ j 1) n (fx- cap (len (pvstring-cells s))) (cons s acc))))))
+
+  ;; Prepares the model lists only after validating all array sizes and shapes.
+  (def- ready ((xs (list PvString)) (acc (list Prepared))) -> (r/Result (list Prepared) str)
+    (if (null xs) (r/Ok (reverse acc))
+      (match (prepare (car xs)) ((r/Err e) (r/Err e)) ((r/Ok p) (ready (cdr xs) (cons p acc))))))
+
+  ;; An MPP search budgets the worst-case number of activation locations and scan work.
+  (def- (array-ready a b) ((raw a) (lim b) (mpp bool)) -> (r/Result (list Prepared) str)
+    (bind ((cap i64) (ns i64) (samples i64)) (budget lim)
+      (if (not (and (vecp raw) (fx> (len raw) 0) (fx<= (len raw) ns))) (r/Err "pv: invalid parallel array")
+        (let ((cells (if mpp (min2 cap (min2 (fx- (fx- samples (len raw)) 2) 256)) cap)))
+          (match (array-models (narrow raw) 0 (len raw) cells nil)
+            ((r/Err e) (r/Err e)) ((r/Ok ss) (ready ss nil)))))))
+
+  ;; Combines ideal-blocked string currents and one-sided derivatives in parallel.
+  (def- parallel ((xs (list Prepared)) (v f64) (right bool) (i f64) (di f64)) -> (values f64 f64)
+    (if (null xs) (values i di)
+      (let* ((p (car xs)) (oc (prepared-oc p)))
+        (if (or (f64> v oc) (f64= oc 0.0) (and right (f64= v oc))) (parallel (cdr xs) v right i di)
+          (let* ((ix (current p v)) (s (prepared-string p)) (k (prepared-knees p)))
+            ;; Increasing array voltage approaches a bypass knee from the lower-current side.
+            (bind ((_ f64) (dv f64)) (curve s k ix (not right) 0 0.0 0.0)
+              (parallel (cdr xs) v right (f64+ i ix) (f64+ di (if (f64< dv 0.0) (f64/ 1.0 dv) 0.0)))))))))
+
+  ;; Evaluates the array I(V) by summing separately inverted unequal string curves.
+  (def (pv-array-current a b) ((raw a) (v f64) (lim b)) -> (r/Result f64 str)
+    (if (not (and (ge v 0.0) (le v 1e15))) (r/Err "pv: invalid array voltage")
+      (match (array-ready raw lim nil)
+        ((r/Err e) (r/Err e))
+        ((r/Ok xs) (bind ((i f64) (_ f64)) (parallel xs v t 0.0 0.0) (r/Ok i))))))
+
+  ;; Maps each positive bypass-breakpoint voltage into the array voltage domain.
+  (def- voltage-knees ((p Prepared) (j i64) (acc (list f64))) -> (list f64)
+    (let ((ks (prepared-knees p)))
+      (if (fx= j (len ks)) acc
+        (let ((k (f64-vec-ref ks j)))
+          (if (f64> k 0.0)
+            (bind ((v f64) (_ f64)) (curve (prepared-string p) ks k t 0 0.0 0.0)
+              (voltage-knees p (fx+ j 1) (if (f64> v 0.0) (cons v acc) acc)))
+            (voltage-knees p (fx+ j 1) acc))))))
+
+  ;; Voc is also an activation boundary because a disconnected string contributes zero.
+  (def- array-knots ((xs (list Prepared)) (oc f64) (acc (list f64))) -> (values f64 (list f64))
+    (if (null xs) (values oc acc)
+      (let* ((p (car xs)) (v (prepared-oc p)))
+        (array-knots (cdr xs) (if (f64> v oc) v oc) (voltage-knees p 0 (cons v acc))))))
+
+  ;; Returns the next distinct voltage in the finite candidate list.
+  (def- next-voltage ((xs (list f64)) (lo f64) (hi f64)) -> f64
+    (if (null xs) hi
+      (let ((x (car xs))) (next-voltage (cdr xs) lo (if (and (f64> x lo) (f64< x hi)) x hi)))))
+
+  ;; On each fixed active set, string inverse I(V) is concave; sums preserve concavity.
+  (def- array-root ((xs (list Prepared)) (lo f64) (hi f64) (steps i64)) -> f64
+    (let ((v (f64+ lo (f64* 0.5 (f64- hi lo)))))
+      (if (or (fx= steps 0) (f64= v lo) (f64= v hi)) v
+        (bind ((i f64) (di f64)) (parallel xs v t 0.0 0.0)
+          (if (f64> (f64+ i (f64* v di)) 0.0) (array-root xs v hi (fx- steps 1)) (array-root xs lo v (fx- steps 1)))))))
+
+  ;; Maximizes on every closed active-set interval, including either endpoint.
+  (def- array-peaks ((ps (list Prepared)) (ks (list f64)) (lo f64) (oc f64) (best f64-vec)) -> f64-vec
+    (if (not (f64< lo oc)) best
+      (let* ((hi (next-voltage ks lo oc)) (v (array-root ps lo hi 74)))
+        (bind ((i f64) (_ f64)) (parallel ps v t 0.0 0.0)
+          (let ((p (point v i)))
+            (array-peaks ps ks hi oc (if (f64> (f64-vec-ref p 2) (f64-vec-ref best 2)) p best)))))))
+
+  ;; Counts a homogeneous set of parallel strings, or returns zero for mismatch.
+  (def- matching-strings ((ps (list Prepared)) (s PvString) (n i64)) -> i64
+    (cond ((null ps) n) ((equal s (prepared-string (car ps))) (matching-strings (cdr ps) s (fx+ n 1))) (t 0)))
+
+  ;; Computes the global summary for pieces shared by unequal strings.
+  (def- array-report ((ps (list Prepared))) -> (r/Result f64-vec str)
+    (bind ((oc f64) (ks (list f64))) (array-knots ps 0.0 nil)
+      (bind ((sc f64) (_ f64)) (parallel ps 0.0 t 0.0 0.0)
+        (checked-array (summary (array-peaks ps ks 0.0 oc (point 0.0 0.0)) oc sc)))))
+
+  ;; Finds the global positive-quadrant MPP and both endpoints for parallel unequal strings.
+  (def (pv-array-mpp a b) ((raw a) (lim b)) -> (r/Result f64-vec str)
+    (match (array-ready raw lim t)
+      ((r/Err e) (r/Err e))
+      ((r/Ok ps)
+       (let* ((s (prepared-string (car ps))) (np (matching-strings (cdr ps) s 1))
+              (cs (pvstring-cells s)) (c (at cs 0)))
+         (cond ((fx= np 0) (array-report ps))
+           ((identical-cells? cs c 1)
+            (match (d/pv-sde-mpp c) ((r/Err e) (r/Err e))
+              ((r/Ok mp) (checked-array (uniform-report mp (f64 (len cs)) (f64 np))))))
+           (t (checked-array (uniform-report (car (string-report (car ps))) 1.0 (f64 np))))))))))
