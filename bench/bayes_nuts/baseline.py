@@ -169,7 +169,7 @@ def chain(id, logistic):
                 avg = clamp(log(eps), -20, 8)
                 center, err, count, da = avg + 2.302585092994046, 0, 0, 0
                 span, lo = 2 * (hi - lo), hi
-                hi = 450 if lo + 3 * span >= 450 else lo + span
+                hi = 450 if lo + 3 * span > 450 else lo + span
     return draws, v, eps
 
 
