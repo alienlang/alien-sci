@@ -48,13 +48,19 @@ static int cell(double v, int sign, int n) {
     v=fmin(fmax(v,0.0),n); int k=(int)v;
     return k==0 ? 0 : k>=n ? n-1 : sign<0 && v==k ? k-1 : k;
 }
+static int entry(double o, double d, int sign, int n, double start) {
+    int k=cell(o+start*d,sign,n);
+    if (sign>0) { if (k>0 && start<(k-o)/d) return k-1; if (k+1<n && start>=(k+1-o)/d) return k+1; }
+    else if (sign<0) { if (k+1<n && start<(k+1-o)/d) return k+1; if (k>0 && start>=(k-o)/d) return k-1; }
+    return k;
+}
 static void trace(Plan *p, double c, double s, double offset) {
     int n=(int)p->s.nx, sx=(-s>0.0)-(-s<0.0), sy=(c>0.0)-(c<0.0);
     double ox=offset*c+0.5*n,oy=offset*s+0.5*n, lx,hx,ly,hy;
     slab(ox,-s,p->s.nx,&lx,&hx); slab(oy,c,p->s.nx,&ly,&hy);
     double start=fmax(lx,ly),stop=fmin(hx,hy);
     if (!(start<stop)) return;
-    int x=cell(ox-start*s,sx,n),y=cell(oy+start*c,sy,n);
+    int x=entry(ox,-s,sx,n,start),y=entry(oy,c,sy,n,start);
     while (x>=0 && x<n && y>=0 && y<n) {
         double tx=sx ? (x+(sx>0)-ox)/(-s) : 1e100;
         double ty=sy ? (y+(sy>0)-oy)/c : 1e100;
