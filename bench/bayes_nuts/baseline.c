@@ -190,7 +190,7 @@ static void *chain(void *raw) {
                 count = da = 0;
                 int span = 2*(hi-lo);
                 lo = hi;
-                hi = lo+3*span >= stop ? stop : lo+span;
+                hi = lo+3*span > stop ? stop : lo+span;
             }
         }
     }
