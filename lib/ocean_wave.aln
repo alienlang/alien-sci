@@ -1,0 +1,203 @@
+;;; Regular surface gravity waves in SI units, without current or wave breaking feedback.
+(module ocean_wave
+  (import result :as r)
+  (import ml.math_pure :as m)
+  (import geo_ellipsoid :as trig)
+  (export OceanLimits ocean-limits ocean-default-limits ocean-budget
+    OceanWave ocean-dispersion ocean-wave-parameters ocean-wave-data
+    ocean-airy-kinematics ocean-stokes2-kinematics ocean-shoal-refract ocean-tma-factor)
+
+  ;; Bounds packed vector allocation and explicitly sized computation axes.
+  (struct OceanLimits (lanes int) (components int) (samples int))
+
+  ;; Stores a solved state in a private, unboxed layout.
+  (struct OceanWave (depth f64) (gravity f64) (omega f64) (q f64) (c f64) (cg f64))
+
+  ;; Narrows only after the runtime representation has been checked.
+  (def- (narrow a b) ((x a)) -> b (let ((i 1)) (at (vec 0 x) i)))
+
+  ;; Fixnum bounds precede all allocation arithmetic, even for reader-supplied exact integers.
+  (def- (lanes? a) ((x a)) -> bool (and (fixnump x) (fx> x 0) (fx<= x 33554432)))
+
+  ;; A custom policy can reduce, but cannot override, the packed vector ceiling.
+  (def ocean-limits ((lanes int) (components int) (samples int)) -> (r/Result OceanLimits str)
+    (if (and (fixnump lanes) (fixnump components) (fixnump samples)
+          (lanes? lanes) (lanes? components) (lanes? samples) (fx<= components lanes) (fx<= samples lanes))
+      (r/Ok (make-oceanlimits lanes components samples)) (r/Err "ocean: invalid limits")))
+
+  ;; Defaults leave room for multiple concurrently held arrays.
+  (def ocean-default-limits () -> OceanLimits (make-oceanlimits 1048576 4096 65536))
+
+  ;; Decodes policy lanes after checking the actual tag, shape, field representation and bounds.
+  (def (ocean-budget a) ((x a)) -> (values i64 i64 i64)
+    (if (and (vecp x) (fx= (len x) 4) (eq (at x 0) '__struct_ocean_wave/oceanlimits))
+      (let ((l (at x 1)) (c (at x 2)) (s (at x 3)))
+        (if (and (fixnump l) (fixnump c) (fixnump s) (lanes? l) (lanes? c) (lanes? s)
+              (fx<= c l) (fx<= s l))
+          (values l c s) (values 0 0 0)))
+      (values 0 0 0)))
+
+  ;; Packs a fixed number of native f64 lanes without exposing mutable storage.
+  (defmacro f64-vec (&rest xs)
+    (let ((go (lambda (self acc i rest)
+                (if (null rest) acc (self self `(f64-vec-set ,acc ,i ,(car rest)) (fx+ i 1) (cdr rest))))))
+      (go go `(f64-vec-make ,(len xs) 0.0) 0 xs)))
+
+  ;; Ordered comparisons; do not treat NaN as satisfying an inclusive bound.
+  (defmacro f64<= (a b) `(let ((a# ,a) (b# ,b)) (or (f64< a# b#) (f64= a# b#))))
+
+  ;; Ordered lower bound, also rejecting NaN.
+  (defmacro f64>= (a b) `(f64<= ,b ,a))
+
+  ;; Bounds arithmetic without rejecting signed zero.
+  (defmacro fin (x) `(let ((v# ,x)) (f64= (f64- v# v#) 0.0)))
+
+  ;; Excludes invalid scale parameters as well as IEEE infinities.
+  (defmacro pos (x) `(let ((v# ,x)) (and (f64> v# 0.0) (fin v#))))
+
+  ;; Shares ascending polynomial coefficients without out-of-line call overhead.
+  (defmacro horner (x &rest cs)
+    (let ((go (lambda (self co)
+                (if (null (cdr co)) (car co) `(f64+ ,(car co) (f64* ,x ,(self self (cdr co))))))))
+      (go go cs)))
+
+  ;; Evaluates 1-exp(-x) accurately in both the cancellation and saturation ranges (x >= 0).
+  (def- decay-complement ((x f64)) -> f64
+    (cond
+      ((f64< x 0.125)
+       (f64* x (horner x 1.0 -0.5 0.16666666666666666 -0.041666666666666664
+                0.008333333333333333 -0.001388888888888889 0.0001984126984126984
+                -0.0000248015873015873 0.0000027557319223985893 -0.0000002755731922398589
+                0.00000002505210838544172)))
+      ((f64> x 38.0) 1.0)
+      (t (f64- 1.0 (m/exp (f64- 0.0 x))))))
+
+  ;; Overflow-free tanh on the positive half-line.
+  (def- tanh-pos ((q f64)) -> f64
+    (let ((u (decay-complement (f64* 2.0 q)))) (f64/ u (f64- 2.0 u))))
+
+  ;; The group correction 2q/sinh(2q) expressed using only decaying exponentials.
+  (def- group-correction ((q f64)) -> f64
+    (if (f64> q 24.0) 0.0
+      (let ((x (f64* 2.0 q)))
+        (f64/ (f64* (f64* 2.0 x) (m/exp (f64- 0.0 x))) (decay-complement (f64* 2.0 x))))))
+
+  ;; Safeguarded Newton for q*tanh(q)=b; updates the enclosing bracket before each step.
+  (def- solve-bracket ((q f64) (lo f64) (hi f64) (b f64) (left i64)) -> f64
+    (let* ((th (tanh-pos q)) (f (f64- (f64* q th) b)))
+      (if (or (fx= left 0)
+            (and (f64<= f (f64* b 5e-16)) (f64>= f (f64* b -5e-16)))) q
+        (let* ((neg (f64< f 0.0)) (l (if neg q lo)) (h (if neg hi q))
+               (df (f64+ th (f64* q (f64* (f64- 1.0 th) (f64+ 1.0 th)))))
+               (next (f64- q (f64/ f df))))
+          (solve-bracket (if (and (f64> next l) (f64< next h)) next (f64* 0.5 (f64+ l h)))
+            l h b (fx- left 1))))))
+
+  ;; max(b,sqrt(b)) and b+sqrt(b) enclose the positive root; tanh is 1 in binary64 at q >= 20.
+  (def- solve-q ((b f64)) -> f64
+    (if (f64>= b 20.0) b
+      (let* ((s (f64sqrt b)) (l (if (f64> s b) s b))) (solve-bracket l l (f64+ b s) b 60))))
+
+  ;; Solves finite-depth dispersion and caches the resulting phase and group speeds.
+  (def ocean-dispersion ((period f64) (depth f64) (gravity f64)) -> (r/Result OceanWave str)
+    (if (not (and (pos period) (pos depth) (pos gravity))) (r/Err "ocean: invalid period, depth or gravity")
+      (let* ((w (f64/ 6.283185307179586 period)) (b (f64* w (f64* (f64/ w gravity) depth))))
+        (if (not (pos b)) (r/Err "ocean: dispersion scale outside binary64")
+          (let* ((q (solve-q b)) (k (f64/ q depth)) (c (f64/ w k))
+                 (cg (f64* c (f64* 0.5 (f64+ 1.0 (group-correction q))))))
+            (if (and (pos w) (pos q) (pos k) (pos c) (pos cg))
+              (r/Ok (make-oceanwave depth gravity w q c cg)) (r/Err "ocean: non-finite dispersion")))))))
+
+  ;; Unpacks only actual raw-f64 wave records with finite positive fields; zero depth signals an invalid record.
+  (def (ocean-wave-parameters a) ((x a)) -> (values f64 f64 f64 f64 f64 f64 f64)
+    (if (oceanwave-p x)
+      (let* (((s OceanWave) (narrow x)) (d (oceanwave-depth s)) (g (oceanwave-gravity s))
+             (w (oceanwave-omega s)) (q (oceanwave-q s)) (k (f64/ q d))
+             (c (oceanwave-c s)) (cg (oceanwave-cg s)))
+        (if (and (pos d) (pos g) (pos w) (pos q) (pos k) (pos c) (pos cg))
+          (values d g w q k c cg) (values 0.0 0.0 0.0 0.0 0.0 0.0 0.0)))
+      (values 0.0 0.0 0.0 0.0 0.0 0.0 0.0)))
+
+  ;; Returns [depth, gravity, omega, kd, k, c, cg] without exposing layout-specific accessors.
+  (def (ocean-wave-data a) ((x a)) -> (r/Result f64-vec str)
+    (bind ((d f64) (g f64) (w f64) (q f64) (k f64) (c f64) (cg f64)) (ocean-wave-parameters x)
+      (if (f64> d 0.0) (r/Ok (f64-vec d g w q k c cg)) (r/Err "ocean: invalid wave"))))
+
+  ;; Evaluates the two vertical profiles with e^(kz) scaling, preserving exact impermeability at z=-d.
+  (def- vertical ((q f64) (d f64) (z f64)) -> (values f64 f64)
+    (let* ((y (f64* q (f64/ (f64+ z d) d))) (u (decay-complement (f64* 2.0 y)))
+           (a (f64/ (m/exp (f64* q (f64/ z d))) (decay-complement (f64* 2.0 q)))))
+      (values (f64* a (f64- 2.0 u)) (f64* a u))))
+
+  ;; Returns eta, inline/vertical velocity, local Eulerian acceleration and excess pressure per density.
+  (def- kin-result ((eta f64) (u f64) (v f64) (ax f64) (az f64) (p f64)) -> (r/Result f64-vec str)
+    (if (and (fin eta) (fin u) (fin v) (fin ax) (fin az) (fin p))
+      (r/Ok (f64-vec eta u v ax az p)) (r/Err "ocean: non-finite kinematics")))
+
+  ;; Tests geometry before forming ratios or taking trigonometric functions.
+  (def- point? ((h f64) (z f64) (phi f64) (d f64)) -> bool
+    (and (f64> d 0.0) (fin h) (f64>= h 0.0) (fin phi) (f64>= z (f64- 0.0 d)) (f64<= z 0.0)))
+
+  ;; Airy kinematics with phase k*x-omega*t, vertical z relative to mean water level.
+  (def (ocean-airy-kinematics a) ((wave a) (height f64) (z f64) (phase f64)) -> (r/Result f64-vec str)
+    (bind ((d f64) (g f64) (w f64) (q f64) (k f64) (c f64) (cg f64)) (ocean-wave-parameters wave)
+      (if (not (point? height z phase d)) (r/Err "ocean: invalid wave point")
+        (bind ((ch f64) (sh f64)) (vertical q d z)
+          (let* ((a (f64* 0.5 height)) (s (m/sin phase)) (p (m/cos phase))
+                 (u (f64* (f64* a w) ch)) (v (f64* (f64* a w) sh)))
+            (kin-result (f64* a p) (f64* u p) (f64* v s) (f64* w (f64* u s))
+              (f64* (f64- 0.0 w) (f64* v p)) (f64* c (f64* u p))))))))
+
+  ;; Computes the quadratic corrections with decaying e^(-2kd), including the Bernoulli mean offset.
+  (def- stokes-kernel ((q f64) (k f64) (w f64) (c f64) (d f64) (z f64) (a f64) (p f64) (s f64)) -> (r/Result f64-vec str)
+    (bind ((ch f64) (sh f64)) (vertical q d z)
+      (let* ((th (tanh-pos q)) (kt (f64/ (f64* k a) th)) (th2 (f64* th th))
+             (a2 (f64* (f64* 0.25 a) (f64* kt (f64/ (f64- 3.0 th2) th2))))
+             (p2 (f64- (f64* p p) (f64* s s))) (s2 (f64* 2.0 (f64* p s)))
+             (dec (f64/ (f64* 2.0 (m/exp (f64* -1.0 q))) (decay-complement (f64* 2.0 q))))
+             (dd (f64* dec dec)) (aw (f64* a w)) (u1 (f64* aw ch)) (v1 (f64* aw sh))
+             (b (f64* (f64* 0.75 aw) (f64* (f64* a k) dd)))
+             (u2 (f64* b (f64+ (f64* ch ch) (f64* sh sh))))
+             (v2 (f64* b (f64* 2.0 (f64* ch sh))))
+             (qpressure (f64* (f64* -0.25 aw) (f64* aw (f64+ (f64* 2.0 (f64* sh sh)) (f64* p2 dd))))))
+        (kin-result (f64+ (f64* a p) (f64* a2 p2)) (f64+ (f64* u1 p) (f64* u2 p2))
+          (f64+ (f64* v1 s) (f64* v2 s2)) (f64* w (f64+ (f64* u1 s) (f64* 2.0 (f64* u2 s2))))
+          (f64* (f64- 0.0 w) (f64+ (f64* v1 p) (f64* 2.0 (f64* v2 p2))))
+          (f64+ (f64* c (f64+ (f64* u1 p) (f64* u2 p2))) qpressure)))))
+
+  ;; Second-order constant-depth Stokes kinematics, using the same coordinates and output as Airy.
+  (def (ocean-stokes2-kinematics a) ((wave a) (height f64) (z f64) (phase f64)) -> (r/Result f64-vec str)
+    (bind ((d f64) (g f64) (w f64) (q f64) (k f64) (c f64) (cg f64)) (ocean-wave-parameters wave)
+      (cond
+        ((not (point? height z phase d)) (r/Err "ocean: invalid wave point"))
+        ((f64= height 0.0) (kin-result 0.0 0.0 0.0 0.0 0.0 0.0))
+        (t (stokes-kernel q k w c d z (f64* 0.5 height) (m/cos phase) (m/sin phase))))))
+
+  ;; Projects across parallel contours, rejecting grazing and turning rays instead of clipping the angle.
+  (def- project ((height f64) (theta f64) (c0 f64) (cg0 f64) (c1 f64) (cg1 f64)
+                  (d f64) (q f64) (k f64)) -> (r/Result f64-vec str)
+    (let ((s (f64* (f64/ (m/sin theta) c0) c1)))
+      (if (not (and (f64> s -1.0) (f64< s 1.0))) (r/Err "ocean: ray turns or grazes")
+        (let* ((ct (f64sqrt (f64* (f64- 1.0 s) (f64+ 1.0 s)))) (a (trig/geo-atan2 s ct))
+               (ks (f64sqrt (f64/ cg0 cg1))) (kr (f64sqrt (f64/ (m/cos theta) ct)))
+               (h (f64* height (f64* ks kr))) (miche (f64/ (f64* 0.8922123136195012 (tanh-pos q)) k))
+               (mccowan (f64* 0.78 d)))
+          (if (and (fin h) (fin a) (fin ks) (fin kr) (fin miche) (fin mccowan))
+            (r/Ok (f64-vec h a ks kr miche mccowan (if (or (f64> h miche) (f64> h mccowan)) 1.0 0.0)))
+            (r/Err "ocean: non-finite refraction"))))))
+
+  ;; Returns [H, theta, Ks, Kr, H_Miche, H_McCowan, breaks]. Leaves H unclipped to preserve flux.
+  (def (ocean-shoal-refract a b) ((height f64) (theta f64) (from a) (to b)) -> (r/Result f64-vec str)
+    (bind ((d0 f64) (g0 f64) (w0 f64) (q0 f64) (k0 f64) (c0 f64) (cg0 f64)) (ocean-wave-parameters from)
+      (bind ((d1 f64) (g1 f64) (w1 f64) (q1 f64) (k1 f64) (c1 f64) (cg1 f64)) (ocean-wave-parameters to)
+        (if (and (f64> d0 0.0) (f64> d1 0.0) (f64= w0 w1) (f64= g0 g1)
+              (fin height) (f64>= height 0.0) (f64> theta -1.5707963267948966) (f64< theta 1.5707963267948966))
+          (project height theta c0 cg0 c1 cg1 d1 q1 k1) (r/Err "ocean: invalid shoaling states or incidence")))))
+
+  ;; Applies the exact finite-depth energy transfer factor to b=omega^2*d/g.
+  (def ocean-tma-factor ((b f64)) -> (r/Result f64 str)
+    (cond
+      ((or (not (fin b)) (f64< b 0.0)) (r/Err "ocean: invalid squared relative frequency"))
+      ((f64= b 0.0) (r/Ok 0.0))
+      (t (let* ((q (solve-q b)) (th (tanh-pos q)))
+           (r/Ok (f64/ (f64* th th) (f64+ 1.0 (group-correction q)))))))))
