@@ -146,7 +146,7 @@ fn chain(f: &[f64],id: usize) -> (Vec<f64>,Vec8,f64) {
                 }
                 mean.fill(0.0); m2.fill(0.0);
                 eps=avg.exp(); avg=eps.ln().clamp(-20.0,8.0); center=avg+2.302585092994046; err=0.0; count=0; da=0;
-                let span=2*(hi-lo); lo=hi; hi=if lo+3*span>=450 { 450 } else { lo+span };
+                let span=2*(hi-lo); lo=hi; hi=if lo+3*span>450 { 450 } else { lo+span };
             }
         }
     }
