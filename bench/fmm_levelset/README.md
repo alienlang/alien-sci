@@ -1,0 +1,11 @@
+# Fast marching and level-set benchmarks
+
+Run `PATH="$PWD/build:$PATH" ./bench/fmm_levelset/run.aln` from the repository root. The runner requires GCC, Clang with ASan/UBSan/LSan, Rust, Go, Node, Python with NumPy, `taskset`, `uptime`, and `timeout`. `ALIEN_CC`, `ALIEN_SANITIZER_CC`, `ALIEN_RUSTC`, `ALIEN_NODE_BIN`, `ALIEN_PYTHON_BIN`, and `ALIEN_BIN` accept alternate tool paths. Set `ALIEN_FMM_CPU` to an available logical CPU (default `0`), `ALIEN_FMM_ROUNDS` to 3-15 (default `3`), or `ALIEN_FMM_JSON` to an alternate output path. `TMPDIR` controls where disposable builds go.
+
+- `fmm`: 256 x 256 heterogeneous speed with obstacles, single corner source, causal second-order Godunov stencil, indexed binary min-heap. The heap is keyed by `(time, cell index)`.
+- `fsm`: the same 256 x 256 grid and speed field, with two four-direction Gauss-Seidel cycles (at most eight directional passes). This uses the first-order Godunov stencil, not the second-order marching stencil.
+- `weno`: 128 x 128 periodic grid, 40 TVD-RK3 steps of Jiang-Peng HJ-WENO5, with nonzero velocity of opposite signs along the two axes. The initial field and spacings are binary64-exact. The CFL is 0.5.
+
+The [recorded results](results.json) contain medians, individual samples, tool versions, and scheduler `uptime` at both ends. Each arm measures solver wall time, including workspace allocation but excluding fixture construction, process startup, and verification outside the solver. Alien calls its checked public APIs; the other arms use equivalent fixed-size kernels. Python uses packed `array` storage for the sequential front algorithms and NumPy for WENO. Node uses typed arrays and at least 500 calls to each workload before sampling (no BigInt). The comparisons are single-core, with GCC `-O3 -march=native -ffp-contract=fast`, Rust `-C opt-level=3 -C target-cpu=native`, and Go `GOAMD64=v3`.
+
+Every sample must have an identical 32-bit checksum over all lanes, in x-fastest order. Quantize as `floor(value * 1e6 + 0.5)` (unreachable sentinel maps to `INT32_MIN`), then XOR each resulting 32-bit word and multiply by 16,777,619 modulo 2^32. This is a quantized numerical cross-check, not a claim of IEEE-bit identity across languages. A separate pure oracle suite hashes the unquantized Alien results across optimization tiers, nursery sizes, and architectures.
