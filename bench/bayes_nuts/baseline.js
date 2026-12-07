@@ -123,7 +123,7 @@ function chain(id, logistic) {
         }
         mean.fill(0); m2.fill(0);
         eps = exp(avg); avg = clamp(log(eps), -20, 8); center = avg + 2.302585092994046; err = 0; count = 0; da = 0;
-        const span = 2 * (hi - lo); lo = hi; hi = lo + 3 * span >= 450 ? 450 : lo + span;
+        const span = 2 * (hi - lo); lo = hi; hi = lo + 3 * span > 450 ? 450 : lo + span;
       }
     }
   }
