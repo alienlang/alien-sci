@@ -43,7 +43,34 @@ def signs(coords):
     incircle = (x*x+y*y)*(u*b-v*a) + (u*u+v*v)*(a*y-b*x) + (a*a+b*b)*(x*v-y*u)
     return ''.join(str(1 + (q > 0) - (q < 0)) for q in (orient,incircle))
 
-for fn,n in [(rectangle_case,64),(cloud_case,192)]:
-    print(fn.__name__)
-    s = ''.join(signs(fn(i)) for i in range(n))
-    for j in range(0,len(s),64): print(s[j:j+64])
+def near_case(i):
+    e = [-1070, -498, -80, 0, 80, 498][i % 6]
+    if i % 2:
+        # Non-horizontal collinearity, then one rounded binary64 perturbation.
+        x = math.ldexp(1.0, e)
+        y = math.ldexp(2.0, e)
+        u = math.ldexp(3.0, e)
+        v = math.ldexp(4.0, e)
+        yy = u if i % 7 == 0 else from_bits(to_bits(u) + (1 if i % 4 == 1 else -1))
+        return [x, x, y, y, u, yy, v, v]
+    # Deliberately use the binary64 values obtained from cos and sin, not ideal unit vectors.
+    ids = [(i * 3) % 32, (i * 3 + 5 + i // 6 % 4) % 32, (i * 3 + 17) % 32, (i * 3 + 24) % 32]
+    out = [math.ldexp(fn(k * (math.tau / 32)), e) for k in ids for fn in (math.cos, math.sin)]
+    if out[-1] and i % 5:
+        out[-1] = from_bits(to_bits(out[-1]) + (5 if i % 4 == 0 else -5))
+    return out
+
+
+def main():
+    for fn, n in [(rectangle_case, 64), (cloud_case, 192), (near_case, 384)]:
+        print(fn.__name__)
+        s = ''.join(signs(fn(i)) for i in range(n))
+        for j in range(0, len(s), 64):
+            print(s[j:j+64])
+    print('cos/sin input bits')
+    for j in range(32):
+        print(*(to_bits(fn(j * (math.tau / 32))) for fn in (math.cos, math.sin)))
+
+
+if __name__ == '__main__':
+    main()
