@@ -354,7 +354,7 @@ fn circumradius(c: &[f64], a: usize, b: usize, d: usize) -> f64 {
     let x = (ey * bl - dy * cl) * den; let y = (dx * cl - ex * bl) * den;
     x * x + y * y
 }
-fn delaunay(c: &[f64]) -> Vec<i32> {
+fn delaunay_mesh(c: &[f64]) -> (Vec<i32>, Vec<i32>) {
     let n = c.len() / 2;
     let (mut minx, mut miny, mut maxx, mut maxy) = (c[0], c[1], c[0], c[1]);
     for i in 1..n { let (x, y) = (c[2 * i], c[2 * i + 1]); if x < minx { minx = x; } else if x > maxx { maxx = x; } if y < miny { miny = y; } else if y > maxy { maxy = y; } }
@@ -368,7 +368,7 @@ fn delaunay(c: &[f64]) -> Vec<i32> {
         let r = circumradius(c, i0, i1u, i);
         if r < f64::INFINITY && (i2 < 0 || r < circumradius(c, i0, i1u, i2 as usize)) && dt_orient(c, i0, i1u, i) != 0 { i2 = i as i64; }
     }
-    if i2 < 0 { return Vec::new(); }
+    if i2 < 0 { return (Vec::new(), Vec::new()); }
     let (mut i1, mut i2) = (i1u, i2 as usize);
     if dt_orient(c, i0, i1, i2) < 0 { std::mem::swap(&mut i1, &mut i2); }
     let (ax, ay) = (c[2 * i0], c[2 * i0 + 1]);
@@ -420,8 +420,10 @@ fn delaunay(c: &[f64]) -> Vec<i32> {
         let ki = t.hash_key(i); t.hash[ki] = i as i64; let ke = t.hash_key(e); t.hash[ke] = e as i64;
     }
     t.tri.truncate(t.tl);
-    t.tri
+    t.half.truncate(t.tl);
+    (t.tri, t.half)
 }
+fn delaunay(c: &[f64]) -> Vec<i32> { delaunay_mesh(c).0 }
 fn bench_delaunay() {
     let pts = gen_points(50000, 4);
     let t0 = Instant::now(); let tri = delaunay(&pts); let t1 = Instant::now();

@@ -1,4 +1,4 @@
-// The runner assembles this suffix with the established geo benchmark's radial sweep.
+// The runner assembles this suffix with the geo benchmark's radial sweep.
 package main
 
 type xy struct{ x, y float64 }
@@ -7,8 +7,14 @@ func atPt(p []float64, i int32) xy { return xy{p[2*i], p[2*i+1]} }
 func (a xy) minus(b xy) xy         { return xy{a.x - b.x, a.y - b.y} }
 func (a xy) cross(b xy) float64    { return a.x*b.y - a.y*b.x }
 func (a xy) dot(b xy) float64      { return a.x*b.x + a.y*b.y }
-func quad(a, b float64) float64    { return a*a + a*b + b*b }
-func quant(a, s float64) int64     { return int64(math.Floor(a*s + 0.5)) }
+func quad(a, b float64) float64    { return (a*a + a*b) + b*b }
+func quant(a float64) int64        { return int64(math.Floor(a*1e12 + 0.5)) }
+func after(e int) int {
+	if e%3 == 2 {
+		return e - 2
+	}
+	return e + 1
+}
 func cloud32(n int, s uint32) []float64 {
 	p := make([]float64, 2*n)
 	for i := range p {
@@ -17,12 +23,48 @@ func cloud32(n int, s uint32) []float64 {
 	}
 	return p
 }
-func polyClip(p, q []xy, v xy) []xy {
-	z := v.dot(v) * 0.5
+func fingerprint(f []int32) uint32 {
+	x, y, z := uint32(f[0]), uint32(f[1]), uint32(f[2])
+	a, c := min(x, y, z), max(x, y, z)
+	return a*2654435761 + (x+y+z-a-c)*2246822519 + c*3266489917
+}
+func locate(p []float64, f, h []int32, q []float64, ids []int32) {
+	start := 0
+	for i := range ids {
+		x := atPt(q, int32(i))
+		e, left := start, len(f)/3
+		for e >= 0 {
+			if left == 0 {
+				panic("cycle")
+			}
+			left--
+			side := -1
+			for j := e; j < e+3; j++ {
+				if atPt(p, f[j]).minus(x).cross(atPt(p, f[after(j)]).minus(x)) < 0 {
+					side = j
+					break
+				}
+			}
+			if side < 0 {
+				break
+			}
+			e = int(h[side])
+			if e >= 0 {
+				e -= e % 3
+			}
+		}
+		ids[i] = int32(e)
+		if e >= 0 {
+			start = e
+		}
+	}
+}
+func clip(p, q []xy, v xy) []xy {
+	k := v.dot(v) * 0.5
 	a := p[len(p)-1]
-	sa := a.dot(v) - z
+	sa := a.dot(v) - k
 	for _, b := range p {
-		sb := b.dot(v) - z
+		sb := b.dot(v) - k
 		if (sa > 0) != (sb > 0) {
 			t := sa / (sa - sb)
 			q = append(q, xy{a.x + t*(b.x-a.x), a.y + t*(b.y-a.y)})
@@ -38,25 +80,28 @@ func polyClip(p, q []xy, v xy) []xy {
 	return q
 }
 func lloydPass(p []float64) ([]float64, float64, float64) {
-	f := delaunay(p)
-	nn := make([][]int32, len(p)/2)
-	for e, a := range f {
-		j := e + 1
-		if e%3 == 2 {
-			j = e - 2
+	f, h := delaunayMesh(p)
+	n := len(p) / 2
+	head, next, other := make([]int, n), make([]int, 2*len(f)), make([]int32, 2*len(f))
+	for i := range head {
+		head[i] = -1
+	}
+	for i, a := range f {
+		if h[i] >= int32(i) {
+			continue
 		}
-		b := f[j]
-		nn[a] = append(nn[a], b)
-		nn[b] = append(nn[b], a)
+		b, j := f[after(i)], 2*i
+		other[j], next[j], head[a] = b, head[a], j
+		other[j+1], next[j+1], head[b] = a, head[b], j+1
 	}
 	out := make([]float64, len(p))
 	var area, energy float64
-	a, b := make([]xy, 0, 16), make([]xy, 0, 16)
-	for i, ns := range nn {
+	a, b := make([]xy, 0, 32), make([]xy, 0, 32)
+	for i := 0; i < n; i++ {
 		x := atPt(p, int32(i))
 		a = append(a[:0], xy{-x.x, -x.y}, xy{1 - x.x, -x.y}, xy{1 - x.x, 1 - x.y}, xy{-x.x, 1 - x.y})
-		for _, j := range ns {
-			b = polyClip(a, b[:0], atPt(p, j).minus(x))
+		for j := head[i]; j >= 0; j = next[j] {
+			b = clip(a, b[:0], atPt(p, other[j]).minus(x))
 			a, b = b, a
 		}
 		u := a[len(a)-1]
@@ -76,104 +121,37 @@ func lloydPass(p []float64) ([]float64, float64, float64) {
 	}
 	return out, area, energy
 }
-func inVoid(x, y float64) bool {
-	return y > 6 && x > 6 && x < 8 || y > 2 && y < 4 && (x > 2 && x < 4 || x > 8 && x < 10)
-}
-func plateBoundary(a, b xy) int {
-	if math.Abs(a.x-b.x)+math.Abs(a.y-b.y) != 0.25 {
-		return 0
-	}
-	x, y := (a.x+b.x)/2, (a.y+b.y)/2
-	if a.x == b.x {
-		if x == 0 || x == 12 || (x == 6 || x == 8) && y > 6 || (x == 2 || x == 4 || x == 8 || x == 10) && y > 2 && y < 4 {
-			return 1
-		}
-	} else if y == 0 || y == 8 && (x < 6 || x > 8) || y == 6 && x > 6 && x < 8 || (y == 2 || y == 4) && (x > 2 && x < 4 || x > 8 && x < 10) {
-		return 1
-	}
-	return 0
-}
-func plateSeed() []float64 {
-	p := make([]float64, 0, 3234)
-	for y := 0; y <= 32; y++ {
-		for x := 0; x <= 48; x++ {
-			a, b := float64(x)/4, float64(y)/4
-			if !(inVoid(a, b) || (x == 4 || x == 20 || x == 44) && y%8 == 4) {
-				p = append(p, a, b)
-			}
-		}
-	}
-	return p
-}
-
-// The fixture conforms before refinement, so verify every barrier rather than recovering it.
-func plateRefine(p []float64) (int, float64, int) {
-	for pass := 0; pass < 4; pass++ {
-		f := delaunay(p)
-		n := len(p)
-		count, locks, area := 0, 0, 0.0
-		for j := 0; j < len(f); j += 3 {
-			a, b, c := atPt(p, f[j]), atPt(p, f[j+1]), atPt(p, f[j+2])
-			if inVoid((a.x+b.x+c.x)/3, (a.y+b.y+c.y)/3) {
-				continue
-			}
-			u, v := b.minus(a), c.minus(a)
-			d := u.cross(v)
-			if d <= 0 {
-				panic("non-CCW triangle")
-			}
-			area += d / 2
-			count++
-			locks += plateBoundary(a, b) + plateBoundary(b, c) + plateBoundary(c, a)
-			bl, cl := u.dot(u), v.dot(v)
-			if d/2 > 0.04 {
-				x, y := a.x+(v.y*bl-u.y*cl)/(2*d), a.y+(u.x*cl-v.x*bl)/(2*d)
-				i := 0
-				for i < len(p) && (p[i] != x || p[i+1] != y) {
-					i += 2
-				}
-				if i == len(p) {
-					if inVoid(x, y) {
-						panic("exterior center")
-					}
-					p = append(p, x, y)
-				}
-			} else {
-				w := c.minus(b)
-				if d < 0.3420201433256687*math.Max(bl, math.Max(cl, w.dot(w))) {
-					panic("quality bound")
-				}
-			}
-		}
-		if locks != 240 {
-			panic("missing PSLG edge")
-		}
-		if len(p) == n {
-			return count, area, locks
-		}
-	}
-	panic("refinement did not terminate")
-}
 func main() {
-	p := cloud32(20000, 1207)
+	const n, v = 50000, 2000
+	p, q, ids := cloud32(n, 1207), cloud32(n, 7769), make([]int32, n)
 	t := time.Now()
-	f := delaunay(p)
-	dt := time.Since(t).Nanoseconds()
-	a := 0.0
-	for j := 0; j < len(f); j += 3 {
-		u := atPt(p, f[j])
-		a += 0.5 * atPt(p, f[j+1]).minus(u).cross(atPt(p, f[j+2]).minus(u))
+	f, h := delaunayMesh(p)
+	a := time.Since(t).Nanoseconds()
+	var tri uint32
+	for i := 0; i < len(f); i += 3 {
+		tri += fingerprint(f[i:])
 	}
-	p = cloud32(2000, 9347)
-	var va, ve float64
 	t = time.Now()
-	for j := 0; j < 6; j++ {
-		p, va, ve = lloydPass(p)
+	locate(p, f, h, q, ids)
+	b := time.Since(t).Nanoseconds()
+	hash := uint32(2166136261)
+	for _, i := range ids {
+		x := uint32(0)
+		if i >= 0 {
+			x = fingerprint(f[i:])
+		}
+		hash = (hash ^ x) * 16777619
 	}
-	vt := time.Since(t).Nanoseconds()
-	p = plateSeed()
+	p = cloud32(v, 9347)
+	area, energy := 0.0, math.Inf(1)
 	t = time.Now()
-	nf, pa, locks := plateRefine(p)
-	rt := time.Since(t).Nanoseconds()
-	fmt.Printf("%d %d %d %d:%d 2000:%d:%d %d:%d:%d\n", dt, vt, rt, len(f)/3, quant(a, 1e9), quant(va, 1e12), quant(ve, 1e12), nf, quant(pa, 1e9), locks)
+	for i := 0; i <= 10; i++ {
+		pp, aa, en := lloydPass(p)
+		if !(en < energy) {
+			panic("Lloyd energy")
+		}
+		p, area, energy = pp, aa, en
+	}
+	c := time.Since(t).Nanoseconds()
+	fmt.Printf("%d %d %d %d:%d %d:%d %d:%d:%d\n", a, b, c, len(f)/3, tri, n, hash, v, quant(area), quant(energy))
 }

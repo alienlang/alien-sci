@@ -278,7 +278,7 @@ function circumradius(c, a, b, d) {
   const x = (ey * bl - dy * cl) * den, y = (dx * cl - ex * bl) * den;
   return x * x + y * y;
 }
-function delaunay(c) {
+function delaunayMesh(c) {
   const n = c.length / 2;
   let minx = c[0], miny = c[1], maxx = c[0], maxy = c[1];
   for (let i = 1; i < n; i++) { const x = c[2 * i], y = c[2 * i + 1]; if (x < minx) minx = x; else if (x > maxx) maxx = x; if (y < miny) miny = y; else if (y > maxy) maxy = y; }
@@ -291,7 +291,7 @@ function delaunay(c) {
     const r = circumradius(c, i0, i1, i);
     if (r < Infinity && (i2 < 0 || r < circumradius(c, i0, i1, i2)) && dtOrient(c, i0, i1, i) !== 0) i2 = i;
   }
-  if (i2 < 0) return new Int32Array(0);
+  if (i2 < 0) return [new Int32Array(0), new Int32Array(0)];
   if (dtOrient(c, i0, i1, i2) < 0) { const t = i1; i1 = i2; i2 = t; }
   const ax = c[2 * i0], ay = c[2 * i0 + 1], dx = c[2 * i1] - ax, dy = c[2 * i1 + 1] - ay, ex = c[2 * i2] - ax, ey = c[2 * i2 + 1] - ay;
   const bl = dx * dx + dy * dy, cl = ex * ex + ey * ey, den = 0.5 / (dx * ey - dy * ex);
@@ -355,8 +355,9 @@ function delaunay(c) {
     hstart = hprev[i] = e; hnext[e] = hprev[nn] = i; hnext[i] = nn;
     hash[hashKey(i)] = i; hash[hashKey(e)] = e;
   }
-  return tri.subarray(0, tl);
+  return [tri.subarray(0, tl), half.subarray(0, tl)];
 }
+function delaunay(c) { return delaunayMesh(c)[0]; }
 function benchDelaunay() {
   const pts = genPoints(50000, 4);
   const t0 = now(); const tri = delaunay(pts); const t1 = now();

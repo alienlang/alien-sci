@@ -719,7 +719,7 @@ func circumradius(c []float64, a, b, d int) float64 {
 	x, y := (ey*bl-dy*cl)*den, (dx*cl-ex*bl)*den
 	return x*x + y*y
 }
-func delaunay(c []float64) []int32 {
+func delaunayMesh(c []float64) ([]int32, []int32) {
 	n := len(c) / 2
 	minx, miny, maxx, maxy := c[0], c[1], c[0], c[1]
 	for i := 1; i < n; i++ {
@@ -758,7 +758,7 @@ func delaunay(c []float64) []int32 {
 		}
 	}
 	if i2 < 0 {
-		return nil
+		return nil, nil
 	}
 	if dtOrient(c, i0, i1, i2) < 0 {
 		i1, i2 = i2, i1
@@ -859,7 +859,11 @@ func delaunay(c []float64) []int32 {
 		t.hash[t.hashKey(i)] = int32(i)
 		t.hash[t.hashKey(e)] = int32(e)
 	}
-	return t.tri[:t.tl]
+	return t.tri[:t.tl], t.half[:t.tl]
+}
+func delaunay(c []float64) []int32 {
+	f, _ := delaunayMesh(c)
+	return f
 }
 func benchDelaunay() {
 	pts := genPoints(50000, 4)
