@@ -1,4 +1,4 @@
-// bench/geo/geo_bench.js -- Node arm of the exp.geo cross-language benchmark (see bench/geo/run.aln).
+// bench/geo/geo_bench.js -- Node arm of the geo cross-language benchmark (see bench/geo/run.aln).
 // Same data, algorithms and RESULT line as bench/geo/geo_bench.c.  Run: node geo_bench.js <workload>
 'use strict';
 

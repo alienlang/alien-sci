@@ -1,6 +1,6 @@
 # Semidefinite Programming (SDP) 6-Language Benchmark
 
-Head-to-head single-CPU comparison of Alien (`exp.sdp_core`, `exp.sdp_ipm`, `exp.sdp_admm`) against C11, Rust, Go, Node (V8), and Python/NumPy. The Alien, C, Rust, Go, and Node arms implement the same contiguous TRED2+TQL2, Cholesky, HKM IPM, and CSR Ruiz + AA-II HSDE-ADMM kernels (Alien's production library calls also include input validation, scaling normalization, and Cholesky PD line-search safeguards, making the comparison conservative for Alien); Python/NumPy calls single-threaded LAPACK (`eigh`/`eigvalsh`/`cholesky`) inside the same outer algorithms.
+Head-to-head single-CPU comparison of Alien (`sdp_core`, `sdp_ipm`, `sdp_admm`) against C11, Rust, Go, Node (V8), and Python/NumPy. The Alien, C, Rust, Go, and Node arms implement the same contiguous TRED2+TQL2, Cholesky, HKM IPM, and CSR Ruiz + AA-II HSDE-ADMM kernels (Alien's production library calls also include input validation, scaling normalization, and Cholesky PD line-search safeguards, making the comparison conservative for Alien); Python/NumPy calls single-threaded LAPACK (`eigh`/`eigvalsh`/`cholesky`) inside the same outer algorithms.
 
 ## Workloads
 

@@ -1,0 +1,345 @@
+;;; Flooding-schedule belief propagation on a sparse binary CSR parity-check matrix.
+;;; Positive LLR favors zero. Messages are saturated at +/-50; posterior sums are not clipped.
+
+(module ecc_ldpc
+  (export ecc-ldpc-syndrome ecc-ldpc-decode-spa ecc-ldpc-decode-nms
+          LdpcDecode ldpcdecode-bits ldpcdecode-syndrome-zero ldpcdecode-iterations ldpcdecode-posterior)
+  (import result :as r)
+  (import ecc_rs :as ecc)
+  (import ml.math_pure :as math)
+
+  ;; Narrow after a shape check without assuming that the type checker tracks facts across calls.
+  (def- small ((x int)) -> i64 (if (fixnump x) (fx+ x 0) 0))
+
+  ;; This is an ordinary product, not a runtime-tagged struct a caller can forge.
+  (type LdpcDecode (pair u8-vec (pair bool (pair int f64-vec))))
+
+  ;; Expose the packed hard decision from the decoded product.
+  (def ldpcdecode-bits ((v LdpcDecode)) -> u8-vec (car v))
+
+  ;; True means the hard decision satisfied the parity check, not that it matched the transmitted word.
+  (def ldpcdecode-syndrome-zero ((v LdpcDecode)) -> bool (car (cdr v)))
+
+  ;; A count of zero means the channel hard decisions already satisfied the checks, or no rounds were requested.
+  (def ldpcdecode-iterations ((v LdpcDecode)) -> int (car (cdr (cdr v))))
+
+  ;; Return the finite posterior in variable order.
+  (def ldpcdecode-posterior ((v LdpcDecode)) -> f64-vec (cdr (cdr (cdr v))))
+
+  ;; Read an index only after CSR validation has established it is a fixnum (inline in every CSR loop).
+  (defmacro index (v i) `(let ((x# (i64-vec-ref ,v ,i))) (if (fixnump x#) (fx+ x# 0) 0)))
+
+  ;; Packed decisions are bytes by construction, but the reader still checks their integer representation.
+  (defmacro bit-at (v i) `(let ((x# (u8-vec-ref ,v ,i))) (if (fixnump x#) (fx+ x# 0) 0)))
+
+  ;; Validate the row ranges before treating any CSR offset as an array index.
+  (def- offsets-ok? ((offsets i64-vec) (e i64) (i i64) (prev i64)) -> bool
+    (if (fx= i (len offsets)) (fx= prev e)
+      (let ((x (i64-vec-ref offsets i)))
+        (and (fixnump x) (fx>= x prev) (fx<= x e) (offsets-ok? offsets e (fx+ i 1) (fx+ x 0))))))
+
+  ;; Stamp columns by row, rejecting duplicates without sorting or allocating a dense matrix.
+  (def- columns-ok? ((offsets i64-vec) (cols i64-vec) (row i64) (i i64) (end i64) (stamp !i64-vec)) -> bool
+    (cond
+      ((fx= row (len offsets)) t)
+      ((fx= i end)
+       (let ((next (fx+ row 1)))
+         (or (fx= next (len offsets)) (columns-ok? offsets cols next i (index offsets next) stamp))))
+      (t (let ((col (i64-vec-ref cols i)))
+           (and (fixnump col) (fx>= col 0) (fx< col (len stamp)) (not (fx= (index stamp (fx+ col 0)) row))
+                (columns-ok? offsets cols row (fx+ i 1) end (i64-vec-set stamp (fx+ col 0) row)))))))
+
+  ;; A work unit is one edge, row or variable visit per flooding round, not a dense m*n cell.
+  (def- (csr-budget? a) ((n int) (offsets i64-vec) (cols i64-vec) (it int) (lim a)) -> bool
+    (and (fixnump n) (fx>= n 1) (fx<= n 33554432) (fixnump it) (fx>= it 0) (fx<= it 65536)
+         (fx>= (len offsets) 2)
+         (let ((edges (len cols)) (rows (fx- (len offsets) 1)))
+           (ecc/ecc-budget? lim (fx+ rows (fx+ (fx* 5 n) (fx* 3 edges)))
+                            (fx* (fx+ n (fx+ rows edges)) (fx+ it 1))))))
+
+  ;; Validation runs before decoder message allocation and preserves arbitrary within-row order.
+  (def- csr-ok? ((n i64) (offsets i64-vec) (cols i64-vec)) -> bool
+    (let ((first (i64-vec-ref offsets 0)))
+      (and (fixnump first) (fx= first 0) (offsets-ok? offsets (len cols) 1 0)
+           (columns-ok? offsets cols 1 0 (index offsets 1) (i64-vec-make n 0)))))
+
+  ;; Binary parity is defined only for 0/1 decisions, not arbitrary unsigned bytes.
+  (def- bits-ok? ((bits u8-vec) (i i64)) -> bool
+    (or (fx= i (len bits))
+        (let ((b (u8-vec-ref bits i))) (and (fixnump b) (fx<= b 1) (bits-ok? bits (fx+ i 1))))))
+
+  ;; Reduce the selected columns in one parity-check row over GF(2).
+  (def- row-parity ((cols i64-vec) (bits u8-vec) (i i64) (end i64) (p i64)) -> i64
+    (if (fx= i end) p (row-parity cols bits (fx+ i 1) end (fxxor p (bit-at bits (index cols i))))))
+
+  ;; Materialize every syndrome bit, including zeros for empty rows.
+  (def- syndrome ((offsets i64-vec) (cols i64-vec) (bits u8-vec) (i i64) (at-i i64) (out !u8-vec)) -> u8-vec
+    (if (fx= i (len offsets)) out
+      (let ((end (index offsets i)))
+        (syndrome offsets cols bits (fx+ i 1) end (u8-vec-set out (fx- i 1) (row-parity cols bits at-i end 0))))))
+
+  ;; Evaluate Hx mod 2 after rejecting malformed graphs and nonbinary words.
+  (def (ecc-ldpc-syndrome a) ((n int) (offsets i64-vec) (cols i64-vec) (bits u8-vec) (lim a)) -> (r/Result u8-vec str)
+    (if (and (csr-budget? n offsets cols 0 lim) (= n (len bits)) (bits-ok? bits 0) (csr-ok? (small n) offsets cols))
+      (r/Ok (syndrome offsets cols bits 1 0 (u8-vec-make (fx- (len offsets) 1) 0)))
+      (r/Err "ecc-ldpc: invalid CSR, word or limits")))
+
+  ;; Stop checking as soon as a single parity is unsatisfied.
+  (def- syndrome-zero? ((offsets i64-vec) (cols i64-vec) (bits u8-vec) (i i64) (at-i i64)) -> bool
+    (or (fx= i (len offsets))
+        (let ((end (index offsets i)))
+          (and (fx= (row-parity cols bits at-i end 0) 0) (syndrome-zero? offsets cols bits (fx+ i 1) end)))))
+
+  ;; Ordered comparison rejects NaNs instead of mistaking them for equality.
+  (def- f64<= ((a f64) (b f64)) -> bool (or (f64< a b) (f64= a b)))
+
+  ;; Reject NaN and both infinities without evaluating arbitrary exponent fields.
+  (def- llrs-ok? ((v f64-vec) (i i64)) -> bool
+    (or (fx= i (len v)) (let ((x (f64-vec-ref v i))) (and (f64= (f64- x x) 0.0) (llrs-ok? v (fx+ i 1))))))
+
+  ;; Saturate input and edge messages; posterior sums are bounded by the graph size (inline in every message loop).
+  (defmacro clip (x) `(let ((x# ,x)) (cond ((f64< x# -50.0) -50.0) ((f64< 50.0 x#) 50.0) (t x#))))
+
+  ;; Copy the channel into unique scratch so message updates never alter caller-owned data.
+  (def- clip-copy ((src f64-vec) (i i64) (dst !f64-vec)) -> !f64-vec
+    (if (fx= i (len src)) dst
+      (clip-copy src (fx+ i 1) (f64-vec-set dst i (clip (f64-vec-ref src i))))))
+
+  ;; Positive and zero LLRs map to bit zero; negative LLRs map to one.
+  (def- decisions ((post f64-vec) (i i64) (v !u8-vec)) -> u8-vec
+    (if (fx= i (len post)) v
+      (decisions post (fx+ i 1) (u8-vec-set v i (if (f64< (f64-vec-ref post i) 0.0) 1 0)))))
+
+  ;; The variable-to-check message excludes the incoming message on the same edge.
+  (def- extrinsic ((cols i64-vec) (post f64-vec) (down f64-vec) (i i64) (v !f64-vec)) -> f64-vec
+    (if (fx= i (len cols)) v
+      (extrinsic cols post down (fx+ i 1)
+        (f64-vec-set v i (clip (f64- (f64-vec-ref post (index cols i)) (f64-vec-ref down i)))))))
+
+  ;; Sum check-to-variable messages into the posterior, retaining deterministic CSR traversal order.
+  (def- posterior ((cols i64-vec) (down f64-vec) (i i64) (v !f64-vec)) -> f64-vec
+    (if (fx= i (len cols)) v
+      (let* ((j (index cols i)) (x (f64+ (f64-vec-ref v j) (f64-vec-ref down i))))
+        (posterior cols down (fx+ i 1) (f64-vec-set v j x)))))
+
+  ;; Absolute finite LLR used by both variants of the check update (-0.0 stays -0.0, as in the reference order).
+  (defmacro magnitude (x) `(let ((x# ,x)) (if (f64< x# 0.0) (f64- 0.0 x#) x#)))
+
+  ;; Apply all incoming signs except the sign on the updated edge.
+  (defmacro signed (x parity negative) `(let ((x# ,x)) (if (eq ,parity ,negative) x# (f64- 0.0 x#))))
+
+  ;; The min-sum workspace holds check-to-variable messages in [0, e), two posterior buffers at e and e+n, the
+  ;; clipped channel at e+2n and seven scalar lanes at e+3n (scale, offset, then a row scan's state and results). A
+  ;; row scan replaces each edge's previous message, no longer needed, by the edge's extrinsic input (its variable's
+  ;; old posterior minus that message, saturated); the emit pass then overwrites it with the new message.
+
+  ;; Emit each extrinsic normalized/offset min-sum message of a row and add it to the next posterior at once, which
+  ;; visits every variable's messages in the CSR edge order of a separate pass; oa and ob are the normalized
+  ;; magnitudes for the other edges and for the first minimum's edge `pos`.
+  (def- slow-emit ((oa f64) (ob f64) (w !f64-vec) (cols &i64-vec) (new i64) (i i64) (end i64) (neg bool) (pos i64)) -> !f64-vec
+    (if (fx= i end) w
+      (let* ((j (index cols i)) (out (signed (if (fx= i pos) ob oa) neg (f64< (f64-vec-ref w i) 0.0)))
+             (acc (f64+ (f64-vec-ref w (fx+ new j)) out)))
+        (slow-emit oa ob (f64-vec-set (f64-vec-set w i out) (fx+ new j) acc) cols new (fx+ i 1) end neg pos))))
+
+  ;; Track the sign parity and the first and second minima (with the first's edge) of a row's stored extrinsic inputs,
+  ;; then emit with the offset subtracted before normalization (a negative difference sends zero). This branching
+  ;; form decides ties and signs when a row has a zero input; other rows take the branch-free emit below.
+  (def- slow-scan ((a f64) (b f64) (scale f64) (offset f64) (w !f64-vec) (cols &i64-vec) (new i64) (start i64) (i i64)
+                   (end i64) (neg bool) (pos i64)) -> !f64-vec
+    (if (fx= i end)
+      (let ((da (f64- a offset)) (db (f64- b offset)))
+        (slow-emit (if (f64< da 0.0) 0.0 (f64* scale da)) (if (f64< db 0.0) 0.0 (f64* scale db)) w cols new start end neg pos))
+      (let* ((x (f64-vec-ref w i)) (mag (magnitude x)) (sgn (not (eq neg (f64< x 0.0)))))
+        (if (f64< mag a) (slow-scan mag a scale offset w cols new start (fx+ i 1) end sgn i)
+          (slow-scan a (if (f64< mag b) mag b) scale offset w cols new start (fx+ i 1) end sgn pos)))))
+
+  ;; Magnitude as the max of x and 0 - x: the same value as `magnitude` (-0.0 stays -0.0), compiled branch-free.
+  (defmacro mag2 (x) `(let* ((x# ,x) (n# (f64- 0.0 x#))) (if (f64< x# n#) n# x#)))
+
+  ;; Branch-free row scan: stores each extrinsic input over its message and tracks the minima a <= b and the sign
+  ;; product p (x / |x| is exactly +1 or -1 for nonzero x). The running minima are updated as negated maxima of
+  ;; negated values, which compile branch-free. At the end it stores a, the normalized magnitudes oa and ob (offset
+  ;; first, a negative difference sends zero) and p in lanes sc+2 and sc+4..sc+6; scale and offset sit in lanes sc and
+  ;; sc+1. The saturation bounds lo = -50 and hi = 50 arrive as values so `clip`'s two selections also compile
+  ;; branch-free. While a is nonzero no input was zero, so every tie is between equal bit patterns and the signs match
+  ;; the branching scan exactly.
+  (def- fast-scan ((a f64) (b f64) (p f64) (lo f64) (hi f64) (w !f64-vec) (cols &i64-vec) (old i64) (i i64) (end i64) (sc i64)) -> !f64-vec
+    (if (fx= i end)
+      (let* ((scale (f64-vec-ref w sc)) (offset (f64-vec-ref w (fx+ sc 1))) (da (f64- a offset)) (db (f64- b offset))
+             (oa (if (f64< da 0.0) 0.0 (f64* scale da))) (ob (if (f64< db 0.0) 0.0 (f64* scale db)))
+             ((w1 !f64-vec) (f64-vec-set (f64-vec-set w (fx+ sc 2) a) (fx+ sc 4) oa)))
+        (f64-vec-set (f64-vec-set w1 (fx+ sc 5) ob) (fx+ sc 6) p))
+      (let* ((d (f64- (f64-vec-ref w (fx+ old (index cols i))) (f64-vec-ref w i))) (y (if (f64< d lo) lo d))
+             (x (if (f64< hi y) hi y)) (mag (mag2 x))
+             (c (if (f64< a mag) mag a)) (nc (f64- 0.0 c)) (nb (f64- 0.0 b)) (nmag (f64- 0.0 mag)) (na (f64- 0.0 a))
+             (b2 (f64- 0.0 (if (f64< nc nb) nb nc))) (a2 (f64- 0.0 (if (f64< nmag na) na nmag))))
+        (fast-scan a2 b2 (f64* p (f64/ x mag)) lo hi (f64-vec-set w i x) cols old (fx+ i 1) end sc))))
+
+  ;; Emit pass after a fast scan: the first minimum's edges (|x| = a; tied edges carry equal values) send ob and the
+  ;; others oa, selected as max(oa, ob - (|x| - a) 2^1611), since a positive gap scales past 2^537 (or overflows).
+  ;; The product of the other inputs' signs is the sign of t = x p 2^1611 (three exact power-of-two scalings,
+  ;; |t| >= 2^537 or infinite), so max(0 - m, min(m, t)) is m or 0 - m exactly as `signed` picks, including +0.0 for
+  ;; m = +0.0. Each message is added to the next posterior in CSR edge order.
+  (def- fast-emit ((w !f64-vec) (cols &i64-vec) (new i64) (i i64) (end i64) (sc i64)) -> !f64-vec
+    (if (fx= i end) w
+      (let* ((j (index cols i)) (x (f64-vec-ref w i)) (mag (mag2 x)) (oa (f64-vec-ref w (fx+ sc 4)))
+             (d (f64* (f64* (f64* (f64- mag (f64-vec-ref w (fx+ sc 2))) 4.4989137945431964e+161) 4.4989137945431964e+161)
+                      4.4989137945431964e+161))
+             (u (f64- (f64-vec-ref w (fx+ sc 5)) d)) (m (if (f64< oa u) u oa))
+             (t0 (f64* (f64* (f64* (f64* x (f64-vec-ref w (fx+ sc 6))) 4.4989137945431964e+161) 4.4989137945431964e+161)
+                       4.4989137945431964e+161))
+             (lo (if (f64< t0 m) t0 m)) (nm (f64- 0.0 m)) (out (if (f64< lo nm) nm lo))
+             (acc (f64+ (f64-vec-ref w (fx+ new j)) out)))
+        (fast-emit (f64-vec-set (f64-vec-set w i out) (fx+ new j) acc) cols new (fx+ i 1) end sc))))
+
+  ;; Update one check row of two or more edges: the branch-free scan and emit, or the branching scan over the stored
+  ;; inputs when a zero input made the first minimum zero (signed zeros then decide signs and ties).
+  (def- row-update ((w !f64-vec) (cols &i64-vec) (old i64) (new i64) (start i64) (end i64) (sc i64)) -> !f64-vec
+    (let (((w1 !f64-vec) (fast-scan 51.0 51.0 1.0 -50.0 50.0 w cols old start end sc)))
+      (if (f64= (f64-vec-ref w1 (fx+ sc 2)) 0.0)
+        (slow-scan 51.0 51.0 (f64-vec-ref w1 sc) (f64-vec-ref w1 (fx+ sc 1)) w1 cols new start start end nil -1)
+        (fast-emit w1 cols new start end sc))))
+
+  ;; One flooding round over every check row in order; a singleton check sends the saturated empty product.
+  (def- nms-rows ((w !f64-vec) (offsets &i64-vec) (cols &i64-vec) (old i64) (new i64) (r i64) (start i64) (sc i64)) -> !f64-vec
+    (if (fx= r (len offsets)) w
+      (let ((end (index offsets r)))
+        (nms-rows
+          (cond
+            ((fx= start end) w)
+            ((fx= (fx+ start 1) end)
+             (let* ((j (index cols start)) (acc (f64+ (f64-vec-ref w (fx+ new j)) 50.0)))
+               (f64-vec-set (f64-vec-set w start 50.0) (fx+ new j) acc)))
+            (t (row-update w cols old new start end sc)))
+          offsets cols old new (fx+ r 1) end sc))))
+
+  ;; Copy a workspace span, here the clipped channel into the posterior buffer about to accumulate a round.
+  (def- copy-span ((from i64) (to i64) (i i64) (n i64) (w !f64-vec)) -> !f64-vec
+    (if (fx= i n) w
+      (let ((x (f64-vec-ref w (fx+ from i)))) (copy-span from to (fx+ i 1) n (f64-vec-set w (fx+ to i) x)))))
+
+  ;; True when the posterior's hard decision satisfies every check, stopping at the first odd row. A lane's decision
+  ;; sign is clamp(x 2^1611 + 1, -1, 1): +1 for zero and positive lanes and -1 for negative ones (three exact
+  ;; power-of-two scalings put any nonzero lane at 2^537 or beyond), so the row's sign product p is -1 exactly when its
+  ;; parity is odd; the clamp bounds come from p itself, always +1 or -1, which keeps the selections branch-free.
+  (def- signs-ok? ((offsets &i64-vec) (cols &i64-vec) (w &f64-vec) (post i64) (r i64) (i i64) (end i64) (p f64)) -> bool
+    (cond
+      ((fx< i end)
+       (let* ((x (f64-vec-ref w (fx+ post (index cols i))))
+              (v (f64+ (f64* (f64* (f64* x 4.4989137945431964e+161) 4.4989137945431964e+161) 4.4989137945431964e+161) 1.0))
+              (np (f64- 0.0 p)) (hi (if (f64< p np) np p)) (lo (if (f64< np p) np p)) (c (if (f64< v hi) v hi))
+              (sgn (if (f64< c lo) lo c)))
+         (signs-ok? offsets cols w post r (fx+ i 1) end (f64* p sgn))))
+      ((f64< p 0.0) nil)
+      ((fx= (fx+ r 1) (len offsets)) t)
+      (t (signs-ok? offsets cols w post (fx+ r 1) i (index offsets (fx+ r 1)) 1.0))))
+
+  ;; Materialize the hard decision of a posterior buffer: negative favors one, zero and positive favor zero.
+  (def- decide ((w &f64-vec) (post i64) (i i64) (v !u8-vec)) -> u8-vec
+    (if (fx= i (len v)) v (decide w post (fx+ i 1) (u8-vec-set v i (if (f64< (f64-vec-ref w (fx+ post i)) 0.0) 1 0)))))
+
+  ;; Copy a posterior buffer out of the workspace for the decoded product.
+  (def- span-out ((w &f64-vec) (from i64) (i i64) (v !f64-vec)) -> f64-vec
+    (if (fx= i (len v)) v (span-out w from (fx+ i 1) (f64-vec-set v i (f64-vec-ref w (fx+ from i))))))
+
+  ;; Flooding min-sum rounds in one reusable workspace until the hard decision satisfies every check or the round
+  ;; limit is reached; the two posterior buffers alternate between rounds.
+  (def- nms-loop ((w !f64-vec) (offsets &i64-vec) (cols &i64-vec) (n i64) (i i64) (limit i64) (old i64)) -> LdpcDecode
+    (let ((e (len cols)) (ok (signs-ok? offsets cols w old 1 0 (index offsets 1) 1.0)))
+      (if (or ok (fx= i limit))
+        (cons (decide w old 0 (u8-vec-make n 0)) (cons ok (cons i (span-out w old 0 (f64-vec-make n 0.0)))))
+        (let ((new (if (fx= old e) (fx+ e n) e)))
+          (nms-loop (nms-rows (copy-span (fx+ e (fx* 2 n)) new 0 n w) offsets cols old new 1 0 (fx+ e (fx* 3 n)))
+            offsets cols n (fx+ i 1) limit new)))))
+
+  ;; Seed the first posterior buffer and the channel span with the saturated input.
+  (def- seed-span ((llr f64-vec) (e i64) (n i64) (i i64) (w !f64-vec)) -> !f64-vec
+    (if (fx= i n) w
+      (let ((x (clip (f64-vec-ref llr i))))
+        (seed-span llr e n (fx+ i 1) (f64-vec-set (f64-vec-set w (fx+ e i) x) (fx+ e (fx+ (fx* 2 n) i)) x)))))
+
+  ;; phi(x) = -log(tanh(x/2)) = 2*atanh(exp(-x)). The series avoids cancellation in the large-x tail.
+  (def- phi ((x f64)) -> f64
+    (cond
+      ((f64< x 1.0e-10) (f64- 0.6931471805599453 (math/log x)))
+      ((f64< x 1.0) (f64- 0.0 (math/log (math/tanh (f64* 0.5 x)))))
+      (t (let ((y (math/exp (f64- 0.0 x))))
+           (if (f64< y 0.01)
+             (let* ((z (f64* y y)) (a (f64+ 0.14285714285714285 (f64* z 0.1111111111111111)))
+                    (b (f64+ 0.2 (f64* z a))) (c (f64+ 0.3333333333333333 (f64* z b))))
+               (f64* (f64+ y y) (f64+ 1.0 (f64* z c))))
+             (math/log (f64/ (f64+ 1.0 y) (f64- 1.0 y))))))))
+
+  ;; Retain the largest phi separately: removing it must not erase a tiny sum of other contributions.
+  (struct PhiStats (zeroes i64) (sign bool) (pos i64) (largest f64) (rest f64))
+
+  ;; Accumulate phi-domain magnitudes and count exactly zero messages without evaluating phi(0).
+  (def- phi-stats ((up f64-vec) (i i64) (end i64) (zeros i64) (neg bool) (pos i64) (a f64) (b f64)) -> PhiStats
+    (if (fx= i end) (make-phistats zeros neg pos a b)
+      (let* ((x (f64-vec-ref up i)) (m (magnitude x)) (sgn (not (eq neg (f64< x 0.0)))))
+        (if (f64= m 0.0) (phi-stats up (fx+ i 1) end (fx+ zeros 1) sgn pos a b)
+          (let ((v (phi m)))
+            (if (f64< a v) (phi-stats up (fx+ i 1) end zeros sgn i v (f64+ b a))
+              (phi-stats up (fx+ i 1) end zeros sgn pos a (f64+ b v))))))))
+
+  ;; Remove the updated edge from the log-domain product, then apply phi's inverse (itself).
+  (def- spa-mag ((x f64) (i i64) (s PhiStats)) -> f64
+    (let ((zeros (phistats-zeroes s)) (a (phistats-largest s)) (b (phistats-rest s)))
+      (cond
+        ((f64= x 0.0) (if (fx= zeros 1) (clip (phi (f64+ a b))) 0.0))
+        ((fx> zeros 0) 0.0)
+        ((fx= i (phistats-pos s)) (clip (phi b)))
+        (t (clip (phi (f64+ b (f64- a (phi (magnitude x))))))))))
+
+  ;; Materialize a sum-product row with extrinsic magnitudes and sign parity.
+  (def- spa-row ((up f64-vec) (i i64) (end i64) (s PhiStats) (dst !f64-vec)) -> !f64-vec
+    (if (fx= i end) dst
+      (let* ((x (f64-vec-ref up i)) (v (signed (spa-mag x i s) (phistats-sign s) (f64< x 0.0))))
+        (spa-row up (fx+ i 1) end s (f64-vec-set dst i v)))))
+
+  ;; Perform all sum-product check updates, respecting the empty product for singleton constraints.
+  (def- checks ((offsets i64-vec) (up f64-vec) (i i64) (start i64) (dst !f64-vec)) -> f64-vec
+    (if (fx= i (len offsets)) dst
+      (let* ((end (index offsets i))
+             ((next !f64-vec) (cond
+               ((fx= start end) dst)
+               ((fx= (fx+ start 1) end) (f64-vec-set dst start 50.0))
+               (t (spa-row up start end (phi-stats up start end 0 nil -1 0.0 0.0) dst)))))
+        (checks offsets up (fx+ i 1) end next))))
+
+  ;; Test the sum-product hard decision each round, preserving the final posterior even if decoding stalls.
+  (def- iterations ((offsets i64-vec) (cols i64-vec) (channel f64-vec) (post f64-vec) (down f64-vec)
+                     (i i64) (limit i64)) -> LdpcDecode
+    (let* ((bits (decisions post 0 (u8-vec-make (len channel) 0))) (ok (syndrome-zero? offsets cols bits 1 0)))
+      (if (or ok (fx= i limit)) (cons bits (cons ok (cons i post)))
+        (let* ((e (len cols)) (up (extrinsic cols post down 0 (f64-vec-make e 0.0)))
+               (next (checks offsets up 1 0 (f64-vec-make e 0.0)))
+               (estimate (posterior cols next 0 (clip-copy channel 0 (f64-vec-make (len channel) 0.0)))))
+          (iterations offsets cols channel estimate next (fx+ i 1) limit)))))
+
+  ;; Centralize validation for both algorithms and allocate messages only after all checks pass.
+  (def- (decode a) ((offsets i64-vec) (cols i64-vec) (llr f64-vec) (it int) (spa bool) (scale f64) (offset f64)
+                 (lim a)) -> (r/Result LdpcDecode str)
+    (let ((n (len llr)) (e (len cols)))
+      (cond
+        ((not (and (csr-budget? n offsets cols it lim) (llrs-ok? llr 0) (csr-ok? n offsets cols)))
+         (r/Err "ecc-ldpc: invalid CSR, nonfinite LLR, or limits"))
+        (spa (let ((c (clip-copy llr 0 (f64-vec-make n 0.0))))
+               (r/Ok (iterations offsets cols c c (f64-vec-make e 0.0) 0 (small it)))))
+        (t (let* ((sc (fx+ e (fx* 3 n)))
+                  ((w !f64-vec) (f64-vec-set (f64-vec-set (seed-span llr e n 0 (f64-vec-make (fx+ sc 7) 0.0)) sc scale)
+                                  (fx+ sc 1) offset)))
+             (r/Ok (nms-loop w offsets cols n 0 (small it) e)))))))
+
+  ;; Exact log-domain sum-product update (up to floating-point rounding and documented saturation).
+  (def (ecc-ldpc-decode-spa a) ((offsets i64-vec) (cols i64-vec) (llr f64-vec) (iterations int) (lim a)) -> (r/Result LdpcDecode str)
+    (decode offsets cols llr iterations t 1.0 0.0 lim))
+
+  ;; Normalized/offset min-sum; alpha=1 removes normalization and beta=0 removes offset.
+  (def (ecc-ldpc-decode-nms a) ((offsets i64-vec) (cols i64-vec) (llr f64-vec) (iterations int)
+                            (alpha f64) (beta f64) (lim a)) -> (r/Result LdpcDecode str)
+    (if (and (f64< 0.0 alpha) (f64<= alpha 1.0) (f64<= 0.0 beta) (f64<= beta 50.0))
+      (decode offsets cols llr iterations nil alpha beta lim)
+      (r/Err "ecc-ldpc: invalid normalization or offset")))
+)

@@ -1,0 +1,961 @@
+;;; Ground quantifier-free SMT for Booleans, equality with uninterpreted functions,
+;;; and exact linear real arithmetic. All theory witnesses are independently checked.
+(module smt
+  (import result :as r)
+  (import rational :as q)
+  (import sat :as sat)
+  (import smt_euf :as eu)
+  (import smt_lra :as lr)
+  (export SmtLimits make-smtlimits smtlimits-max-vars smtlimits-max-clauses smtlimits-max-pivots
+    smtlimits-max-rounds smtlimits-max-nodes smt-default-limits SmtProgram
+    SmtValue BoolValue RealValue DomainValue SmtResult SmtSat SmtUnsat SmtUnknown
+    SmtReply Checked Model SmtBinding smtbinding-name smtbinding-sort smtbinding-arguments smtbinding-value
+    smt-parse smt-solve smt-run-script smt-verify-model smt-model-value smt-model-bindings)
+
+  ;; Public limits are exact integers; the parser validates them before reserving memory.
+  (struct SmtLimits (max-vars int) (max-clauses int) (max-pivots int) (max-rounds int) (max-nodes int))
+
+  ;; A raw token or form, independent of the host Lisp reader and symbol table.
+  (data Sx (Atom (text str) (quoted bool)) (Form (items (list Sx))))
+
+  ;; A bounded scanner cursor and its remaining token quota.
+  (struct Scan (text str) (pos i64) (tokens i64))
+
+  ;; Function signatures carry nominal sorts, including the two built-ins.
+  (struct Decl (name str) (inputs (list str)) (output str))
+
+  ;; Topological AST. For app nodes, decl is the index of the function signature.
+  (struct Node (tag sym) (sort str) (decl i64) (args (list i64)) (num q/Rat))
+
+  ;; Assertions and queries preserve command order for running a script.
+  (data Command (Assert (node i64)) (Check (nodes i64)) (GetModel) (Invalidate))
+
+  ;; AST and symbol tables are sealed: later consumers never index unchecked syntax.
+  (struct SmtProgram (limits SmtLimits) (logic str) (sorts (map str bool)) (names (map str i64))
+    (decls (pvec Decl)) (nodes (pvec Node)) (ids (map (tuple sym str i64 (list i64) int int) i64))
+    (commands (list Command)) (recent i64) (dvec (vec Decl)) (nvec (vec Node)))
+
+  ;; Each ground application is assigned a value of the appropriate sort.
+  (data SmtValue (BoolValue (value bool)) (RealValue (value q/Rat)) (DomainValue (id int)))
+
+  ;; A finite observation of an uninterpreted function, including nullary constants.
+  (struct SmtBinding (name str) (sort str) (arguments (list SmtValue)) (value SmtValue))
+
+  ;; No resource failure is represented as unsatisfiability.
+  (data SmtResult (SmtSat (values (vec SmtValue))) (SmtUnsat) (SmtUnknown (why str)))
+
+  ;; A model request may fail if there was no current satisfiable check.
+  (data SmtReply (Checked (outcome SmtResult)) (Model (values (vec SmtValue))))
+
+  ;; Propagates an error without entering a branch that assumes checked input.
+  (defmacro ok-let (bnds body)
+    (let ((go (lambda (self bs)
+                (if (null bs) body
+                  (list 'match (car (cdr (car bs)))
+                    (list (list 'r/Err 'smt-error) (list 'r/Err 'smt-error))
+                    (list (list 'r/Ok (car (car bs))) (self self (cdr bs))))))))
+      (go go bnds)))
+
+  ;; Narrows only after checking the tag. Callers establish numeric ranges separately.
+  (def- ix ((x int)) -> i64 (if (fixnump x) x 0))
+
+  ;; Defaults keep the library solver usable without requesting large workspaces.
+  (def smt-default-limits () -> SmtLimits (make-smtlimits 4096 24000 10000 512 4096))
+
+  ;; Limits transferred to SAT obey the dependent solver's tighter ceilings.
+  (def- bounded? ((n int) (hi i64)) -> bool (and (fixnump n) (<= 0 n) (<= n hi)))
+
+  ;; Validates the limits before reading or building the input graph.
+  (def- limits-ok? ((l SmtLimits)) -> bool
+    (and (bounded? (smtlimits-max-vars l) 16384) (bounded? (smtlimits-max-clauses l) 100000)
+      (bounded? (smtlimits-max-pivots l) 33554432) (bounded? (smtlimits-max-rounds l) 33554432)
+      (bounded? (smtlimits-max-nodes l) 16384)))
+
+  ;; ASCII SMT-LIB whitespace; no host-locale behavior.
+  (def- space? ((b i64)) -> bool (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13)))
+
+  ;; Skips comments without constructing strings for their contents.
+  (def- comment-end ((s str) (i i64)) -> i64
+    (if (or (fx= i (len s)) (fx= (byte s i) 10) (fx= (byte s i) 13)) i (comment-end s (fx+ i 1))))
+
+  ;; Moves to the next potentially significant character or the end of input.
+  (def- skip-space ((s str) (i i64)) -> i64
+    (if (fx= i (len s)) i
+      (let ((b (byte s i)))
+        (cond ((space? b) (skip-space s (fx+ i 1)))
+          ((fx= b 59) (skip-space s (comment-end s (fx+ i 1)))) (t i)))))
+
+  ;; Delimiters cannot be embedded in ordinary symbol or numeral tokens.
+  (def- delimiter? ((b i64)) -> bool (or (space? b) (fx= b 40) (fx= b 41) (fx= b 59)))
+
+  ;; Finds an unquoted token boundary, rejecting early if the bounded scan exhausts.
+  (def- atom-end ((s str) (i i64) (left i64)) -> i64
+    (cond ((or (fx= i (len s)) (delimiter? (byte s i))) i)
+      ((or (fx= left 0) (fx= (byte s i) 124)) -1)
+      (t (atom-end s (fx+ i 1) (fx- left 1)))))
+
+  ;; SMT-LIB quoted symbols are case-sensitive and do not have backslash escapes.
+  (def- quote-end ((s str) (i i64) (left i64)) -> i64
+    (cond ((fx= i (len s)) -1) ((fx= (byte s i) 124) i)
+      ((or (fx= left 0) (fx= (byte s i) 92) (fx< (byte s i) 32) (fx> (byte s i) 126)) -1)
+      (t (quote-end s (fx+ i 1) (fx- left 1)))))
+
+  ;; Consumes one form with bounded recursion and a token quota charged before constructing a node.
+  (def- read-sx ((c Scan) (depth i64)) -> (r/Result (pair Sx Scan) str)
+    (let* ((s (scan-text c)) (i (skip-space s (scan-pos c))) (n (scan-tokens c)))
+      (cond
+        ((fx= i (len s)) (r/Err "SMT: unexpected end of input"))
+        ((or (fx= n 0) (fx>= depth 64)) (r/Err "SMT: token or nesting limit"))
+        ((fx= (byte s i) 40) (read-list (make-scan s (fx+ i 1) (fx- n 1)) (fx+ depth 1) nil 0))
+        ((fx= (byte s i) 41) (r/Err "SMT: unexpected closing parenthesis"))
+        ((fx= (byte s i) 124)
+         (let ((j (quote-end s (fx+ i 1) 256)))
+           (if (or (fx<= j (fx+ i 1)) (and (fx< (fx+ j 1) (len s)) (not (delimiter? (byte s (fx+ j 1))))))
+             (r/Err "SMT: invalid quoted symbol")
+             (r/Ok (cons (Atom (sub s (fx+ i 1) j) t) (make-scan s (fx+ j 1) (fx- n 1)))))))
+        (t (let ((j (atom-end s i 256)))
+             (if (fx< j 0) (r/Err "SMT: invalid or oversized token")
+               (r/Ok (cons (Atom (sub s i j) nil) (make-scan s j (fx- n 1))))))))))
+
+  ;; Charges the arity budget before allocating another child or list cell.
+  (def- read-list ((c Scan) (depth i64) (out (list Sx)) (arity i64)) -> (r/Result (pair Sx Scan) str)
+    (let* ((s (scan-text c)) (i (skip-space s (scan-pos c))) (n (scan-tokens c)))
+      (cond
+        ((fx= i (len s)) (r/Err "SMT: missing closing parenthesis"))
+        ((fx= n 0) (r/Err "SMT: token limit"))
+        ((fx= (byte s i) 41) (r/Ok (cons (Form (reverse out)) (make-scan s (fx+ i 1) (fx- n 1)))))
+        ((fx= arity 65) (r/Err "SMT: argument list limit"))
+        (t (ok-let ((got (read-sx (make-scan s i n) depth)))
+             (read-list (cdr got) depth (cons (car got) out) (fx+ arity 1)))))))
+
+  ;; Sort and command lookup do not coerce strings through Alien's case-folded symbols.
+  (def- text-of ((v Sx)) -> str (match v ((Atom s quoted) s) (_ "")))
+
+  ;; Returns the raw name only where unquoted syntax is required.
+  (def- keyword-of ((v Sx)) -> str (match v ((Atom s quoted) (if quoted "" s)) (_ "")))
+
+  ;; Returns the argument sequence or nil for an atom (shape checks still use match).
+  (def- items-of ((v Sx)) -> (list Sx) (match v ((Form xs) xs) (_ nil)))
+
+  ;; Numerals are parsed as whole exact tokens, never via the host Lisp reader.
+  (def- digit? ((b i64)) -> bool (and (fx>= b 48) (fx<= b 57)))
+
+  ;; Simple symbols use the SMT-LIB core alphabet.
+  (def- letter? ((b i64)) -> bool
+    (or (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122))
+      (case b ((126 33 64 36 37 94 38 42 95 45 43 61 60 62 46 63 47) t) (else nil))))
+
+  ;; Validates simple symbol tails without normalizing spelling.
+  (def- name-tail? ((s str) (i i64)) -> bool
+    (or (fx= i (len s)) (and (or (digit? (byte s i)) (letter? (byte s i))) (name-tail? s (fx+ i 1)))))
+
+  ;; Nonempty quoted symbols have already been checked by the scanner.
+  (def- name? ((v Sx)) -> bool
+    (match v ((Atom s quoted) (or quoted (and (fx> (len s) 0) (letter? (byte s 0)) (name-tail? s 1)))) (_ nil)))
+
+  ;; Decimal syntax permits one point followed by at least one digit.
+  (def- digits? ((s str) (i i64) (point bool)) -> bool
+    (or (fx= i (len s))
+      (let ((b (byte s i)))
+        (cond ((digit? b) (digits? s (fx+ i 1) point))
+          ((and (not point) (fx= b 46) (fx< (fx+ i 1) (len s))) (digits? s (fx+ i 1) t))
+          (t nil)))))
+
+  ;; Strict decimal syntax avoids accepting Fraction's extra input grammar as SMT-LIB.
+  (def- numeral? ((s str)) -> bool
+    (and (fx> (len s) 0) (digit? (byte s 0))
+      (or (not (fx= (byte s 0) 48)) (fx= (len s) 1) (fx= (byte s 1) 46)) (digits? s 1 nil)))
+
+  ;; Reserved expression operators cannot be reused as declarations.
+  (def- opcode ((name str)) -> sym
+    (cond
+      ((equal name "true") 'yes) ((equal name "false") 'no)
+      ((equal name "not") 'not) ((equal name "and") 'and) ((equal name "or") 'or)
+      ((equal name "=>") 'implies) ((equal name "xor") 'xor) ((equal name "ite") 'ite)
+      ((equal name "=") 'eq) ((equal name "distinct") 'distinct)
+      ((equal name "<") 'lt) ((equal name "<=") 'le) ((equal name ">") 'gt) ((equal name ">=") 'ge)
+      ((equal name "+") 'add) ((equal name "-") 'sub) ((equal name "*") 'mul) ((equal name "/") 'div)
+      (t 'app)))
+
+  ;; Lookups use flat frozen AST vectors post-parse, falling back to pvec during parsing.
+  (def- node-at ((p SmtProgram) (i i64)) -> Node
+    (let ((nv (smtprogram-nvec p)))
+      (if (fx> (len nv) 0) (at nv i) (pvec-ref (smtprogram-nodes p) i))))
+
+  ;; Lookups use flat frozen declaration vectors post-parse, falling back to pvec during parsing.
+  (def- decl-at ((p SmtProgram) (i i64)) -> Decl
+    (let ((dv (smtprogram-dvec p)))
+      (if (fx> (len dv) 0) (at dv i) (pvec-ref (smtprogram-decls p) i))))
+
+  ;; Interns structurally identical nodes, preflighting the count before the persistent push.
+  (def- intern ((p SmtProgram) (tag sym) (sort str) (d i64) (args (list i64)) (n q/Rat)) -> (r/Result SmtProgram str)
+    (if (and (equal sort "Real") (equal (smtprogram-logic p) "QF_UF")) (r/Err "SMT: Real outside selected logic")
+      (let* ((key (vec tag sort d args (q/rat-num n) (q/rat-den n)))
+             (old (get-or (smtprogram-ids p) key -1)) (next (pvec-len (smtprogram-nodes p))))
+        (cond
+          ((fx>= old 0) (r/Ok (make-smtprogram (smtprogram-limits p) (smtprogram-logic p) (smtprogram-sorts p)
+             (smtprogram-names p) (smtprogram-decls p) (smtprogram-nodes p) (smtprogram-ids p) (smtprogram-commands p) old
+             (smtprogram-dvec p) (smtprogram-nvec p))))
+          ((>= next (smtlimits-max-nodes (smtprogram-limits p))) (r/Err "SMT: AST node limit"))
+          (t (r/Ok (make-smtprogram (smtprogram-limits p) (smtprogram-logic p) (smtprogram-sorts p) (smtprogram-names p)
+             (smtprogram-decls p) (pvec-push (smtprogram-nodes p) (make-node tag sort d args n))
+             (put (smtprogram-ids p) key next) (smtprogram-commands p) next
+             (smtprogram-dvec p) (smtprogram-nvec p))))))))
+
+  ;; Checks that every argument has the declared nominal sort.
+  (def- signature-ok? ((p SmtProgram) (args (list i64)) (sorts (list str))) -> bool
+    (if (null args) (null sorts)
+      (and (pairp sorts) (equal (node-sort (node-at p (car args))) (car sorts))
+        (signature-ok? p (cdr args) (cdr sorts)))))
+
+  ;; Recognizes a same-sort operator without materializing a repeated signature.
+  (def- all-sort? ((p SmtProgram) (args (list i64)) (s str)) -> bool
+    (or (null args) (and (equal (node-sort (node-at p (car args))) s) (all-sort? p (cdr args) s))))
+
+  ;; Only declared functions can produce fresh uninterpreted applications.
+  (def- parse-app ((p SmtProgram) (head Sx) (args (list i64))) -> (r/Result SmtProgram str)
+    (let ((d (get-or (smtprogram-names p) (text-of head) -1)))
+      (if (fx< d 0) (r/Err "SMT: undeclared symbol")
+        (let ((f (pvec-ref (smtprogram-decls p) d)))
+          (if (signature-ok? p args (decl-inputs f)) (intern p 'app (decl-output f) d args (q/rat-zero))
+            (r/Err "SMT: incorrect function arity or argument sort"))))))
+
+  ;; A typed if-then-else uses a Boolean guard and two values of the same sort.
+  (def- ite-sort ((p SmtProgram) (args (list i64))) -> str
+    (if (and (fx= (len args) 3) (equal (node-sort (node-at p (car args))) "Bool"))
+      (let ((a (node-sort (node-at p (at args 1)))) (b (node-sort (node-at p (at args 2)))))
+        (if (equal a b) a "")) ""))
+
+  ;; Gives one common sort to equality and distinct, rejecting mixed-sort comparisons.
+  (def- comparable? ((p SmtProgram) (args (list i64)) (n i64)) -> bool
+    (and (fx>= n 2) (all-sort? p args (node-sort (node-at p (car args))))))
+
+  ;; Auditable arity/sort table for the supported SMT-LIB expression subset.
+  (def- builtin-sort ((p SmtProgram) (tag sym) (args (list i64))) -> str
+    (let ((n (len args)))
+      (case tag
+        ((yes no) (if (fx= n 0) "Bool" ""))
+        ((not) (if (and (fx= n 1) (all-sort? p args "Bool")) "Bool" ""))
+        ((and or) (if (all-sort? p args "Bool") "Bool" ""))
+        ((implies xor) (if (and (fx>= n 2) (all-sort? p args "Bool")) "Bool" ""))
+        ((ite) (ite-sort p args))
+        ((eq distinct) (if (comparable? p args n) "Bool" ""))
+        ((lt le gt ge) (if (and (fx>= n 2) (all-sort? p args "Real")) "Bool" ""))
+        ((sub) (if (and (fx>= n 1) (all-sort? p args "Real")) "Real" ""))
+        ((add mul div) (if (and (fx>= n 2) (all-sort? p args "Real")) "Real" ""))
+        (else ""))))
+
+  ;; Resolves a syntactically valid application after all children are interned.
+  (def- typed-app ((p SmtProgram) (head Sx) (args (list i64))) -> (r/Result SmtProgram str)
+    (let ((tag (opcode (keyword-of head))))
+      (if (eq tag 'app) (parse-app p head args)
+        (let ((s (builtin-sort p tag args)))
+          (if (fx= (len s) 0) (r/Err "SMT: incorrect operator arity or sort")
+            (intern p tag s -1 args (q/rat-zero)))))))
+
+  ;; Parses an atom or recursively types a call, with the scanner having bounded the nesting.
+  (def- term ((p SmtProgram) (v Sx)) -> (r/Result SmtProgram str)
+    (match v
+      ((Atom s quoted)
+        (cond
+          ((and (not quoted) (numeral? s))
+           (ok-let ((n (q/rat-from-str (q/rat-limits 256) s))) (intern p 'number "Real" -1 nil n)))
+          ((name? v) (typed-app p v nil))
+          (t (r/Err "SMT: invalid symbol or numeral"))))
+      ((Form xs)
+       (if (or (null xs) (not (name? (car xs))) (fx> (len xs) 65)) (r/Err "SMT: invalid application")
+         (term-args p (car xs) (cdr xs) nil)))))
+
+  ;; Performs a single left-to-right traversal of call arguments.
+  (def- term-args ((p SmtProgram) (head Sx) (xs (list Sx)) (out (list i64))) -> (r/Result SmtProgram str)
+    (if (null xs) (typed-app p head (reverse out))
+      (ok-let ((next (term p (car xs)))) (term-args next head (cdr xs) (cons (smtprogram-recent next) out)))))
+
+  ;; Ensures both the spelling and selected logic permit the sort.
+  (def- sort-ok? ((p SmtProgram) (s str)) -> bool
+    (and (has (smtprogram-sorts p) s)
+      (not (and (equal s "Real") (equal (smtprogram-logic p) "QF_UF")))))
+
+  ;; Validates every sort in a function signature before publishing it.
+  (def- input-sorts ((p SmtProgram) (xs (list Sx)) (out (list str))) -> (r/Result (list str) str)
+    (if (null xs) (r/Ok (reverse out))
+      (let ((s (text-of (car xs))))
+        (if (sort-ok? p s) (input-sorts p (cdr xs) (cons s out)) (r/Err "SMT: unknown input sort")))))
+
+  ;; Nullary declarations introduce a ground node even when unused by an assertion.
+  (def- declare-fun ((p SmtProgram) (name Sx) (in (list Sx)) (out Sx)) -> (r/Result SmtProgram str)
+    (let* ((s (text-of name)) (ret (text-of out)) (d (pvec-len (smtprogram-decls p))))
+      (cond
+        ((or (not (name? name)) (not (eq (opcode s) 'app)) (has (smtprogram-names p) s)) (r/Err "SMT: invalid or repeated declaration"))
+        ((or (not (sort-ok? p ret)) (fx> (len in) 64)
+             (and (pairp in) (equal (smtprogram-logic p) "QF_LRA"))) (r/Err "SMT: invalid function signature"))
+        ((>= d (smtlimits-max-nodes (smtprogram-limits p))) (r/Err "SMT: declaration limit"))
+        (t (ok-let ((ins (input-sorts p in nil)))
+             (let ((next (make-smtprogram (smtprogram-limits p) (smtprogram-logic p) (smtprogram-sorts p)
+                            (put (smtprogram-names p) s d) (pvec-push (smtprogram-decls p) (make-decl s ins ret))
+                            (smtprogram-nodes p) (smtprogram-ids p) (smtprogram-commands p) (smtprogram-recent p)
+                            (smtprogram-dvec p) (smtprogram-nvec p))))
+               (if (null ins) (intern next 'app ret d nil (q/rat-zero)) (r/Ok next))))))))
+
+  ;; User sorts are nominal, infinite, and restricted to zero arity.
+  (def- declare-sort ((p SmtProgram) (name Sx) (arity Sx)) -> (r/Result SmtProgram str)
+    (let ((s (text-of name)))
+      (if (or (not (name? name)) (not (equal (keyword-of arity) "0")) (has (smtprogram-sorts p) s)
+            (equal (smtprogram-logic p) "QF_LRA") (>= (len (smtprogram-sorts p)) (+ 2 (smtlimits-max-nodes (smtprogram-limits p)))))
+        (r/Err "SMT: invalid or repeated sort declaration")
+        (r/Ok (make-smtprogram (smtprogram-limits p) (smtprogram-logic p) (put (smtprogram-sorts p) s t)
+          (smtprogram-names p) (smtprogram-decls p) (smtprogram-nodes p) (smtprogram-ids p)
+          (smtprogram-commands p) (smtprogram-recent p) (smtprogram-dvec p) (smtprogram-nvec p))))))
+
+  ;; Appends a validated command while preserving the parser's persistent state.
+  (def- command ((p SmtProgram) (c Command)) -> SmtProgram
+    (make-smtprogram (smtprogram-limits p) (smtprogram-logic p) (smtprogram-sorts p) (smtprogram-names p)
+      (smtprogram-decls p) (smtprogram-nodes p) (smtprogram-ids p) (cons c (smtprogram-commands p)) (smtprogram-recent p)
+      (smtprogram-dvec p) (smtprogram-nvec p)))
+
+  ;; A logic may be selected only before any declarations, terms, or queries.
+  (def- select-logic ((p SmtProgram) (s str)) -> (r/Result SmtProgram str)
+    (if (and (equal (smtprogram-logic p) "") (fx= (len (smtprogram-sorts p)) 2)
+          (fx= (pvec-len (smtprogram-decls p)) 0) (null (smtprogram-commands p))
+          (or (equal s "QF_UF") (equal s "QF_LRA") (equal s "QF_UFLRA")))
+      (r/Ok (make-smtprogram (smtprogram-limits p) s (smtprogram-sorts p) (smtprogram-names p)
+        (smtprogram-decls p) (smtprogram-nodes p) (smtprogram-ids p) nil -1
+        (smtprogram-dvec p) (smtprogram-nvec p)))
+      (r/Err "SMT: unsupported or misplaced logic")))
+
+  ;; Handles declaration and query syntax without silently ignoring unsupported commands.
+  (def- parse-command ((p SmtProgram) (v Sx)) -> (r/Result SmtProgram str)
+    (let ((xs (items-of v)))
+      (if (null xs) (r/Err "SMT: expected command")
+        (let ((h (keyword-of (car xs))) (n (len xs)))
+          (cond
+            ((and (equal h "set-logic") (fx= n 2)) (select-logic p (keyword-of (at xs 1))))
+            ((and (equal h "set-option") (fx= n 3) (equal (keyword-of (at xs 1)) ":produce-models")
+               (equal (keyword-of (at xs 2)) "true")) (r/Ok p))
+            ((and (equal h "declare-sort") (fx= n 3))
+             (ok-let ((next (declare-sort p (at xs 1) (at xs 2)))) (r/Ok (command next (Invalidate)))))
+            ((and (equal h "declare-const") (fx= n 3))
+             (ok-let ((next (declare-fun p (at xs 1) nil (at xs 2)))) (r/Ok (command next (Invalidate)))))
+            ((and (equal h "declare-fun") (fx= n 4))
+             (match (at xs 2)
+               ((Form ins) (ok-let ((next (declare-fun p (at xs 1) ins (at xs 3)))) (r/Ok (command next (Invalidate)))))
+               (_ (r/Err "SMT: expected sort list"))))
+            ((and (equal h "assert") (fx= n 2))
+             (ok-let ((next (term p (at xs 1))))
+               (let ((i (smtprogram-recent next)))
+                 (if (equal (node-sort (node-at next i)) "Bool") (r/Ok (command next (Assert i)))
+                   (r/Err "SMT: assertion must be Boolean")))))
+            ((and (equal h "check-sat") (fx= n 1)) (r/Ok (command p (Check (pvec-len (smtprogram-nodes p))))))
+            ((and (equal h "get-model") (fx= n 1)) (r/Ok (command p (GetModel))))
+            (t (r/Err "SMT: unsupported or malformed command")))))))
+
+  ;; Copies persistent declarations into a flat O(1) vector once parsing completes.
+  (def- freeze-decls ((ds (pvec Decl)) (i i64) (n i64) (out (!vec Decl))) -> (vec Decl)
+    (if (fx>= i n) out (freeze-decls ds (fx+ i 1) n (put out i (pvec-ref ds i)))))
+
+  ;; Copies persistent AST nodes into a flat O(1) vector once parsing completes.
+  (def- freeze-nodes ((ns (pvec Node)) (i i64) (n i64) (out (!vec Node))) -> (vec Node)
+    (if (fx>= i n) out (freeze-nodes ns (fx+ i 1) n (put out i (pvec-ref ns i)))))
+
+  ;; Materializes flat AST and declaration vectors so encoding and replay bypass pvec traversal.
+  (def- freeze-program ((p SmtProgram)) -> SmtProgram
+    (let* ((ds (smtprogram-decls p)) (dn (pvec-len ds))
+           (ns (smtprogram-nodes p)) (nn (pvec-len ns))
+           (dv (if (fx= dn 0) (vec) (freeze-decls ds 0 dn (vec-make dn (pvec-ref ds 0)))))
+           (nv (if (fx= nn 0) (vec) (freeze-nodes ns 0 nn (vec-make nn (pvec-ref ns 0))))))
+      (make-smtprogram (smtprogram-limits p) (smtprogram-logic p) (smtprogram-sorts p) (smtprogram-names p)
+        ds ns (smtprogram-ids p) (smtprogram-commands p) (smtprogram-recent p) dv nv)))
+
+  ;; Streams forms through the typer; no complete raw script tree is retained.
+  (def- program ((c Scan) (p SmtProgram)) -> (r/Result SmtProgram str)
+    (let* ((s (scan-text c)) (i (skip-space s (scan-pos c))))
+      (if (fx= i (len s)) (r/Ok (freeze-program p))
+        (ok-let ((got (read-sx (make-scan s i (scan-tokens c)) 0)) (next (parse-command p (car got))))
+          (program (cdr got) next)))))
+
+  ;; Parses and typechecks a bounded SMT-LIB2 script without interning input in the host symbol table.
+  (def smt-parse ((l SmtLimits) (input str)) -> (r/Result SmtProgram str)
+    (cond
+      ((not (limits-ok? l)) (r/Err "SMT: invalid limits"))
+      ((fx> (len input) 2097152) (r/Err "SMT: input byte limit"))
+      (t (program (make-scan input 0 (fx+ 64 (fx* 12 (ix (smtlimits-max-nodes l)))))
+           (make-smtprogram l "" (map "Bool" t "Real" t) (map) (pvec-empty) (pvec-empty) (map) nil -1 (vec) (vec))))))
+
+  ;; A sparse affine form is canonical: sorted unique coordinates and no zero coefficients.
+  (struct Linear (terms (list lr/Coeff)) (offset q/Rat))
+
+  ;; A theory proposition is either a purified equality or an affine upper bound.
+  (data Theory (Equality (a int) (b int)) (Upper (form Linear)))
+
+  ;; CNF counters are checked before growth, and failure is sticky.
+  (struct Cnf (vars i64) (clauses (list (list i64))) (count i64) (words i64)
+    (atoms (map i64 Theory)) (err str))
+
+  ;; Each node has one representation appropriate to its sort.
+  (data Ref (Prop (lit i64)) (Affine (form Linear)) (Ground (id int)))
+
+  ;; Shared encoding caches for atoms and pairs of same-function applications.
+  (struct Enc (limits SmtLimits) (cnf Cnf) (refs (pvec Ref)) (uf eu/Euf) (reals i64)
+    (equalities (map (pair i64 i64) i64)) (bounds (map Linear i64)) (apps (map i64 (list i64))) (pairs i64))
+
+  ;; Reuses AST/theory state when adding clauses or propositions.
+  (def- with-cnf ((e Enc) (c Cnf)) -> Enc
+    (make-enc (enc-limits e) c (enc-refs e) (enc-uf e) (enc-reals e) (enc-equalities e) (enc-bounds e) (enc-apps e) (enc-pairs e)))
+
+  ;; First error wins, so nested gates cannot hide a budget failure.
+  (def- fail-enc ((e Enc) (why str)) -> Enc
+    (let ((c (enc-cnf e)))
+      (if (fx> (len (cnf-err c)) 0) e
+        (with-cnf e (make-cnf (cnf-vars c) (cnf-clauses c) (cnf-count c) (cnf-words c) (cnf-atoms c) why)))))
+
+  ;; Each Tseitin or theory variable is charged before publication; literal 1 is reserved true.
+  (def- fresh ((e Enc)) -> (pair Enc i64)
+    (let* ((c (enc-cnf e)) (v (fx+ (cnf-vars c) 1)))
+      (cond
+        ((fx> (len (cnf-err c)) 0) (cons e 1))
+        ((> v (smtlimits-max-vars (enc-limits e))) (cons (fail-enc e "SMT: Boolean variable limit") 1))
+        (t (cons (with-cnf e (make-cnf v (cnf-clauses c) (cnf-count c) (cnf-words c) (cnf-atoms c) "")) v)))))
+
+  ;; Counts both clauses and literal storage, matching sat's hard input caps.
+  (def- clause ((e Enc) (lits (list i64))) -> Enc
+    (let* ((c (enc-cnf e)) (w (fx+ (cnf-words c) (len lits))))
+      (cond
+        ((fx> (len (cnf-err c)) 0) e)
+        ((or (>= (cnf-count c) (smtlimits-max-clauses (enc-limits e))) (fx> w 500000)) (fail-enc e "SMT: clause limit"))
+        (t (with-cnf e (make-cnf (cnf-vars c) (cons lits (cnf-clauses c)) (fx+ 1 (cnf-count c)) w (cnf-atoms c) ""))))))
+
+  ;; Saves theory metadata only after its coefficient and variable storage are reserved.
+  (def- reserve-atom ((e Enc) (a Theory)) -> (pair Enc i64)
+    (let* ((got (fresh e)) (x (car got)) (v (cdr got)) (c (enc-cnf x))
+           (size (match a ((Upper f) (len (linear-terms f))) (_ 1))) (words (fx+ (cnf-words c) size)))
+      (cond
+        ((fx> (len (cnf-err c)) 0) got)
+        ((fx> words 500000) (cons (fail-enc x "SMT: theory storage limit") 1))
+        (t (cons (with-cnf x (make-cnf v (cnf-clauses c) (cnf-count c) words (put (cnf-atoms c) v a) "")) v)))))
+
+  ;; Signed opposite of a valid SAT literal.
+  (def- opposite ((x i64)) -> i64 (fx- 0 x))
+
+  ;; Reverses signs without assuming any literals are distinct.
+  (def- negate-lits ((xs (list i64)) (out (list i64))) -> (list i64)
+    (if (null xs) out (negate-lits (cdr xs) (cons (opposite (car xs)) out))))
+
+  ;; For v = ∧ xs, each input follows from v.
+  (def- implications ((e Enc) (not-v i64) (xs (list i64))) -> Enc
+    (if (null xs) e (implications (clause e (list not-v (car xs))) not-v (cdr xs))))
+
+  ;; Builds both directions of a Tseitin gate, with zero and one input identities.
+  (def- conjunction ((e Enc) (xs (list i64))) -> (pair Enc i64)
+    (cond
+      ((null xs) (cons e 1)) ((null (cdr xs)) (cons e (car xs)))
+      (t (let* ((got (fresh e)) (v (cdr got)) (next (implications (car got) (opposite v) xs)))
+           (cons (clause next (cons v (negate-lits xs nil))) v)))))
+
+  ;; Uses De Morgan so OR needs no distinct clause generator.
+  (def- disjunction ((e Enc) (xs (list i64))) -> (pair Enc i64)
+    (let ((got (conjunction e (negate-lits xs nil)))) (cons (car got) (opposite (cdr got)))))
+
+  ;; The two branch implications suffice to characterize the result of ITE.
+  (def- bool-ite ((e Enc) (c i64) (a i64) (b i64)) -> (pair Enc i64)
+    (let* ((got (fresh e)) (v (cdr got)) (x (car got)))
+      (cons (clause (clause (clause (clause x (list (opposite c) (opposite a) v))
+                    (list (opposite c) a (opposite v))) (list c (opposite b) v)) (list c b (opposite v))) v)))
+
+  ;; Exact constants have no coordinates.
+  (def- constant ((n q/Rat)) -> Linear (make-linear nil n))
+
+  ;; Arithmetic growth beyond the working budget fails closed before the next operation.
+  (def- numeric? ((x q/Rat)) -> bool
+    (and (> (q/rat-den x) 0)
+      (or (fixnump (q/rat-num x)) (not (q/idigits-over (q/rat-num x) 1233)))
+      (or (fixnump (q/rat-den x)) (not (q/idigits-over (q/rat-den x) 1233)))))
+
+  ;; Merges two ordered linear forms without introducing a dense allocation per AST node.
+  (def- merge-coeffs ((a (list lr/Coeff)) (b (list lr/Coeff)) (scale q/Rat) (out (list lr/Coeff))) -> (r/Result (list lr/Coeff) str)
+    (cond
+      ((null b) (r/Ok (append (reverse out) a)))
+      ((and (pairp a) (< (lr/coeff-var (car a)) (lr/coeff-var (car b)))) (merge-coeffs (cdr a) b scale (cons (car a) out)))
+      (t (let* ((v (lr/coeff-var (car b))) (both (and (pairp a) (= (lr/coeff-var (car a)) v)))
+                (p (q/rat-mul scale (lr/coeff-factor (car b)))) (c (if both (q/rat-add p (lr/coeff-factor (car a))) p)))
+           (if (numeric? c) (merge-coeffs (if both (cdr a) a) (cdr b) scale
+               (if (q/rat-zero-p c) out (cons (lr/make-coeff v c) out))) (r/Err "SMT: arithmetic growth limit"))))))
+
+  ;; Adds a scaled form, bounding storage and exact coefficient growth.
+  (def- linear-add ((a Linear) (b Linear) (scale q/Rat)) -> (r/Result Linear str)
+    (let ((offset (q/rat-add (linear-offset a) (q/rat-mul scale (linear-offset b)))))
+      (if (or (not (numeric? offset)) (fx> (fx+ (len (linear-terms a)) (len (linear-terms b))) 2048))
+        (r/Err "SMT: affine expression limit")
+        (ok-let ((cs (merge-coeffs (linear-terms a) (linear-terms b) scale nil))) (r/Ok (make-linear cs offset))))))
+
+  ;; Rejects nonlinear products and nonconstant denominators instead of approximating them.
+  (def- arithmetic ((tag sym) (a Linear) (b Linear)) -> (r/Result Linear str)
+    (case tag
+      ((add) (linear-add a b (q/rat-one)))
+      ((sub) (linear-add a b (q/rat-from-int -1)))
+      ((mul) (cond ((null (linear-terms a)) (linear-add (constant (q/rat-zero)) b (linear-offset a)))
+               ((null (linear-terms b)) (linear-add (constant (q/rat-zero)) a (linear-offset b)))
+               (t (r/Err "SMT: nonlinear product"))))
+      (else (if (pairp (linear-terms b)) (r/Err "SMT: nonconstant denominator")
+              (ok-let ((inv (q/rat-inv (linear-offset b)))) (linear-add (constant (q/rat-zero)) a inv))))))
+
+  ;; Accessors are internal and consume only references for the statically checked node sort.
+  (def- as-prop ((e Enc) (i i64)) -> i64 (match (pvec-ref (enc-refs e) i) ((Prop v) v) (_ 1)))
+
+  ;; Sort-directed projection of a compiled numeric term.
+  (def- as-affine ((e Enc) (i i64)) -> Linear (match (pvec-ref (enc-refs e) i) ((Affine f) f) (_ (constant (q/rat-zero)))))
+
+  ;; Sort-directed projection of a compiled uninterpreted term.
+  (def- as-ground ((e Enc) (i i64)) -> int (match (pvec-ref (enc-refs e) i) ((Ground a) a) (_ -1)))
+
+  ;; Arithmetic chains follow SMT-LIB's left-associative convention.
+  (def- arithmetic-chain ((e Enc) (tag sym) (xs (list i64)) (acc Linear)) -> (r/Result Linear str)
+    (if (null xs) (r/Ok acc)
+      (ok-let ((next (arithmetic tag acc (as-affine e (car xs))))) (arithmetic-chain e tag (cdr xs) next))))
+
+  ;; Appends a reference only if the aggregate affine footprint fits the bounded arena budget.
+  (def- with-ref ((e Enc) (x Ref)) -> Enc
+    (let* ((c (enc-cnf e)) (size (match x ((Affine f) (len (linear-terms f))) (_ 0)))
+           (words (fx+ (cnf-words c) size)))
+      (if (fx> words 500000) (fail-enc e "SMT: affine storage limit")
+        (make-enc (enc-limits e) (make-cnf (cnf-vars c) (cnf-clauses c) (cnf-count c) words (cnf-atoms c) (cnf-err c))
+          (pvec-push (enc-refs e) x) (enc-uf e) (enc-reals e) (enc-equalities e) (enc-bounds e) (enc-apps e) (enc-pairs e)))))
+
+  ;; Purifies another Real constant, UF result, or ITE result as an unrestricted coordinate.
+  (def- new-real ((e Enc)) -> Enc
+    (let* ((i (enc-reals e)) (f (make-linear (list (lr/make-coeff i (q/rat-one))) (q/rat-zero))))
+      (with-ref (make-enc (enc-limits e) (enc-cnf e) (enc-refs e) (enc-uf e) (fx+ i 1)
+        (enc-equalities e) (enc-bounds e) (enc-apps e) (enc-pairs e)) (Affine f))))
+
+  ;; Opposite order and sign encode strict inequalities using only non-strict atoms.
+  (def- less-equal ((e Enc) (a i64) (b i64)) -> (pair Enc i64)
+    (cond
+      ((fx= a b) (cons e 1))
+      ((fx> (len (cnf-err (enc-cnf e))) 0) (cons e 1))
+      (t
+       (match (linear-add (as-affine e a) (as-affine e b) (q/rat-from-int -1))
+         ((r/Err why) (cons (fail-enc e why) 1))
+         ((r/Ok f)
+          (if (null (linear-terms f)) (cons e (if (fx<= (q/rat-sign (linear-offset f)) 0) 1 -1))
+            (let ((found (get-or (enc-bounds e) f 0)))
+              (if (fx> found 0) (cons e found)
+                (let* ((got (reserve-atom e (Upper f))) (x (car got)) (v (cdr got)))
+                  (cons (make-enc (enc-limits x) (enc-cnf x) (enc-refs x) (enc-uf x) (enc-reals x)
+                    (enc-equalities x) (put (enc-bounds x) f v) (enc-apps x) (enc-pairs x)) v))))))))))
+
+  ;; Only one proposition represents an unordered pair of terms.
+  (def- same ((p SmtProgram) (e Enc) (a i64) (b i64)) -> (pair Enc i64)
+    (cond
+      ((fx= a b) (cons e 1))
+      ((fx> a b) (same p e b a))
+      ((fx> (len (cnf-err (enc-cnf e))) 0) (cons e 1))
+      (t (let* ((key (cons a b)) (found (get-or (enc-equalities e) key 0)) (s (node-sort (node-at p a))))
+           (if (fx> found 0) (cons e found)
+             (let* ((got (cond
+                           ((equal s "Bool") (bool-ite e (as-prop e a) (as-prop e b) (opposite (as-prop e b))))
+                           ((equal s "Real") (let* ((ab (less-equal e a b)) (ba (less-equal (car ab) b a)))
+                                               (conjunction (car ba) (list (cdr ab) (cdr ba)))))
+                           (t (reserve-atom e (Equality (as-ground e a) (as-ground e b))))))
+                    (x (car got)) (v (cdr got)))
+               (cons (make-enc (enc-limits x) (enc-cnf x) (enc-refs x) (enc-uf x) (enc-reals x)
+                 (put (enc-equalities x) key v) (enc-bounds x) (enc-apps x) (enc-pairs x)) v)))))))
+
+  ;; Handles all binary relations without materializing auxiliary AST nodes.
+  (def- relation ((p SmtProgram) (e Enc) (tag sym) (a i64) (b i64)) -> (pair Enc i64)
+    (case tag
+      ((eq) (same p e a b))
+      ((distinct) (let ((got (same p e a b))) (cons (car got) (opposite (cdr got)))))
+      ((le) (less-equal e a b)) ((ge) (less-equal e b a))
+      (else (let ((got (if (eq tag 'lt) (less-equal e b a) (less-equal e a b)))) (cons (car got) (opposite (cdr got)))))))
+
+  ;; Comparisons and equality are chainable, unlike pairwise distinct.
+  (def- compare-chain ((p SmtProgram) (e Enc) (tag sym) (xs (list i64)) (out (list i64))) -> (pair Enc i64)
+    (if (or (null (cdr xs)) (fx> (len (cnf-err (enc-cnf e))) 0)) (conjunction e out)
+      (let ((got (relation p e tag (car xs) (at xs 1)))) (compare-chain p (car got) tag (cdr xs) (cons (cdr got) out)))))
+
+  ;; Builds all pairwise disequalities, stopping immediately on a budget failure.
+  (def- distinct-pairs ((p SmtProgram) (e Enc) (xs (list i64)) (ys (list i64)) (out (list i64))) -> (pair Enc i64)
+    (cond
+      ((or (null xs) (fx> (len (cnf-err (enc-cnf e))) 0)) (conjunction e out))
+      ((null ys) (distinct-pairs p e (cdr xs) (if (pairp (cdr xs)) (cdr (cdr xs)) nil) out))
+      (t (let ((got (relation p e 'distinct (car xs) (car ys))))
+           (distinct-pairs p (car got) xs (cdr ys) (cons (cdr got) out))))))
+
+  ;; Provides either normal-order or reverse-order Boolean child literals.
+  (def- child-lits ((e Enc) (xs (list i64)) (out (list i64))) -> (list i64)
+    (if (null xs) out (child-lits e (cdr xs) (cons (as-prop e (car xs)) out))))
+
+  ;; Implication folds right, so every preceding negated literal is a disjunct.
+  (def- implication-lits ((xs (list i64)) (out (list i64))) -> (list i64)
+    (if (null xs) out (implication-lits (cdr xs) (cons (opposite (car xs)) out))))
+
+  ;; Parity is the left fold of binary exclusive-or gates.
+  (def- xor-chain ((e Enc) (xs (list i64)) (v i64)) -> (pair Enc i64)
+    (if (null xs) (cons e v)
+      (let* ((b (car xs)) (got (bool-ite e v (opposite b) b))) (xor-chain (car got) (cdr xs) (cdr got)))))
+
+  ;; Dispatches the Boolean connectives after their child nodes have been encoded.
+  (def- boolean-node ((p SmtProgram) (e Enc) (tag sym) (xs (list i64))) -> (pair Enc i64)
+    (case tag
+      ((yes) (cons e 1)) ((no) (cons e -1)) ((not) (cons e (opposite (as-prop e (car xs)))))
+      ((and) (conjunction e (child-lits e xs nil))) ((or) (disjunction e (child-lits e xs nil)))
+      ((implies) (let ((ls (child-lits e xs nil))) (disjunction e (implication-lits (cdr ls) (list (car ls))))))
+      ((xor) (xor-chain e (child-lits e xs nil) -1))
+      ((ite) (bool-ite e (as-prop e (car xs)) (as-prop e (at xs 1)) (as-prop e (at xs 2))))
+      ((distinct) (distinct-pairs p e xs (cdr xs) nil))
+      (else (compare-chain p e tag xs nil))))
+
+  ;; Identifies terms that the congruence engine can handle without any interface atoms.
+  (def- native-sort? ((s str)) -> bool (not (or (equal s "Bool") (equal s "Real"))))
+
+  ;; A pure free-sort signature is handled by the EUF DAG rather than Ackermann clauses.
+  (def- native-inputs? ((xs (list str))) -> bool
+    (or (null xs) (and (native-sort? (car xs)) (native-inputs? (cdr xs)))))
+
+  ;; Collects only children already represented in the EUF DAG.
+  (def- ground-args ((e Enc) (xs (list i64)) (out (list int))) -> (list int)
+    (if (null xs) (reverse out) (ground-args e (cdr xs) (cons (as-ground e (car xs)) out))))
+
+  ;; Native applications share their function symbol; interface terms are fresh constants.
+  (def- new-ground ((p SmtProgram) (e Enc) (n Node) (i i64)) -> (r/Result Enc str)
+    (let* ((d (node-decl n))
+           (native (and (fx>= d 0) (native-inputs? (decl-inputs (decl-at p d)))))
+           (name (if native (cat "f" (str d)) (cat "n" (str i))))
+           (args (if native (ground-args e (node-args n) nil) nil)))
+      (ok-let ((u (eu/euf-app (enc-uf e) name args)))
+        (r/Ok (with-ref (make-enc (enc-limits e) (enc-cnf e) (enc-refs e) u (enc-reals e)
+          (enc-equalities e) (enc-bounds e) (enc-apps e) (enc-pairs e)) (Ground (eu/euf-last u)))))))
+
+  ;; Purification of a non-Boolean ITE is constrained on both branches.
+  (def- assert-ite ((p SmtProgram) (e Enc) (i i64) (xs (list i64))) -> Enc
+    (let* ((c (as-prop e (car xs))) (a (same p e i (at xs 1))) (b (same p (car a) i (at xs 2))))
+      (clause (clause (car b) (list (opposite c) (cdr a))) (list c (cdr b)))))
+
+  ;; Real terms computed by linear arithmetic retain their exact affine representation.
+  (def- encode-arithmetic ((e Enc) (n Node)) -> (r/Result Enc str)
+    (let* ((xs (node-args n)) (tag (node-tag n))
+           (unary (and (eq tag 'sub) (null (cdr xs))))
+           (start (if unary (constant (q/rat-zero)) (as-affine e (car xs)))))
+      (ok-let ((f (arithmetic-chain e tag (if unary xs (cdr xs)) start))) (r/Ok (with-ref e (Affine f))))))
+
+  ;; Creates a reference appropriate to the checked AST sort, including purification definitions.
+  (def- encode-node ((p SmtProgram) (e Enc) (n Node) (i i64)) -> (r/Result Enc str)
+    (let ((s (node-sort n)) (tag (node-tag n)))
+      (cond
+        ((equal s "Bool")
+         (let ((got (if (eq tag 'app) (fresh e) (boolean-node p e tag (node-args n)))))
+           (r/Ok (with-ref (car got) (Prop (cdr got))))))
+        ((eq tag 'number) (r/Ok (with-ref e (Affine (constant (node-num n))))))
+        ((eq tag 'ite)
+         (ok-let ((x (if (equal s "Real") (r/Ok (new-real e)) (new-ground p e n i))))
+           (r/Ok (assert-ite p x i (node-args n)))))
+        ((not (equal s "Real")) (new-ground p e n i))
+        ((eq tag 'app) (r/Ok (new-real e)))
+        (t (encode-arithmetic e n)))))
+
+  ;; Negated equalities of each argument pair form the antecedent of Ackermann's axiom.
+  (def- interface-premises ((p SmtProgram) (e Enc) (as (list i64)) (bs (list i64)) (out (list i64))) -> (pair Enc (list i64))
+    (if (null as) (cons e out)
+      (let ((got (same p e (car as) (car bs))))
+        (interface-premises p (car got) (cdr as) (cdr bs) (cons (opposite (cdr got)) out)))))
+
+  ;; Adds one Ackermann axiom per same-symbol pair that crosses theory/sort boundaries.
+  (def- ack-pairs ((p SmtProgram) (e Enc) (n Node) (i i64) (xs (list i64))) -> Enc
+    (cond
+      ((or (null xs) (fx> (len (cnf-err (enc-cnf e))) 0)) e)
+      ((>= (enc-pairs e) (smtlimits-max-clauses (enc-limits e))) (fail-enc e "SMT: interface pair limit"))
+      (t (let* ((j (car xs)) (pr (interface-premises p e (node-args n) (node-args (node-at p j)) nil))
+                (same-out (same p (car pr) i j)) (x (clause (car same-out) (cons (cdr same-out) (cdr pr)))))
+           (ack-pairs p (make-enc (enc-limits x) (enc-cnf x) (enc-refs x) (enc-uf x) (enc-reals x)
+             (enc-equalities x) (enc-bounds x) (enc-apps x) (fx+ 1 (enc-pairs x))) n i (cdr xs))))))
+
+  ;; Indexes only positive-arity interface applications; native EUF needs no pair enumeration.
+  (def- interface-node ((p SmtProgram) (e Enc) (n Node) (i i64)) -> Enc
+    (if (or (not (eq (node-tag n) 'app)) (null (node-args n))
+          (and (native-sort? (node-sort n)) (native-inputs? (decl-inputs (decl-at p (node-decl n)))))) e
+      (let* ((d (node-decl n)) (seen (get-or (enc-apps e) d nil)) (x (ack-pairs p e n i seen)))
+        (make-enc (enc-limits x) (enc-cnf x) (enc-refs x) (enc-uf x) (enc-reals x)
+          (enc-equalities x) (enc-bounds x) (put (enc-apps x) d (cons i seen)) (enc-pairs x)))))
+
+  ;; Encodes through the active prefix; children always precede any parent.
+  (def- encode ((p SmtProgram) (e Enc) (i i64) (stop i64)) -> (r/Result Enc str)
+    (cond
+      ((fx> (len (cnf-err (enc-cnf e))) 0) (r/Err (cnf-err (enc-cnf e))))
+      ((fx= i stop) (r/Ok e))
+      (t (let ((n (node-at p i)))
+           (ok-let ((next (encode-node p e n i))) (encode p (interface-node p next n i) (fx+ i 1) stop))))))
+
+  ;; Installs the reserved signed true/false literal before building any clauses.
+  (def- initial-encoding ((p SmtProgram)) -> (r/Result Enc str)
+    (let ((l (smtprogram-limits p)))
+      (ok-let ((u (eu/euf-new (smtlimits-max-nodes l))))
+        (let* ((e (make-enc l (make-cnf 0 nil 0 0 (map) "") (pvec-empty) u 0 (map) (map) (map) 0)) (got (fresh e)))
+          (r/Ok (clause (car got) (list 1)))))))
+
+  ;; Private replay state records computed AST values and the graph of each interpreted function.
+  (struct Replay (computed (pvec SmtValue)) (functions (map (pair i64 (list SmtValue)) SmtValue)))
+
+  ;; Tests the sort of a supplied interpretation and rejects noncanonical rationals and domain IDs.
+  (def- value-sort? ((v SmtValue) (s str)) -> bool
+    (match v
+      ((BoolValue b) (equal s "Bool"))
+      ((RealValue x) (and (equal s "Real") (numeric? x) (= 1 (q/igcd (q/rat-num x) (q/rat-den x)))))
+      ((DomainValue id) (and (native-sort? s) (fixnump id) (>= id 0)))))
+
+  ;; Reads an already evaluated child; replay never consults Tseitin or tableau data.
+  (def- value-at ((a Replay) (i i64)) -> SmtValue (pvec-ref (replay-computed a) i))
+
+  ;; Extracts the original Boolean meaning on well-typed replayed children.
+  (def- truth ((v SmtValue)) -> bool (match v ((BoolValue x) x) (_ nil)))
+
+  ;; Extracts the exact real on a known-Real replayed child.
+  (def- real ((v SmtValue)) -> q/Rat (match v ((RealValue x) x) (_ (q/rat-zero))))
+
+  ;; Canonical data are used for exact cross-application key equality, including huge rationals.
+  (def- values-at ((a Replay) (xs (list i64)) (out (list SmtValue))) -> (list SmtValue)
+    (if (null xs) (reverse out) (values-at a (cdr xs) (cons (value-at a (car xs)) out))))
+
+  ;; Detects disagreement between applications with identical concrete argument tuples.
+  (def- interpret-app ((a Replay) (n Node) (v SmtValue)) -> (r/Result Replay str)
+    (if (not (value-sort? v (node-sort n))) (r/Err "SMT: model value has wrong sort")
+      (let* ((k (cons (node-decl n) (values-at a (node-args n) nil)))
+             (old (get-or (replay-functions a) k v)))
+        (if (not (equal old v)) (r/Err "SMT: model violates function congruence")
+          (r/Ok (make-replay (pvec-push (replay-computed a) v) (put (replay-functions a) k v)))))))
+
+  ;; Computes the exact original arithmetic, without flattening or using LP coefficients.
+  (def- compute-real ((a Replay) (tag sym) (xs (list i64)) (v q/Rat)) -> (r/Result SmtValue str)
+    (cond
+      ((not (numeric? v)) (r/Err "SMT: model replay arithmetic limit"))
+      ((null xs) (r/Ok (RealValue v)))
+      (t (let ((b (real (value-at a (car xs)))))
+           (case tag
+             ((add) (compute-real a tag (cdr xs) (q/rat-add v b)))
+             ((sub) (compute-real a tag (cdr xs) (q/rat-sub v b)))
+             ((mul) (compute-real a tag (cdr xs) (q/rat-mul v b)))
+             (else (ok-let ((v2 (q/rat-div v b))) (compute-real a tag (cdr xs) v2))))))))
+
+  ;; Tests the original arithmetic relation or ground value equality.
+  (def- holds? ((tag sym) (a SmtValue) (b SmtValue)) -> bool
+    (if (eq tag 'eq) (equal a b)
+      (let ((c (q/rat-cmp (real a) (real b))))
+        (case tag ((lt) (fx< c 0)) ((le) (fx<= c 0)) ((gt) (fx> c 0)) (else (fx>= c 0))))))
+
+  ;; A chain holds exactly when all neighboring comparisons hold.
+  (def- chain-holds? ((a Replay) (tag sym) (xs (list i64))) -> bool
+    (or (null (cdr xs)) (and (holds? tag (value-at a (car xs)) (value-at a (at xs 1))) (chain-holds? a tag (cdr xs)))))
+
+  ;; Checks pairwise distinct with a set of concrete values, independent of its CNF encoding.
+  (def- distinct-holds? ((a Replay) (xs (list i64)) (seen (map SmtValue bool))) -> bool
+    (or (null xs) (let ((x (value-at a (car xs))))
+      (and (not (has seen x)) (distinct-holds? a (cdr xs) (put seen x t))))))
+
+  ;; Short-circuits on the first child with the target Boolean result.
+  (def- any-truth? ((a Replay) (xs (list i64)) (target bool)) -> bool
+    (and (pairp xs) (or (equal target (truth (value-at a (car xs)))) (any-truth? a (cdr xs) target))))
+
+  ;; For right-associated implication, one false antecedent suffices.
+  (def- implies-holds? ((a Replay) (xs (list i64))) -> bool
+    (if (null (cdr xs)) (truth (value-at a (car xs)))
+      (or (not (truth (value-at a (car xs)))) (implies-holds? a (cdr xs)))))
+
+  ;; Evaluates parity without reproducing the ITE Tseitin encoder.
+  (def- xor-holds? ((a Replay) (xs (list i64)) (v bool)) -> bool
+    (if (null xs) v (xor-holds? a (cdr xs) (not (equal v (truth (value-at a (car xs))))))))
+
+  ;; Replays Boolean operators directly on values rather than SAT variables.
+  (def- compute-bool ((a Replay) (tag sym) (xs (list i64))) -> bool
+    (case tag
+      ((yes) t) ((no) nil) ((not) (not (truth (value-at a (car xs)))))
+      ((and) (not (any-truth? a xs nil))) ((or) (any-truth? a xs t))
+      ((implies) (implies-holds? a xs)) ((xor) (xor-holds? a xs nil))
+      ((distinct) (distinct-holds? a xs (map)))
+      (else (chain-holds? a tag xs))))
+
+  ;; Evaluates any non-application source node, including original typed ITE branches.
+  (def- eval-node ((a Replay) (n Node)) -> (r/Result SmtValue str)
+    (let ((tag (node-tag n)) (xs (node-args n)))
+      (cond
+        ((eq tag 'ite) (r/Ok (value-at a (if (truth (value-at a (car xs))) (at xs 1) (at xs 2)))))
+        ((equal (node-sort n) "Bool") (r/Ok (BoolValue (compute-bool a tag xs))))
+        ((eq tag 'number) (r/Ok (RealValue (node-num n))))
+        ((and (eq tag 'sub) (null (cdr xs))) (compute-real a tag xs (q/rat-zero)))
+        (t (compute-real a tag (cdr xs) (real (value-at a (car xs))))))))
+
+  ;; Evaluates every node in a bounded, topological pass.
+  (def- verify-nodes ((p SmtProgram) (v (vec SmtValue)) (i i64) (a Replay)) -> (r/Result Replay str)
+    (if (fx= i (len v)) (r/Ok a)
+      (let ((n (node-at p i)))
+        (if (eq (node-tag n) 'app)
+          (ok-let ((next (interpret-app a n (at v i)))) (verify-nodes p v (fx+ i 1) next))
+          (ok-let ((x (eval-node a n)))
+            (verify-nodes p v (fx+ i 1) (make-replay (pvec-push (replay-computed a) x) (replay-functions a))))))))
+
+  ;; Checks every original assertion in the active script prefix, not just its encoded clauses.
+  (def- verify-assertions ((a Replay) (xs (list i64))) -> bool
+    (or (null xs) (and (truth (value-at a (car xs))) (verify-assertions a (cdr xs)))))
+
+  ;; Emits the replayed values, including arithmetic and Booleans not supplied by the model.
+  (def- replay-vector ((vs (pvec SmtValue)) (i i64) (out (!vec SmtValue))) -> (!vec SmtValue)
+    (if (fx= i (len out)) out (replay-vector vs (fx+ i 1) (put out i (pvec-ref vs i)))))
+
+  ;; A model has one slot per AST node, but only applications are treated as inputs.
+  (def- certify ((p SmtProgram) (xs (list i64)) (v (vec SmtValue)) (stop i64)) -> (r/Result Replay str)
+    (if (not (fx= (len v) stop)) (r/Err "SMT: model has wrong size")
+      (ok-let ((a (verify-nodes p v 0 (make-replay (pvec-empty) (map)))))
+        (if (verify-assertions a xs) (r/Ok a) (r/Err "SMT: model falsifies an assertion")))))
+
+  ;; Extracts assertion positions, discarding query commands for the final-conjunction API.
+  (def- assertions ((xs (list Command)) (out (list i64))) -> (list i64)
+    (if (null xs) out
+      (match (car xs) ((Assert i) (assertions (cdr xs) (cons i out))) (_ (assertions (cdr xs) out)))))
+
+  ;; Public independent model check against every assertion in the program.
+  (def smt-verify-model ((p SmtProgram) (v (vec SmtValue))) -> bool
+    (match (certify p (assertions (smtprogram-commands p) nil) v (pvec-len (smtprogram-nodes p))) ((r/Ok a) t) (_ nil)))
+
+  ;; Bounds-checks a public exact integer before narrowing it to an AST index.
+  (def smt-model-value ((v (vec SmtValue)) (i int)) -> (r/Result SmtValue str)
+    (if (and (fixnump i) (>= i 0) (< i (len v))) (r/Ok (at v i)) (r/Err "SMT: invalid model index")))
+
+  ;; Collects source-level observations in declaration/application order, independently of SAT IDs.
+  (def- binding-list ((p SmtProgram) (a Replay) (i i64) (out (list SmtBinding))) -> (list SmtBinding)
+    (if (fx= i (pvec-len (replay-computed a))) (reverse out)
+      (let ((n (node-at p i)))
+        (if (not (eq (node-tag n) 'app)) (binding-list p a (fx+ i 1) out)
+          (let* ((d (decl-at p (node-decl n)))
+                 (b (make-smtbinding (decl-name d) (decl-output d) (values-at a (node-args n) nil) (value-at a i))))
+            (binding-list p a (fx+ i 1) (cons b out)))))))
+
+  ;; Gives model consumers named constants and the observed part of each function's graph.
+  (def smt-model-bindings ((p SmtProgram) (v (vec SmtValue))) -> (r/Result (list SmtBinding) str)
+    (if (fx> (len v) (pvec-len (smtprogram-nodes p))) (r/Err "SMT: model has wrong size")
+      (ok-let ((a (verify-nodes p v 0 (make-replay (pvec-empty) (map)))))
+        (r/Ok (binding-list p a 0 nil)))))
+
+  ;; Theory premises are derived only from the signed SAT assignment.
+  (struct Premises (uf eu/Euf) (la lr/Lra))
+
+  ;; Reversing <= uses a strict bound on the negated affine expression.
+  (def- lra-premise ((x lr/Lra) (f Linear) (lit i64)) -> (r/Result lr/Lra str)
+    (if (fx> lit 0) (lr/lra-add-bound x (linear-terms f) (q/rat-neg (linear-offset f)) nil lit)
+      (ok-let ((cs (merge-coeffs nil (linear-terms f) (q/rat-from-int -1) nil)))
+        (lr/lra-add-bound x cs (linear-offset f) t lit))))
+
+  ;; Initial states are persistent roots, and each DPLL(T) round gets distinct premise snapshots.
+  (def- assign-theory ((atms (map i64 Theory)) (xs (list i64)) (y Premises)) -> (r/Result Premises str)
+    (if (null xs) (r/Ok y)
+      (let* ((lit (car xs)) (i (if (fx> lit 0) lit (opposite lit))))
+        (if (not (has atms i)) (assign-theory atms (cdr xs) y)
+          (match (get-or atms i (Equality 0 0))
+            ((Equality a b)
+             (ok-let ((u (if (fx> lit 0) (eu/euf-post-eq (premises-uf y) a b lit)
+                            (eu/euf-post-neq (premises-uf y) a b lit))))
+               (assign-theory atms (cdr xs) (make-premises u (premises-la y)))))
+            ((Upper f)
+             (ok-let ((l (lra-premise (premises-la y) f lit)))
+               (assign-theory atms (cdr xs) (make-premises (premises-uf y) l)))))))))
+
+  ;; A theory result supplies either a conflict clause or the two compatible interpretations.
+  (data TheoryRun (TheoryOk (classes (vec int)) (values (vec q/Rat))) (Blocked (clause (list i64)) (pivots int)))
+
+  ;; Each theory reason is a validated, bounded signed DIMACS variable.
+  (def- block ((core (list int)) (out (list i64))) -> (list i64)
+    (if (null core) out (block (cdr core) (cons (opposite (ix (car core))) out))))
+
+  ;; Positive interface equality is shared through the Boolean encoding of its concrete meanings.
+  (def- solve-theory ((e Enc) (candidate (list i64)) (pivots int)) -> (r/Result TheoryRun str)
+    (ok-let ((l (lr/lra-new (enc-reals e) 16384))
+             (y (assign-theory (cnf-atoms (enc-cnf e)) candidate (make-premises (enc-uf e) l)))
+             (u (if (= (eu/euf-count (premises-uf y)) 0) (r/Ok (eu/EufModel (vec)))
+                  (eu/euf-check (premises-uf y)))))
+      (match u
+        ((eu/EufConflict core) (r/Ok (Blocked (block core nil) pivots)))
+        ((eu/EufModel us)
+         (ok-let ((a (lr/lra-check-budget (premises-la y) pivots)))
+           (match (car a)
+             ((lr/LraConflict core) (r/Ok (Blocked (block core nil) (cdr a))))
+             ((lr/LraModel vs) (r/Ok (TheoryOk us vs)))))))))
+
+  ;; Packs SAT's signed result into a Boolean lookup vector.
+  (def- sat-values ((xs (list i64)) (out !i32-vec)) -> !i32-vec
+    (if (null xs) out
+      (let ((v (car xs))) (sat-values (cdr xs) (if (fx> v 0) (put out v 1) out)))))
+
+  ;; Decodes only function applications. All other nodes are reconstructed by the verifier.
+  (def- app-value ((ref Ref) (bs i32-vec) (us (vec int)) (ls (vec q/Rat))) -> SmtValue
+    (match ref
+      ((Prop v) (BoolValue (if (fx> v 0) (fx= (at bs v) 1) (fx= (at bs (opposite v)) 0))))
+      ((Ground i) (DomainValue (at us (ix i))))
+      ((Affine f) (RealValue (at ls (ix (lr/coeff-var (car (linear-terms f)))))))))
+
+  ;; Allocates a single bounded vector for the candidate ground interpretation.
+  (def- candidate-values ((p SmtProgram) (e Enc) (bs i32-vec) (us (vec int)) (ls (vec q/Rat))
+                          (i i64) (out (!vec SmtValue))) -> (!vec SmtValue)
+    (if (fx= i (len out)) out
+      (candidate-values p e bs us ls (fx+ i 1)
+        (if (eq (node-tag (node-at p i)) 'app) (put out i (app-value (pvec-ref (enc-refs e) i) bs us ls)) out))))
+
+  ;; Returns SAT only when the independent interpreter agrees on every active assertion.
+  (def- certified-model ((p SmtProgram) (e Enc) (xs (list i64)) (m (list i64)) (us (vec int)) (ls (vec q/Rat))) -> SmtResult
+    (let* ((n (pvec-len (enc-refs e)))
+           (bs (sat-values m (i32-vec-make (fx+ 1 (cnf-vars (enc-cnf e))) 0)))
+           (v (candidate-values p e bs us ls 0 (vec-make n (BoolValue nil)))))
+      (match (certify p xs v n)
+        ((r/Err why) (SmtUnknown why))
+        ((r/Ok a) (SmtSat (replay-vector (replay-computed a) 0 (vec-make n (BoolValue nil))))))))
+
+  ;; Adds active assertions as root units; base clauses also define all auxiliary variables.
+  (def- assert-units ((e Enc) (xs (list i64))) -> Enc
+    (if (or (null xs) (fx> (len (cnf-err (enc-cnf e))) 0)) e
+      (assert-units (clause e (list (as-prop e (car xs)))) (cdr xs))))
+
+  ;; Lazy DPLL(T): all learned clauses are theory-valid, then SAT is restarted with the augmented CNF.
+  (def- refine ((p SmtProgram) (e Enc) (xs (list i64)) (rounds i64) (pivots int)) -> SmtResult
+    (let* ((c (enc-cnf e)) (n (cnf-vars c)) (clauses (cnf-clauses c)))
+      (cond
+        ((fx> (len (cnf-err c)) 0) (SmtUnknown (cnf-err c)))
+        ((fx= rounds 0) (SmtUnknown "SMT: refinement round limit"))
+        (t (match (sat/sat-solve n clauses)
+             ((sat/Unknown why) (SmtUnknown why))
+             ((sat/Unsat proof) (if (sat/sat-verify-rup n clauses proof) (SmtUnsat) (SmtUnknown "SMT: SAT proof failed")))
+             ((sat/Sat m)
+              (if (not (sat/sat-verify-model n clauses m)) (SmtUnknown "SMT: SAT assignment failed")
+                (match (solve-theory e m pivots)
+                  ((r/Err why) (SmtUnknown why))
+                  ((r/Ok answer)
+                   (match answer
+                     ((Blocked cs budget) (refine p (clause e cs) xs (fx- rounds 1) budget))
+                     ((TheoryOk us ls) (certified-model p e xs m us ls))))))))))))
+
+  ;; For each check-sat, the pivot and refinement budgets apply to the whole query.
+  (def- check-query ((p SmtProgram) (e Enc) (xs (list i64))) -> SmtResult
+    (let ((l (enc-limits e)))
+      (refine p e xs (ix (smtlimits-max-rounds l)) (smtlimits-max-pivots l))))
+
+  ;; Checks the final conjunction, independently of the script's query commands.
+  (def smt-solve ((p SmtProgram)) -> (r/Result SmtResult str)
+    (ok-let ((base (initial-encoding p)) (e (encode p base 0 (pvec-len (smtprogram-nodes p)))))
+      (let ((xs (assertions (smtprogram-commands p) nil)))
+        (r/Ok (check-query p (assert-units e xs) xs)))))
+
+  ;; Runs each query against just its active prefix and invalidates a model on state changes.
+  (def- run-queries ((p SmtProgram) (e Enc) (cs (list Command)) (xs (list i64))
+                     (last SmtResult) (out (list SmtReply)) (cells i64)) -> (r/Result (list SmtReply) str)
+    (if (null cs) (r/Ok (reverse out))
+      (match (car cs)
+        ((Assert i) (run-queries p e (cdr cs) (cons i xs) (SmtUnknown "SMT: no current check") out cells))
+        ((Invalidate) (run-queries p e (cdr cs) xs (SmtUnknown "SMT: no current check") out cells))
+        ((Check stop)
+         (if (fx> (fx+ cells stop) 262144) (r/Err "SMT: script model storage limit")
+           (ok-let ((next (encode p e (pvec-len (enc-refs e)) stop)))
+             (let ((v (check-query p (assert-units next xs) xs)))
+               (run-queries p next (cdr cs) xs v (cons (Checked v) out) (fx+ cells stop))))))
+        ((GetModel)
+         (match last
+           ((SmtSat v) (run-queries p e (cdr cs) xs last (cons (Model v) out) cells))
+           (_ (r/Err "SMT: get-model needs a current satisfiable check")))))))
+
+  ;; Parses a script and returns check/model replies in original order.
+  (def smt-run-script ((l SmtLimits) (input str)) -> (r/Result (list SmtReply) str)
+    (ok-let ((p (smt-parse l input)) (e (initial-encoding p)))
+      (run-queries p e (reverse (smtprogram-commands p)) nil (SmtUnknown "SMT: no current check") nil 0))))

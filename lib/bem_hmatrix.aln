@@ -1,0 +1,816 @@
+;;; Spatial block trees, adaptive cross approximation and matrix-free restarted GMRES.
+(module bem_hmatrix
+  (import result :as r)
+  (import bem_panel :as p)
+  (import geo_ellipsoid :as g)
+  (import sparse_core :as sc)
+  (import linalg_core :as lc)
+  (import linalg_decomp :as ld)
+  (export BemHMatrix BemKernel bem-hmatrix-build bem-hmatrix-build-aca bem-hmatrix-matvec bem-hmatrix-matvec-batch bem-hmatrix-words bem-hmatrix-gmres)
+
+  ;; Kernels receive original row and column indices, never the internal permutation.
+  (type BemKernel (fn (i64 i64) f64))
+  ;; Preorder tree record: -3 splits columns, -2 splits rows, -1 dense, otherwise factor rank.
+  (struct Block (row int) (col int) (nr int) (nc int) (rank int) (data f64-vec))
+  ;; Private construction preserves the partition and records the checked workspace budget.
+  (struct BemHMatrix (perm i32-vec) (diag f64-vec) (blocks (list Block)) (words int) (budget int))
+  ;; Build context owns immutable geometry and the tree bounds after spatial bisection.
+  (struct Build (perm i32-vec) (boxes f64-vec) (kernel BemKernel) (leaf i64) (rank i64) (eta f64) (eps f64) (svd bool))
+  ;; A rectangle has both cluster tree IDs and its contiguous permutation intervals.
+  (struct Rect (ir i64) (ic i64) (r0 i64) (c0 i64) (nr i64) (nc i64))
+
+  ;; Narrows a dynamic value after the reader representation has been validated.
+  (def- (narrow a b) ((x a)) -> b (let ((i 1)) (at (vec 0 x) i)))
+  ;; Narrows an integer where the fixnum proof is visible to the strict typechecker.
+  (def- small ((x int)) -> i64 (if (fixnump x) (fx+ x 0) 0))
+  ;; IEEE absolute value for pivoting and norm tests.
+  (defmacro ab (x) `(let ((v# ,x)) (if (f64< v# 0.0) (f64- 0.0 v#) (f64- v# 0.0))))
+  ;; Reads a packed f64 lane.
+  (defmacro rf (v i) `(f64-vec-ref ,v ,i))
+  ;; Smaller integer, need not box or use generic arithmetic.
+  (defmacro imin (a b) `(if (fx< ,a ,b) ,a ,b))
+  ;; Smaller nonnegative distance.
+  (defmacro fmin (a b) `(if (f64< ,a ,b) ,a ,b))
+
+  ;; Ordered less-or-equal rejects NaN.
+  (defmacro le (a b) `(let ((a# ,a) (b# ,b)) (or (f64< a# b#) (f64= a# b#))))
+
+  ;; IEEE finite check stays at the numeric kernel site instead of boxing each sampled entry.
+  (defmacro finite? (x) `(let ((v# ,x)) (f64= (f64- v# v#) 0.0)))
+
+  ;; Keeps coordinate differences, squared diameters and distances in range.
+  (def- point-lanes? ((x f64-vec) (i i64) (n i64)) -> bool
+    (if (fx= i n) t
+      (let ((a (rf x i))) (and (f64< -1e100 a) (f64< a 1e100) (point-lanes? x (fx+ i 1) n)))))
+
+  ;; Initializes the cluster permutation in original input order.
+  (def- identity ((out !i32-vec) (i i64) (n i64)) -> !i32-vec
+    (if (fx= i n) out (identity (i32-vec-set out i i) (fx+ i 1) n)))
+
+  ;; Reads one axis of a point in original indexing.
+  (defmacro coord (x dim i ax) `(rf ,x (fx+ (fx* ,dim ,i) ,ax)))
+
+  ;; Deterministic tie breaking lets median selection also handle coincident points.
+  (def- before? ((x f64-vec) (dim i64) (ax i64) (a i64) (b i64)) -> bool
+    (let ((u (coord x dim a ax)) (v (coord x dim b ax)))
+      (or (f64< u v) (and (f64= u v) (fx< a b)))))
+
+  ;; Exchanges two permutation positions without changing their original point IDs.
+  (def- swap ((p0 !i32-vec) (i i64) (j i64)) -> !i32-vec
+    (if (fx= i j) p0
+      (let ((a (i32-vec-ref p0 i)) (b (i32-vec-ref p0 j))) (i32-vec-set (i32-vec-set p0 i b) j a))))
+
+  ;; Lomuto partition around a pivot ID initially placed at the end of the interval.
+  (def- partition ((x f64-vec) (p0 !i32-vec) (dim i64) (ax i64) (id i64) (i i64) (k i64) (end i64)) -> !i32-vec
+    (cond ((fx= i end) (swap p0 k end))
+          ((before? x dim ax (i32-vec-ref p0 i) id) (partition x (swap p0 i k) dim ax id (fx+ i 1) (fx+ k 1) end))
+          (t (partition x p0 dim ax id (fx+ i 1) k end))))
+
+  ;; Lomuto's final pivot slot: it only counts the IDs ordered before the pivot, so it is read before partitioning.
+  (def- rank-of ((x f64-vec) (p0 &i32-vec) (dim i64) (ax i64) (id i64) (i i64) (k i64) (end i64)) -> i64
+    (cond ((fx= i end) k)
+          ((before? x dim ax (i32-vec-ref p0 i) id) (rank-of x p0 dim ax id (fx+ i 1) (fx+ k 1) end))
+          (t (rank-of x p0 dim ax id (fx+ i 1) k end))))
+
+  ;; Bounded selection keeps the tree balanced even for an adversarial input order.
+  (def- select ((x f64-vec) (p0 !i32-vec) (dim i64) (ax i64) (lo i64) (hi i64) (mid i64) (fuel i64)) -> !i32-vec
+    (if (or (fx>= lo hi) (fx= fuel 0)) p0
+      (let* ((k (fx/ (fx+ lo hi) 2)) (id (i32-vec-ref p0 k)) ((p1 !i32-vec) (swap p0 k hi))
+             (at0 (rank-of x p1 dim ax id lo lo hi)) ((p2 !i32-vec) (partition x p1 dim ax id lo lo hi)))
+        (cond ((fx= mid at0) p2)
+              ((fx< mid at0) (select x p2 dim ax lo (fx- at0 1) mid (fx- fuel 1)))
+              (t (select x p2 dim ax (fx+ at0 1) hi mid (fx- fuel 1)))))))
+
+  ;; Finds the min and max on one axis of a cluster.
+  (def- axis-bounds ((x f64-vec) (ids &i32-vec) (dim i64) (ax i64) (i i64) (end i64) (lo f64) (hi f64)) -> (values f64 f64)
+    (if (fx= i end) (values lo hi)
+      (let ((v (coord x dim (i32-vec-ref ids i) ax)))
+        (axis-bounds x ids dim ax (fx+ i 1) end (if (f64< v lo) v lo) (if (f64> v hi) v hi)))))
+
+  ;; Stores a packed [lo,hi] pair per axis of the node at base.
+  (def- store-box ((x f64-vec) (ids &i32-vec) (dim i64) (base i64) (lo i64) (end i64) (ax i64) (boxes !f64-vec)) -> !f64-vec
+    (if (fx= ax dim) boxes
+      (bind (a b0) (axis-bounds x ids dim ax lo end 1e101 -1e101)
+        (let ((i (fx+ base (fx* 2 ax))))
+          (store-box x ids dim base lo end (fx+ ax 1) (f64-vec-set (f64-vec-set boxes i a) (fx+ i 1) b0))))))
+
+  ;; Selects the first axis of greatest stored extent.
+  (def- long-axis ((boxes &f64-vec) (base i64) (dim i64) (ax i64) (axis i64) (width f64)) -> i64
+    (if (fx= ax dim) axis
+      (let* ((i (fx+ base (fx* 2 ax))) (w (f64- (rf boxes (fx+ i 1)) (rf boxes i))))
+        (long-axis boxes base dim (fx+ ax 1) (if (f64> w width) ax axis) (if (f64> w width) w width)))))
+
+  ;; Packs a pending tree node and its permutation interval; every field stays below 2^14 because n <= 8192.
+  (defmacro task (node lo hi) `(fx+ (fx* (fx+ (fx* ,node 16384) ,lo) 16384) ,hi))
+
+  ;; Builds the preorder spatial tree from a work list that visits each left subtree before its right sibling,
+  ;; so ids and the box table stay uniquely owned and are never copied. Reserves at most 2*m-1 box slots.
+  (def- cluster ((x f64-vec) (ids !i32-vec) (boxes !f64-vec) (dim i64) (leaf i64) (todo (list i64))) -> (pair i32-vec f64-vec)
+    (if (null todo) (cons ids boxes)
+      (let* ((w (car todo)) (hi (fxmod w 16384)) (lo (fxmod (fx/ w 16384) 16384)) (node (fx/ w 268435456))
+             (base (fx* 6 node)) ((b1 !f64-vec) (store-box x ids dim base lo hi 0 boxes)))
+        (if (fx<= (fx- hi lo) leaf) (cluster x ids b1 dim leaf (cdr todo))
+          (let ((mid (fx/ (fx+ lo hi) 2)) (axis (long-axis b1 base dim 0 0 -1.0)))
+            (cluster x (select x ids dim axis lo (fx- hi 1) mid 32) b1 dim leaf
+              (cons (task (fx+ node 1) lo mid) (cons (task (fx+ node (fx* 2 (fx- mid lo))) mid hi) (cdr todo)))))))))
+  ;; Returns both diameters and the box separation, avoiding cancellation from center coordinates.
+  (def- separation ((box f64-vec) (a i64) (b0 i64) (i i64) (da f64) (db f64) (dist f64)) -> (values f64 f64 f64)
+    (if (fx= i 6) (values da db dist)
+      (let* ((x (fx+ a i)) (y (fx+ b0 i)) (al (rf box x)) (ah (rf box (fx+ x 1)))
+             (bl (rf box y)) (bh (rf box (fx+ y 1))) (wa (f64- ah al)) (wb (f64- bh bl))
+             (gap (cond ((f64< ah bl) (f64- bl ah)) ((f64< bh al) (f64- al bh)) (t 0.0))))
+        (separation box a b0 (fx+ i 2) (f64+ da (f64* wa wa)) (f64+ db (f64* wb wb)) (f64+ dist (f64* gap gap))))))
+
+  ;; Samples one kernel entry by original indices; the subtraction checks the f64 result and keeps it unboxed.
+  (defmacro kern (kf r c) `(f64- (,kf ,r ,c) 0.0))
+
+  ;; ACA factor lanes are never NaN (finite column residuals, row residuals over a finite nonzero pivot), so a
+  ;; product of two lanes is bit-identical in either operand order; lane-first order keeps the factor in a register.
+
+  ;; Starts every factor sum of a certificate row from zero with its first rank-one term.
+  (def- fac-new1 ((f !f64-vec) (a &f64-vec) (b i64) (n i64) (c f64) (j i64)) -> !f64-vec
+    (if (fx>= j n) f (fac-new1 (f64-vec-set f j (f64+ 0.0 (f64* (rf a (fx+ b j)) c))) a b n c (fx+ j 1))))
+
+  ;; Starts every factor sum from zero with its first two rank-one terms, in increasing rank order.
+  (def- fac-new2 ((f !f64-vec) (a &f64-vec) (b i64) (st i64) (n i64) (c0 f64) (c1 f64) (j i64)) -> !f64-vec
+    (if (fx>= j n) f
+      (let ((p (fx+ b j)))
+        (fac-new2 (f64-vec-set f j (f64+ (f64+ 0.0 (f64* (rf a p) c0)) (f64* (rf a (fx+ p st)) c1))) a b st n c0 c1 (fx+ j 1)))))
+
+  ;; Starts every factor sum from zero with its first four rank-one terms, in increasing rank order.
+  (def- fac-new4 ((f !f64-vec) (a &f64-vec) (b i64) (st i64) (n i64) (c0 f64) (c1 f64) (c2 f64) (c3 f64) (j i64)) -> !f64-vec
+    (if (fx>= j n) f
+      (let ((p (fx+ b j)))
+        (fac-new4 (f64-vec-set f j (f64+ (f64+ (f64+ (f64+ 0.0 (f64* (rf a p) c0)) (f64* (rf a (fx+ p st)) c1))
+                                                (f64* (rf a (fx+ p (fx* 2 st))) c2)) (f64* (rf a (fx+ p (fx* 3 st))) c3)))
+                  a b st n c0 c1 c2 c3 (fx+ j 1)))))
+
+  ;; Adds one rank-one term to every partial factor sum of the row.
+  (def- fac-add1 ((f !f64-vec) (a &f64-vec) (b i64) (n i64) (c f64) (j i64)) -> !f64-vec
+    (if (fx>= j n) f (fac-add1 (f64-vec-set f j (f64+ (rf f j) (f64* (rf a (fx+ b j)) c))) a b n c (fx+ j 1))))
+
+  ;; Adds four consecutive rank-one terms in one pass; each lane still sums them in increasing rank order.
+  (def- fac-add4 ((f !f64-vec) (a &f64-vec) (b i64) (st i64) (n i64) (c0 f64) (c1 f64) (c2 f64) (c3 f64) (j i64)) -> !f64-vec
+    (if (fx>= j n) f
+      (let ((p (fx+ b j)))
+        (fac-add4 (f64-vec-set f j (f64+ (f64+ (f64+ (f64+ (rf f j) (f64* (rf a p) c0)) (f64* (rf a (fx+ p st)) c1))
+                                                (f64* (rf a (fx+ p (fx* 2 st))) c2)) (f64* (rf a (fx+ p (fx* 3 st))) c3)))
+                  a b st n c0 c1 c2 c3 (fx+ j 1)))))
+
+  ;; Adds two consecutive rank-one terms in one pass, in increasing rank order.
+  (def- fac-add2 ((f !f64-vec) (a &f64-vec) (b i64) (st i64) (n i64) (c0 f64) (c1 f64) (j i64)) -> !f64-vec
+    (if (fx>= j n) f
+      (let ((p (fx+ b j)))
+        (fac-add2 (f64-vec-set f j (f64+ (f64+ (rf f j) (f64* (rf a p) c0)) (f64* (rf a (fx+ p st)) c1))) a b st n c0 c1 (fx+ j 1)))))
+
+  ;; Writes f[j] = sum over k < rank of a[k*st+i] * a[k*st+off+j] (rank >= 1, called with k = 0), each lane summed
+  ;; from zero in increasing k: the exact value of the rank-major [column, row] factor product at row i.
+  (def- fac-row ((f !f64-vec) (a &f64-vec) (st i64) (off i64) (n i64) (i i64) (k i64) (rank i64)) -> !f64-vec
+    (let ((b (fx* k st)))
+      (cond ((fx>= k rank) f)
+            ((and (fx= k 0) (fx>= rank 4))
+             (fac-row (fac-new4 f a off st n (rf a i) (rf a (fx+ st i)) (rf a (fx+ (fx* 2 st) i)) (rf a (fx+ (fx* 3 st) i)) 0)
+                      a st off n i 4 rank))
+            ((and (fx= k 0) (fx>= rank 2))
+             (fac-row (fac-new2 f a off st n (rf a i) (rf a (fx+ st i)) 0) a st off n i 2 rank))
+            ((fx= k 0) (fac-row (fac-new1 f a off n (rf a i) 0) a st off n i 1 rank))
+            ((fx<= (fx+ k 4) rank)
+             (fac-row (fac-add4 f a (fx+ b off) st n (rf a (fx+ b i)) (rf a (fx+ (fx+ b st) i))
+                        (rf a (fx+ (fx+ b (fx* 2 st)) i)) (rf a (fx+ (fx+ b (fx* 3 st)) i)) 0)
+                      a st off n i (fx+ k 4) rank))
+            ((fx<= (fx+ k 2) rank)
+             (fac-row (fac-add2 f a (fx+ b off) st n (rf a (fx+ b i)) (rf a (fx+ (fx+ b st) i)) 0) a st off n i (fx+ k 2) rank))
+            (t (fac-row (fac-add1 f a (fx+ b off) n (rf a (fx+ b i)) 0) a st off n i (fx+ k 1) rank)))))
+
+  ;; First rank of the factor lanes of a residual row or column, written into the rank slot at dst.
+  (def- res-first ((a !f64-vec) (dst i64) (src i64) (n i64) (c f64) (j i64)) -> !f64-vec
+    (if (fx>= j n) a
+      (let ((u (rf a (fx+ src j))))
+        (res-first (f64-vec-set a (fx+ dst j) (f64+ 0.0 (f64* u c))) dst src n c (fx+ j 1)))))
+
+  ;; Adds one rank-one term to the factor lanes of a residual row or column.
+  (def- res-add ((a !f64-vec) (dst i64) (src i64) (n i64) (c f64) (j i64)) -> !f64-vec
+    (if (fx>= j n) a
+      (let ((u (rf a (fx+ src j))) (t0 (fx+ dst j)))
+        (res-add (f64-vec-set a t0 (f64+ (rf a t0) (f64* u c))) dst src n c (fx+ j 1)))))
+
+  ;; Clears the lanes of a rank slot, which may still hold an earlier zero residual row.
+  (def- zero-lanes ((a !f64-vec) (dst i64) (n i64) (j i64)) -> !f64-vec
+    (if (fx>= j n) a (zero-lanes (f64-vec-set a (fx+ dst j) 0.0) dst n (fx+ j 1))))
+
+  ;; Fills the rank slot at dst with the current factor product along one residual row or column.
+  (def- res-factor ((a !f64-vec) (st i64) (dst i64) (off i64) (n i64) (pick i64) (k i64) (rank i64)) -> !f64-vec
+    (let* ((b (fx* k st)) (c (if (fx< k rank) (rf a (fx+ b pick)) 0.0)))
+      (cond ((fx= rank 0) (zero-lanes a dst n 0))
+            ((fx>= k rank) a)
+            ((fx= k 0) (res-factor (res-first a dst off n c 0) st dst off n pick 1 rank))
+            (t (res-factor (res-add a dst (fx+ b off) n c 0) st dst off n pick (fx+ k 1) rank)))))
+
+  ;; Replaces factor lanes by row samples minus them, stopping after storing the first nonfinite residual.
+  (def- row-res ((kf BemKernel) (perm i32-vec) (a !f64-vec) (pr i64) (c0 i64) (dst i64) (n i64) (j i64)) -> !f64-vec
+    (if (fx>= j n) a
+      (let* ((t0 (fx+ dst j)) (v (f64- (kern kf pr (i32-vec-ref perm (fx+ c0 j))) (rf a t0))))
+        (if (finite? v) (row-res kf perm (f64-vec-set a t0 v) pr c0 dst n (fx+ j 1)) (f64-vec-set a t0 v)))))
+
+  ;; Column counterpart of row-res for the fixed original column index pc.
+  (def- col-res ((kf BemKernel) (perm i32-vec) (a !f64-vec) (pc i64) (r0 i64) (dst i64) (n i64) (q i64)) -> !f64-vec
+    (if (fx>= q n) a
+      (let* ((t0 (fx+ dst q)) (v (f64- (kern kf (i32-vec-ref perm (fx+ r0 q)) pc) (rf a t0))))
+        (if (finite? v) (col-res kf perm (f64-vec-set a t0 v) pc r0 dst n (fx+ q 1)) (f64-vec-set a t0 v)))))
+
+  ;; First lane of largest magnitude, or -1 when the residual scan stopped at a nonfinite lane.
+  (def- row-pick ((a &f64-vec) (dst i64) (n i64) (j i64) (pick i64) (maxv f64)) -> i64
+    (if (fx>= j n) pick
+      (let ((v (rf a (fx+ dst j))))
+        (cond ((not (finite? v)) -1)
+              ((f64> (ab v) maxv) (row-pick a dst n (fx+ j 1) j (ab v)))
+              (t (row-pick a dst n (fx+ j 1) pick maxv))))))
+
+  ;; Largest unused row for the next cross: -1 when no unused lane is nonzero, -2 at a nonfinite lane.
+  (def- col-pick ((a &f64-vec) (used &i32-vec) (dst i64) (n i64) (q i64) (pick i64) (maxv f64)) -> i64
+    (if (fx>= q n) pick
+      (let ((v (rf a (fx+ dst q))))
+        (cond ((not (finite? v)) -2)
+              ((and (fx= (i32-vec-ref used q) 0) (f64> (ab v) maxv)) (col-pick a used dst n (fx+ q 1) q (ab v)))
+              (t (col-pick a used dst n (fx+ q 1) pick maxv))))))
+
+  ;; Normalizes the new row by the pivot and rejects overflow during subsequent certification.
+  (def- scale-row ((a !f64-vec) (pivot f64) (i i64) (end i64)) -> !f64-vec
+    (if (fx= i end) a (scale-row (f64-vec-set a i (f64/ (rf a i) pivot)) pivot (fx+ i 1) end)))
+
+  ;; Stable sum-of-squares update for scale-independent block certification.
+  (defmacro lassq (v scale ss)
+    `(let ((u# (ab ,v)))
+       (cond ((f64= u# 0.0) (values ,scale ,ss))
+             ((f64> u# ,scale) (let ((z# (f64/ ,scale u#))) (values u# (f64+ 1.0 (f64* ,ss (f64* z# z#))))))
+             (t (let ((z# (f64/ u# ,scale))) (values ,scale (f64+ ,ss (f64* z# z#))))))))
+
+  ;; Folds one certificate sample v of cert-loop into both scaled sums, rejecting a nonfinite sample or residual
+  ;; (x - x is +0 exactly for finite x and NaN otherwise, so one sum tests both). Expanded twice so that the common
+  ;; f64 kernel result stays unboxed while any other result keeps f64- semantics.
+  (defmacro cert-step (v)
+    `(let* ((v1 ,v) (d (f64- v1 (rf f j))))
+       (if (f64= (f64+ (f64- v1 v1) (f64- d d)) 0.0)
+         (bind (a1 aq) (lassq v1 a0 asq)
+           (bind (e1 eq0) (lassq d e0 esq)
+             (cert-loop a1 aq e1 eq0 kf perm f pr c0 nc (fx+ j 1) s q a rank i)))
+         nil)))
+
+  ;; Accumulates the Frobenius certificate over row i and later rows; f holds row i's factor products and pr its
+  ;; original row index. Kernel samples are taken in row-major order and the scan stops at the first nonfinite entry.
+  (def- cert-loop ((a0 f64) (asq f64) (e0 f64) (esq f64) (kf BemKernel) (perm i32-vec) (f !f64-vec) (pr i64)
+                   (c0 i64) (nc i64) (j i64) (s Build) (q Rect) (a &f64-vec) (rank i64) (i i64)) -> bool
+    (if (fx< j nc)
+      (let ((w (kf pr (i32-vec-ref perm (fx+ c0 j)))))
+        (if (f64p w) (cert-step (f64- w 0.0)) (cert-step (f64- w 0.0))))
+      (let ((i1 (fx+ i 1)) (nr (rect-nr q)))
+        (if (fx< i1 nr)
+          (cert-loop a0 asq e0 esq kf perm (fac-row f a (fx+ nr nc) nr nc i1 0 rank)
+            (i32-vec-ref perm (fx+ (rect-r0 q) i1)) c0 nc 0 s q a rank i1)
+          (or (f64= e0 0.0) (and (f64> a0 0.0) (le (f64* (f64/ e0 a0) (f64sqrt (f64/ esq asq))) (build-eps s))))))))
+
+  ;; Certifies ||block - UV||_F <= eps ||block||_F against all entries, not just sampled pivots; rank zero
+  ;; certifies only an exactly zero block.
+  (def- certify ((s Build) (q Rect) (a &f64-vec) (rank i64)) -> bool
+    (if (fx= rank 0) (fx= (first-row s q) -1)
+      (let ((nr (rect-nr q)) (nc (rect-nc q)) (perm (build-perm s)))
+        (cert-loop 0.0 0.0 0.0 0.0 (build-kernel s) perm (fac-row (f64-vec-make nc 0.0) a (fx+ nr nc) nr nc 0 0 rank)
+          (i32-vec-ref perm (rect-r0 q)) (rect-c0 q) nc 0 s q a rank 0))))
+
+  ;; Copies the first n lanes of x into out.
+  (def- take-lanes ((x &f64-vec) (out !f64-vec) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) out (take-lanes x (f64-vec-set out i (rf x i)) (fx+ i 1) n)))
+
+  ;; Copies only the active factor slabs before releasing the ACA workspace.
+  (def- compact ((x &f64-vec) (n i64)) -> f64-vec
+    (take-lanes x (f64-vec-make n 0.0) 0 n))
+
+  ;; Most blocks converge at low rank, so the ACA workspace starts with a few rank slots and doubles (up to maxrank)
+  ;; when slot rank is needed; only the active slots are copied, and unwritten lanes are never read.
+  (def- reserve ((a !f64-vec) (rank i64) (maxrank i64) (stride i64)) -> !f64-vec
+    (if (fx<= (fx* (fx+ rank 1) stride) (len a)) a
+      (take-lanes a (f64-vec-make (fx* stride (imin maxrank (fx* 2 (fx+ rank 1)))) 0.0) 0 (fx* rank stride))))
+
+  ;; Scans the block in row-major order for a nonzero entry: its row, -1 for an exact zero block, or -2 for a
+  ;; nonfinite entry. A candidate can return rank zero only after every entry has been seen to be exactly zero.
+  (def- first-scan ((kf BemKernel) (perm i32-vec) (r0 i64) (c0 i64) (nr i64) (nc i64) (i i64) (j i64)) -> i64
+    (cond ((fx= i nr) -1)
+          ((fx= j nc) (first-scan kf perm r0 c0 nr nc (fx+ i 1) 0))
+          (t (let ((v (kern kf (i32-vec-ref perm (fx+ r0 i)) (i32-vec-ref perm (fx+ c0 j)))))
+               (cond ((not (finite? v)) -2)
+                     ((f64= v 0.0) (first-scan kf perm r0 c0 nr nc i (fx+ j 1)))
+                     (t i))))))
+
+  ;; Seeds ACA, or proves the block exactly zero, from the block's first nonzero row.
+  (def- first-row ((s Build) (q Rect)) -> i64
+    (first-scan (build-kernel s) (build-perm s) (rect-r0 q) (rect-c0 q) (rect-nr q) (rect-nc q) 0 0))
+
+  ;; Finds a row that has not yet been tried, without rescanning preceding zero rows on the common path.
+  (def- unused-row ((used &i32-vec) (i i64) (end i64)) -> i64
+    (cond ((fx= i end) -1)
+          ((fx= (i32-vec-ref used i) 0) i)
+          (t (unused-row used (fx+ i 1) end))))
+
+  ;; Starts beyond the last row, then wraps once to pick up skipped support.
+  (def- next-unused ((used &i32-vec) (i i64) (end i64)) -> i64
+    (let ((n (unused-row used (fx+ i 1) end))) (if (fx< n 0) (unused-row used 0 i) n)))
+
+  ;; Finalizes an exhausted ACA search with a full certificate, or requests the exact dense block.
+  (def- aca-finish ((s Build) (q Rect) (a f64-vec) (rank i64) (lanes i64)) -> (pair i64 f64-vec)
+    (if (certify s q a rank) (cons rank (compact a lanes)) (cons -1 a)))
+
+  ;; A zero residual row is not a certificate. Continue on unused rows, including disconnected support. The
+  ;; workspace stays uniquely owned: residual lanes are written in place and pivots are found by read-only scans.
+  (def- aca ((s Build) (q Rect) (a0 !f64-vec) (used !i32-vec) (rank i64) (maxrank i64) (i i64) (first f64))
+      -> (pair i64 f64-vec)
+    (let* ((kf (build-kernel s)) (perm (build-perm s)) (r0 (rect-r0 q)) (c0 (rect-c0 q)) (nr (rect-nr q)) (nc (rect-nc q))
+           (stride (fx+ nr nc)) (off (fx* rank stride)) (vo (fx+ off nr)) ((a !f64-vec) (reserve a0 rank maxrank stride))
+           ((w !f64-vec) (row-res kf perm (res-factor a stride vo nr nc i 0 rank) (i32-vec-ref perm (fx+ r0 i)) c0 vo nc 0))
+           (pick (row-pick w vo nc 0 0 0.0)) (mag (if (fx< pick 0) (f64/ 0.0 0.0) (ab (rf w (fx+ vo pick)))))
+           ((seen !i32-vec) (i32-vec-set used i 1)))
+      (cond ((not (finite? mag)) (cons -1 w))
+            ((f64= mag 0.0)
+             (let ((next (next-unused seen i nr)))
+               (if (fx< next 0) (aca-finish s q w rank off) (aca s q w seen rank maxrank next first))))
+            (t (let* ((pivot (rf w (fx+ vo pick)))
+                      ((wc !f64-vec) (col-res kf perm (res-factor w stride off 0 nr (fx+ nr pick) 0 rank)
+                                       (i32-vec-ref perm (fx+ c0 pick)) r0 off nr 0))
+                      (cp (col-pick wc seen off nr 0 -1 0.0))
+                      ((v !f64-vec) (scale-row wc pivot vo (fx+ off stride)))
+                      (k (fx+ rank 1)) (next (if (fx< cp 0) (next-unused seen i nr) cp))
+                      (scale (if (fx= rank 0) mag first)) (stop (or (fx= k maxrank) (fx< next 0))))
+                 (cond ((fx= cp -2) (cons -1 v))
+                       (stop (aca-finish s q v k (fx* k stride)))
+                       ((and (f64< (f64/ mag scale) (f64* 8.0 (build-eps s))) (certify s q v k))
+                        (cons k (compact v (fx* k stride))))
+                       (t (aca s q v seen k maxrank next scale))))))))
+  ;; Extracts either factor as a row-major tall matrix for thin QR.
+  (def- factor-mat ((uv f64-vec) (rows i64) (rank i64) (stride i64) (offset i64)
+                   (i i64) (j i64) (out !f64-vec)) -> f64-vec
+    (cond ((fx= i rows) out)
+          ((fx= j rank) (factor-mat uv rows rank stride offset (fx+ i 1) 0 out))
+          (t (factor-mat uv rows rank stride offset i (fx+ j 1)
+               (f64-vec-set out (fx+ (fx* i rank) j) (rf uv (fx+ (fx* j stride) (fx+ offset i))))))))
+
+  ;; Uses thin QR without materializing either full orthogonal matrix.
+  (def- thin-qr ((uv f64-vec) (rows i64) (rank i64) (stride i64) (offset i64)) -> (r/Result ld/QrFactor str)
+    (match (lc/mat-new rows rank (factor-mat uv rows rank stride offset 0 0 (f64-vec-make (fx* rows rank) 0.0)))
+      ((r/Err e) (r/Err e))
+      ((r/Ok a) (ld/qr a))))
+
+  ;; SVD of the small R_U R_V^T core exposes redundant ACA directions.
+  (def- core-svd ((u ld/QrFactor) (v ld/QrFactor)) -> (r/Result ld/SvdResult str)
+    (match (lc/mat-transpose (ld/qrfactor-r v))
+      ((r/Err e) (r/Err e))
+      ((r/Ok vt)
+       (match (lc/mat-mul (ld/qrfactor-r u) vt)
+         ((r/Err e) (r/Err e))
+         ((r/Ok small-mat) (ld/svd small-mat))))))
+
+  ;; Conservative truncation leaves a portion of the original error budget for recompression.
+  (def- singular-count ((s f64-vec) (i i64) (n i64) (rel f64)) -> i64
+    (if (and (fx< i n) (f64> (f64/ (rf s i) (rf s 0)) rel)) (singular-count s (fx+ i 1) n rel) i))
+
+  ;; Computes one entry of Q times a left or transposed right core singular direction.
+  (def- singular-lane ((q f64-vec) (sv f64-vec) (rank i64) (row i64) (col i64) (transpose bool) (j i64) (sum f64)) -> f64
+    (if (fx= j rank) (f64- sum 0.0)
+      (let ((i (if transpose (fx+ (fx* col rank) j) (fx+ (fx* j rank) col))))
+        (singular-lane q sv rank row col transpose (fx+ j 1)
+          (f64+ sum (f64* (rf q (fx+ (fx* row rank) j)) (rf sv i)))))))
+
+  ;; Reassembles rank-major factors from thin Q and the core's singular directions.
+  (def- rebuild-factor ((q f64-vec) (sv f64-vec) (s f64-vec) (rank i64) (newrank i64)
+                        (rows i64) (stride i64) (offset i64) (transposed bool) (i i64) (j i64) (out !f64-vec)) -> !f64-vec
+    (cond ((fx= j newrank) out)
+          ((fx= i rows) (rebuild-factor q sv s rank newrank rows stride offset transposed 0 (fx+ j 1) out))
+          (t (let* ((value (singular-lane q sv rank i j transposed 0 0.0))
+                    (z (if transposed value (f64* value (rf s j))))
+                    (k (fx+ (fx* j stride) (fx+ offset i))))
+               (rebuild-factor q sv s rank newrank rows stride offset transposed (fx+ i 1) j (f64-vec-set out k z))))))
+
+  ;; Retains the certified original factorization if the SVD cannot reduce it safely.
+  (def- truncate ((s Build) (q Rect) (orig (pair i64 f64-vec)) (a ld/QrFactor) (b ld/QrFactor) (sv ld/SvdResult))
+      -> (pair i64 f64-vec)
+    (let* ((rk (car orig)) (sg (ld/svdresult-s sv)) (nr (rect-nr q)) (nc (rect-nc q)) (stride (fx+ nr nc))
+           (nk (singular-count sg 1 rk (f64* 0.75 (build-eps s)))))
+      (if (fx>= nk rk) orig
+        (let ((uv (rebuild-factor (lc/matrix-data (ld/qrfactor-q b)) (lc/matrix-data (ld/svdresult-vt sv)) sg
+                    rk nk nc stride nr t 0 0
+                    (rebuild-factor (lc/matrix-data (ld/qrfactor-q a)) (lc/matrix-data (ld/svdresult-u sv)) sg
+                      rk nk nr stride 0 nil 0 0 (f64-vec-make (fx* nk stride) 0.0)))))
+          (if (certify s q uv nk) (cons nk uv) orig)))))
+
+  ;; Thin QR plus a small SVD recompresses admissible ACA factors without forming the full block.
+  (def- recompress ((s Build) (q Rect) (orig (pair i64 f64-vec))) -> (pair i64 f64-vec)
+    (let* ((rank (car orig)) (nr (rect-nr q)) (nc (rect-nc q)) (stride (fx+ nr nc)) (uv (cdr orig)))
+      (if (fx<= rank 1) orig
+        (match (thin-qr uv nr rank stride 0)
+          ((r/Err _e) orig)
+          ((r/Ok a)
+           (match (thin-qr uv nc rank stride nr)
+             ((r/Err _e) orig)
+             ((r/Ok b)
+              (match (core-svd a b)
+                ((r/Err _e) orig)
+                ((r/Ok sv) (truncate s q orig a b sv))))))))))
+
+  ;; Materializes an exact block in row-major order when it is near-field or ACA cannot safely compress it.
+  (def- dense ((kf BemKernel) (perm i32-vec) (r0 i64) (c0 i64) (nr i64) (nc i64) (i i64) (j i64) (out !f64-vec))
+      -> (r/Result f64-vec str)
+    (cond ((fx= i nr) (r/Ok out))
+          ((fx= j nc) (dense kf perm r0 c0 nr nc (fx+ i 1) 0 out))
+          (t (let ((v (kern kf (i32-vec-ref perm (fx+ r0 i)) (i32-vec-ref perm (fx+ c0 j)))))
+               (if (finite? v) (dense kf perm r0 c0 nr nc i (fx+ j 1) (f64-vec-set out (fx+ (fx* i nc) j) v))
+                 (r/Err "bem: kernel returned a nonfinite entry"))))))
+
+  ;; Subtracts both metadata and the operator storage from the remaining allocation budget.
+  (def- append-block ((q Rect) (rank i64) (v f64-vec) (left i64) (out (list Block))) -> (pair (list Block) i64)
+    (cons (cons (make-block (rect-r0 q) (rect-c0 q) (rect-nr q) (rect-nc q) rank v) out)
+          (fx- left (fx+ 6 (len v)))))
+
+  ;; Stores exact zero without allocating factors or dense data; a failed ACA still falls back to exact storage.
+  (def- block-leaf ((s Build) (q Rect) (far bool) (left i64) (out (list Block))) -> (r/Result (pair (list Block) i64) str)
+    (let ((seed (first-row s q)))
+      (cond ((fx= seed -2) (r/Err "bem: kernel returned a nonfinite entry"))
+            ((fx= seed -1) (r/Ok (append-block q 0 (f64-vec-make 0 0.0) left out)))
+            (t (let* ((nr (rect-nr q)) (nc (rect-nc q)) (stride (fx+ nr nc)) (area (fx* nr nc))
+                      (cap (imin (build-rank s) (imin (fx/ (fx- area 1) stride) (fx/ (fx- left 6) stride))))
+                      (approx (if (and far (fx> cap 0) (fx<= nr left))
+                                (let ((uv (aca s q (f64-vec-make (fx* stride (imin cap 8)) 0.0) (i32-vec-make nr 0) 0 cap seed 0.0)))
+                                  (if (build-svd s) (recompress s q uv) uv))
+                                (cons -1 (f64-vec-make 0 0.0)))))
+                 (cond ((fx>= (car approx) 0) (r/Ok (append-block q (car approx) (cdr approx) left out)))
+                       ((fx> area (fx- left 6)) (r/Err "bem: dense block exceeds remaining budget"))
+                       (t (match (dense (build-kernel s) (build-perm s) (rect-r0 q) (rect-c0 q) nr nc 0 0 (f64-vec-make area 0.0))
+                            ((r/Err e) (r/Err e)) ((r/Ok v) (r/Ok (append-block q -1 v left out)))))))))))
+
+  ;; Refines one cluster at a time. Preorder split records permit independent partition validation.
+  (def- split-block ((s Build) (q Rect) (rows bool) (left i64) (out (list Block))) -> (r/Result (pair (list Block) i64) str)
+    (let* ((r0 (rect-r0 q)) (c0 (rect-c0 q)) (nr (rect-nr q)) (nc (rect-nc q))
+           (ir (rect-ir q)) (ic (rect-ic q)) (hr (fx/ nr 2)) (hc (fx/ nc 2))
+           (a (if rows (make-rect (fx+ ir 1) ic r0 c0 hr nc) (make-rect ir (fx+ ic 1) r0 c0 nr hc)))
+           (b0 (if rows (make-rect (fx+ ir (fx* 2 hr)) ic (fx+ r0 hr) c0 (fx- nr hr) nc)
+                 (make-rect ir (fx+ ic (fx* 2 hc)) r0 (fx+ c0 hc) nr (fx- nc hc))))
+           (branch (append-block q (if rows -2 -3) (f64-vec-make 0 0.0) left out)))
+      (match (block-tree s a (cdr branch) (car branch))
+        ((r/Err e) (r/Err e)) ((r/Ok state) (block-tree s b0 (cdr state) (car state))))))
+
+  ;; Nonoverlapping boxes satisfy min(diam(row),diam(col)) <= eta*distance.
+  (def- block-tree ((s Build) (q Rect) (left i64) (out (list Block))) -> (r/Result (pair (list Block) i64) str)
+    (if (fx< left 6) (r/Err "bem: block tree exceeds remaining budget")
+      (bind (da db dist) (separation (build-boxes s) (fx* 6 (rect-ir q)) (fx* 6 (rect-ic q)) 0 0.0 0.0 0.0)
+        (let* ((rleaf (fx<= (rect-nr q) (build-leaf s))) (cleaf (fx<= (rect-nc q) (build-leaf s)))
+               (far (and (f64> dist 0.0) (le (f64sqrt (fmin da db)) (f64* (build-eta s) (f64sqrt dist))))))
+          (if (or far (and rleaf cleaf)) (block-leaf s q far left out)
+            (split-block s q (and (not rleaf) (or cleaf (le db da))) left out))))))
+
+  ;; Builds the Jacobi diagonal in permuted index order.
+  (def- diagonal ((kf BemKernel) (perm i32-vec) (i i64) (n i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i n) out
+      (diagonal kf perm (fx+ i 1) n (f64-vec-set out i (kern kf (i32-vec-ref perm i) (i32-vec-ref perm i))))))
+
+  ;; Shared validation gates both ACA-only and QR/SVD-recompressed builds.
+  (def- (build-matrix a) ((x f64-vec) (dim int) (kernel BemKernel) (leaf int) (rank int)
+                              (eta f64) (eps f64) (lim a) (svd bool)) -> (r/Result BemHMatrix str)
+    (let* ((d (small dim)) (l (small leaf)) (rk (small rank)) (words (p/bem-limits-words lim))
+           (n (if (or (fx= d 2) (fx= d 3)) (fx/ (len x) d) 0)))
+      (if (not (and (fx> n 0) (fx<= n 8192) (fx= (fx* n d) (len x)) (fx<= n (p/bem-limits-points lim))
+                    (fx<= n (fx/ words 12)) (fx>= l 1) (fx<= l 512) (fx>= rk 1) (fx<= rk 64)
+                    (f64> eta 0.0) (finite? eta) (f64> eps 0.0) (f64< eps 1.0) (point-lanes? x 0 (len x))))
+        (r/Err "bem: invalid H-matrix dimensions, tolerances or limits")
+        (let* ((cl (cluster x (identity (i32-vec-make n 0) 0 n) (f64-vec-make (fx* 12 n) 0.0) d l (list (task 1 0 n))))
+               (s (make-build (car cl) (cdr cl) kernel l rk eta eps svd)) (budget (fx- words (fx* n 2))))
+          (match (block-tree s (make-rect 1 1 0 0 n n) budget nil)
+            ((r/Err e) (r/Err e))
+            ((r/Ok res0)
+             (let ((diag (diagonal kernel (car cl) 0 n (f64-vec-make n 0.0))))
+               (if (p/bem-finite-vector? diag)
+                 (r/Ok (make-bemhmatrix (car cl) diag (reverse (car res0)) (fx- budget (cdr res0)) words))
+                 (r/Err "bem: nonfinite Jacobi diagonal")))))))))
+
+  ;; Builds a square operator with certified ACA and optional rank reduction via core SVD.
+  (def (bem-hmatrix-build a) ((x f64-vec) (dim int) (kernel BemKernel) (leaf int) (rank int)
+                              (eta f64) (eps f64) (lim a)) -> (r/Result BemHMatrix str)
+    (build-matrix x dim kernel leaf rank eta eps lim t))
+
+  ;; Builds the same certified operator without the optional recompression pass.
+  (def (bem-hmatrix-build-aca a) ((x f64-vec) (dim int) (kernel BemKernel) (leaf int) (rank int)
+                                  (eta f64) (eps f64) (lim a)) -> (r/Result BemHMatrix str)
+    (build-matrix x dim kernel leaf rank eta eps lim nil))
+
+  ;; Validates all block fields dynamically before any typed accessor consumes them.
+  (def- (block-shape? a) ((raw a)) -> bool
+    (and (block-p raw) (vecp raw) (fx= (len raw) 7)
+         (let (((v (vec a)) (narrow raw)))
+           (and (fixnump (at v 1)) (fixnump (at v 2)) (fixnump (at v 3)) (fixnump (at v 4))
+                (fixnump (at v 5)) (f64-vecp (at v 6))))))
+
+  ;; Validates the preorder tree without trusting a forged split size or subtree count.
+  (def- (validate-tree a) ((xs a) (r0 i64) (c0 i64) (nr i64) (nc i64) (left i64)) -> (pair a i64)
+    (if (or (fx< left 6) (not (pairp xs)))
+      (cons xs -1)
+      (let (((cell (pair a a)) (narrow xs)))
+        (if (not (block-shape? (car cell)))
+          (cons xs -1)
+          (let* (((b0 Block) (narrow (car cell)))
+                 (rank (small (block-rank b0)))
+                 (v (block-data b0))
+                 (tail0 (cdr cell))
+                 (rest (fx- left (fx+ 6 (len v)))))
+            (cond
+              ((not (and (fx= r0 (small (block-row b0))) (fx= c0 (small (block-col b0)))
+                         (fx= nr (small (block-nr b0))) (fx= nc (small (block-nc b0))) (fx>= rest 0)))
+               (cons xs -1))
+              ((and (fx= rank -2) (fx> nr 1) (fx= (len v) 0))
+               (let* ((half (fx/ nr 2)) (u (validate-tree tail0 r0 c0 half nc rest)))
+                 (validate-tree (car u) (fx+ r0 half) c0 (fx- nr half) nc (cdr u))))
+              ((and (fx= rank -3) (fx> nc 1) (fx= (len v) 0))
+               (let* ((half (fx/ nc 2)) (u (validate-tree tail0 r0 c0 nr half rest)))
+                 (validate-tree (car u) r0 (fx+ c0 half) nr (fx- nc half) (cdr u))))
+              ((and (or (and (fx= rank -1) (fx= (len v) (fx* nr nc)))
+                        (and (fx>= rank 0) (fx<= rank 64) (fx= (len v) (fx* rank (fx+ nr nc)))))
+                    (p/bem-finite-vector? v)) (cons tail0 rest))
+              (t (cons xs -1))))))))
+
+  ;; Permutation must be a bijection so malformed matrices cannot go out of bounds or alias rows.
+  (def- perm? ((perm i32-vec) (seen !i32-vec) (i i64) (n i64)) -> bool
+    (if (fx= i n) t
+      (let ((k (i32-vec-ref perm i)))
+        (and (fx>= k 0) (fx< k n) (fx= (i32-vec-ref seen k) 0)
+             (perm? perm (i32-vec-set seen k 1) (fx+ i 1) n)))))
+
+  ;; Validates the root and all storage before entering any matvec or solver kernel.
+  (def- (matrix? a) ((raw a)) -> bool
+    (and (bemhmatrix-p raw) (vecp raw) (fx= (len raw) 6)
+         (let (((v (vec a)) (narrow raw)))
+           (and (i32-vecp (at v 1)) (f64-vecp (at v 2)) (fixnump (at v 4)) (fixnump (at v 5))
+                (let* (((h BemHMatrix) (narrow raw)) (perm (bemhmatrix-perm h)) (diag (bemhmatrix-diag h))
+                       (n (len perm)) (w (small (bemhmatrix-words h))) (b0 (small (bemhmatrix-budget h))))
+                  (and (fx> n 0) (fx<= n 8192) (fx= n (len diag)) (fx>= w 6) (fx<= b0 33554432)
+                       (fx<= n (fx/ b0 12)) (fx<= w (fx- b0 (fx* 2 n)))
+                       (p/bem-finite-vector? diag)
+                       (let ((validation (validate-tree (at v 3) 0 0 n n w)))
+                         (and (fx= (cdr validation) 0) (null (car validation))
+                              (perm? perm (i32-vec-make n 0) 0 n)))))))))
+
+  ;; Returns the number of operator lanes plus six header words per preorder node.
+  (def (bem-hmatrix-words a) ((raw a)) -> (r/Result int str)
+    (if (matrix? raw) (r/Ok (bemhmatrix-words (narrow raw))) (r/Err "bem: invalid H-matrix")))
+
+  ;; Permutes to or from contiguous cluster ordering using the checked bijection.
+  (def- permute ((p0 i32-vec) (x f64-vec) (out !f64-vec) (i i64) (n i64) (invert bool)) -> f64-vec
+    (if (fx= i n) out
+      (let ((j (i32-vec-ref p0 i)))
+        (permute p0 x (if invert (f64-vec-set out j (rf x i)) (f64-vec-set out i (rf x j))) (fx+ i 1) n invert))))
+
+  ;; Contiguous dot product for a dense row or an ACA row factor.
+  (def- dot-slice ((a f64-vec) (x f64-vec) (aa i64) (xx i64) (n i64) (j i64) (s f64)) -> f64
+    (if (fx>= j n) (f64- s 0.0)
+      (dot-slice a x aa xx n (fx+ j 1) (f64+ s (f64* (rf a (fx+ aa j)) (rf x (fx+ xx j)))))))
+
+  ;; Four interleaved dense-row dot products (rows ra, ra+n, ra+2n, ra+3n of a against x[xx..xx+n)), each summed left
+  ;; to right from zero as dot-slice sums it; independent chains overlap. The four sums are then added to y[yi..yi+3].
+  (def- dot4 ((s0 f64) (s1 f64) (s2 f64) (s3 f64) (a f64-vec) (x f64-vec) (ra i64) (n i64) (xx i64) (j i64)
+              (y !f64-vec) (yi i64)) -> !f64-vec
+    (if (fx< j n)
+      (let ((xj (rf x (fx+ xx j))) (p (fx+ ra j)))
+        (dot4 (f64+ s0 (f64* (rf a p) xj)) (f64+ s1 (f64* (rf a (fx+ p n)) xj))
+              (f64+ s2 (f64* (rf a (fx+ p (fx* 2 n))) xj)) (f64+ s3 (f64* (rf a (fx+ p (fx* 3 n))) xj))
+              a x ra n xx (fx+ j 1) y yi))
+      (add4 y yi s0 s1 s2 s3)))
+
+  ;; Adds four row sums to y[yi..yi+3].
+  (def- add4 ((y !f64-vec) (yi i64) (s0 f64) (s1 f64) (s2 f64) (s3 f64)) -> !f64-vec
+    (let* (((y1 !f64-vec) (f64-vec-set y yi (f64+ (rf y yi) (f64- s0 0.0))))
+           ((y2 !f64-vec) (f64-vec-set y1 (fx+ yi 1) (f64+ (rf y1 (fx+ yi 1)) (f64- s1 0.0))))
+           ((y3 !f64-vec) (f64-vec-set y2 (fx+ yi 2) (f64+ (rf y2 (fx+ yi 2)) (f64- s2 0.0)))))
+      (f64-vec-set y3 (fx+ yi 3) (f64+ (rf y3 (fx+ yi 3)) (f64- s3 0.0)))))
+
+  ;; Eight interleaved dense-row dot products, as dot4 but sharing each x load across twice as many rows.
+  (def- dot8 ((s0 f64) (s1 f64) (s2 f64) (s3 f64) (s4 f64) (s5 f64) (s6 f64) (s7 f64) (a f64-vec) (x f64-vec)
+              (ra i64) (n i64) (xx i64) (j i64) (y !f64-vec) (yi i64)) -> !f64-vec
+    (if (fx< j n)
+      (let ((xj (rf x (fx+ xx j))) (p (fx+ ra j)))
+        (dot8 (f64+ s0 (f64* (rf a p) xj)) (f64+ s1 (f64* (rf a (fx+ p n)) xj))
+              (f64+ s2 (f64* (rf a (fx+ p (fx* 2 n))) xj)) (f64+ s3 (f64* (rf a (fx+ p (fx* 3 n))) xj))
+              (f64+ s4 (f64* (rf a (fx+ p (fx* 4 n))) xj)) (f64+ s5 (f64* (rf a (fx+ p (fx* 5 n))) xj))
+              (f64+ s6 (f64* (rf a (fx+ p (fx* 6 n))) xj)) (f64+ s7 (f64* (rf a (fx+ p (fx* 7 n))) xj))
+              a x ra n xx (fx+ j 1) y yi))
+      (add4 (add4 y yi s0 s1 s2 s3) (fx+ yi 4) s4 s5 s6 s7)))
+
+  ;; Adds one dense block to the contiguous permuted output, eight or four rows at a time.
+  (def- dense-mv ((a f64-vec) (x f64-vec) (y !f64-vec) (r0 i64) (c0 i64) (nr i64) (nc i64) (i i64)) -> !f64-vec
+    (cond ((fx<= (fx+ i 8) nr)
+           (dense-mv a x (dot8 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 a x (fx* i nc) nc c0 0 y (fx+ r0 i)) r0 c0 nr nc (fx+ i 8)))
+          ((fx<= (fx+ i 4) nr) (dense-mv a x (dot4 0.0 0.0 0.0 0.0 a x (fx* i nc) nc c0 0 y (fx+ r0 i)) r0 c0 nr nc (fx+ i 4)))
+          ((fx< i nr)
+           (let* ((k (fx+ r0 i)) (v (dot-slice a x (fx* i nc) c0 nc 0 0.0)))
+             (dense-mv a x (f64-vec-set y k (f64+ (rf y k) v)) r0 c0 nr nc (fx+ i 1))))
+          (t y)))
+
+  ;; Block data and inputs are validated finite, so a factor lane is never NaN and a lane-first product equals the
+  ;; coefficient-first one bit for bit.
+
+  ;; Axpy of a contiguous rank-one column into the block's target range.
+  (def- axpy-slice ((a f64-vec) (y !f64-vec) (aa i64) (yy i64) (n i64) (i i64) (c f64)) -> !f64-vec
+    (if (fx>= i n) y
+      (let ((j (fx+ yy i)))
+        (axpy-slice a (f64-vec-set y j (f64+ (rf y j) (f64* (rf a (fx+ aa i)) c))) aa yy n (fx+ i 1) c))))
+
+  ;; Adds four rank-one columns (at uo, uo+st, ...) scaled by z0..z3, in increasing rank order for every lane.
+  (def- axpy4 ((y !f64-vec) (a f64-vec) (uo i64) (st i64) (r0 i64) (nr i64) (z0 f64) (z1 f64) (z2 f64) (z3 f64) (i i64))
+      -> !f64-vec
+    (if (fx>= i nr) y
+      (let ((p (fx+ uo i)) (k (fx+ r0 i)))
+        (axpy4 (f64-vec-set y k (f64+ (f64+ (f64+ (f64+ (rf y k) (f64* (rf a p) z0)) (f64* (rf a (fx+ p st)) z1))
+                                         (f64* (rf a (fx+ p (fx* 2 st))) z2)) (f64* (rf a (fx+ p (fx* 3 st))) z3)))
+               a uo st r0 nr z0 z1 z2 z3 (fx+ i 1)))))
+
+  ;; Four interleaved row-factor dot products (rows vo, vo+st, ... against x[c0..c0+nc)), then their column update.
+  (def- vdot4 ((s0 f64) (s1 f64) (s2 f64) (s3 f64) (a f64-vec) (x f64-vec) (vo i64) (st i64) (nc i64) (c0 i64) (j i64)
+               (y !f64-vec) (r0 i64) (nr i64)) -> !f64-vec
+    (if (fx< j nc)
+      (let ((xj (rf x (fx+ c0 j))) (p (fx+ vo j)))
+        (vdot4 (f64+ s0 (f64* (rf a p) xj)) (f64+ s1 (f64* (rf a (fx+ p st)) xj))
+               (f64+ s2 (f64* (rf a (fx+ p (fx* 2 st))) xj)) (f64+ s3 (f64* (rf a (fx+ p (fx* 3 st))) xj))
+               a x vo st nc c0 (fx+ j 1) y r0 nr))
+      (axpy4 y a (fx- vo nr) st r0 nr (f64- s0 0.0) (f64- s1 0.0) (f64- s2 0.0) (f64- s3 0.0) 0)))
+
+  ;; Adds six rank-one columns (at uo, uo+st, ...) scaled by z0..z5, in increasing rank order for every lane.
+  (def- axpy6 ((y !f64-vec) (a f64-vec) (uo i64) (st i64) (r0 i64) (nr i64) (z0 f64) (z1 f64) (z2 f64) (z3 f64) (z4 f64)
+               (z5 f64) (i i64)) -> !f64-vec
+    (if (fx>= i nr) y
+      (let ((p (fx+ uo i)) (k (fx+ r0 i)))
+        (axpy6 (f64-vec-set y k (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (rf y k) (f64* (rf a p) z0)) (f64* (rf a (fx+ p st)) z1))
+                                                         (f64* (rf a (fx+ p (fx* 2 st))) z2)) (f64* (rf a (fx+ p (fx* 3 st))) z3))
+                                         (f64* (rf a (fx+ p (fx* 4 st))) z4)) (f64* (rf a (fx+ p (fx* 5 st))) z5)))
+               a uo st r0 nr z0 z1 z2 z3 z4 z5 (fx+ i 1)))))
+
+  ;; Six interleaved row-factor dot products (rows vo, vo+st, ... against x[c0..c0+nc)), then their column update.
+  (def- vdot6 ((s0 f64) (s1 f64) (s2 f64) (s3 f64) (s4 f64) (s5 f64) (a f64-vec) (x f64-vec) (vo i64) (st i64) (nc i64)
+               (c0 i64) (j i64) (y !f64-vec) (r0 i64) (nr i64)) -> !f64-vec
+    (if (fx< j nc)
+      (let ((xj (rf x (fx+ c0 j))) (p (fx+ vo j)))
+        (vdot6 (f64+ s0 (f64* (rf a p) xj)) (f64+ s1 (f64* (rf a (fx+ p st)) xj))
+               (f64+ s2 (f64* (rf a (fx+ p (fx* 2 st))) xj)) (f64+ s3 (f64* (rf a (fx+ p (fx* 3 st))) xj))
+               (f64+ s4 (f64* (rf a (fx+ p (fx* 4 st))) xj)) (f64+ s5 (f64* (rf a (fx+ p (fx* 5 st))) xj))
+               a x vo st nc c0 (fx+ j 1) y r0 nr))
+      (axpy6 y a (fx- vo nr) st r0 nr (f64- s0 0.0) (f64- s1 0.0) (f64- s2 0.0) (f64- s3 0.0) (f64- s4 0.0) (f64- s5 0.0) 0)))
+
+  ;; Adds two rank-one columns scaled by z0, z1, in increasing rank order for every lane.
+  (def- axpy2 ((y !f64-vec) (a f64-vec) (uo i64) (st i64) (r0 i64) (nr i64) (z0 f64) (z1 f64) (i i64)) -> !f64-vec
+    (if (fx>= i nr) y
+      (let ((p (fx+ uo i)) (k (fx+ r0 i)))
+        (axpy2 (f64-vec-set y k (f64+ (f64+ (rf y k) (f64* (rf a p) z0)) (f64* (rf a (fx+ p st)) z1))) a uo st r0 nr z0 z1 (fx+ i 1)))))
+
+  ;; Two interleaved row-factor dot products, then their column update.
+  (def- vdot2 ((s0 f64) (s1 f64) (a f64-vec) (x f64-vec) (vo i64) (st i64) (nc i64) (c0 i64) (j i64)
+               (y !f64-vec) (r0 i64) (nr i64)) -> !f64-vec
+    (if (fx< j nc)
+      (let ((xj (rf x (fx+ c0 j))) (p (fx+ vo j)))
+        (vdot2 (f64+ s0 (f64* (rf a p) xj)) (f64+ s1 (f64* (rf a (fx+ p st)) xj)) a x vo st nc c0 (fx+ j 1) y r0 nr))
+      (axpy2 y a (fx- vo nr) st r0 nr (f64- s0 0.0) (f64- s1 0.0) 0)))
+
+  ;; Applies UV without expanding or allocating a temporary vector per block, six, four, two or one ranks at a time.
+  (def- low-mv ((a f64-vec) (x f64-vec) (y !f64-vec) (r0 i64) (c0 i64) (nr i64) (nc i64) (rank i64) (i i64)) -> !f64-vec
+    (let* ((st (fx+ nr nc)) (k (fx* i st)))
+      (cond ((fx<= (fx+ i 6) rank)
+             (low-mv a x (vdot6 0.0 0.0 0.0 0.0 0.0 0.0 a x (fx+ k nr) st nc c0 0 y r0 nr) r0 c0 nr nc rank (fx+ i 6)))
+            ((fx<= (fx+ i 4) rank)
+             (low-mv a x (vdot4 0.0 0.0 0.0 0.0 a x (fx+ k nr) st nc c0 0 y r0 nr) r0 c0 nr nc rank (fx+ i 4)))
+            ((fx<= (fx+ i 2) rank)
+             (low-mv a x (vdot2 0.0 0.0 a x (fx+ k nr) st nc c0 0 y r0 nr) r0 c0 nr nc rank (fx+ i 2)))
+            ((fx< i rank)
+             (let ((v (dot-slice a x (fx+ k nr) c0 nc 0 0.0)))
+               (low-mv a x (axpy-slice a y k r0 nr 0 v) r0 c0 nr nc rank (fx+ i 1))))
+            (t y))))
+
+  ;; Traverses the stored block partition, doing work proportional to its stored coefficient count.
+  (def- block-mv ((bs (list Block)) (x f64-vec) (y !f64-vec)) -> f64-vec
+    (if (null bs) y
+      (let* ((b0 (car bs)) (rank (small (block-rank b0))))
+        (if (or (fx< rank -1) (fx= rank 0)) (block-mv (cdr bs) x y)
+          (let* ((a (block-data b0)) (r0 (small (block-row b0))) (c0 (small (block-col b0)))
+                 (nr (small (block-nr b0))) (nc (small (block-nc b0)))
+                 ((v !f64-vec) (if (fx= rank -1) (dense-mv a x y r0 c0 nr nc 0) (low-mv a x y r0 c0 nr nc rank 0))))
+            (block-mv (cdr bs) x v))))))
+
+  ;; Returns A*x in original point ordering after validating the operator and vector.
+  (def (bem-hmatrix-matvec a) ((raw a) (x f64-vec)) -> (r/Result f64-vec str)
+    (if (not (and (matrix? raw) (p/bem-finite-vector? x))) (r/Err "bem: invalid H-matrix or input vector")
+      (let* (((h BemHMatrix) (narrow raw)) (perm (bemhmatrix-perm h)) (n (len perm)))
+        (if (not (fx= n (len x))) (r/Err "bem: incompatible matvec length")
+          (let ((y (block-mv (bemhmatrix-blocks h) (permute perm x (f64-vec-make n 0.0) 0 n nil) (f64-vec-make n 0.0))))
+            (if (p/bem-finite-vector? y) (r/Ok (permute perm y (f64-vec-make n 0.0) 0 n t))
+              (r/Err "bem: nonfinite matvec")))))))
+
+  ;; Gathers one input column in cluster order without constructing an ordinary slice object.
+  (def- gather ((perm i32-vec) (x f64-vec) (base i64) (n i64) (i i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i n) out
+      (gather perm x base n (fx+ i 1) (f64-vec-set out i (rf x (fx+ base (i32-vec-ref perm i)))))))
+
+  ;; Writes one result into the batched output in original point order.
+  (def- scatter ((perm i32-vec) (y f64-vec) (base i64) (n i64) (i i64) (out !f64-vec)) -> !f64-vec
+    (if (fx= i n) out
+      (scatter perm y base n (fx+ i 1) (f64-vec-set out (fx+ base (i32-vec-ref perm i)) (rf y i)))))
+
+  ;; Reuses shape and coefficient validation for each independent input in a batch.
+  (def- matvec-batch ((h BemHMatrix) (x f64-vec) (n i64) (i i64) (end i64) (out !f64-vec)) -> (r/Result f64-vec str)
+    (if (fx= i end) (r/Ok out)
+      (let* ((perm (bemhmatrix-perm h)) (v (gather perm x i n 0 (f64-vec-make n 0.0)))
+             (y (block-mv (bemhmatrix-blocks h) v (f64-vec-make n 0.0))))
+        (if (p/bem-finite-vector? y) (matvec-batch h x n (fx+ i n) end (scatter perm y i n 0 out))
+          (r/Err "bem: nonfinite matvec batch")))))
+
+  ;; Applies A to consecutive n-lane right-hand sides, sharing one checked partition traversal.
+  (def (bem-hmatrix-matvec-batch a) ((raw a) (xs f64-vec)) -> (r/Result f64-vec str)
+    (if (not (matrix? raw)) (r/Err "bem: invalid batched matvec operator")
+      (let* (((h BemHMatrix) (narrow raw)) (n (len (bemhmatrix-perm h))) (end (len xs)))
+        (if (and (fx<= end (small (bemhmatrix-budget h))) (fx= (fxmod end n) 0) (p/bem-finite-vector? xs))
+          (matvec-batch h xs n 0 end (f64-vec-make end 0.0))
+          (r/Err "bem: malformed, oversized or nonfinite matvec batch")))))
+
+  ;; Right preconditioner: a zero diagonal leaves its corresponding component unchanged.
+  (def- jacobi ((d f64-vec) (x f64-vec) (out !f64-vec) (i i64) (n i64)) -> f64-vec
+    (if (fx= i n) out
+      (let ((a (rf d i)))
+        (jacobi d x (f64-vec-set out i (if (f64= a 0.0) (rf x i) (f64/ (rf x i) a))) (fx+ i 1) n))))
+
+  ;; Modified Gram-Schmidt walks the basis in generation order and records one Hessenberg column.
+  (def- orthogonalize ((basis (list f64-vec)) (w !f64-vec) (hh !f64-vec) (i i64) (j i64) (stride i64))
+      -> (pair f64-vec f64-vec)
+    (if (null basis) (cons w hh)
+      (let* ((v (car basis)) (a (f64-vec-dot v w)))
+        (orthogonalize (cdr basis) (f64-vec-axpy (f64* -1.0 a) v w) (f64-vec-set hh (fx+ (fx* i stride) j) a)
+          (fx+ i 1) j stride))))
+
+  ;; Applies all previously computed Givens rotations to the new Arnoldi column.
+  (def- rotations ((h !f64-vec) (cs &f64-vec) (sn &f64-vec) (i i64) (j i64) (m0 i64)) -> !f64-vec
+    (if (fx= i j) h
+      (let* ((a (fx+ (fx* i m0) j)) (b0 (fx+ a m0)) (c (rf cs i)) (s (rf sn i)) (u (rf h a)) (v (rf h b0)))
+        (rotations (f64-vec-set (f64-vec-set h a (f64+ (f64* c u) (f64* s v))) b0 (f64- (f64* c v) (f64* s u)))
+          cs sn (fx+ i 1) j m0))))
+
+  ;; Arnoldi returns the triangularized least-squares data for one restart cycle.
+  (def- arnoldi ((h BemHMatrix) (rev (list f64-vec)) (hh !f64-vec) (gg !f64-vec) (cs !f64-vec) (sn !f64-vec)
+                  (j i64) (m0 i64) (maxj i64) (threshold f64)) -> (tuple (list f64-vec) f64-vec f64-vec i64)
+    (let* ((v (car rev)) (n (len v)) (basis (reverse rev))
+           (w (block-mv (bemhmatrix-blocks h) (jacobi (bemhmatrix-diag h) v (f64-vec-make n 0.0) 0 n) (f64-vec-make n 0.0)))
+           (o (orthogonalize basis (f64-vec-scale w 1.0) hh 0 j m0)) (wv (car o)) (hn (sc/vec-norm2 wv))
+           (jt (fx+ j 1)) (ix (fx+ (fx* j m0) j)) (iy (fx+ ix m0))
+           ((h1 !f64-vec) (rotations (f64-vec-set (f64-vec-scale (cdr o) 1.0) iy hn) cs sn 0 j m0))
+           (den (g/geo-hypot (rf h1 ix) hn)))
+      (if (not (and (f64> den 0.0) (finite? den))) (vec basis h1 gg 0)
+        (let* ((c (f64/ (rf h1 ix) den)) (s (f64/ hn den)) (g0 (rf gg j)) (r0 (f64* -1.0 (f64* s g0)))
+               ((g1 !f64-vec) (f64-vec-set (f64-vec-set gg j (f64* c g0)) jt r0)) ((h2 !f64-vec) (f64-vec-set (f64-vec-set h1 ix den) iy 0.0)))
+          (if (or (fx= jt maxj) (f64= hn 0.0) (le (ab r0) threshold)) (vec basis h2 g1 jt)
+            (arnoldi h (cons (f64-vec-scale wv (f64/ 1.0 hn)) rev) h2 g1
+              (f64-vec-set cs j c) (f64-vec-set sn j s) jt m0 maxj threshold))))))
+
+  ;; Back substitution inner product for the rotated Hessenberg matrix.
+  (def- upper-dot ((h f64-vec) (z &f64-vec) (i i64) (j i64) (k i64) (m0 i64) (v f64)) -> f64
+    (if (fx= j k) (f64- v 0.0)
+      (upper-dot h z i (fx+ j 1) k m0 (f64- v (f64* (rf h (fx+ (fx* i m0) j)) (rf z j))))))
+
+  ;; Solves the small nonsingular triangular least-squares system.
+  (def- backsolve ((h f64-vec) (gg f64-vec) (z !f64-vec) (i i64) (k i64) (m0 i64)) -> f64-vec
+    (if (fx< i 0) z
+      (let ((v (f64/ (upper-dot h z i (fx+ i 1) k m0 (rf gg i)) (rf h (fx+ (fx* i m0) i)))))
+        (backsolve h gg (f64-vec-set z i v) (fx- i 1) k m0))))
+
+  ;; Accumulates the Krylov correction before applying right preconditioning.
+  (def- combine ((basis (list f64-vec)) (z f64-vec) (out !f64-vec) (i i64) (k i64)) -> f64-vec
+    (if (or (fx= i k) (null basis)) out
+      (combine (cdr basis) z (f64-vec-axpy (rf z i) (car basis) out) (fx+ i 1) k)))
+
+  ;; Tests the true unpreconditioned residual at each restart; nonconvergence is not returned as Ok.
+  (def- cycles ((h BemHMatrix) (rhs f64-vec) (x f64-vec) (m0 i64) (remaining i64) (threshold f64)) -> (r/Result f64-vec str)
+    (let* ((n (len x)) (ax (block-mv (bemhmatrix-blocks h) x (f64-vec-make n 0.0)))
+           (res0 (f64-vec-axpy -1.0 ax (f64-vec-scale rhs 1.0))) (beta (sc/vec-norm2 res0)))
+      (cond ((not (and (finite? beta) (p/bem-finite-vector? x))) (r/Err "bem: nonfinite GMRES residual"))
+            ((le beta threshold) (r/Ok x))
+            ((fx= remaining 0) (r/Err "bem: GMRES iteration limit reached"))
+            (t (let* ((vv (f64-vec-scale res0 (f64/ 1.0 beta)))
+                      (q (arnoldi h (list vv) (f64-vec-make (fx* (fx+ m0 1) m0) 0.0)
+                           (f64-vec-set (f64-vec-make (fx+ m0 1) 0.0) 0 beta)
+                           (f64-vec-make m0 0.0) (f64-vec-make m0 0.0) 0 m0 (imin m0 remaining) threshold))
+                      (k (at q 3)))
+                 (if (fx= k 0) (r/Err "bem: GMRES breakdown")
+                   (let* ((z (backsolve (at q 1) (at q 2) (f64-vec-make k 0.0) (fx- k 1) k m0))
+                          (delta (combine (at q 0) z (f64-vec-make n 0.0) 0 k))
+                          (x1 (f64-vec-axpy 1.0 (jacobi (bemhmatrix-diag h) delta (f64-vec-make n 0.0) 0 n) (f64-vec-scale x 1.0))))
+                     (cycles h rhs x1 m0 (fx- remaining k) threshold))))))))
+
+  ;; Restarted, right-Jacobi GMRES from zero with a relative true-residual tolerance.
+  (def (bem-hmatrix-gmres a) ((raw a) (rhs f64-vec) (restart int) (maxiter int) (eps f64)) -> (r/Result f64-vec str)
+    (let ((rr (small restart)) (mi (small maxiter)) (n (len rhs)))
+      (if (not (and (fx>= rr 1) (fx<= rr 256) (fx>= mi 1) (fx<= mi 100000)
+                    (f64> eps 0.0) (f64< eps 1.0) (matrix? raw) (p/bem-finite-vector? rhs)))
+        (r/Err "bem: invalid GMRES input or limits")
+        (let* (((h BemHMatrix) (narrow raw)) (p0 (bemhmatrix-perm h)) (m0 (imin rr n))
+               (words (small (bemhmatrix-budget h))) (norm (sc/vec-norm2 rhs)))
+          (if (not (and (fx> n 0) (fx= n (len p0)) (finite? norm)
+                        (fx<= n (fx/ words (fx+ m0 1))) (fx<= (fx* m0 (fx+ m0 1)) words)))
+            (r/Err "bem: incompatible GMRES shape, scale or workspace")
+            (match (cycles h (permute p0 rhs (f64-vec-make n 0.0) 0 n nil) (f64-vec-make n 0.0) m0 mi (f64* eps norm))
+              ((r/Err e) (r/Err e)) ((r/Ok x) (r/Ok (permute p0 x (f64-vec-make n 0.0) 0 n t))))))))))

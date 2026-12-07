@@ -1,6 +1,6 @@
 # Six-Language Sparse Direct & Spectral Benchmark
 
-Head-to-head single-core pinned (`taskset -c`) comparison of pure Alien (`exp.sparse_amd`, `exp.sparse_direct`, `exp.sparse_eigen`) against C11 (`-O3 -march=native`), Rust (`-C opt-level=3 -C target-cpu=native`), Go, Node.js (V8 typed arrays), and Python (NumPy/SciPy SuperLU + ARPACK).
+Head-to-head single-core pinned (`taskset -c`) comparison of pure Alien (`sparse_amd`, `sparse_direct`, `sparse_eigen`) against C11 (`-O3 -march=native`), Rust (`-C opt-level=3 -C target-cpu=native`), Go, Node.js (V8 typed arrays), and Python (NumPy/SciPy SuperLU + ARPACK).
 
 ## Fairness and Methodology
 

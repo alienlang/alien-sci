@@ -1,9 +1,9 @@
-// bench/raytrace/raytrace_c.c -- C baseline for bench/raytrace (exp.mesh + exp.bvh + exp.raytrace).
+// bench/raytrace/raytrace_c.c -- C baseline for bench/raytrace (mesh + bvh + raytrace).
 //
-// A line-by-line port of lib/exp/bvh_build.aln (binned SAH BVH, identical split decisions and node numbering),
-// lib/exp/bvh.aln (stackless near-first traversal over per-octant skip links, sign-based slabs, Moller-Trumbore
+// A line-by-line port of lib/bvh_build.aln (binned SAH BVH, identical split decisions and node numbering),
+// lib/bvh.aln (stackless near-first traversal over per-octant skip links, sign-based slabs, Moller-Trumbore
 // with padded-box acceptance) and
-// lib/exp/raytrace.aln (counter-based RNG path tracer). Every floating-point expression keeps the Alien
+// lib/raytrace.aln (counter-based RNG path tracer). Every floating-point expression keeps the Alien
 // evaluation order and only + - * / sqrt are used, so with -ffp-contract=off the RGBA output is bit-identical
 // to the Alien arm.
 //
@@ -21,7 +21,7 @@
 
 typedef struct {
   int nt;
-  double *pos; // 9 lanes per triangle (unindexed, as exp.mesh_stl parses binary STL)
+  double *pos; // 9 lanes per triangle (unindexed, as mesh_stl parses binary STL)
   int *mat;    // attribute word per triangle
 } Mesh;
 
@@ -31,7 +31,7 @@ typedef struct {
   double *tv; // 9 lanes per leaf slot
   double *tb; // 6 lanes per leaf slot
   int *ids;
-  int *sk; // per-octant skip links (8 x nodes), as lib/exp/bvh_build.aln skip-loop
+  int *sk; // per-octant skip links (8 x nodes), as lib/bvh_build.aln skip-loop
   int nodes, nt, depth, leaves;
   double pad, sah;
 } Bvh;
@@ -92,7 +92,7 @@ static int load_stl(const char *path, Mesh *m) {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// BVH build (lib/exp/bvh_build.aln)
+// BVH build (lib/bvh_build.aln)
 // ---------------------------------------------------------------------------------------------------------------
 
 #define BINS 16
@@ -360,7 +360,7 @@ static void bvh_free(Bvh *b) {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Traversal (lib/exp/bvh.aln)
+// Traversal (lib/bvh.aln)
 // ---------------------------------------------------------------------------------------------------------------
 
 typedef struct {
@@ -495,7 +495,7 @@ static int trace_any(const Bvh *b, const Ray *r) {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Path tracer (lib/exp/raytrace.aln)
+// Path tracer (lib/raytrace.aln)
 // ---------------------------------------------------------------------------------------------------------------
 
 static inline uint32_t hash32(uint64_t x) {

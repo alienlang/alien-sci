@@ -1,4 +1,4 @@
-// bench/geo/geo_bench.go -- Go arm of the exp.geo cross-language benchmark (see bench/geo/run.aln).
+// bench/geo/geo_bench.go -- Go arm of the geo cross-language benchmark (see bench/geo/run.aln).
 // Same data, algorithms and RESULT line as bench/geo/geo_bench.c.  Build: go build -o geo_bench_go geo_bench.go
 package main
 

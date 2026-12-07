@@ -1,0 +1,1066 @@
+;;; lib/control_mpc.aln -- Box-constrained linear MPC via pre-stabilized OSQP-style ADMM QP.
+;;;
+;;; 100% pure (`--caps none --strict-types`), zero external dependencies, zero raises on invalid or wide-int inputs.
+;;; Pre-stabilizes dynamics via u_k = -K x_k + v_k (exact block-diagonal Hessian when P_N comes from DARE),
+;;; applies scalar cost scaling and constraint row normalization, and pre-factors the Hessian H_s and ADMM
+;;; KKT matrix M = H_s + sigma*I + rho*Ac^T Ac once in `ctrl-mpc-prepare`. Online solves in `ctrl-mpc-step`
+;;; run zero-allocation in-place warm-started over-relaxed ADMM with OSQP-style absolute+relative KKT
+;;; stopping, adaptive rho, and Farkas primal-infeasibility detection.
+
+(module control_mpc
+  (export MpcWarm make-mpcwarm mpcwarm-u mpcwarm-z mpcwarm-y
+          MpcProblem mpcproblem-n mpcproblem-m mpcproblem-horizon mpcproblem-nu mpcproblem-nc
+          MpcSolution make-mpcsolution mpcsolution-u0 mpcsolution-u-seq mpcsolution-x-seq
+          mpcsolution-cost mpcsolution-primal-res mpcsolution-dual-res mpcsolution-iters mpcsolution-warm
+          ctrl-mpc-prepare ctrl-mpc-step ctrl-mpc-step-opts ctrl-mpc-simulate-step)
+
+  (import result :as r)
+  (import control_num :as cn)
+  (import control_ss :as ss)
+  (import control_lqr :as lqr)
+  (import ml.num :as num)
+
+  ;; Pre-shifted primal/dual warm-start state carried between receding-horizon MPC solves.
+  (struct MpcWarm
+    (u f64-vec)
+    (z f64-vec)
+    (y f64-vec))
+
+  ;; Pre-factored, pre-stabilized, cost-scaled condensed linear MPC problem built once by ctrl-mpc-prepare.
+  (struct MpcProblem
+    (n int)
+    (m int)
+    (horizon int)
+    (nu int)
+    (nc int)
+    (exact-dare bool)
+    (a f64-vec)
+    (b f64-vec)
+    (q f64-vec)
+    (r f64-vec)
+    (p-term f64-vec)
+    (sx f64-vec)
+    (sv f64-vec)
+    (ux f64-vec)
+    (uv f64-vec)
+    (hs f64-vec)
+    (fs f64-vec)
+    (lh f64-vec)
+    (ac f64-vec)
+    (act f64-vec)
+    (ac-gram f64-vec)
+    (off-mat f64-vec)
+    (scales f64-vec)
+    (c-lo f64-vec)
+    (c-hi f64-vec)
+    (shift-map i64-vec)
+    (z-off f64-vec)
+    (z-lo f64-vec)
+    (z-hi f64-vec)
+    (nz int)
+    (rho f64)
+    (lm f64-vec)
+    (lmt f64-vec))
+
+  ;; Certified receding-horizon MPC solution with exact KKT residuals and shifted warm start.
+  (struct MpcSolution
+    (u0 f64-vec)
+    (u-seq f64-vec)
+    (x-seq f64-vec)
+    (cost f64)
+    (primal-res f64)
+    (dual-res f64)
+    (iters int)
+    (warm MpcWarm))
+
+  ;; Internal pre-stabilization parameters resolved from optional terminal cost P_N.
+  (struct PrestabInfo
+    (p-term f64-vec)
+    (k-gain f64-vec)
+    (s-blk f64-vec)
+    (exact-dare bool))
+
+  ;; Internal constraint-table assembly returned by build-constraints.
+  (struct ConstraintSet
+    (nc i64)
+    (nz i64)
+    (ac f64-vec)
+    (off-mat f64-vec)
+    (scales f64-vec)
+    (c-lo f64-vec)
+    (c-hi f64-vec)
+    (shift-map i64-vec)
+    (z-off f64-vec)
+    (z-lo f64-vec)
+    (z-hi f64-vec))
+
+  ;; Internal ADMM iterate outcome before packaging MpcSolution.
+  (struct AdmmOut
+    (v f64-vec)
+    (z f64-vec)
+    (y f64-vec)
+    (primal-res f64)
+    (dual-res f64)
+    (iters i64))
+
+  ;; Immutable loop parameters and packed workspace offsets for zero-alloc register-resident ADMM stages.
+  (struct AdmmCtx
+    (prob MpcProblem)
+    (gs f64-vec)
+    (lsc f64-vec)
+    (hsc f64-vec)
+    (ac f64-vec)
+    (act f64-vec)
+    (hs f64-vec)
+    (scales f64-vec)
+    (rho f64)
+    (inv-rho f64)
+    (lm f64-vec)
+    (lmt f64-vec)
+    (tol f64)
+    (nu i64)
+    (nc i64)
+    (oz i64)
+    (oy i64)
+    (ow i64)
+    (ody i64)
+    (max-it i64)
+    (adapts i64))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Scalar helpers, bound validation, and pre-stabilized prediction matrices
+  ;; ---------------------------------------------------------------------------
+
+  ;; Module-private inline unboxed finiteness predicate.
+  (defmacro ffin? (x) `(let ((x# ,x)) (f64= (f64- x# x#) 0.0)))
+
+  ;; Module-private inline unboxed absolute value.
+  (defmacro fabs (x)
+    `(let ((x# ,x))
+       (cond
+         ((f64< x# 0.0) (f64- 0.0 x#))
+         ((f64= x# 0.0) 0.0)
+         (t x#))))
+
+  ;; Module-private inline unboxed max.
+  (defmacro fmax (a b) `(let ((a# ,a) (b# ,b)) (if (f64> a# b#) a# b#)))
+
+  ;; Inline clamp into [lo, hi] allowing half-bounded -Inf and +Inf limits.
+  (defmacro clamp-box (x lo hi)
+    `(let ((x# ,x) (lo# ,lo) (hi# ,hi))
+       (cond
+         ((f64< x# lo#) lo#)
+         ((f64> x# hi#) hi#)
+         (t x#))))
+
+  ;; Checks each bound pair: no NaN, lo != +Inf, hi != -Inf, and lo <= hi.
+  (def- bounds-ok? ((lo f64-vec) (hi f64-vec) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let ((a (f64-vec-ref lo i)) (b (f64-vec-ref hi i)))
+        (if (and (not (num/f64-nan-p a)) (not (num/f64-nan-p b))
+                 (not (f64= a (f64/ 1.0 0.0))) (not (f64= b (f64/ -1.0 0.0)))
+                 (num/f64-le a b))
+          (bounds-ok? lo hi (fx+ i 1) n)
+          nil))))
+
+  ;; Returns t iff coordinate i has at least one finite lower or upper bound.
+  (def- has-bound? ((lo f64-vec) (hi f64-vec) (i i64)) -> bool
+    (or (ffin? (f64-vec-ref lo i)) (ffin? (f64-vec-ref hi i))))
+
+  ;; Copies block mat (rows x cols) into dst (total-cols wide) at top-left (r0, c0).
+  (def- copy-blk ((src f64-vec) (dst !f64-vec) (rows i64) (cols i64) (tcols i64)
+                  (r0 i64) (c0 i64) (r i64) (c i64)) -> !f64-vec
+    (cond
+      ((fx>= r rows) dst)
+      ((fx>= c cols) (copy-blk src dst rows cols tcols r0 c0 (fx+ r 1) 0))
+      (t (copy-blk src
+           (f64-vec-set dst (fx+ (fx* (fx+ r0 r) tcols) (fx+ c0 c)) (f64-vec-ref src (fx+ (fx* r cols) c)))
+           rows cols tcols r0 c0 r (fx+ c 1)))))
+
+  ;; Copies negated block -src (rows x cols) into dst (total-cols wide) at top-left (r0, c0).
+  (def- copy-neg-blk ((src f64-vec) (dst !f64-vec) (rows i64) (cols i64) (tcols i64)
+                      (r0 i64) (c0 i64) (r i64) (c i64)) -> !f64-vec
+    (cond
+      ((fx>= r rows) dst)
+      ((fx>= c cols) (copy-neg-blk src dst rows cols tcols r0 c0 (fx+ r 1) 0))
+      (t (copy-neg-blk src
+           (f64-vec-set dst (fx+ (fx* (fx+ r0 r) tcols) (fx+ c0 c))
+             (f64- 0.0 (f64-vec-ref src (fx+ (fx* r cols) c))))
+           rows cols tcols r0 c0 r (fx+ c 1)))))
+
+  ;; Builds powers A_cl^1..A_cl^N in Sx and A_cl^0*B..A_cl^(N-1)*B for fast Sv filling.
+  (def- build-powers ((acl f64-vec) (b f64-vec) (apow f64-vec) (sx !f64-vec) (apb (!vec f64-vec))
+                      (n i64) (m i64) (horizon i64) (k i64)) -> (r/Result (pair f64-vec (vec f64-vec)) str)
+    (if (fx>= k horizon)
+      (r/Ok (cons sx apb))
+      (let* ((ab (cn/mat-mul apow b n n m))
+             (anext (cn/mat-mul apow acl n n n)))
+        (if (not (and (cn/ctrl-vec-finite? ab) (cn/ctrl-vec-finite? anext)))
+          (r/Err "control: MPC prediction powers overflowed")
+          (build-powers acl b anext
+            (copy-blk anext sx n n n (fx* k n) 0 0 0)
+            (put apb k ab) n m horizon (fx+ k 1))))))
+
+  ;; Populates block-lower-triangular Sv with block (k, j) = A_cl^(k - j) * B.
+  (def- fill-sv ((apb (vec f64-vec)) (sv !f64-vec) (n i64) (m i64) (nu i64) (horizon i64) (k i64) (j i64)) -> f64-vec
+    (cond
+      ((fx>= k horizon) sv)
+      ((fx> j k) (fill-sv apb sv n m nu horizon (fx+ k 1) 0))
+      (t (fill-sv apb
+           (copy-blk (at apb (fx- k j)) sv n m nu (fx* k n) (fx* j m) 0 0)
+           n m nu horizon k (fx+ j 1)))))
+
+  ;; Extracts block row starting at r0 (rows x cols) from matrix mat.
+  (def- slice-rows ((mat f64-vec) (out !f64-vec) (r0 i64) (cols i64) (i i64) (cnt i64)) -> f64-vec
+    (if (fx>= i cnt)
+      out
+      (slice-rows mat (f64-vec-set out i (f64-vec-ref mat (fx+ (fx* r0 cols) i))) r0 cols (fx+ i 1) cnt)))
+
+  ;; Builds Ux (nu x n) where block 0 = -K and block k = -K * Sx[k-1] for u_k = -K x_k + v_k.
+  (def- build-ux ((kg f64-vec) (sx f64-vec) (ux !f64-vec) (n i64) (m i64) (horizon i64) (k i64)) -> f64-vec
+    (cond
+      ((fx>= k horizon) ux)
+      ((fx= k 0) (build-ux kg sx (copy-neg-blk kg ux m n n 0 0 0 0) n m horizon 1))
+      (t (let* ((sxk (slice-rows sx (f64-vec-make (fx* n n) 0.0) (fx* (fx- k 1) n) n 0 (fx* n n)))
+                (ksx (cn/mat-mul kg sxk m n n)))
+           (build-ux kg sx (copy-neg-blk ksx ux m n n (fx* k m) 0 0 0) n m horizon (fx+ k 1))))))
+
+  ;; Builds Uv (nu x nu) = I_nu with block row k >= 1 subtracting K * Sv[k-1].
+  (def- build-uv ((kg f64-vec) (sv f64-vec) (uv !f64-vec) (n i64) (m i64) (nu i64) (horizon i64) (k i64)) -> f64-vec
+    (cond
+      ((fx>= k horizon) uv)
+      ((fx= k 0) (build-uv kg sv uv n m nu horizon 1))
+      (t (let* ((svk (slice-rows sv (f64-vec-make (fx* n nu) 0.0) (fx* (fx- k 1) n) nu 0 (fx* n nu)))
+                (ksv (cn/mat-mul kg svk m n nu))
+                ((uv1 !f64-vec) (sub-blk-into ksv uv m nu nu (fx* k m) 0 0 0)))
+           (build-uv kg sv uv1 n m nu horizon (fx+ k 1))))))
+
+  ;; Subtracts block src (rows x cols) from dst (tcols wide) at top-left (r0, c0).
+  (def- sub-blk-into ((src f64-vec) (dst !f64-vec) (rows i64) (cols i64) (tcols i64)
+                      (r0 i64) (c0 i64) (r i64) (c i64)) -> !f64-vec
+    (cond
+      ((fx>= r rows) dst)
+      ((fx>= c cols) (sub-blk-into src dst rows cols tcols r0 c0 (fx+ r 1) 0))
+      (t (let* ((di (fx+ (fx* (fx+ r0 r) tcols) (fx+ c0 c)))
+                (v (f64- (f64-vec-ref dst di) (f64-vec-ref src (fx+ (fx* r cols) c)))))
+           (sub-blk-into src (f64-vec-set dst di v) rows cols tcols r0 c0 r (fx+ c 1))))))
+
+  ;; Applies block-diagonal weight matrix blkdiag(W, ..., W, W_last) to mat (horizon*bs x cols).
+  (def- apply-blkdiag ((w f64-vec) (wlast f64-vec) (mat f64-vec) (out !f64-vec)
+                       (bs i64) (cols i64) (horizon i64) (k i64)) -> f64-vec
+    (if (fx>= k horizon)
+      out
+      (let* ((wk (if (fx= k (fx- horizon 1)) wlast w))
+             (blk (slice-rows mat (f64-vec-make (fx* bs cols) 0.0) (fx* k bs) cols 0 (fx* bs cols)))
+             (prod (cn/mat-mul wk blk bs bs cols)))
+        (apply-blkdiag w wlast mat (copy-blk prod out bs cols cols (fx* k bs) 0 0 0) bs cols horizon (fx+ k 1)))))
+
+  ;; Writes block-diagonal Hessian I_N (x) S_blk when P_N is the exact DARE solution.
+  (def- build-exact-hv ((sblk f64-vec) (hv !f64-vec) (m i64) (nu i64) (horizon i64) (k i64)) -> f64-vec
+    (if (fx>= k horizon)
+      hv
+      (build-exact-hv sblk (copy-blk sblk hv m m nu (fx* k m) (fx* k m) 0 0) m nu horizon (fx+ k 1))))
+
+  ;; Computes Euclidean 2-norm of row q of matrix mat (cols wide).
+  (def- row-norm2 ((mat f64-vec) (off i64) (j i64) (cols i64) (acc f64)) -> f64
+    (if (fx>= j cols)
+      (f64sqrt acc)
+      (let ((v (f64-vec-ref mat (fx+ off j))))
+        (row-norm2 mat off (fx+ j 1) cols (f64+ acc (f64* v v))))))
+
+  ;; Copies row of src (cols wide) scaled by sc into dst at dst-off.
+  (def- copy-scaled-row ((src f64-vec) (dst !f64-vec) (src-off i64) (dst-off i64) (sc f64) (j i64) (cols i64)) -> !f64-vec
+    (if (fx>= j cols)
+      dst
+      (copy-scaled-row src
+        (f64-vec-set dst (fx+ dst-off j) (f64* sc (f64-vec-ref src (fx+ src-off j))))
+        src-off dst-off sc (fx+ j 1) cols)))
+
+  ;; Counts nonzero-norm and zero-norm rows across a bounded block (U or X) of size horizon * dim.
+  (def- count-block-c ((mat f64-vec) (lo f64-vec) (hi f64-vec) (dim i64) (nu i64) (horizon i64)
+                       (k i64) (i i64) (nz i64) (zr i64)) -> (pair i64 i64)
+    (cond
+      ((fx>= k horizon) (cons nz zr))
+      ((fx>= i dim) (count-block-c mat lo hi dim nu horizon (fx+ k 1) 0 nz zr))
+      ((not (has-bound? lo hi i)) (count-block-c mat lo hi dim nu horizon k (fx+ i 1) nz zr))
+      (t (let ((nm (row-norm2 mat (fx* (fx+ (fx* k dim) i) nu) 0 nu 0.0)))
+           (if (f64> nm 1e-15)
+             (count-block-c mat lo hi dim nu horizon k (fx+ i 1) (fx+ nz 1) zr)
+             (count-block-c mat lo hi dim nu horizon k (fx+ i 1) nz (fx+ zr 1)))))))
+
+  ;; Copies an i64-vec into a fresh unique !i64-vec.
+  (def- i64-vec-copy ((src i64-vec) (dst !i64-vec) (i i64) (n i64)) -> !i64-vec
+    (if (fx>= i n) dst (i64-vec-copy src (i64-vec-set dst i (i64-vec-ref src i)) (fx+ i 1) n)))
+
+  ;; Patches shift-map[row] to point to the matching constraint row at step min(k+1, horizon-1).
+  (def- patch-shift-block ((smap !i64-vec) (slot-to-row i64-vec) (dim i64) (horizon i64) (k i64) (i i64)) -> !i64-vec
+    (cond
+      ((fx>= k horizon) smap)
+      ((fx>= i dim) (patch-shift-block smap slot-to-row dim horizon (fx+ k 1) 0))
+      (t (let ((r (i64-vec-ref slot-to-row (fx+ (fx* k dim) i))))
+           (if (fx< r 0)
+             (patch-shift-block smap slot-to-row dim horizon k (fx+ i 1))
+             (let* ((k2 (if (fx< (fx+ k 1) horizon) (fx+ k 1) k))
+                    (trow (i64-vec-ref slot-to-row (fx+ (fx* k2 dim) i))))
+               (patch-shift-block (i64-vec-set smap r (if (fx>= trow 0) trow r))
+                 slot-to-row dim horizon k (fx+ i 1))))))))
+
+  ;; Finalizes a block of constraints after freezing slot-to-row to immutable i64-vec.
+  (def- finish-c-block ((nc i64) (nz i64) (ac f64-vec) (offm f64-vec) (scales f64-vec)
+                        (clo f64-vec) (chi f64-vec) (smap !i64-vec)
+                        (zoff f64-vec) (zlo f64-vec) (zhi f64-vec)
+                        (slot-to-row i64-vec) (dim i64) (horizon i64)) -> ConstraintSet
+    (make-constraintset nc nz ac offm scales clo chi
+      (patch-shift-block smap slot-to-row dim horizon 0 0) zoff zlo zhi))
+
+  ;; Appends normalized nonzero-norm rows and zero-norm rows from one block (Uv/Ux or Sv/Sx) into the constraint tables.
+  (def- fill-c-block ((mat f64-vec) (omat f64-vec) (lo f64-vec) (hi f64-vec)
+                      (ac !f64-vec) (offm !f64-vec) (scales !f64-vec) (clo !f64-vec) (chi !f64-vec)
+                      (smap !i64-vec) (zoff !f64-vec) (zlo !f64-vec) (zhi !f64-vec) (slot-to-row !i64-vec)
+                      (n i64) (dim i64) (nu i64) (horizon i64) (k i64) (i i64) (r i64) (zi i64)) -> ConstraintSet
+    (cond
+      ((fx>= k horizon)
+       (finish-c-block r zi ac offm scales clo chi smap zoff zlo zhi slot-to-row dim horizon))
+      ((fx>= i dim)
+       (fill-c-block mat omat lo hi ac offm scales clo chi smap zoff zlo zhi slot-to-row
+         n dim nu horizon (fx+ k 1) 0 r zi))
+      ((not (has-bound? lo hi i))
+       (fill-c-block mat omat lo hi ac offm scales clo chi smap zoff zlo zhi slot-to-row
+         n dim nu horizon k (fx+ i 1) r zi))
+      (t (let* ((q (fx+ (fx* k dim) i))
+                (nm (row-norm2 mat (fx* q nu) 0 nu 0.0)))
+           (if (f64> nm 1e-15)
+             (let ((sc (f64/ 1.0 nm)))
+               (fill-c-block mat omat lo hi
+                 (copy-scaled-row mat ac (fx* q nu) (fx* r nu) sc 0 nu)
+                 (copy-scaled-row omat offm (fx* q n) (fx* r n) 1.0 0 n)
+                 (f64-vec-set scales r sc)
+                 (f64-vec-set clo r (f64-vec-ref lo i))
+                 (f64-vec-set chi r (f64-vec-ref hi i))
+                 (i64-vec-set smap r r) zoff zlo zhi (i64-vec-set slot-to-row q r)
+                 n dim nu horizon k (fx+ i 1) (fx+ r 1) zi))
+             (fill-c-block mat omat lo hi ac offm scales clo chi smap
+               (copy-scaled-row omat zoff (fx* q n) (fx* zi n) 1.0 0 n)
+               (f64-vec-set zlo zi (f64-vec-ref lo i))
+               (f64-vec-set zhi zi (f64-vec-ref hi i))
+               slot-to-row n dim nu horizon k (fx+ i 1) r (fx+ zi 1)))))))
+
+  ;; Assembles all row-normalized input and state box constraints plus zero-norm checks in pre-stabilized coordinates.
+  (def- build-constraints ((uv f64-vec) (ux f64-vec) (sv f64-vec) (sx f64-vec)
+                           (umin f64-vec) (umax f64-vec) (xmin f64-vec) (xmax f64-vec)
+                           (n i64) (m i64) (nu i64) (horizon i64) (mc i64)) -> (r/Result ConstraintSet str)
+    (let* ((uc (count-block-c uv umin umax m nu horizon 0 0 0 0))
+           (xc (count-block-c sv xmin xmax n nu horizon 0 0 0 0))
+           (nc (fx+ (car uc) (car xc)))
+           (nz (fx+ (cdr uc) (cdr xc)))
+           (ac-cells (cn/ctrl-checked-mul nc nu mc))
+           (off-cells (cn/ctrl-checked-mul nc n mc))
+           (zoff-cells (cn/ctrl-checked-mul nz n mc)))
+      (if (or (fx< ac-cells 0) (fx< off-cells 0) (fx< zoff-cells 0))
+        (r/Err "control: MPC constraint matrix exceeds max-cells")
+        (let* ((ucs (fill-c-block uv ux umin umax
+                      (f64-vec-make ac-cells 0.0) (f64-vec-make off-cells 0.0) (f64-vec-make nc 0.0)
+                      (f64-vec-make nc 0.0) (f64-vec-make nc 0.0) (i64-vec-make nc 0)
+                      (f64-vec-make zoff-cells 0.0) (f64-vec-make nz 0.0) (f64-vec-make nz 0.0)
+                      (i64-vec-make (fx* horizon m) -1) n m nu horizon 0 0 0 0))
+               (full (fill-c-block sv sx xmin xmax
+                       (f64-vec-scale (constraintset-ac ucs) 1.0)
+                       (f64-vec-scale (constraintset-off-mat ucs) 1.0)
+                       (f64-vec-scale (constraintset-scales ucs) 1.0)
+                       (f64-vec-scale (constraintset-c-lo ucs) 1.0)
+                       (f64-vec-scale (constraintset-c-hi ucs) 1.0)
+                       (i64-vec-copy (constraintset-shift-map ucs) (i64-vec-make nc 0) 0 nc)
+                       (f64-vec-scale (constraintset-z-off ucs) 1.0)
+                       (f64-vec-scale (constraintset-z-lo ucs) 1.0)
+                       (f64-vec-scale (constraintset-z-hi ucs) 1.0)
+                       (i64-vec-make (fx* horizon n) -1) n n nu horizon 0 0
+                       (constraintset-nc ucs) (constraintset-nz ucs))))
+          (r/Ok full)))))
+
+  ;; Sums the diagonal entries of square matrix H (nu x nu).
+  (def- trace-loop ((h f64-vec) (nu i64) (i i64) (acc f64)) -> f64
+    (if (fx>= i nu) acc (trace-loop h nu (fx+ i 1) (f64+ acc (f64-vec-ref h (fx+ (fx* i nu) i))))))
+
+  ;; Builds ADMM KKT matrix M = Hs + sigma * I + rho * Ac^T Ac.
+  (def- build-kkt ((hs f64-vec) (gram f64-vec) (sigma f64) (rho f64) (out !f64-vec)
+                   (nu i64) (i i64) (j i64) (idx i64)) -> f64-vec
+    (cond
+      ((fx>= i nu) out)
+      ((fx>= j nu) (build-kkt hs gram sigma rho out nu (fx+ i 1) 0 idx))
+      (t (let ((v (f64+ (f64-vec-ref hs idx)
+                    (f64+ (if (fx= i j) sigma 0.0) (f64* rho (f64-vec-ref gram idx))))))
+           (build-kkt hs gram sigma rho (f64-vec-set out idx v) nu i (fx+ j 1) (fx+ idx 1))))))
+
+  ;; Resolves terminal cost P_N and pre-stabilizing feedback gain K (exact DARE when p-term is nil).
+  (def- resolve-prestab ((a f64-vec) (b f64-vec) (q f64-vec) (r f64-vec) (p-term (? f64-vec))
+                         (n i64) (m i64) (limits ss/ControlLimits)) -> (r/Result PrestabInfo str)
+    (cond
+      ((null p-term)
+       (match (lqr/ctrl-dare a b q r n m limits)
+         ((r/Err e) (r/Err (cat "control: MPC terminal DARE failed: " e)))
+         ((r/Ok dr)
+          (let* ((pn (lqr/dareresult-p dr))
+                 (kg (lqr/dareresult-k dr))
+                 (sblk (cn/mat-symmetrize (cn/mat-add r (cn/mat-t-mul b (cn/mat-mul pn b n n m) m n m)) m)))
+            (r/Ok (make-prestabinfo pn kg sblk t))))))
+      ((not (and (fx= (f64-vec-len p-term) (fx* n n)) (cn/is-psd? p-term n)))
+       (r/Err "control: MPC terminal cost P_N must be n x n symmetric PSD"))
+      (t
+       (let ((pt (cn/mat-symmetrize p-term n)))
+         (match (lqr/ctrl-dare a b q r n m limits)
+           ((r/Ok dr) (r/Ok (make-prestabinfo pt (lqr/dareresult-k dr) (f64-vec-make 0 0.0) nil)))
+           ((r/Err _) (r/Ok (make-prestabinfo pt (f64-vec-make (fx* m n) 0.0) (f64-vec-make 0 0.0) nil))))))))
+
+  ;; Prepares and pre-factors a pre-stabilized, cost-scaled box-constrained linear MPC problem.
+  (def ctrl-mpc-prepare ((a f64-vec) (b f64-vec) (q f64-vec) (r f64-vec) (p-term (? f64-vec))
+                         (u-min f64-vec) (u-max f64-vec) (x-min f64-vec) (x-max f64-vec)
+                         (n int) (m int) (horizon int) (limits ss/ControlLimits)) -> (r/Result MpcProblem str)
+    (if (not (ss/ctrl-check-limits limits))
+      (r/Err "control: invalid ControlLimits")
+      (let ((ms (cn/ctrl-lane (ss/controllimits-max-states limits)))
+            (mi (cn/ctrl-lane (ss/controllimits-max-inputs limits)))
+            (mh (cn/ctrl-lane (ss/controllimits-max-horizon limits)))
+            (mc (cn/ctrl-lane (ss/controllimits-max-cells limits))))
+        (cond
+          ((not (cn/ctrl-bounded-int? n 1 ms)) (r/Err "control: state dimension n out of bounds"))
+          ((not (cn/ctrl-bounded-int? m 1 mi)) (r/Err "control: input dimension m out of bounds"))
+          ((not (cn/ctrl-bounded-int? horizon 1 mh)) (r/Err "control: MPC horizon out of bounds"))
+          (t (let* ((ni (cn/ctrl-lane n)) (mi0 (cn/ctrl-lane m)) (hi (cn/ctrl-lane horizon))
+                    (nn (cn/ctrl-checked-mul ni ni mc))
+                    (nm (cn/ctrl-checked-mul ni mi0 mc))
+                    (mm (cn/ctrl-checked-mul mi0 mi0 mc))
+                    (nu (cn/ctrl-checked-mul hi mi0 mc))
+                    (nx (cn/ctrl-checked-mul hi ni mc))
+                    (nu2 (cn/ctrl-checked-mul nu nu mc))
+                    (nxn (cn/ctrl-checked-mul nx ni mc))
+                    (nxnu (cn/ctrl-checked-mul nx nu mc)))
+               (cond
+                 ((or (fx< nn 0) (fx< nm 0) (fx< mm 0) (fx< nu 0) (fx< nx 0) (fx< nu2 0) (fx< nxn 0) (fx< nxnu 0))
+                  (r/Err "control: MPC condensed matrices exceed max-cells"))
+                 ((not (and (fx= (f64-vec-len a) nn) (fx= (f64-vec-len b) nm)
+                            (fx= (f64-vec-len q) nn) (fx= (f64-vec-len r) mm)))
+                  (r/Err "control: MPC system/cost buffer length mismatch"))
+                 ((not (and (fx= (f64-vec-len u-min) mi0) (fx= (f64-vec-len u-max) mi0)
+                            (fx= (f64-vec-len x-min) ni) (fx= (f64-vec-len x-max) ni)))
+                  (r/Err "control: MPC bounds vector length mismatch"))
+                 ((not (and (cn/ctrl-vec-finite? a) (cn/ctrl-vec-finite? b)))
+                  (r/Err "control: MPC dynamics contain NaN or Inf"))
+                 ((not (and (bounds-ok? u-min u-max 0 mi0) (bounds-ok? x-min x-max 0 ni)))
+                  (r/Err "control: MPC bounds invalid (NaN or lo > hi)"))
+                 ((not (cn/is-psd? q ni)) (r/Err "control: MPC Q must be symmetric PSD"))
+                 (t (match (cn/chol-factor r mi0)
+                      ((r/Err _) (r/Err "control: MPC R must be symmetric SPD"))
+                      ((r/Ok _lr)
+                       (let ((qsym (cn/mat-symmetrize q ni))
+                             (rsym (cn/mat-symmetrize r mi0)))
+                         (match (resolve-prestab a b qsym rsym p-term ni mi0 limits)
+                           ((r/Err e) (r/Err e))
+                           ((r/Ok pi)
+                            (build-mpc-problem ni mi0 hi nu nx nu2 nxn nxnu mc a b qsym rsym
+                              u-min u-max x-min x-max pi))))))))))))))
+
+  ;; Builds pre-stabilized condensed matrices, applies scalar cost scaling, and pre-factors Hs and M.
+  (def- build-mpc-problem ((n i64) (m i64) (hi i64) (nu i64) (nx i64) (nu2 i64) (nxn i64) (nxnu i64) (mc i64)
+                           (a f64-vec) (b f64-vec) (q f64-vec) (r f64-vec)
+                           (umin f64-vec) (umax f64-vec) (xmin f64-vec) (xmax f64-vec)
+                           (pi PrestabInfo)) -> (r/Result MpcProblem str)
+    (let* ((pt (prestabinfo-p-term pi))
+           (kg (prestabinfo-k-gain pi))
+           (ex? (prestabinfo-exact-dare pi))
+           (acl (cn/mat-sub a (cn/mat-mul b kg n m n)))
+           ((z f64-vec) (f64-vec-make 0 0.0)))
+      (match (build-powers acl b (cn/mat-eye n) (f64-vec-make nxn 0.0) (vec-make hi z) n m hi 0)
+        ((r/Err e) (r/Err e))
+        ((r/Ok ps)
+         (let* ((sx (car ps))
+                (sv (fill-sv (cdr ps) (f64-vec-make nxnu 0.0) n m nu hi 0 0))
+                (ux (build-ux kg sx (f64-vec-make (fx* nu n) 0.0) n m hi 0))
+                (uv (build-uv kg sv (f64-vec-scale (cn/mat-eye nu) 1.0) n m nu hi 0))
+                (hv (if ex?
+                      (build-exact-hv (prestabinfo-s-blk pi) (f64-vec-make nu2 0.0) m nu hi 0)
+                      (let* ((wu (apply-blkdiag q pt sv (f64-vec-make nxnu 0.0) n nu hi 0))
+                             (ru (apply-blkdiag r r uv (f64-vec-make nu2 0.0) m nu hi 0)))
+                        (cn/mat-symmetrize (cn/mat-add (cn/mat-t-mul uv ru nu nu nu) (cn/mat-t-mul sv wu nu nx nu)) nu))))
+                (fv (if ex?
+                      (f64-vec-make (fx* nu n) 0.0)
+                      (let* ((wx (apply-blkdiag q pt sx (f64-vec-make nxn 0.0) n n hi 0))
+                             (rx (apply-blkdiag r r ux (f64-vec-make (fx* nu n) 0.0) m n hi 0)))
+                        (cn/mat-add (cn/mat-t-mul uv rx nu nu n) (cn/mat-t-mul sv wx nu nx n)))))
+                (avg-d (f64/ (trace-loop hv nu 0 0.0) (f64 nu))))
+           (if (not (and (cn/ctrl-vec-finite? hv) (cn/ctrl-vec-finite? fv) (ffin? avg-d) (f64> avg-d 0.0)))
+             (r/Err "control: MPC condensed Hessian overflowed or degenerate")
+             (let* ((cc (f64/ 1.0 avg-d))
+                    (hs (cn/mat-symmetrize (cn/mat-scale hv cc) nu))
+                    (fs (cn/mat-scale fv cc)))
+               (match (cn/chol-factor hs nu)
+                 ((r/Err e) (r/Err (cat "control: MPC Hessian not SPD: " e)))
+                 ((r/Ok lh)
+                  (match (build-constraints uv ux sv sx umin umax xmin xmax n m nu hi mc)
+                    ((r/Err e) (r/Err e))
+                    ((r/Ok cs)
+                     (finish-prepare n m hi nu ex? a b q r pt sx sv ux uv hs fs lh cs))))))))))))
+
+  ;; Pre-factors the ADMM KKT matrix M = Hs + sigma*I + rho * Ac^T Ac and constructs MpcProblem.
+  (def- finish-prepare ((n i64) (m i64) (hi i64) (nu i64) (ex? bool)
+                        (a f64-vec) (b f64-vec) (q f64-vec) (r f64-vec) (pt f64-vec)
+                        (sx f64-vec) (sv f64-vec) (ux f64-vec) (uv f64-vec)
+                        (hs f64-vec) (fs f64-vec) (lh f64-vec) (cs ConstraintSet)) -> (r/Result MpcProblem str)
+    (let* ((nc (constraintset-nc cs))
+           (ac (constraintset-ac cs))
+           (gram (if (fx= nc 0)
+                   (f64-vec-make (fx* nu nu) 0.0)
+                   (cn/mat-symmetrize (cn/mat-t-mul ac ac nu nc nu) nu)))
+           (trh (trace-loop hs nu 0 0.0))
+           (rho0 (if (fx= nc 0) 1.0 (clamp-box (f64/ trh (f64 nc)) 0.05 1e4)))
+           (mmat (build-kkt hs gram 1e-6 rho0 (f64-vec-make (fx* nu nu) 0.0) nu 0 0 0)))
+      (if (not (cn/ctrl-vec-finite? mmat))
+        (r/Err "control: MPC KKT matrix overflowed")
+        (match (cn/chol-factor mmat nu)
+          ((r/Err e) (r/Err (cat "control: MPC KKT Cholesky failed: " e)))
+          ((r/Ok lm)
+           (let ((act (if (fx= nc 0) (f64-vec-make 0 0.0) (cn/mat-trans ac nc nu)))
+                 (lmt (cn/mat-trans lm nu nu)))
+             (r/Ok (make-mpcproblem n m hi nu nc ex? a b q r pt sx sv ux uv hs fs lh
+                     ac act gram (constraintset-off-mat cs) (constraintset-scales cs)
+                     (constraintset-c-lo cs) (constraintset-c-hi cs) (constraintset-shift-map cs)
+                     (constraintset-z-off cs) (constraintset-z-lo cs) (constraintset-z-hi cs)
+                     (constraintset-nz cs) rho0 lm lmt))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Online zero-alloc warm-started ADMM with OSQP relative tolerances & Farkas
+  ;; ---------------------------------------------------------------------------
+
+  ;; Checks zero-norm uncontrollable constraint rows against offset z-off * x0.
+  (def- check-z-rows ((zvals f64-vec) (zlo f64-vec) (zhi f64-vec) (i i64) (nz i64)) -> bool
+    (if (fx>= i nz)
+      t
+      (let ((v (f64-vec-ref zvals i)))
+        (if (and (num/f64-ge v (f64- (f64-vec-ref zlo i) 1e-12))
+                 (num/f64-le v (f64+ (f64-vec-ref zhi i) 1e-12)))
+          (check-z-rows zvals zlo zhi (fx+ i 1) nz)
+          nil))))
+
+  ;; Computes scaled constraint bounds [lo_sc, hi_sc] shifted by free offset off = Off * x0, rejecting invalid overflow.
+  (def- build-step-bounds ((off f64-vec) (scales f64-vec) (clo f64-vec) (chi f64-vec)
+                           (lsc !f64-vec) (hsc !f64-vec) (i i64) (nc i64)) -> (r/Result (pair f64-vec f64-vec) str)
+    (if (fx>= i nc)
+      (r/Ok (cons lsc hsc))
+      (let* ((oi (f64-vec-ref off i))
+             (sc (f64-vec-ref scales i))
+             (ci-lo (f64-vec-ref clo i))
+             (ci-hi (f64-vec-ref chi i))
+             (lo (f64* sc (f64- ci-lo oi)))
+             (hi (f64* sc (f64- ci-hi oi))))
+        (if (or (not (f64= lo lo)) (not (f64= hi hi)) (f64> lo hi)
+                (f64= lo (f64/ 1.0 0.0)) (f64= hi (f64/ -1.0 0.0)))
+          (r/Err "control: MPC scaled constraint bounds overflowed")
+          (build-step-bounds off scales clo chi (f64-vec-set lsc i lo) (f64-vec-set hsc i hi) (fx+ i 1) nc)))))
+
+  ;; Computes unscaled primal box violation max_r |av[r] - proj(av[r])| / scales[r].
+  (def- box-viol ((av f64-vec) (lsc f64-vec) (hsc f64-vec) (scales f64-vec) (i i64) (nc i64) (mx f64)) -> f64
+    (if (fx>= i nc)
+      mx
+      (let* ((v (f64-vec-ref av i))
+             (pv (clamp-box v (f64-vec-ref lsc i) (f64-vec-ref hsc i)))
+             (err (f64/ (fabs (f64- v pv)) (f64-vec-ref scales i))))
+        (box-viol av lsc hsc scales (fx+ i 1) nc (fmax mx err)))))
+
+  ;; Rescales rho using OSQP normalized primal/dual residual ratio and re-factors KKT M.
+  (def- maybe-adapt-rho ((prob MpcProblem) (rho f64) (lm f64-vec) (lmt f64-vec)
+                         (rp-n f64) (rd-n f64) (nu i64)) -> (pair f64 (pair f64-vec f64-vec))
+    (let* ((ratio (f64sqrt (f64/ (fmax rp-n 1e-15) (fmax rd-n 1e-15))))
+           (cand (clamp-box (f64* rho ratio) 1e-6 1e6)))
+      (if (or (f64> cand (f64* 2.5 rho)) (f64< cand (f64* 0.4 rho)))
+        (let ((mmat (build-kkt (mpcproblem-hs prob) (mpcproblem-ac-gram prob) 1e-6 cand
+                      (f64-vec-make (fx* nu nu) 0.0) nu 0 0 0)))
+          (match (cn/chol-factor mmat nu)
+            ((r/Err _) (cons rho (cons lm lmt)))
+            ((r/Ok lm2) (cons cand (cons lm2 (cn/mat-trans lm2 nu nu))))))
+        (cons rho (cons lm lmt)))))
+
+  ;; Stage 1: fills ws[ow+i] = rho*ws[oz+i] - ws[oy+i] in place (used at startup and after adaptive rho), then enters Stage 2.
+  (def- admm-s1 ((ctx AdmmCtx) (ws !f64-vec) (it i64) (i i64)) -> (r/Result AdmmOut str)
+    (let ((nc (admmctx-nc ctx)) (oz (admmctx-oz ctx)) (oy (admmctx-oy ctx)) (ow (admmctx-ow ctx)))
+      (if (fx>= i nc)
+        (admm-s2 ctx ws (admmctx-act ctx) it 0 0 0 0.0)
+        (let ((val (f64- (f64* (admmctx-rho ctx) (f64-vec-ref ws (fx+ oz i))) (f64-vec-ref ws (fx+ oy i)))))
+          (admm-s1 ctx (f64-vec-set ws (fx+ ow i) val) it (fx+ i 1))))))
+
+  ;; Stage 2: computes vt[j] = 1e-6*v[j] - gs[j] + (Ac^T * w)[j] in place with hoisted act and zero spills.
+  (def- admm-s2 ((ctx AdmmCtx) (ws !f64-vec) (act f64-vec) (it i64)
+                 (j i64) (roff i64) (k i64) (acc f64)) -> (r/Result AdmmOut str)
+    (let ((nc (admmctx-nc ctx)) (ow (admmctx-ow ctx)))
+      (cond
+        ((fx>= j (admmctx-nu ctx)) (admm-s3-fwd ctx ws (admmctx-lm ctx) it 0 0 0 0.0))
+        ((fx<= (fx+ k 4) nc)
+         (let* ((rk (fx+ roff k)) (wk (fx+ ow k))
+                (a0 (f64+ acc (f64* (f64-vec-ref act rk) (f64-vec-ref ws wk))))
+                (a1 (f64+ a0 (f64* (f64-vec-ref act (fx+ rk 1)) (f64-vec-ref ws (fx+ wk 1)))))
+                (a2 (f64+ a1 (f64* (f64-vec-ref act (fx+ rk 2)) (f64-vec-ref ws (fx+ wk 2)))))
+                (a3 (f64+ a2 (f64* (f64-vec-ref act (fx+ rk 3)) (f64-vec-ref ws (fx+ wk 3))))))
+           (admm-s2 ctx ws act it j roff (fx+ k 4) a3)))
+        ((fx< k nc)
+         (let ((a0 (f64+ acc (f64* (f64-vec-ref act (fx+ roff k)) (f64-vec-ref ws (fx+ ow k))))))
+           (admm-s2 ctx ws act it j roff (fx+ k 1) a0)))
+        (t (let ((nu (admmctx-nu ctx))
+                 (rhs (f64+ (f64- (f64* 1e-6 (f64-vec-ref ws j)) (f64-vec-ref (admmctx-gs ctx) j)) acc)))
+             (admm-s2 ctx (f64-vec-set ws (fx+ nu j) rhs) act it (fx+ j 1) (fx+ roff nc) 0 0.0))))))
+
+  ;; Stage 3a: in-place Cholesky forward substitution L * vt = rhs on ws[nu..2*nu-1] with hoisted lm.
+  (def- admm-s3-fwd ((ctx AdmmCtx) (ws !f64-vec) (lm f64-vec) (it i64)
+                     (i i64) (roff i64) (k i64) (acc f64)) -> (r/Result AdmmOut str)
+    (let ((nu (admmctx-nu ctx)))
+      (cond
+        ((fx>= i nu)
+         (let ((last (fx- nu 1)))
+           (admm-s3-bwd ctx ws (admmctx-lmt ctx) it last (fx* last nu) nu 0.0)))
+        ((fx<= (fx+ k 4) i)
+         (let* ((rk (fx+ roff k)) (vk (fx+ nu k))
+                (a0 (f64+ acc (f64* (f64-vec-ref lm rk) (f64-vec-ref ws vk))))
+                (a1 (f64+ a0 (f64* (f64-vec-ref lm (fx+ rk 1)) (f64-vec-ref ws (fx+ vk 1)))))
+                (a2 (f64+ a1 (f64* (f64-vec-ref lm (fx+ rk 2)) (f64-vec-ref ws (fx+ vk 2)))))
+                (a3 (f64+ a2 (f64* (f64-vec-ref lm (fx+ rk 3)) (f64-vec-ref ws (fx+ vk 3))))))
+           (admm-s3-fwd ctx ws lm it i roff (fx+ k 4) a3)))
+        ((fx< k i)
+         (let ((a0 (f64+ acc (f64* (f64-vec-ref lm (fx+ roff k)) (f64-vec-ref ws (fx+ nu k))))))
+           (admm-s3-fwd ctx ws lm it i roff (fx+ k 1) a0)))
+        (t (let* ((vi (fx+ nu i))
+                  (val (f64/ (f64- (f64-vec-ref ws vi) acc) (f64-vec-ref lm (fx+ roff i)))))
+             (admm-s3-fwd ctx (f64-vec-set ws vi val) lm it (fx+ i 1) (fx+ roff nu) 0 0.0))))))
+
+  ;; Stage 3b: in-place Cholesky backward substitution L^T * vt = vt via hoisted contiguous lmt rows.
+  (def- admm-s3-bwd ((ctx AdmmCtx) (ws !f64-vec) (lmt f64-vec) (it i64)
+                     (i i64) (roff i64) (k i64) (acc f64)) -> (r/Result AdmmOut str)
+    (let ((nu (admmctx-nu ctx)))
+      (cond
+        ((fx< i 0) (admm-s4-v ctx ws it 0))
+        ((fx<= (fx+ k 4) nu)
+         (let* ((rk (fx+ roff k)) (vk (fx+ nu k))
+                (a0 (f64+ acc (f64* (f64-vec-ref lmt rk) (f64-vec-ref ws vk))))
+                (a1 (f64+ a0 (f64* (f64-vec-ref lmt (fx+ rk 1)) (f64-vec-ref ws (fx+ vk 1)))))
+                (a2 (f64+ a1 (f64* (f64-vec-ref lmt (fx+ rk 2)) (f64-vec-ref ws (fx+ vk 2)))))
+                (a3 (f64+ a2 (f64* (f64-vec-ref lmt (fx+ rk 3)) (f64-vec-ref ws (fx+ vk 3))))))
+           (admm-s3-bwd ctx ws lmt it i roff (fx+ k 4) a3)))
+        ((fx< k nu)
+         (let ((a0 (f64+ acc (f64* (f64-vec-ref lmt (fx+ roff k)) (f64-vec-ref ws (fx+ nu k))))))
+           (admm-s3-bwd ctx ws lmt it i roff (fx+ k 1) a0)))
+        (t (let* ((vi (fx+ nu i))
+                  (val (f64/ (f64- (f64-vec-ref ws vi) acc) (f64-vec-ref lmt (fx+ roff i)))))
+             (admm-s3-bwd ctx (f64-vec-set ws vi val) lmt it (fx- i 1) (fx- roff nu) i 0.0))))))
+
+  ;; Stage 4: over-relaxation v[j] = 1.6*vt[j] - 0.6*v[j] in place inside ws.
+  (def- admm-s4-v ((ctx AdmmCtx) (ws !f64-vec) (it i64) (j i64)) -> (r/Result AdmmOut str)
+    (let ((nu (admmctx-nu ctx)))
+      (if (fx>= j nu)
+        (let* ((it1 (fx+ it 1)) (save-dy (and (fx>= it1 25) (fx= (fxmod it1 25) 0))))
+          (admm-s5-zy ctx ws (admmctx-ac ctx) it save-dy 0 0 0 0.0))
+        (let ((nv (f64+ (f64* 1.6 (f64-vec-ref ws (fx+ nu j))) (f64* -0.6 (f64-vec-ref ws j)))))
+          (admm-s4-v ctx (f64-vec-set ws j nv) it (fx+ j 1))))))
+
+  ;; Stage 5: fused (Ac * vt)_i, box projection z_i, dual update y_i, and next-iter w_i = rho*z_i - y_i in place.
+  (def- admm-s5-zy ((ctx AdmmCtx) (ws !f64-vec) (ac f64-vec) (it i64) (save-dy bool)
+                    (i i64) (roff i64) (k i64) (acc f64)) -> (r/Result AdmmOut str)
+    (let ((nu (admmctx-nu ctx)))
+      (cond
+        ((fx>= i (admmctx-nc ctx))
+         (let ((it1 (fx+ it 1)))
+           (if (or (fx= it1 (admmctx-max-it ctx)) (fx= (fxmod it1 5) 0) (fx<= it1 3))
+             (admm-chk-p ctx ws ac it1 0 0 0 0.0 0.0 1.0 t)
+             (admm-s2 ctx ws (admmctx-act ctx) it1 0 0 0 0.0))))
+        ((fx<= (fx+ k 4) nu)
+         (let* ((rk (fx+ roff k)) (vk (fx+ nu k))
+                (a0 (f64+ acc (f64* (f64-vec-ref ac rk) (f64-vec-ref ws vk))))
+                (a1 (f64+ a0 (f64* (f64-vec-ref ac (fx+ rk 1)) (f64-vec-ref ws (fx+ vk 1)))))
+                (a2 (f64+ a1 (f64* (f64-vec-ref ac (fx+ rk 2)) (f64-vec-ref ws (fx+ vk 2)))))
+                (a3 (f64+ a2 (f64* (f64-vec-ref ac (fx+ rk 3)) (f64-vec-ref ws (fx+ vk 3))))))
+           (admm-s5-zy ctx ws ac it save-dy i roff (fx+ k 4) a3)))
+        ((fx< k nu)
+         (let ((a0 (f64+ acc (f64* (f64-vec-ref ac (fx+ roff k)) (f64-vec-ref ws (fx+ nu k))))))
+           (admm-s5-zy ctx ws ac it save-dy i roff (fx+ k 1) a0)))
+        (t (let* ((zi-idx (fx+ (admmctx-oz ctx) i))
+                  (yi-idx (fx+ (admmctx-oy ctx) i))
+                  (wi-idx (fx+ (admmctx-ow ctx) i))
+                  (zi (f64-vec-ref ws zi-idx))
+                  (yi (f64-vec-ref ws yi-idx))
+                  (rho (admmctx-rho ctx))
+                  (zhat (f64+ (f64* 1.6 acc) (f64* -0.6 zi)))
+                  (znew (clamp-box (f64+ zhat (f64* (admmctx-inv-rho ctx) yi))
+                          (f64-vec-ref (admmctx-lsc ctx) i) (f64-vec-ref (admmctx-hsc ctx) i)))
+                  (dd (f64* rho (f64- zhat znew)))
+                  (ynew (f64+ yi dd))
+                  (wnew (f64- (f64* rho znew) ynew))
+                  ((ws1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set ws zi-idx znew) yi-idx ynew) wi-idx wnew))
+                  ((ws2 !f64-vec) (if save-dy (f64-vec-set ws1 (fx+ (admmctx-ody ctx) i) dd) ws1)))
+             (admm-s5-zy ctx ws2 ac it save-dy (fx+ i 1) (fx+ roff nu) 0 0.0))))))
+
+  ;; Copies a length-cnt slice from frozen workspace ws[off..] into a fresh output f64-vec.
+  (def- copy-ws-slice ((ws f64-vec) (off i64) (out !f64-vec) (i i64) (cnt i64)) -> f64-vec
+    (if (fx>= i cnt) out (copy-ws-slice ws off (f64-vec-set out i (f64-vec-ref ws (fx+ off i))) (fx+ i 1) cnt)))
+
+  ;; Packages converged (v, z, y) out of the packed ADMM workspace into AdmmOut.
+  (def- finish-admm ((ctx AdmmCtx) (ws f64-vec) (rp f64) (rd-n f64) (it1 i64)) -> (r/Result AdmmOut str)
+    (let ((nu (admmctx-nu ctx)) (nc (admmctx-nc ctx)))
+      (r/Ok (make-admmout
+              (copy-ws-slice ws 0 (f64-vec-make nu 0.0) 0 nu)
+              (copy-ws-slice ws (admmctx-oz ctx) (f64-vec-make nc 0.0) 0 nc)
+              (copy-ws-slice ws (admmctx-oy ctx) (f64-vec-make nc 0.0) 0 nc)
+              rp rd-n it1))))
+
+  ;; Check stage A: computes unscaled primal residual rp and OSQP primal norm scale ps in place.
+  (def- admm-chk-p ((ctx AdmmCtx) (ws !f64-vec) (ac f64-vec) (it1 i64) (i i64) (roff i64) (k i64)
+                    (acc f64) (rp f64) (ps f64) (fin bool)) -> (r/Result AdmmOut str)
+    (let ((nu (admmctx-nu ctx)))
+      (cond
+        ((fx>= i (admmctx-nc ctx))
+         (if (not fin)
+           (r/Err "control: MPC ADMM iterate diverged")
+           (admm-chk-d-hv ctx ws (admmctx-hs ctx) it1 0 0 0 0.0 rp ps 0.0 1.0 t)))
+        ((fx<= (fx+ k 4) nu)
+         (let* ((rk (fx+ roff k))
+                (a0 (f64+ acc (f64* (f64-vec-ref ac rk) (f64-vec-ref ws k))))
+                (a1 (f64+ a0 (f64* (f64-vec-ref ac (fx+ rk 1)) (f64-vec-ref ws (fx+ k 1)))))
+                (a2 (f64+ a1 (f64* (f64-vec-ref ac (fx+ rk 2)) (f64-vec-ref ws (fx+ k 2)))))
+                (a3 (f64+ a2 (f64* (f64-vec-ref ac (fx+ rk 3)) (f64-vec-ref ws (fx+ k 3))))))
+           (admm-chk-p ctx ws ac it1 i roff (fx+ k 4) a3 rp ps fin)))
+        ((fx< k nu)
+         (let ((a0 (f64+ acc (f64* (f64-vec-ref ac (fx+ roff k)) (f64-vec-ref ws k)))))
+           (admm-chk-p ctx ws ac it1 i roff (fx+ k 1) a0 rp ps fin)))
+        (t (let* ((zi (f64-vec-ref ws (fx+ (admmctx-oz ctx) i)))
+                  (yi (f64-vec-ref ws (fx+ (admmctx-oy ctx) i)))
+                  (sc (f64-vec-ref (admmctx-scales ctx) i))
+                  (pv (clamp-box acc (f64-vec-ref (admmctx-lsc ctx) i) (f64-vec-ref (admmctx-hsc ctx) i)))
+                  (e1 (f64/ (fabs (f64- acc pv)) sc))
+                  (e2 (f64/ (fabs (f64- acc zi)) sc))
+                  (s1 (f64/ (fmax (fabs acc) (fabs zi)) sc))
+                  (ok (and fin (ffin? acc) (ffin? zi) (ffin? yi))))
+             (admm-chk-p ctx ws ac it1 (fx+ i 1) (fx+ roff nu) 0 0.0
+               (fmax rp (fmax e1 e2)) (fmax ps s1) ok))))))
+
+  ;; Check stage B1: computes (Hs * v)_j and passes it to B2 to add gs_j + (Ac^T * y)_j and update OSQP dual scale.
+  (def- admm-chk-d-hv ((ctx AdmmCtx) (ws !f64-vec) (hmat f64-vec) (it1 i64) (j i64) (hoff i64) (k i64) (acc f64)
+                       (rp f64) (ps f64) (rd f64) (ds f64) (fin bool)) -> (r/Result AdmmOut str)
+    (let ((nu (admmctx-nu ctx)))
+      (cond
+        ((fx>= j nu)
+         (let ((rp-n (f64/ rp ps)) (rd-n (f64/ rd ds)) (tol (admmctx-tol ctx)))
+           (cond
+             ((not (and fin (ffin? rp) (ffin? rd) (ffin? ps) (ffin? ds)))
+              (r/Err "control: MPC ADMM iterate diverged"))
+             ((and (not (f64> rp-n tol)) (not (f64> rd-n tol)))
+              (finish-admm ctx ws rp rd-n it1))
+             ((fx>= it1 (admmctx-max-it ctx)) (r/Err "control: MPC ADMM did not converge within max-iters"))
+             ((and (fx>= it1 25) (fx= (fxmod it1 25) 0))
+              (admm-chk-farkas ctx ws it1 rp-n rd-n 0 0.0))
+             ((and (fx>= it1 50) (fx= (fxmod it1 50) 0) (fx< (admmctx-adapts ctx) 40))
+              (admm-adapt ctx ws it1 rp-n rd-n))
+             (t (admm-s2 ctx ws (admmctx-act ctx) it1 0 0 0 0.0)))))
+        ((fx<= (fx+ k 4) nu)
+         (let* ((rk (fx+ hoff k))
+                (a0 (f64+ acc (f64* (f64-vec-ref hmat rk) (f64-vec-ref ws k))))
+                (a1 (f64+ a0 (f64* (f64-vec-ref hmat (fx+ rk 1)) (f64-vec-ref ws (fx+ k 1)))))
+                (a2 (f64+ a1 (f64* (f64-vec-ref hmat (fx+ rk 2)) (f64-vec-ref ws (fx+ k 2)))))
+                (a3 (f64+ a2 (f64* (f64-vec-ref hmat (fx+ rk 3)) (f64-vec-ref ws (fx+ k 3))))))
+           (admm-chk-d-hv ctx ws hmat it1 j hoff (fx+ k 4) a3 rp ps rd ds fin)))
+        ((fx< k nu)
+         (let ((a0 (f64+ acc (f64* (f64-vec-ref hmat (fx+ hoff k)) (f64-vec-ref ws k)))))
+           (admm-chk-d-hv ctx ws hmat it1 j hoff (fx+ k 1) a0 rp ps rd ds fin)))
+        (t (admm-chk-d-aty ctx ws (admmctx-act ctx) it1 j hoff (fx* j (admmctx-nc ctx)) 0 0.0 acc rp ps rd ds fin)))))
+
+  ;; Check stage B2: adds (Ac^T * y)_j to hv_j + gs_j and updates max dual residual rd and dual scale ds.
+  (def- admm-chk-d-aty ((ctx AdmmCtx) (ws !f64-vec) (act f64-vec) (it1 i64) (j i64) (hoff i64) (aoff i64) (k i64)
+                        (acc f64) (hvj f64) (rp f64) (ps f64) (rd f64) (ds f64) (fin bool)) -> (r/Result AdmmOut str)
+    (let ((nc (admmctx-nc ctx)) (oy (admmctx-oy ctx)))
+      (cond
+        ((fx<= (fx+ k 4) nc)
+         (let* ((rk (fx+ aoff k)) (yk (fx+ oy k))
+                (a0 (f64+ acc (f64* (f64-vec-ref act rk) (f64-vec-ref ws yk))))
+                (a1 (f64+ a0 (f64* (f64-vec-ref act (fx+ rk 1)) (f64-vec-ref ws (fx+ yk 1)))))
+                (a2 (f64+ a1 (f64* (f64-vec-ref act (fx+ rk 2)) (f64-vec-ref ws (fx+ yk 2)))))
+                (a3 (f64+ a2 (f64* (f64-vec-ref act (fx+ rk 3)) (f64-vec-ref ws (fx+ yk 3))))))
+           (admm-chk-d-aty ctx ws act it1 j hoff aoff (fx+ k 4) a3 hvj rp ps rd ds fin)))
+        ((fx< k nc)
+         (let ((a0 (f64+ acc (f64* (f64-vec-ref act (fx+ aoff k)) (f64-vec-ref ws (fx+ oy k))))))
+           (admm-chk-d-aty ctx ws act it1 j hoff aoff (fx+ k 1) a0 hvj rp ps rd ds fin)))
+        (t (let* ((gj (f64-vec-ref (admmctx-gs ctx) j))
+                  (ej (fabs (f64+ (f64+ hvj gj) acc)))
+                  (ds1 (fmax ds (fmax (fabs hvj) (fmax (fabs gj) (fabs acc)))))
+                  (ok (and fin (ffin? (f64-vec-ref ws j)) (ffin? ej))))
+             (admm-chk-d-hv ctx ws (admmctx-hs ctx) it1 (fx+ j 1) (fx+ hoff (admmctx-nu ctx)) 0 0.0
+               rp ps (fmax rd ej) ds1 ok))))))
+
+  ;; Computes ||dy||_inf in place and tests Banjac-Goulart-Stellato-Boyd Farkas primal-infeasibility certificate.
+  (def- admm-chk-farkas ((ctx AdmmCtx) (ws !f64-vec) (it1 i64) (rp-n f64) (rd-n f64)
+                         (i i64) (dnm f64)) -> (r/Result AdmmOut str)
+    (if (fx>= i (admmctx-nc ctx))
+      (if (not (f64> dnm 1e-12))
+        (if (and (fx>= it1 50) (fx= (fxmod it1 50) 0) (fx< (admmctx-adapts ctx) 40))
+          (admm-adapt ctx ws it1 rp-n rd-n)
+          (admm-s2 ctx ws (admmctx-act ctx) it1 0 0 0 0.0))
+        (admm-farkas-atdy ctx ws (admmctx-act ctx) it1 rp-n rd-n dnm 0 0 0 0.0 0.0))
+      (let ((av (fabs (f64-vec-ref ws (fx+ (admmctx-ody ctx) i)))))
+        (admm-chk-farkas ctx ws it1 rp-n rd-n (fx+ i 1) (fmax dnm av)))))
+
+  ;; Evaluates ||Ac^T * dy||_inf in place without consuming ws.
+  (def- admm-farkas-atdy ((ctx AdmmCtx) (ws !f64-vec) (act f64-vec) (it1 i64) (rp-n f64) (rd-n f64)
+                          (dnm f64) (j i64) (roff i64) (k i64) (acc f64) (mx f64)) -> (r/Result AdmmOut str)
+    (let ((nu (admmctx-nu ctx)) (nc (admmctx-nc ctx)) (ody (admmctx-ody ctx)))
+      (cond
+        ((fx>= j nu)
+         (cond
+           ((and (ffin? mx) (not (f64> mx (f64* 1e-6 dnm))))
+            (admm-farkas-sup ctx ws it1 rp-n rd-n dnm 0 0.0))
+           ((and (fx>= it1 50) (fx= (fxmod it1 50) 0) (fx< (admmctx-adapts ctx) 40))
+            (admm-adapt ctx ws it1 rp-n rd-n))
+           (t (admm-s2 ctx ws act it1 0 0 0 0.0))))
+        ((fx< k nc)
+         (let ((a0 (f64+ acc (f64* (f64-vec-ref act (fx+ roff k)) (f64-vec-ref ws (fx+ ody k))))))
+           (admm-farkas-atdy ctx ws act it1 rp-n rd-n dnm j roff (fx+ k 1) a0 mx)))
+        (t (admm-farkas-atdy ctx ws act it1 rp-n rd-n dnm (fx+ j 1) (fx+ roff nc) 0 0.0 (fmax mx (fabs acc)))))))
+
+  ;; Accumulates the Farkas support function on dy and aborts immediately when primal infeasibility is proven.
+  (def- admm-farkas-sup ((ctx AdmmCtx) (ws !f64-vec) (it1 i64) (rp-n f64) (rd-n f64)
+                         (dnm f64) (i i64) (acc f64)) -> (r/Result AdmmOut str)
+    (if (fx>= i (admmctx-nc ctx))
+      (cond
+        ((and (ffin? acc) (f64< acc (f64* -1e-6 dnm)))
+         (r/Err "control: MPC QP is primal infeasible"))
+        ((and (fx>= it1 50) (fx= (fxmod it1 50) 0) (fx< (admmctx-adapts ctx) 40))
+         (admm-adapt ctx ws it1 rp-n rd-n))
+        (t (admm-s2 ctx ws (admmctx-act ctx) it1 0 0 0 0.0)))
+      (let ((d (f64-vec-ref ws (fx+ (admmctx-ody ctx) i))))
+        (cond
+          ((f64> d 0.0)
+           (let ((hi (f64-vec-ref (admmctx-hsc ctx) i)))
+             (if (ffin? hi)
+               (admm-farkas-sup ctx ws it1 rp-n rd-n dnm (fx+ i 1) (f64+ acc (f64* hi d)))
+               (admm-farkas-sup ctx ws it1 rp-n rd-n dnm (admmctx-nc ctx) (f64/ 1.0 0.0)))))
+          ((f64< d 0.0)
+           (let ((lo (f64-vec-ref (admmctx-lsc ctx) i)))
+             (if (ffin? lo)
+               (admm-farkas-sup ctx ws it1 rp-n rd-n dnm (fx+ i 1) (f64+ acc (f64* lo d)))
+               (admm-farkas-sup ctx ws it1 rp-n rd-n dnm (admmctx-nc ctx) (f64/ 1.0 0.0)))))
+          (t (admm-farkas-sup ctx ws it1 rp-n rd-n dnm (fx+ i 1) acc))))))
+
+  ;; Adapts rho and KKT Cholesky factor if normalized primal/dual residuals stay imbalanced.
+  (def- admm-adapt ((ctx AdmmCtx) (ws !f64-vec) (it1 i64) (rp-n f64) (rd-n f64)) -> (r/Result AdmmOut str)
+    (let* ((rl (maybe-adapt-rho (admmctx-prob ctx) (admmctx-rho ctx) (admmctx-lm ctx) (admmctx-lmt ctx)
+                 rp-n rd-n (admmctx-nu ctx)))
+           (nr (car rl)) (nlm (car (cdr rl))) (nlmt (cdr (cdr rl)))
+           (ctx2 (make-admmctx (admmctx-prob ctx) (admmctx-gs ctx) (admmctx-lsc ctx) (admmctx-hsc ctx)
+                   (admmctx-ac ctx) (admmctx-act ctx) (admmctx-hs ctx) (admmctx-scales ctx)
+                   nr (f64/ 1.0 nr) nlm nlmt (admmctx-tol ctx) (admmctx-nu ctx) (admmctx-nc ctx)
+                   (admmctx-oz ctx) (admmctx-oy ctx) (admmctx-ow ctx) (admmctx-ody ctx)
+                   (admmctx-max-it ctx) (fx+ (admmctx-adapts ctx) 1))))
+      (admm-s1 ctx2 ws it1 0)))
+
+  ;; Copies src[0..cnt-1] into ws[off..off+cnt-1] in place.
+  (def- copy-into-ws ((src f64-vec) (ws !f64-vec) (off i64) (i i64) (cnt i64)) -> !f64-vec
+    (if (fx>= i cnt) ws (copy-into-ws src (f64-vec-set ws (fx+ off i) (f64-vec-ref src i)) off (fx+ i 1) cnt)))
+
+  ;; Entrypoint allocating one packed workspace once before entering zero-alloc register-resident ADMM.
+  (def- admm-run ((prob MpcProblem) (gs f64-vec) (lsc f64-vec) (hsc f64-vec)
+                  (v0 f64-vec) (z0 f64-vec) (y0 f64-vec) (tol f64) (max-it i64)) -> (r/Result AdmmOut str)
+    (let* ((nu (cn/ctrl-lane (mpcproblem-nu prob)))
+           (nc (cn/ctrl-lane (mpcproblem-nc prob)))
+           (oz (fxshl nu 1)) (oy (fx+ oz nc)) (ow (fx+ oy nc)) (ody (fx+ ow nc))
+           (rho (mpcproblem-rho prob))
+           (ctx (make-admmctx prob gs lsc hsc (mpcproblem-ac prob) (mpcproblem-act prob)
+                  (mpcproblem-hs prob) (mpcproblem-scales prob) rho (f64/ 1.0 rho)
+                  (mpcproblem-lm prob) (mpcproblem-lmt prob) tol nu nc oz oy ow ody max-it 0))
+           ((w0 !f64-vec) (copy-into-ws v0 (f64-vec-make (fx+ ody nc) 0.0) 0 0 nu))
+           ((w1 !f64-vec) (copy-into-ws z0 w0 oz 0 nc))
+           ((w2 !f64-vec) (copy-into-ws y0 w1 oy 0 nc)))
+      (admm-s1 ctx w2 0 0)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Warm-start shifting, physical objective evaluation & public step API
+  ;; ---------------------------------------------------------------------------
+
+  ;; Shifts pre-stabilized decision sequence v left by one step (m lanes), setting terminal v_{N-1} = 0.0.
+  (def- shift-v ((v f64-vec) (out !f64-vec) (m i64) (hi i64) (k i64) (j i64)) -> f64-vec
+    (cond
+      ((fx>= k hi) out)
+      ((fx>= j m) (shift-v v out m hi (fx+ k 1) 0))
+      (t (let ((val (if (fx< (fx+ k 1) hi) (f64-vec-ref v (fx+ (fx* (fx+ k 1) m) j)) 0.0)))
+           (shift-v v (f64-vec-set out (fx+ (fx* k m) j) val) m hi k (fx+ j 1))))))
+
+  ;; Shifts scaled z and y along shift-map while preserving unscaled physical primal/dual values.
+  (def- shift-zy ((z f64-vec) (y f64-vec) (scales f64-vec) (smap i64-vec)
+                  (zs !f64-vec) (ys !f64-vec) (i i64) (nc i64)) -> (pair f64-vec f64-vec)
+    (if (fx>= i nc)
+      (cons zs ys)
+      (let* ((j (i64-vec-ref smap i))
+             (si (f64-vec-ref scales i))
+             (sj (f64-vec-ref scales j)))
+        (shift-zy z y scales smap
+          (f64-vec-set zs i (f64* (f64-vec-ref z j) (f64/ si sj)))
+          (f64-vec-set ys i (f64* (f64-vec-ref y j) (f64/ sj si)))
+          (fx+ i 1) nc))))
+
+  ;; Unboxed row dot product A[ia..ia+left-1] . B[ib..ib+left-1] (6 params -> zero boxing).
+  (def- dot-slice ((a f64-vec) (b f64-vec) (ia i64) (ib i64) (left i64) (acc f64)) -> f64
+    (cond
+      ((fx>= left 4)
+       (let* ((a0 (f64+ acc (f64* (f64-vec-ref a ia) (f64-vec-ref b ib))))
+              (a1 (f64+ a0 (f64* (f64-vec-ref a (fx+ ia 1)) (f64-vec-ref b (fx+ ib 1)))))
+              (a2 (f64+ a1 (f64* (f64-vec-ref a (fx+ ia 2)) (f64-vec-ref b (fx+ ib 2)))))
+              (a3 (f64+ a2 (f64* (f64-vec-ref a (fx+ ia 3)) (f64-vec-ref b (fx+ ib 3))))))
+         (dot-slice a b (fx+ ia 4) (fx+ ib 4) (fx- left 4) a3)))
+      ((fx<= left 0) acc)
+      (t (dot-slice a b (fx+ ia 1) (fx+ ib 1) (fx- left 1)
+           (f64+ acc (f64* (f64-vec-ref a ia) (f64-vec-ref b ib)))))))
+
+  ;; Computes 0.5 * v[off..off+n-1]^T * M * v[off..off+n-1] directly in place with zero allocations.
+  (def- quad-half-row ((mat f64-vec) (v f64-vec) (off i64) (n i64) (r i64) (roff i64) (acc f64)) -> f64
+    (if (fx>= r n)
+      (f64* 0.5 acc)
+      (let ((d (dot-slice mat v roff off n 0.0)))
+        (quad-half-row mat v off n (fx+ r 1) (fx+ roff n) (f64+ acc (f64* (f64-vec-ref v (fx+ off r)) d))))))
+
+  ;; Evaluates exact physical quadratic MPC objective over (x0, u-seq, x-seq) with zero heap allocations.
+  (def- eval-phys-cost ((prob MpcProblem) (useq f64-vec) (xseq f64-vec) (n i64) (m i64)
+                        (hi i64) (k i64) (acc f64)) -> f64
+    (if (fx>= k hi)
+      acc
+      (let* ((wk (if (fx= k (fx- hi 1)) (mpcproblem-p-term prob) (mpcproblem-q prob)))
+             (cu (quad-half-row (mpcproblem-r prob) useq (fx* k m) m 0 0 0.0))
+             (cx (quad-half-row wk xseq (fx* k n) n 0 0 0.0)))
+        (eval-phys-cost prob useq xseq n m hi (fx+ k 1) (f64+ acc (f64+ cu cx))))))
+
+  ;; Computes out[r] = (A * x + B * v)[r] in one fused pass without intermediate allocations.
+  (def- mat-vec2-add ((a f64-vec) (x f64-vec) (b f64-vec) (v f64-vec) (out !f64-vec)
+                      (rows i64) (na i64) (nb i64) (r i64) (oa i64) (ob i64)) -> f64-vec
+    (if (fx>= r rows)
+      out
+      (let ((val (f64+ (dot-slice a x oa 0 na 0.0) (dot-slice b v ob 0 nb 0.0))))
+        (mat-vec2-add a x b v (f64-vec-set out r val) rows na nb (fx+ r 1) (fx+ oa na) (fx+ ob nb)))))
+
+  ;; Slices the first m lanes of u-seq as the applied receding-horizon control u0.
+  (def- slice-u0 ((u f64-vec) (out !f64-vec) (i i64) (m i64)) -> f64-vec
+    (if (fx>= i m) out (slice-u0 u (f64-vec-set out i (f64-vec-ref u i)) (fx+ i 1) m)))
+
+  ;; Packages optimal (v, z, y) into physical MpcSolution (u0, u-seq, x-seq, cost) and shifted warm start, rejecting non-finite outputs.
+  (def- build-solution ((prob MpcProblem) (x0 f64-vec) (out AdmmOut)) -> (r/Result MpcSolution str)
+    (let* ((n (cn/ctrl-lane (mpcproblem-n prob)))
+           (m (cn/ctrl-lane (mpcproblem-m prob)))
+           (hi (cn/ctrl-lane (mpcproblem-horizon prob)))
+           (nu (cn/ctrl-lane (mpcproblem-nu prob)))
+           (nc (cn/ctrl-lane (mpcproblem-nc prob)))
+           (nx (fx* hi n))
+           (v (admmout-v out))
+           (useq (mat-vec2-add (mpcproblem-ux prob) x0 (mpcproblem-uv prob) v (f64-vec-make nu 0.0) nu n nu 0 0 0))
+           (u0 (slice-u0 useq (f64-vec-make m 0.0) 0 m))
+           (xseq (mat-vec2-add (mpcproblem-sx prob) x0 (mpcproblem-sv prob) v (f64-vec-make nx 0.0) nx n nu 0 0 0))
+           (cost (eval-phys-cost prob useq xseq n m hi 0 (quad-half-row (mpcproblem-q prob) x0 0 n 0 0 0.0)))
+           (vw (shift-v v (f64-vec-make nu 0.0) m hi 0 0))
+           (zyw (shift-zy (admmout-z out) (admmout-y out) (mpcproblem-scales prob) (mpcproblem-shift-map prob)
+                  (f64-vec-make nc 0.0) (f64-vec-make nc 0.0) 0 nc)))
+      (if (and (cn/ctrl-finite? cost) (cn/ctrl-vec-finite? useq) (cn/ctrl-vec-finite? xseq)
+               (cn/ctrl-vec-finite? vw) (cn/ctrl-vec-finite? (car zyw)) (cn/ctrl-vec-finite? (cdr zyw)))
+        (r/Ok (make-mpcsolution u0 useq xseq cost (admmout-primal-res out) (admmout-dual-res out)
+                (admmout-iters out) (make-mpcwarm vw (car zyw) (cdr zyw))))
+        (r/Err "control: MPC solution overflowed"))))
+
+  ;; Clamps vector v elementwise into [lsc, hsc] for cold-start z initialization.
+  (def- clip-vec ((v f64-vec) (lsc f64-vec) (hsc f64-vec) (out !f64-vec) (i i64) (nc i64)) -> f64-vec
+    (if (fx>= i nc)
+      out
+      (clip-vec v lsc hsc
+        (f64-vec-set out i (clamp-box (f64-vec-ref v i) (f64-vec-ref lsc i) (f64-vec-ref hsc i)))
+        (fx+ i 1) nc)))
+
+  ;; Validates optional warm start and launches zero-alloc in-place ADMM.
+  (def- run-warm-admm ((prob MpcProblem) (x0 f64-vec) (gs f64-vec) (lsc f64-vec) (hsc f64-vec)
+                       (v-unc f64-vec) (av-unc f64-vec) (warm (? MpcWarm)) (tol f64) (max-it i64))
+      -> (r/Result MpcSolution str)
+    (let ((nu (cn/ctrl-lane (mpcproblem-nu prob)))
+          (nc (cn/ctrl-lane (mpcproblem-nc prob))))
+      (if (null warm)
+        (let ((z0 (clip-vec av-unc lsc hsc (f64-vec-make nc 0.0) 0 nc))
+              (y0 (f64-vec-make nc 0.0)))
+          (match (admm-run prob gs lsc hsc v-unc z0 y0 tol max-it)
+            ((r/Err e) (r/Err e))
+            ((r/Ok out) (build-solution prob x0 out))))
+        (let ((wv (mpcwarm-u warm)) (wz (mpcwarm-z warm)) (wy (mpcwarm-y warm)))
+          (if (not (and (fx= (f64-vec-len wv) nu) (fx= (f64-vec-len wz) nc) (fx= (f64-vec-len wy) nc)
+                        (cn/ctrl-vec-finite? wv) (cn/ctrl-vec-finite? wz) (cn/ctrl-vec-finite? wy)))
+            (r/Err "control: invalid MPC warm start")
+            (match (admm-run prob gs lsc hsc wv wz wy tol max-it)
+              ((r/Err e) (r/Err e))
+              ((r/Ok out) (build-solution prob x0 out))))))))
+
+  ;; Solves one receding-horizon MPC step with custom tolerance and iteration budget.
+  ;; Constraints apply strictly to u_0..u_{N-1} and x_1..x_N (x_0 may slightly exceed state bounds).
+  (def ctrl-mpc-step-opts ((prob MpcProblem) (x0 f64-vec) (warm (? MpcWarm))
+                           (tol f64) (max-iters int) (limits ss/ControlLimits)) -> (r/Result MpcSolution str)
+    (if (not (ss/ctrl-check-limits limits))
+      (r/Err "control: invalid ControlLimits")
+      (let* ((n (cn/ctrl-lane (mpcproblem-n prob)))
+             (nu (cn/ctrl-lane (mpcproblem-nu prob)))
+             (nc (cn/ctrl-lane (mpcproblem-nc prob)))
+             (nz (cn/ctrl-lane (mpcproblem-nz prob)))
+             (mi-cap (cn/ctrl-lane (ss/controllimits-max-iters limits))))
+        (cond
+          ((or (fx<= n 0) (fx<= nu 0) (fx< nc 0) (fx< nz 0)) (r/Err "control: invalid MpcProblem"))
+          ((not (and (fx= (f64-vec-len x0) n) (cn/ctrl-vec-finite? x0)))
+           (r/Err "control: MPC initial state x0 invalid or non-finite"))
+          ((not (and (ffin? tol) (f64> tol 0.0) (num/f64-le tol 1.0)))
+           (r/Err "control: MPC tolerance must lie in (0, 1]"))
+          ((not (cn/ctrl-bounded-int? max-iters 1 mi-cap))
+           (r/Err "control: MPC max-iters out of bounds"))
+          (t
+           (let ((z-ok (if (fx= nz 0)
+                         t
+                         (let ((zv (cn/mat-vec (mpcproblem-z-off prob) x0 nz n)))
+                           (and (cn/ctrl-vec-finite? zv)
+                                (check-z-rows zv (mpcproblem-z-lo prob) (mpcproblem-z-hi prob) 0 nz))))))
+             (if (not z-ok)
+               (r/Err "control: infeasible state constraint on uncontrollable horizon step")
+               (let* ((gs (if (mpcproblem-exact-dare prob)
+                            (f64-vec-make nu 0.0)
+                            (cn/mat-vec (mpcproblem-fs prob) x0 nu n)))
+                      (v-unc (if (mpcproblem-exact-dare prob)
+                               (f64-vec-make nu 0.0)
+                               (cn/chol-solve-vec (mpcproblem-lh prob) (cn/mat-scale gs -1.0) nu))))
+                 (cond
+                   ((not (and (cn/ctrl-vec-finite? gs) (cn/ctrl-vec-finite? v-unc)))
+                    (r/Err "control: unconstrained MPC solve non-finite"))
+                   ((fx= nc 0)
+                    (build-solution prob x0
+                      (make-admmout v-unc (f64-vec-make 0 0.0) (f64-vec-make 0 0.0) 0.0 0.0 0)))
+                   (t
+                    (let ((off (cn/mat-vec (mpcproblem-off-mat prob) x0 nc n)))
+                      (if (not (cn/ctrl-vec-finite? off))
+                        (r/Err "control: MPC free-response offset overflowed")
+                        (match (build-step-bounds off (mpcproblem-scales prob)
+                                 (mpcproblem-c-lo prob) (mpcproblem-c-hi prob)
+                                 (f64-vec-make nc 0.0) (f64-vec-make nc 0.0) 0 nc)
+                          ((r/Err e) (r/Err e))
+                          ((r/Ok bs)
+                           (let* ((lsc (car bs)) (hsc (cdr bs))
+                                  (av-unc (if (mpcproblem-exact-dare prob)
+                                            (f64-vec-make nc 0.0)
+                                            (cn/mat-vec (mpcproblem-ac prob) v-unc nc nu)))
+                                  (v-viol (box-viol av-unc lsc hsc (mpcproblem-scales prob) 0 nc 0.0)))
+                             (if (f64= v-viol 0.0)
+                               (build-solution prob x0
+                                 (make-admmout v-unc av-unc (f64-vec-make nc 0.0) 0.0 0.0 0))
+                               (run-warm-admm prob x0 gs lsc hsc v-unc av-unc warm tol
+                                 (cn/ctrl-lane max-iters))))))))))))))))))
+
+  ;; Solves one receding-horizon MPC step with default tolerance 1e-8 and limits.max-iters budget.
+  (def ctrl-mpc-step ((prob MpcProblem) (x0 f64-vec) (warm (? MpcWarm)) (limits ss/ControlLimits))
+      -> (r/Result MpcSolution str)
+    (ctrl-mpc-step-opts prob x0 warm 1e-8 (ss/controllimits-max-iters limits) limits))
+
+  ;; Advances discrete linear plant dynamics x_{k+1} = A * x_k + B * u_k cleanly in one pass.
+  (def ctrl-mpc-simulate-step ((prob MpcProblem) (x f64-vec) (u f64-vec)) -> (r/Result f64-vec str)
+    (let ((n (cn/ctrl-lane (mpcproblem-n prob))) (m (cn/ctrl-lane (mpcproblem-m prob))))
+      (if (not (and (fx> n 0) (fx> m 0) (fx= (f64-vec-len x) n) (fx= (f64-vec-len u) m)
+                    (cn/ctrl-vec-finite? x) (cn/ctrl-vec-finite? u)))
+        (r/Err "control: invalid state or input for simulate step")
+        (let ((xnext (mat-vec2-add (mpcproblem-a prob) x (mpcproblem-b prob) u (f64-vec-make n 0.0) n n m 0 0 0)))
+          (if (cn/ctrl-vec-finite? xnext)
+            (r/Ok xnext)
+            (r/Err "control: plant state overflowed")))))))

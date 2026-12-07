@@ -1,0 +1,503 @@
+;;; 3D Plummer gravity. Positions are packed xyz triples; the result contains
+;;; (ax, ay, az, potential per unit mass) for each body, with G = 1.
+
+(module nbody_tree
+  (export NbodyLimits make-nbodylimits nbodylimits-max-bodies nbodylimits-max-steps
+          nbodylimits-max-depth nbodylimits-leaf-size nbody-default-limits nbody-limits-valid?
+          nbody-count-ok? nbody-finite? nbody-finite-vector? nbody-bounded-vector?
+          nbody-gravity-input? nbody-direct-forces nbody-bh-forces nbody-bh-forces-par)
+  (import result :as r)
+
+  ;; Shared allocation and work ceilings; integer controls are checked before narrowing.
+  (struct NbodyLimits (max-bodies int) (max-steps int) (max-depth int) (leaf-size int))
+
+  ;; Inline finiteness predicate avoiding boxed cross-call overhead.
+  (defmacro finite-m (x)
+    `(let ((_fv ,x)) (f64= (f64- _fv _fv) 0.0)))
+
+  ;; Leave space below the vector ceiling for octree geometry and order-16 complex expansions.
+  (def nbody-default-limits () -> NbodyLimits (make-nbodylimits 262144 100000 32 8))
+
+  ;; Validate all fields before any packed allocation or fixnum arithmetic.
+  (def nbody-limits-valid? ((lim NbodyLimits)) -> bool
+    (let ((n (nbodylimits-max-bodies lim)) (s (nbodylimits-max-steps lim))
+          (d (nbodylimits-max-depth lim)) (b (nbodylimits-leaf-size lim)))
+      (and (fixnump n) (fx>= n 0) (fx<= n 262144)
+           (fixnump s) (fx>= s 0) (fx<= s 1000000)
+           (fixnump d) (fx>= d 1) (fx<= d 48)
+           (fixnump b) (fx>= b 1) (fx<= b 64))))
+
+  ;; Check a requested count before deriving any vector lengths from it.
+  (def nbody-count-ok? ((n int) (lim NbodyLimits)) -> bool
+    (and (nbody-limits-valid? lim) (fixnump n) (fx>= n 0) (<= n (nbodylimits-max-bodies lim))))
+
+  ;; Ordered non-strict comparison; NaN never passes a bound check.
+  (def- f64-le ((a f64) (b f64)) -> bool (or (f64< a b) (f64= a b)))
+
+  ;; Ordered non-strict comparison for lower bounds.
+  (def- f64-ge ((a f64) (b f64)) -> bool (f64-le b a))
+
+  ;; Reject both infinities and NaNs without an architecture-dependent bit conversion.
+  (def nbody-finite? ((x f64)) -> bool (finite-m x))
+
+  ;; Check a result lane by lane with counted-loop BCE when SIMD sum check falls back.
+  (def- finite-lanes ((v f64-vec) (i i64) (n i64)) -> bool
+    (or (fx>= i n) (and (finite-m (f64-vec-ref v i)) (finite-lanes v (fx+ i 1) n))))
+
+  ;; Validate an output before exposing it as an Ok; a finite SIMD sum proves every lane finite.
+  (def nbody-finite-vector? ((v f64-vec)) -> bool
+    (let ((n (len v)))
+      (if (fx<= n 8) (finite-lanes v 0 n)
+        (or (finite-m (f64-vec-sum v)) (finite-lanes v 0 n)))))
+
+  ;; Reject extreme magnitudes as well as nonfinite lanes, leaving headroom for products; the f64-ge and f64-le
+  ;; tests are spelled inline so validation scans make no call per lane (NaN still fails both).
+  (def- bounded-lanes ((v f64-vec) (i i64) (n i64) (lo f64) (hi f64)) -> bool
+    (or (fx>= i n)
+        (let ((x (f64-vec-ref v i)))
+          (and (or (f64> x lo) (f64= x lo)) (or (f64< x hi) (f64= x hi)) (bounded-lanes v (fx+ i 1) n lo hi)))))
+
+  ;; Physical coordinates and signed strengths are bounded to keep intermediates representable.
+  (def nbody-bounded-vector? ((v f64-vec)) -> bool (bounded-lanes v 0 (len v) -1.0e50 1.0e50))
+
+  ;; Validate the public gravity boundary; zero masses are valid test particles.
+  (def nbody-gravity-input? ((xyz f64-vec) (mass f64-vec) (eps f64) (lim NbodyLimits)) -> bool
+    (let ((n (len mass)))
+      (and (nbody-count-ok? n lim) (fx= (len xyz) (fx* 3 n))
+           (f64-ge eps 1.0e-50) (f64-le eps 1.0e50)
+           (nbody-bounded-vector? xyz) (bounded-lanes mass 0 n 0.0 1.0e50))))
+
+  ;; Fill the permutation in input order. Lane zero is the preorder node count.
+  (def- init-perm ((i i64) (n i64) (w !i32-vec)) -> !i32-vec
+    (if (fx>= i n) w (init-perm (fx+ i 1) n (i32-vec-set w (fx+ i 1) i))))
+
+  ;; Put a rounded split below the upper endpoint so a distinct axis always makes progress.
+  (def- midpoint ((lo f64) (hi f64)) -> f64
+    (let ((m (f64+ lo (f64* 0.5 (f64- hi lo)))))
+      (if (f64< m hi) m lo)))
+
+  ;; In-place binary partition of a nonempty or empty permutation range along one axis.
+  (def- partition-axis ((xyz f64-vec) (w !i32-vec) (i i64) (j i64) (axis i64) (mid f64)) -> !i32-vec
+    (if (fx>= i j) (i32-vec-set w 0 i)
+      (let* ((a (i32-vec-ref w i)) (x (f64-vec-ref xyz (fx+ (fx* a 3) axis))))
+        (if (or (f64< x mid) (f64= x mid)) (partition-axis xyz w (fx+ i 1) j axis mid)
+          (let* ((last (fx- j 1)) (b (i32-vec-ref w last)))
+            (partition-axis xyz (i32-vec-set (i32-vec-set w i b) last a) i last axis mid))))))
+
+  ;; Write a preorder node's three metadata columns. Negative escape encodes a leaf.
+  (def- node-meta ((w !i32-vec) (n i64) (node i64) (lo i64) (hi i64) (escape i64) (next i64)) -> !i32-vec
+    (let* ((base (fx+ (fx+ 1 n) node)) (stride (fx* 2 n)))
+      (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set w base lo) (fx+ base stride) hi)
+                               (fx+ base (fx* 2 stride)) escape) 0 next)))
+
+  ;; Recenter the occupied cell on its tight box; no unary nodes are emitted.
+  ;; The maximum depth bounds recursion, and exact duplicates go straight into a bucket.
+  (def- build-node ((xyz f64-vec) (w !i32-vec) (n i64) (lo i64) (hi i64)
+                    (depth i64) (leaf i64)) -> !i32-vec
+    (let ((node (i32-vec-ref w 0)))
+      (if (or (fx= depth 0) (fx<= (fx- hi lo) leaf))
+        (node-meta w n node lo hi (fx- 0 (fx+ node 1)) (fx+ node 1))
+        (build-bounds xyz w n lo hi depth leaf lo 1.0e51 1.0e51 1.0e51 -1.0e51 -1.0e51 -1.0e51))))
+
+  ;; Keep the unique permutation live while scanning the occupied cell for its split.
+  (def- build-bounds ((xyz f64-vec) (w !i32-vec) (n i64) (lo i64) (hi i64) (depth i64) (leaf i64)
+                     (i i64) (lx f64) (ly f64) (lz f64) (hx f64) (hy f64) (hz f64)) -> !i32-vec
+    (if (fx>= i hi) (build-split xyz w n lo hi depth leaf lx ly lz hx hy hz)
+      (let* ((j (fx* 3 (i32-vec-ref w (fx+ i 1))))
+             (x (f64-vec-ref xyz j)) (y (f64-vec-ref xyz (fx+ j 1))) (z (f64-vec-ref xyz (fx+ j 2))))
+        (build-bounds xyz w n lo hi depth leaf (fx+ i 1)
+                      (if (f64< x lx) x lx) (if (f64< y ly) y ly) (if (f64< z lz) z lz)
+                      (if (f64> x hx) x hx) (if (f64> y hy) y hy) (if (f64> z hz) z hz)))))
+
+  ;; Partition the tight box into occupied octants, or retain coincident bodies in one leaf.
+  (def- build-split ((xyz f64-vec) (w !i32-vec) (n i64) (lo i64) (hi i64) (depth i64) (leaf i64)
+                    (lx f64) (ly f64) (lz f64) (hx f64) (hy f64) (hz f64)) -> !i32-vec
+    (let ((node (i32-vec-ref w 0)))
+      (if (and (f64= lx hx) (f64= ly hy) (f64= lz hz))
+        (node-meta w n node lo hi (fx- 0 (fx+ node 1)) (fx+ node 1))
+        (let* ((mx (midpoint lx hx)) (my (midpoint ly hy)) (mz (midpoint lz hz))
+               ((a !i32-vec) (partition-axis xyz w (fx+ lo 1) (fx+ hi 1) 0 mx))
+               (cut (fx- (i32-vec-ref a 0) 1)) (next (fx+ node 1))
+               ((b !i32-vec) (i32-vec-set a 0 next))
+               ((c !i32-vec) (build-halves xyz b n lo cut depth leaf my mz))
+               ((d !i32-vec) (build-halves xyz c n cut hi depth leaf my mz))
+               (end (i32-vec-ref d 0)))
+          (node-meta d n node lo hi end end)))))
+
+  ;; Split an x slab by y, preserving the next preorder id across scratch partitioning.
+  (def- build-halves ((xyz f64-vec) (w !i32-vec) (n i64) (lo i64) (hi i64)
+                      (depth i64) (leaf i64) (my f64) (mz f64)) -> !i32-vec
+    (if (fx= lo hi) w
+      (let* ((next (i32-vec-ref w 0))
+             ((a !i32-vec) (partition-axis xyz w (fx+ lo 1) (fx+ hi 1) 1 my))
+             (cut (fx- (i32-vec-ref a 0) 1))
+             ((b !i32-vec) (i32-vec-set a 0 next))
+             ((c !i32-vec) (build-octants xyz b n lo cut depth leaf mz)))
+        (build-octants xyz c n cut hi depth leaf mz))))
+
+  ;; Split a y slab by z and emit its nonempty octants as adjacent subtrees.
+  (def- build-octants ((xyz f64-vec) (w !i32-vec) (n i64) (lo i64) (hi i64)
+                       (depth i64) (leaf i64) (mz f64)) -> !i32-vec
+    (if (fx= lo hi) w
+      (let* ((next (i32-vec-ref w 0))
+             ((a !i32-vec) (partition-axis xyz w (fx+ lo 1) (fx+ hi 1) 2 mz))
+             (cut (fx- (i32-vec-ref a 0) 1))
+             ((b !i32-vec) (i32-vec-set a 0 next))
+             ((c !i32-vec) (if (fx= lo cut) b (build-node xyz b n lo cut (fx- depth 1) leaf))))
+        (if (fx= cut hi) c (build-node xyz c n cut hi (fx- depth 1) leaf)))))
+
+  ;; Make a conservative source radius from the farthest corner of the occupied box.
+  (def- radius-axis ((c f64) (lo f64) (hi f64)) -> f64
+    (let ((a (f64- c lo)) (b (f64- hi c))) (if (f64> a b) a b)))
+
+  ;; Scalar magnitude for adaptive scale guards without SIMD dependencies.
+  (def- absf ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+
+  ;; Scan packed source range [i..hi) for tight bounding box and largest body mass.
+  (def- cold-bounds-mass ((src f64-vec) (i i64) (hi i64) (mmax f64)
+                          (lx f64) (ly f64) (lz f64) (hx f64) (hy f64) (hz f64))
+      -> (values f64 f64 f64 f64 f64 f64 f64)
+    (if (fx>= i hi) (values mmax lx ly lz hx hy hz)
+      (let* ((x (f64-vec-ref src i)) (y (f64-vec-ref src (fx+ i 1)))
+             (z (f64-vec-ref src (fx+ i 2))) (mj (f64-vec-ref src (fx+ i 3))))
+        (cold-bounds-mass src (fx+ i 4) hi (if (f64> mj mmax) mj mmax)
+                          (if (f64< x lx) x lx) (if (f64< y ly) y ly) (if (f64< z lz) z lz)
+                          (if (f64> x hx) x hx) (if (f64> y hy) y hy) (if (f64> z hz) z hz)))))
+
+  ;; Accumulate box-centered normalized-weight moments over packed src so subnormal masses keep full COM precision.
+  (def- moments-rel-src ((src f64-vec) (i i64) (hi i64) (mmax f64)
+                         (rx f64) (ry f64) (rz f64) (ps f64) (sx f64) (sy f64) (sz f64) (sw f64))
+      -> (values f64 f64 f64 f64)
+    (if (fx>= i hi) (values sx sy sz sw)
+      (let ((wj (f64/ (f64-vec-ref src (fx+ i 3)) mmax)))
+        (moments-rel-src src (fx+ i 4) hi mmax rx ry rz ps
+                         (f64+ sx (f64* wj (f64* (f64- (f64-vec-ref src i) rx) ps)))
+                         (f64+ sy (f64* wj (f64* (f64- (f64-vec-ref src (fx+ i 1)) ry) ps)))
+                         (f64+ sz (f64* wj (f64* (f64- (f64-vec-ref src (fx+ i 2)) rz) ps)))
+                         (f64+ sw wj)))))
+
+  ;; Recompute node COM and squared bounding radius on tiny-mass or tiny-coordinate cells without losing subnormals.
+  (def- node-com-cold ((src f64-vec) (lo4 i64) (hi4 i64) (j5 i64) (g !f64-vec)) -> !f64-vec
+    (bind ((mmax f64) (lx f64) (ly f64) (lz f64) (hx f64) (hy f64) (hz f64))
+        (cold-bounds-mass src lo4 hi4 0.0 1.0e51 1.0e51 1.0e51 -1.0e51 -1.0e51 -1.0e51)
+      (let* ((rx (f64+ lx (f64* 0.5 (f64- hx lx))))
+             (ry (f64+ ly (f64* 0.5 (f64- hy ly))))
+             (rz (f64+ lz (f64* 0.5 (f64- hz lz))))
+             (sx0 (f64- hx lx)) (sy0 (f64- hy ly)) (sz0 (f64- hz lz))
+             (span (let ((ab (if (f64> sx0 sy0) sx0 sy0))) (if (f64> ab sz0) ab sz0)))
+             (small (f64< span 1.0e-200))
+             (ps (if small 1.0715086071862673e301 1.0))
+             (pinv (if small 9.332636185032189e-302 1.0)))
+        (bind ((sx f64) (sy f64) (sz f64) (sw f64))
+            (moments-rel-src src lo4 hi4 mmax rx ry rz ps 0.0 0.0 0.0 0.0)
+          (let* ((cx (f64+ rx (f64* (f64/ sx sw) pinv)))
+                 (cy (f64+ ry (f64* (f64/ sy sw) pinv)))
+                 (cz (f64+ rz (f64* (f64/ sz sw) pinv)))
+                 (rx2 (radius-axis cx lx hx)) (ry2 (radius-axis cy ly hy)) (rz2 (radius-axis cz lz hz))
+                 (r2 (f64+ (f64+ (f64* rx2 rx2) (f64* ry2 ry2)) (f64* rz2 rz2)))
+                 ((g1 !f64-vec) (f64-vec-set g j5 cx))
+                 ((g2 !f64-vec) (f64-vec-set g1 (fx+ j5 1) cy))
+                 ((g3 !f64-vec) (f64-vec-set g2 (fx+ j5 2) cz)))
+            (f64-vec-set g3 (fx+ j5 4) r2))))))
+
+  ;; Accumulate a node's COM, total mass, and tight bounding radius in one single scan over [i..hi).
+  ;; Tiny-mass or tiny-coordinate cells store r2 = -1.0 as a sentinel for node-com-cold in pack-geometry.
+  (def- node-geom-scan ((src f64-vec) (i i64) (hi i64) (j5 i64) (g !f64-vec)
+                        (mx f64) (my f64) (mz f64) (sm f64)
+                        (lx f64) (ly f64) (lz f64) (hx f64) (hy f64) (hz f64)) -> !f64-vec
+    (if (fx>= i hi)
+      (let* ((cmax (let* ((cx0 (let ((a (absf lx)) (b (absf hx))) (if (f64> a b) a b)))
+                          (cy0 (let ((a (absf ly)) (b (absf hy))) (if (f64> a b) a b)))
+                          (cz0 (let ((a (absf lz)) (b (absf hz))) (if (f64> a b) a b)))
+                          (ab (if (f64> cx0 cy0) cx0 cy0)))
+                     (if (f64> ab cz0) ab cz0)))
+             (cold (and (f64> sm 0.0) (or (f64< sm 1.0e-150) (f64< cmax 1.0e-150)))))
+        (if cold
+          (f64-vec-set (f64-vec-set g (fx+ j5 3) sm) (fx+ j5 4) -1.0)
+          (let* ((cx (if (f64> sm 0.0) (f64/ mx sm) 0.0))
+                 (cy (if (f64> sm 0.0) (f64/ my sm) 0.0))
+                 (cz (if (f64> sm 0.0) (f64/ mz sm) 0.0))
+                 (rx (radius-axis cx lx hx)) (ry (radius-axis cy ly hy)) (rz (radius-axis cz lz hz))
+                 (r2 (f64+ (f64+ (f64* rx rx) (f64* ry ry)) (f64* rz rz)))
+                 ((g1 !f64-vec) (f64-vec-set g j5 cx))
+                 ((g2 !f64-vec) (f64-vec-set g1 (fx+ j5 1) cy))
+                 ((g3 !f64-vec) (f64-vec-set g2 (fx+ j5 2) cz))
+                 ((g4 !f64-vec) (f64-vec-set g3 (fx+ j5 3) sm)))
+            (f64-vec-set g4 (fx+ j5 4) r2))))
+      (let* ((x (f64-vec-ref src i)) (y (f64-vec-ref src (fx+ i 1)))
+             (z (f64-vec-ref src (fx+ i 2))) (mj (f64-vec-ref src (fx+ i 3))))
+        (node-geom-scan src (fx+ i 4) hi j5 g
+                        (f64+ mx (f64* mj x)) (f64+ my (f64* mj y)) (f64+ mz (f64* mj z)) (f64+ sm mj)
+                        (if (f64< x lx) x lx) (if (f64< y ly) y ly) (if (f64< z lz) z lz)
+                        (if (f64> x hx) x hx) (if (f64> y hy) y hy) (if (f64> z hz) z hz)))))
+
+  ;; Lay out theta2 at g[0], then AoS COM, mass, and squared bounding radius (5 contiguous f64s per node at 1 + 5*j).
+  (def- pack-geometry ((src f64-vec) (w i32-vec) (n i64) (nodes i64) (j i64) (g !f64-vec)) -> f64-vec
+    (if (fx>= j nodes) g
+      (let* ((base (fx+ (fx+ 1 n) j)) (j5 (fx+ 1 (fx* 5 j)))
+             (lo4 (fx* 4 (i32-vec-ref w base))) (hi4 (fx* 4 (i32-vec-ref w (fx+ base (fx* 2 n)))))
+             ((g1 !f64-vec) (node-geom-scan src lo4 hi4 j5 g 0.0 0.0 0.0 0.0
+                                            1.0e51 1.0e51 1.0e51 -1.0e51 -1.0e51 -1.0e51))
+             ((g2 !f64-vec) (if (f64< (f64-vec-ref g1 (fx+ j5 4)) 0.0) (node-com-cold src lo4 hi4 j5 g1) g1)))
+        (pack-geometry src w n nodes (fx+ j 1) g2))))
+
+  ;; Pack tree metadata as nodes at meta[0], then 3 contiguous i32s per node at 1 + 3*j: [4*lo, 4*hi, skip].
+  ;; Zero-mass nodes are encoded as empty leaves [0, 0, -escape] so walk never touches g for leaves or checks sm == 0.
+  (def- pack-meta ((w i32-vec) (g f64-vec) (n i64) (nodes i64) (j i64) (out !i32-vec)) -> i32-vec
+    (if (fx>= j nodes) out
+      (let* ((base (fx+ (fx+ 1 n) j)) (j3 (fx+ 1 (fx* 3 j)))
+             (sm (f64-vec-ref g (fx+ (fx+ 1 (fx* 5 j)) 3)))
+             (skip (i32-vec-ref w (fx+ base (fx* 4 n))))
+             (zero (f64= sm 0.0))
+             (lo4 (if zero 0 (fx* 4 (i32-vec-ref w base))))
+             (hi4 (if zero 0 (fx* 4 (i32-vec-ref w (fx+ base (fx* 2 n))))))
+             (eskp (if zero (if (fx< skip 0) skip (fx- 0 skip)) skip))
+             ((o1 !i32-vec) (i32-vec-set out j3 lo4))
+             ((o2 !i32-vec) (i32-vec-set o1 (fx+ j3 1) hi4)))
+        (pack-meta w g n nodes (fx+ j 1) (i32-vec-set o2 (fx+ j3 2) eskp)))))
+
+  ;; Store sources in the same order in which their leaves are walked. Mass is lane 3.
+  (def- pack-sources ((xyz f64-vec) (m f64-vec) (w i32-vec) (tree bool) (i i64) (n i64) (out !f64-vec)) -> f64-vec
+    (if (fx>= i n) out
+      (let* ((j (if tree (i32-vec-ref w (fx+ i 1)) i)) (a (fx* 3 j)) (b (fx* 4 i)))
+        (pack-sources xyz m w tree (fx+ i 1) n
+          (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set out b (f64-vec-ref xyz a))
+            (fx+ b 1) (f64-vec-ref xyz (fx+ a 1))) (fx+ b 2) (f64-vec-ref xyz (fx+ a 2))) (fx+ b 3) (f64-vec-ref m j))))))
+
+  ;; Find the packed source offset of each target, preserving target order and load balance.
+  (def- inverse-perm ((w i32-vec) (i i64) (n i64) (out !i32-vec)) -> i32-vec
+    (if (fx>= i n) out
+      (inverse-perm w (fx+ i 1) n (i32-vec-set out (i32-vec-ref w (fx+ i 1)) (fx* i 4)))))
+
+  ;; Single-latch BCE-eligible 1x direct gravity loop over [i..hi) (hi = end-3 so (hi-1)+3 < len(src) passes BCE).
+  (def- direct-loop ((src f64-vec) (i i64) (hi i64) (second-lo i64) (second-hi i64) (oj i64) (out !f64-vec)
+                     (x f64) (y f64) (z f64) (e2 f64) (ax f64) (ay f64) (az f64) (pot f64)) -> !f64-vec
+    (if (fx>= i hi)
+      (direct-after src second-lo second-hi oj out x y z e2 ax ay az pot)
+      (let* ((m (f64-vec-ref src (fx+ i 3)))
+             (dx (f64- (f64-vec-ref src i) x)) (dy (f64- (f64-vec-ref src (fx+ i 1)) y))
+             (dz (f64- (f64-vec-ref src (fx+ i 2)) z))
+             (dy2 (f64* dy dy))
+             (s (f64+ (f64+ (f64+ (f64* dx dx) dy2) (f64* dz dz)) e2))
+             (u (f64/ m (f64sqrt s))) (npot (f64- pot u)) (k (f64/ u s)))
+        (direct-loop src (fx+ i 4) hi second-lo second-hi oj out x y z e2
+                     (f64+ ax (f64* dx k)) (f64+ ay (f64* dy k)) (f64+ az (f64* dz k)) npot))))
+
+  ;; Continuation after first direct gravity half: runs second half [second-lo..second-hi) or writes out[oj..oj+3].
+  (def- direct-after ((src f64-vec) (second-lo i64) (second-hi i64) (oj i64) (out !f64-vec)
+                      (x f64) (y f64) (z f64) (e2 f64) (ax f64) (ay f64) (az f64) (pot f64)) -> !f64-vec
+    (if (fx< second-lo second-hi)
+      (direct-loop src second-lo (fx- second-hi 3) 0 0 oj out x y z e2 ax ay az pot)
+      (let* (((o1 !f64-vec) (f64-vec-set out oj ax))
+             ((o2 !f64-vec) (f64-vec-set o1 (fx+ oj 1) ay))
+             ((o3 !f64-vec) (f64-vec-set o2 (fx+ oj 2) az)))
+        (f64-vec-set o3 (fx+ oj 3) pot))))
+
+  ;; Single-function Barnes-Hut traversal fusing 1x zero-spill leaf body loop directly into walk.
+  (def- walk ((src f64-vec) (meta i32-vec) (g f64-vec) (self i64)
+              (j i64) (li i64) (lhi i64) (oj i64) (out !f64-vec)
+              (x f64) (y f64) (z f64) (e2 f64) (ax f64) (ay f64) (az f64) (pot f64)) -> !f64-vec
+    (cond
+      ((fx< li lhi)
+       (if (fx= li self)
+         (walk src meta g self j (fx+ li 4) lhi oj out x y z e2 ax ay az pot)
+         (let* ((m (f64-vec-ref src (fx+ li 3)))
+                (dx (f64- (f64-vec-ref src li) x)) (dy (f64- (f64-vec-ref src (fx+ li 1)) y))
+                (dz (f64- (f64-vec-ref src (fx+ li 2)) z))
+                (dy2 (f64* dy dy))
+                (s (f64+ (f64+ (f64+ (f64* dx dx) dy2) (f64* dz dz)) e2))
+                (u (f64/ m (f64sqrt s))) (npot (f64- pot u)) (k (f64/ u s)))
+           (walk src meta g self j (fx+ li 4) lhi oj out x y z e2
+                 (f64+ ax (f64* dx k)) (f64+ ay (f64* dy k)) (f64+ az (f64* dz k)) npot))))
+      ((fx>= j (i32-vec-ref meta 0))
+       (let* (((o1 !f64-vec) (f64-vec-set out oj ax))
+              ((o2 !f64-vec) (f64-vec-set o1 (fx+ oj 1) ay))
+              ((o3 !f64-vec) (f64-vec-set o2 (fx+ oj 2) az)))
+         (f64-vec-set o3 (fx+ oj 3) pot)))
+      (t
+       (let* ((j3 (fx+ 1 (fx* 3 j))) (skip (i32-vec-ref meta (fx+ j3 2))))
+         (if (fx< skip 0)
+           (walk src meta g self (fx- 0 skip) (i32-vec-ref meta j3) (i32-vec-ref meta (fx+ j3 1)) oj out x y z e2 ax ay az pot)
+           (let* ((j5 (fx+ 1 (fx* 5 j)))
+                  (dx (f64- (f64-vec-ref g j5) x))
+                  (dy (f64- (f64-vec-ref g (fx+ j5 1)) y))
+                  (dz (f64- (f64-vec-ref g (fx+ j5 2)) z))
+                  (sm (f64-vec-ref g (fx+ j5 3)))
+                  (r2 (f64-vec-ref g (fx+ j5 4)))
+                  (d2 (f64+ (f64+ (f64* dx dx) (f64* dy dy)) (f64* dz dz))))
+             (if (and (f64> d2 r2) (f64< (f64* 4.0 r2) (f64* (f64-vec-ref g 0) d2)))
+               (let* ((s (f64+ d2 e2)) (u (f64/ sm (f64sqrt s))) (k (f64/ u s)))
+                 (walk src meta g self skip 0 0 oj out x y z e2
+                       (f64+ ax (f64* dx k)) (f64+ ay (f64* dy k)) (f64+ az (f64* dz k)) (f64- pot u)))
+               (walk src meta g self (fx+ j 1) 0 0 oj out x y z e2 ax ay az pot))))))))
+
+  ;; Detect tiny nonzero masses that could underflow k = u / s at large separations.
+  (def- has-tiny-mass? ((m f64-vec) (i i64) (n i64)) -> bool
+    (if (fx>= i n) nil
+      (let ((mi (f64-vec-ref m i)))
+        (if (and (f64> mi 0.0) (f64< mi 1.0e-145)) t (has-tiny-mass? m (fx+ i 1) n)))))
+
+  ;; Underflow-guarded direct gravity loop over [i..hi) used only when tiny nonzero masses are present.
+  (def- direct-loop-safe ((src f64-vec) (i i64) (hi i64) (second-lo i64) (second-hi i64) (oj i64) (out !f64-vec)
+                          (x f64) (y f64) (z f64) (e2 f64) (ax f64) (ay f64) (az f64) (pot f64)) -> !f64-vec
+    (if (fx>= i hi)
+      (direct-after-safe src second-lo second-hi oj out x y z e2 ax ay az pot)
+      (let* ((m (f64-vec-ref src (fx+ i 3)))
+             (dx (f64- (f64-vec-ref src i) x)) (dy (f64- (f64-vec-ref src (fx+ i 1)) y))
+             (dz (f64- (f64-vec-ref src (fx+ i 2)) z))
+             (s (f64+ (f64+ (f64+ (f64* dx dx) (f64* dy dy)) (f64* dz dz)) e2))
+             (r (f64sqrt s)) (u (f64/ m r)) (npot (f64- pot u)) (k (f64/ u s)))
+        (if (and (f64> m 0.0) (f64< k 1.0e-300))
+          (let* ((inv (f64/ 1.0 r)) (ur (f64* u inv)))
+            (direct-loop-safe src (fx+ i 4) hi second-lo second-hi oj out x y z e2
+                              (f64+ ax (f64* (f64* dx inv) ur)) (f64+ ay (f64* (f64* dy inv) ur))
+                              (f64+ az (f64* (f64* dz inv) ur)) npot))
+          (direct-loop-safe src (fx+ i 4) hi second-lo second-hi oj out x y z e2
+                            (f64+ ax (f64* dx k)) (f64+ ay (f64* dy k)) (f64+ az (f64* dz k)) npot)))))
+
+  ;; Continuation after first underflow-guarded direct half: runs second half or writes out[oj..oj+3].
+  (def- direct-after-safe ((src f64-vec) (second-lo i64) (second-hi i64) (oj i64) (out !f64-vec)
+                           (x f64) (y f64) (z f64) (e2 f64) (ax f64) (ay f64) (az f64) (pot f64)) -> !f64-vec
+    (if (fx< second-lo second-hi)
+      (direct-loop-safe src second-lo (fx- second-hi 3) 0 0 oj out x y z e2 ax ay az pot)
+      (let* (((o1 !f64-vec) (f64-vec-set out oj ax))
+             ((o2 !f64-vec) (f64-vec-set o1 (fx+ oj 1) ay))
+             ((o3 !f64-vec) (f64-vec-set o2 (fx+ oj 2) az)))
+        (f64-vec-set o3 (fx+ oj 3) pot))))
+
+  ;; Underflow-guarded Barnes-Hut traversal for tiny-mass inputs.
+  (def- walk-safe ((src f64-vec) (meta i32-vec) (g f64-vec) (self i64)
+                   (j i64) (li i64) (lhi i64) (oj i64) (out !f64-vec)
+                   (x f64) (y f64) (z f64) (e2 f64) (ax f64) (ay f64) (az f64) (pot f64)) -> !f64-vec
+    (cond
+      ((fx< li lhi)
+       (if (fx= li self)
+         (walk-safe src meta g self j (fx+ li 4) lhi oj out x y z e2 ax ay az pot)
+         (let* ((m (f64-vec-ref src (fx+ li 3)))
+                (dx (f64- (f64-vec-ref src li) x)) (dy (f64- (f64-vec-ref src (fx+ li 1)) y))
+                (dz (f64- (f64-vec-ref src (fx+ li 2)) z))
+                (s (f64+ (f64+ (f64+ (f64* dx dx) (f64* dy dy)) (f64* dz dz)) e2))
+                (r (f64sqrt s)) (u (f64/ m r)) (npot (f64- pot u)) (k (f64/ u s)))
+           (if (and (f64> m 0.0) (f64< k 1.0e-300))
+             (let* ((inv (f64/ 1.0 r)) (ur (f64* u inv)))
+               (walk-safe src meta g self j (fx+ li 4) lhi oj out x y z e2
+                          (f64+ ax (f64* (f64* dx inv) ur)) (f64+ ay (f64* (f64* dy inv) ur))
+                          (f64+ az (f64* (f64* dz inv) ur)) npot))
+             (walk-safe src meta g self j (fx+ li 4) lhi oj out x y z e2
+                        (f64+ ax (f64* dx k)) (f64+ ay (f64* dy k)) (f64+ az (f64* dz k)) npot)))))
+      ((fx>= j (i32-vec-ref meta 0))
+       (let* (((o1 !f64-vec) (f64-vec-set out oj ax))
+              ((o2 !f64-vec) (f64-vec-set o1 (fx+ oj 1) ay))
+              ((o3 !f64-vec) (f64-vec-set o2 (fx+ oj 2) az)))
+         (f64-vec-set o3 (fx+ oj 3) pot)))
+      (t
+       (let* ((j3 (fx+ 1 (fx* 3 j))) (skip (i32-vec-ref meta (fx+ j3 2))))
+         (if (fx< skip 0)
+           (walk-safe src meta g self (fx- 0 skip) (i32-vec-ref meta j3) (i32-vec-ref meta (fx+ j3 1)) oj out x y z e2 ax ay az pot)
+           (let* ((j5 (fx+ 1 (fx* 5 j)))
+                  (dx (f64- (f64-vec-ref g j5) x))
+                  (dy (f64- (f64-vec-ref g (fx+ j5 1)) y))
+                  (dz (f64- (f64-vec-ref g (fx+ j5 2)) z))
+                  (sm (f64-vec-ref g (fx+ j5 3)))
+                  (r2 (f64-vec-ref g (fx+ j5 4)))
+                  (d2 (f64+ (f64+ (f64* dx dx) (f64* dy dy)) (f64* dz dz))))
+             (if (and (f64> d2 r2) (f64< (f64* 4.0 r2) (f64* (f64-vec-ref g 0) d2)))
+               (let* ((s (f64+ d2 e2)) (r (f64sqrt s)) (u (f64/ sm r)) (k (f64/ u s)))
+                 (if (f64< k 1.0e-300)
+                   (let* ((inv (f64/ 1.0 r)) (ur (f64* u inv)))
+                     (walk-safe src meta g self skip 0 0 oj out x y z e2
+                                (f64+ ax (f64* (f64* dx inv) ur)) (f64+ ay (f64* (f64* dy inv) ur))
+                                (f64+ az (f64* (f64* dz inv) ur)) (f64- pot u)))
+                   (walk-safe src meta g self skip 0 0 oj out x y z e2
+                              (f64+ ax (f64* dx k)) (f64+ ay (f64* dy k)) (f64+ az (f64* dz k)) (f64- pot u))))
+               (walk-safe src meta g self (fx+ j 1) 0 0 oj out x y z e2 ax ay az pot))))))))
+
+  ;; Pack a worker's target range using the underflow-guarded tiny-mass kernels.
+  (def- fill-safe ((src f64-vec) (meta i32-vec) (g f64-vec) (inv i32-vec) (nodes i64)
+                   (i i64) (hi i64) (base i64) (e2 f64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= i hi) out
+      (let* ((self (if (fx= nodes 0) (fx* 4 i) (i32-vec-ref inv i)))
+             (x (f64-vec-ref src self)) (y (f64-vec-ref src (fx+ self 1))) (z (f64-vec-ref src (fx+ self 2)))
+             (oj (fx* 4 (fx- i base)))
+             ((next !f64-vec)
+              (if (fx= nodes 0)
+                (if (fx> self 0)
+                  (direct-loop-safe src 0 (fx- self 3) (fx+ self 4) (len src) oj out x y z e2 0.0 0.0 0.0 0.0)
+                  (direct-after-safe src (fx+ self 4) (len src) oj out x y z e2 0.0 0.0 0.0 0.0))
+                (walk-safe src meta g self 0 0 0 oj out x y z e2 0.0 0.0 0.0 0.0))))
+        (fill-safe src meta g inv nodes (fx+ i 1) hi base e2 next))))
+
+  ;; Pack a worker's target range in its original body order without any per-target values boxing.
+  (def- fill ((src f64-vec) (meta i32-vec) (g f64-vec) (inv i32-vec) (nodes i64)
+              (i i64) (hi i64) (base i64) (e2 f64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= i hi) out
+      (let* ((self (if (fx= nodes 0) (fx* 4 i) (i32-vec-ref inv i)))
+             (x (f64-vec-ref src self)) (y (f64-vec-ref src (fx+ self 1))) (z (f64-vec-ref src (fx+ self 2)))
+             (oj (fx* 4 (fx- i base)))
+             ((next !f64-vec)
+              (if (fx= nodes 0)
+                (if (fx> self 0)
+                  (direct-loop src 0 (fx- self 3) (fx+ self 4) (len src) oj out x y z e2 0.0 0.0 0.0 0.0)
+                  (direct-after src (fx+ self 4) (len src) oj out x y z e2 0.0 0.0 0.0 0.0))
+                (walk src meta g self 0 0 0 oj out x y z e2 0.0 0.0 0.0 0.0))))
+        (fill src meta g inv nodes (fx+ i 1) hi base e2 next))))
+
+  ;; Split targets into deterministic contiguous strips, independent of pool scheduling.
+  (def- chunk-ids ((i i64) (out (!vec i64))) -> (vec i64)
+    (if (fx>= i (len out)) out (chunk-ids (fx+ i 1) (put out i i))))
+
+  ;; Join packed strips with a bounded bulk copy rather than mutating a promoted vector lane by lane.
+  (def- part-bytes ((xs (vec f64-vec)) (i i64) (acc (list str))) -> (list str)
+    (if (fx< i 0) acc
+      (let ((a (at xs i))) (part-bytes xs (fx- i 1) (cons (bytes-from-tvec a 0 (len a)) acc)))))
+
+  ;; Use the same scalar loop for serial and pmap execution, then concatenate in strip order.
+  (def- evaluate ((src f64-vec) (meta i32-vec) (g f64-vec) (inv i32-vec) (n i64) (nodes i64)
+                  (e2 f64) (workers i64) (safe bool)) -> f64-vec
+    (if (or (fx= workers 1) (fx<= n 1))
+      (if safe
+        (fill-safe src meta g inv nodes 0 n 0 e2 (f64-vec-make (fx* 4 n) 0.0))
+        (fill src meta g inv nodes 0 n 0 e2 (f64-vec-make (fx* 4 n) 0.0)))
+      (let* ((ids (chunk-ids 0 (vec-make workers 0)))
+             (parts (pmap-vec (lambda ((k i64)) -> f64-vec
+                                (let ((lo (fx/ (fx* k n) workers)) (hi (fx/ (fx* (fx+ k 1) n) workers)))
+                                  (if safe
+                                    (fill-safe src meta g inv nodes lo hi lo e2 (f64-vec-make (fx* 4 (fx- hi lo)) 0.0))
+                                    (fill src meta g inv nodes lo hi lo e2 (f64-vec-make (fx* 4 (fx- hi lo)) 0.0))))) ids)))
+        (bytes-to-f64-vec (bytes-concat (part-bytes parts (fx- workers 1) nil)) 0 (fx* 4 n)))))
+
+  ;; Shared checked boundary; 1 + 7N metadata lanes and <= 10N + 1 geometry lanes.
+  (def- forces ((xyz f64-vec) (m f64-vec) (eps f64) (theta f64) (workers i64) (lim NbodyLimits)) -> (r/Result f64-vec str)
+    (cond
+      ((not (nbody-gravity-input? xyz m eps lim)) (r/Err "nbody: invalid gravity input or limits"))
+      ((not (and (finite-m theta) (f64-ge theta 0.0))) (r/Err "nbody: theta must be finite and nonnegative"))
+      (t
+       (let* ((n (len m)) (e2 (f64* eps eps)) (safe (has-tiny-mass? m 0 n))
+              (out (if (or (fx= n 0) (f64= theta 0.0))
+                     (let ((src (pack-sources xyz m (i32-vec-make 0 0) nil 0 n (f64-vec-make (fx* 4 n) 0.0))))
+                       (evaluate src (i32-vec-make 0 0) (f64-vec-make 0 0.0) (i32-vec-make 0 0) n 0 e2 workers safe))
+                     (let ((d (nbodylimits-max-depth lim)) (b (nbodylimits-leaf-size lim)))
+                       (if (and (fixnump d) (fixnump b))
+                         (let* ((w (build-node xyz (init-perm 0 n (i32-vec-make (fx+ 1 (fx* 7 n)) 0)) n 0 n d b))
+                                (nodes (i32-vec-ref w 0))
+                                (th (if (f64> theta 2.0) 2.0 theta))
+                                (src (pack-sources xyz m w t 0 n (f64-vec-make (fx* 4 n) 0.0)))
+                                (inv (inverse-perm w 0 n (i32-vec-make n 0)))
+                                (g (pack-geometry src w n nodes 0 (f64-vec-set (f64-vec-make (fx+ (fx* 5 nodes) 1) 0.0) 0 (f64* th th))))
+                                (meta (pack-meta w g n nodes 0 (i32-vec-set (i32-vec-make (fx+ 1 (fx* 3 nodes)) 0) 0 nodes))))
+                           (evaluate src meta g inv n nodes e2 workers safe))
+                         (f64-vec-make 0 0.0))))))
+         (if (nbody-finite-vector? out) (r/Ok out) (r/Err "nbody: gravity overflow"))))))
+
+  ;; Direct, exact summation in input order, with no tree construction.
+  (def nbody-direct-forces ((xyz f64-vec) (m f64-vec) (eps f64) (lim NbodyLimits)) -> (r/Result f64-vec str)
+    (forces xyz m eps 0.0 1 lim))
+
+  ;; Serial Barnes-Hut; zero opening angle selects the exact direct path.
+  (def nbody-bh-forces ((xyz f64-vec) (m f64-vec) (eps f64) (theta f64) (lim NbodyLimits)) -> (r/Result f64-vec str)
+    (forces xyz m eps theta 1 lim))
+
+  ;; Up to eight pmap-vec strips, bit-identical to serial for any admitted strip count.
+  (def nbody-bh-forces-par ((xyz f64-vec) (m f64-vec) (eps f64) (theta f64) (workers int) (lim NbodyLimits)) -> (r/Result f64-vec str)
+    (if (and (fixnump workers) (fx>= workers 1) (fx<= workers 8))
+      (forces xyz m eps theta workers lim) (r/Err "nbody: workers must be in [1, 8]"))))

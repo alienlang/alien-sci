@@ -1,6 +1,6 @@
-// bench/raytrace/raytrace_go.go -- Go baseline for bench/raytrace (exp.mesh + exp.bvh + exp.raytrace).
+// bench/raytrace/raytrace_go.go -- Go baseline for bench/raytrace (mesh + bvh + raytrace).
 //
-// Same algorithms (stackless skip-link traversal included) and floating-point evaluation order as raytrace_c.c and lib/exp/{bvh_build,bvh,raytrace}.aln.
+// Same algorithms (stackless skip-link traversal included) and floating-point evaluation order as raytrace_c.c and lib/{bvh_build,bvh,raytrace}.aln.
 // Build with the default GOAMD64=v1 (no fused multiply-add) so the RGBA output is bit-identical.
 //
 // Usage: raytrace_go build <mesh.stl> <rounds>

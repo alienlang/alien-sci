@@ -35,4 +35,4 @@ Checksums use nearest 2^-20 quantization followed by an FNV-1a update per
 lane. The checks cover KD distances and IDs, the final ICP pose and RMS,
 and all normal and curvature lanes. The benchmark does not compare calls
 against Open3D or SciPy; the independent geometric oracles run with
-`./tests/run_exp_pkg_test.aln pcloud`.
+`./tests/run_pkg_test.aln pcloud`.

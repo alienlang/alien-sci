@@ -1,0 +1,1134 @@
+;;; Calibrated and uncalibrated multiple-view geometry. All matrices are row-major packed f64 vectors.
+;;; Paired observations are two packed (x,y) vectors ordered by correspondence.
+(module mvg_epipolar
+  (import result :as r)
+  (import linalg_core :as lc)
+  (import linalg_decomp :as ld)
+  (import nlsq_linear :as nl)
+  (export MvgLimits mvg-limits mvg-default-limits mvg-lane-cap mvg-step-cap mvg-uint32?
+          mvg-homography-dlt mvg-homography-ransac mvg-fundamental-8pt mvg-fundamental-ransac
+          mvg-essential-from-fundamental mvg-essential-decompose mvg-triangulate-dlt mvg-triangulate-optimal)
+
+  ;; Budgets bound individual packed workspace allocations and every iterative entry point.
+  (struct MvgLimits (lanes int) (steps int))
+
+  ;; Reads one packed lane without boxing the subscript arithmetic.
+  (defmacro v (a i) `(f64-vec-ref ,a ,i))
+
+  ;; Inline IEEE-754 finiteness check without cross-module call overhead.
+  (defmacro finite-m (x) `(let ((_fx ,x)) (f64= (f64- _fx _fx) 0.0)))
+
+  ;; Inline scalar absolute value without cross-module call overhead.
+  (defmacro absf-m (x) `(let ((_ax ,x)) (if (f64< _ax 0.0) (f64- 0.0 _ax) _ax)))
+
+  ;; Ordered floating comparison rejects NaNs rather than using negated greater-than.
+  (defmacro f64<= (a b)
+    `(let ((_le_a ,a) (_le_b ,b)) (or (f64< _le_a _le_b) (f64= _le_a _le_b))))
+
+  ;; Constructs a short packed row or vector for cold paths.
+  (defmacro packed (x &rest xs) `(f64-vec-from-list (list ,x ,@xs)))
+
+  ;; Cast only after validating the runtime tag and lane representations.
+  (def- (narrow a b) ((x a)) -> b (let ((i 1)) (vec-ref (vec 0 x) i)))
+
+  ;; Combines integer representation and range checks before fixnum arithmetic.
+  (def- in-range? ((x int) (lo i64) (hi i64)) -> bool
+    (and (fixnump x) (fx>= x lo) (fx<= x hi)))
+
+  ;; Validates bounded caller budgets without narrowing a reader-supplied BigInt.
+  (def mvg-limits ((lanes int) (steps int)) -> (r/Result MvgLimits str)
+    (if (and (in-range? lanes 1 33554432) (in-range? steps 1 100000))
+      (r/Ok (make-mvglimits lanes steps))
+      (r/Err "mvg: invalid workspace or iteration budget")))
+
+  ;; Defaults suit in-memory camera rigs and bounded consensus sampling.
+  (def mvg-default-limits () -> MvgLimits (make-mvglimits 1048576 4096))
+
+  ;; Checks nominal size and both slot representations before a generated accessor runs.
+  (def- (policy? a) ((raw a)) -> bool
+    (and (mvglimits-p raw)
+      (let (((slots (vec a)) (narrow raw)))
+        (and (fx= (len slots) 3) (fixnump (at slots 1)) (fixnump (at slots 2))
+          (let (((p MvgLimits) (narrow raw)))
+            (and (in-range? (mvglimits-lanes p) 1 33554432) (in-range? (mvglimits-steps p) 1 100000)))))))
+
+  ;; Returns zero for forged policies, otherwise the checked packed allocation cap.
+  (def (mvg-lane-cap a) ((raw a)) -> int
+    (if (policy? raw) (let (((p MvgLimits) (narrow raw))) (mvglimits-lanes p)) 0))
+
+  ;; Returns zero for forged policies, otherwise the checked step cap.
+  (def (mvg-step-cap a) ((raw a)) -> int
+    (if (policy? raw) (let (((p MvgLimits) (narrow raw))) (mvglimits-steps p)) 0))
+
+  ;; Defines the portable 32-bit seed domain used by both consensus estimators.
+  (def mvg-uint32? ((seed int)) -> bool (in-range? seed 0 4294967295))
+
+  ;; Evaluates one three-term dot with explicit rounding order.
+  (def- dot3 ((a f64-vec) (i i64) (b f64-vec) (j i64)) -> f64
+    (f64+ (f64+ (f64* (v a i) (v b j)) (f64* (v a (fx+ i 1)) (v b (fx+ j 1))))
+      (f64* (v a (fx+ i 2)) (v b (fx+ j 2)))))
+
+  ;; Builds a 9-lane packed matrix directly without list allocation.
+  (def- vec9 ((a0 f64) (a1 f64) (a2 f64) (a3 f64) (a4 f64) (a5 f64) (a6 f64) (a7 f64) (a8 f64)) -> f64-vec
+    (let* (((o0 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 9 0.0) 0 a0) 1 a1) 2 a2))
+           ((o1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set o0 3 a3) 4 a4) 5 a5)))
+      (f64-vec-set (f64-vec-set (f64-vec-set o1 6 a6) 7 a7) 8 a8)))
+
+  ;; Builds a 3-lane packed vector directly without list allocation.
+  (def- vec3 ((a0 f64) (a1 f64) (a2 f64)) -> f64-vec
+    (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 3 0.0) 0 a0) 1 a1) 2 a2))
+
+  ;; Cross product used for projective determinants and proper rotation bases.
+  (def- cross ((a f64-vec) (b f64-vec)) -> f64-vec
+    (vec3 (f64- (f64* (v a 1) (v b 2)) (f64* (v a 2) (v b 1)))
+      (f64- (f64* (v a 2) (v b 0)) (f64* (v a 0) (v b 2)))
+      (f64- (f64* (v a 0) (v b 1)) (f64* (v a 1) (v b 0)))))
+
+  ;; Extracts a contiguous slice only after its dimensions have been bounded.
+  (def- slice-lanes ((a f64-vec) (base i64) (i i64) (n i64) (x !f64-vec)) -> f64-vec
+    (if (fx>= i n) x
+      (slice-lanes a base (fx+ i 1) n (f64-vec-set x i (v a (fx+ base i))))))
+
+  ;; Forms the transpose without allocating a general matrix wrapper.
+  (def- transpose3 ((a f64-vec)) -> f64-vec
+    (vec9 (v a 0) (v a 3) (v a 6) (v a 1) (v a 4) (v a 7) (v a 2) (v a 5) (v a 8)))
+
+  ;; Evaluates a fixed 3x3 row-major product directly without allocating a transpose.
+  (def- mul3 ((a f64-vec) (b f64-vec)) -> f64-vec
+    (let ((a0 (v a 0)) (a1 (v a 1)) (a2 (v a 2)) (a3 (v a 3)) (a4 (v a 4)) (a5 (v a 5))
+          (a6 (v a 6)) (a7 (v a 7)) (a8 (v a 8))
+          (b0 (v b 0)) (b1 (v b 1)) (b2 (v b 2)) (b3 (v b 3)) (b4 (v b 4)) (b5 (v b 5))
+          (b6 (v b 6)) (b7 (v b 7)) (b8 (v b 8)))
+      (vec9
+        (f64+ (f64+ (f64* a0 b0) (f64* a1 b3)) (f64* a2 b6))
+        (f64+ (f64+ (f64* a0 b1) (f64* a1 b4)) (f64* a2 b7))
+        (f64+ (f64+ (f64* a0 b2) (f64* a1 b5)) (f64* a2 b8))
+        (f64+ (f64+ (f64* a3 b0) (f64* a4 b3)) (f64* a5 b6))
+        (f64+ (f64+ (f64* a3 b1) (f64* a4 b4)) (f64* a5 b7))
+        (f64+ (f64+ (f64* a3 b2) (f64* a4 b5)) (f64* a5 b8))
+        (f64+ (f64+ (f64* a6 b0) (f64* a7 b3)) (f64* a8 b6))
+        (f64+ (f64+ (f64* a6 b1) (f64* a7 b4)) (f64* a8 b7))
+        (f64+ (f64+ (f64* a6 b2) (f64* a7 b5)) (f64* a8 b8)))))
+
+  ;; Computes maximum absolute lane value in a tight BCE-eligible loop.
+  (def- maxabs-loop ((a f64-vec) (i i64) (n i64) (m f64)) -> f64
+    (if (fx>= i n) m
+      (let ((x (absf-m (v a i))))
+        (maxabs-loop a (fx+ i 1) n (if (f64> x m) x m)))))
+
+  ;; Computes a scale for stable normalization without squaring large input lanes.
+  (def- maxabs ((a f64-vec)) -> f64 (maxabs-loop a 0 (len a) 0.0))
+
+  ;; Checks finiteness of a 9-lane matrix in one unboxed expression without overflow.
+  (def- finite9? ((a f64-vec)) -> bool
+    (f64= (f64+ (f64+ (f64+ (f64* 0.0 (v a 0)) (f64* 0.0 (v a 1))) (f64+ (f64* 0.0 (v a 2)) (f64* 0.0 (v a 3))))
+                (f64+ (f64+ (f64* 0.0 (v a 4)) (f64* 0.0 (v a 5))) (f64+ (f64* 0.0 (v a 6)) (f64+ (f64* 0.0 (v a 7)) (f64* 0.0 (v a 8))))))
+      0.0))
+
+  ;; Scale to a unit Frobenius norm while preserving the projective representative's sign.
+  (def- unit-matrix ((a f64-vec)) -> (r/Result f64-vec str)
+    (let ((s (maxabs a)))
+      (if (not (and (finite9? a) (f64> s 1.0e-300))) (r/Err "mvg: invalid projective scale")
+        (let* ((inv-s (f64/ 1.0 s))
+               (b0 (f64* (v a 0) inv-s)) (b1 (f64* (v a 1) inv-s)) (b2 (f64* (v a 2) inv-s))
+               (b3 (f64* (v a 3) inv-s)) (b4 (f64* (v a 4) inv-s)) (b5 (f64* (v a 5) inv-s))
+               (b6 (f64* (v a 6) inv-s)) (b7 (f64* (v a 7) inv-s)) (b8 (f64* (v a 8) inv-s))
+               (n2 (f64+ (f64+ (f64+ (f64* b0 b0) (f64* b1 b1)) (f64+ (f64* b2 b2) (f64* b3 b3)))
+                         (f64+ (f64+ (f64* b4 b4) (f64* b5 b5)) (f64+ (f64* b6 b6) (f64+ (f64* b7 b7) (f64* b8 b8))))))
+               (inv-n (f64/ 1.0 (f64sqrt n2))))
+          (r/Ok (vec9 (f64* b0 inv-n) (f64* b1 inv-n) (f64* b2 inv-n)
+                  (f64* b3 inv-n) (f64* b4 inv-n) (f64* b5 inv-n)
+                  (f64* b6 inv-n) (f64* b7 inv-n) (f64* b8 inv-n)))))))
+
+  ;; Computes a three-by-three inverse from its cofactors with zero temporary row allocations.
+  (def- cofactor-inverse ((a f64-vec)) -> (r/Option f64-vec)
+    (let* ((a0 (v a 0)) (a1 (v a 1)) (a2 (v a 2)) (a3 (v a 3)) (a4 (v a 4)) (a5 (v a 5))
+           (a6 (v a 6)) (a7 (v a 7)) (a8 (v a 8))
+           (p0 (f64- (f64* a4 a8) (f64* a5 a7))) (p1 (f64- (f64* a5 a6) (f64* a3 a8))) (p2 (f64- (f64* a3 a7) (f64* a4 a6)))
+           (q0 (f64- (f64* a7 a2) (f64* a8 a1))) (q1 (f64- (f64* a8 a0) (f64* a6 a2))) (q2 (f64- (f64* a6 a1) (f64* a7 a0)))
+           (s0 (f64- (f64* a1 a5) (f64* a2 a4))) (s1 (f64- (f64* a2 a3) (f64* a0 a5))) (s2 (f64- (f64* a0 a4) (f64* a1 a3)))
+           (d (f64+ (f64+ (f64* a0 p0) (f64* a1 p1)) (f64* a2 p2))))
+      (if (or (not (finite-m d)) (f64= d 0.0)) (r/None)
+        (let* ((id (f64/ 1.0 d))
+               (b (vec9 (f64* p0 id) (f64* q0 id) (f64* s0 id)
+                        (f64* p1 id) (f64* q1 id) (f64* s1 id)
+                        (f64* p2 id) (f64* q2 id) (f64* s2 id))))
+          (if (finite9? b) (r/Some b) (r/None))))))
+
+  ;; Returns e with |x| * 2^e in [1, 2) for a positive finite x, stepping by exact powers of two.
+  (def- binade ((x f64) (e i64)) -> i64
+    (cond
+      ((not (f64< x 4294967296.0)) (binade (f64* x 2.3283064365386963e-10) (fx- e 32)))
+      ((not (f64< x 2.0)) (binade (f64* x 0.5) (fx- e 1)))
+      ((f64< x 2.3283064365386963e-10) (binade (f64* x 4294967296.0) (fx+ e 32)))
+      ((f64< x 1.0) (binade (f64* x 2.0) (fx+ e 1)))
+      (t e)))
+
+  ;; Multiplies x by 2^e, exactly unless the product leaves the normal range, in representable power-of-two steps.
+  (def- scale2 ((x f64) (e i64)) -> f64
+    (cond
+      ((fx> e 960) (scale2 (f64* x (lc/pow2-f64 960)) (fx- e 960)))
+      ((fx< e -960) (scale2 (f64* x (lc/pow2-f64 -960)) (fx+ e 960)))
+      (t (f64* x (lc/pow2-f64 e)))))
+
+  ;; Largest magnitude among lanes i, i+k and i+2k: a row for k = 1, a column for k = 3.
+  (def- max3 ((a f64-vec) (i i64) (k i64)) -> f64
+    (let ((x (absf-m (v a i)))
+          (y (absf-m (v a (fx+ i k))))
+          (z (absf-m (v a (fx+ i (fx* 2 k))))))
+      (cond
+        ((f64> x y) (if (f64> x z) x z))
+        ((f64> y z) y)
+        (t z))))
+
+  ;; Scales entry (i, j) of a 3x3 matrix by 2^(r_i + c_j).
+  (def- scale-rc ((a f64-vec) (r0 i64) (r1 i64) (r2 i64) (c0 i64) (c1 i64) (c2 i64)) -> f64-vec
+    (vec9 (scale2 (v a 0) (fx+ r0 c0)) (scale2 (v a 1) (fx+ r0 c1)) (scale2 (v a 2) (fx+ r0 c2))
+      (scale2 (v a 3) (fx+ r1 c0)) (scale2 (v a 4) (fx+ r1 c1)) (scale2 (v a 5) (fx+ r1 c2))
+      (scale2 (v a 6) (fx+ r2 c0)) (scale2 (v a 7) (fx+ r2 c1)) (scale2 (v a 8) (fx+ r2 c2))))
+
+  ;; Selects the exponent of index 0, 1 or 2.
+  (def- pick ((i i64) (a i64) (b i64) (c i64)) -> i64 (cond ((fx= i 0) a) ((fx= i 1) b) (t c)))
+
+  ;; Largest unscaled exponent c_i + r_j + floor(log2 |q_ij|) over the nonzero entries of a balanced inverse q, so
+  ;; unscaling by it puts the largest entry of D_c q D_r in [1, 2) whatever the size of the entry at the argmax scales.
+  (def- top-exp ((q f64-vec) (c0 i64) (c1 i64) (c2 i64) (r0 i64) (r1 i64) (r2 i64) (i i64) (k i64)) -> i64
+    (if (fx= i 9) k
+      (let ((x (absf-m (v q i))))
+        (top-exp q c0 c1 c2 r0 r1 r2 (fx+ i 1)
+          (if (not (f64> x 0.0)) k
+            (let ((e (fx- (fx+ (pick (fx/ i 3) c0 c1 c2) (pick (fxmod i 3) r0 r1 r2)) (binade x 0))))
+              (if (fx> e k) e k)))))))
+
+  ;; True when no entry of a 3x3 matrix is subnormal or zero (the fast path of the representability check).
+  (def- all-normal? ((h f64-vec) (i i64)) -> bool
+    (or (fx= i 9) (and (not (f64< (absf-m (v h i)) 2.2250738585072014e-308)) (all-normal? h (fx+ i 1)))))
+
+  ;; Exponent floor(log2 |x|) of a nonzero transfer entry in column j plus the exponent w of its input coordinate
+  ;; scale for j < 2, so entries compare by their contribution at the data rather than by their raw size.
+  (def- wexp ((x f64) (j i64) (w i64)) -> i64 (fx- (if (fx< j 2) w 0) (binade (absf-m x) 0)))
+
+  ;; Largest weighted exponent among the nonzero entries of row i (lo when the row is zero).
+  (def- row-wmax ((raw f64-vec) (i i64) (j i64) (w i64) (lo i64)) -> i64
+    (if (fx= j 3) lo
+      (let ((x (v raw (fx+ (fx* 3 i) j))))
+        (row-wmax raw i (fx+ j 1) w (if (f64= x 0.0) lo (let ((e (wexp x j w))) (if (fx> e lo) e lo)))))))
+
+  ;; True when every entry of the unit-scaled transfer m that lost precision to underflow (subnormal or zero) has
+  ;; an error, at most its unscaled size and at most 2^top (one subnormal ulp of m in raw units), below 2^-40 of its
+  ;; row's largest term at input scale 2^w, judged on the finite unscaled raw.
+  (def- kept? ((m f64-vec) (raw f64-vec) (w i64) (top i64) (i i64)) -> bool
+    (or (fx= i 9)
+      (let ((x (v raw i)))
+        (and (or (not (f64< (absf-m (v m i)) 2.2250738585072014e-308)) (f64= x 0.0)
+               (let ((e (fx- 0 (binade (absf-m x) 0))))
+                 (fx< (fx+ (if (fx< e top) e top) (if (fx< (fxmod i 3) 2) w 0))
+                   (fx- (row-wmax raw (fx/ i 3) 0 w -100000) 40))))
+          (kept? m raw w top (fx+ i 1))))))
+
+  ;; Checks kept? with the error bound of a unit-scaled matrix (largest entry below 4) of the finite nonzero raw.
+  (def- range-kept? ((m f64-vec) (raw f64-vec) (w i64)) -> bool
+    (let ((s (maxabs raw)))
+      (and (f64> s 0.0) (kept? m raw w (fx- -1072 (binade s 0)) 0))))
+
+  ;; Inverts the row- then column-equilibrated matrix and unscales relative to the largest exponent of the true
+  ;; inverse (largest entry in [1, 2)), so a transfer between extreme pixel scales keeps a positive multiple of its
+  ;; inverse.
+  (def- balanced-inverse ((a f64-vec) (r0 i64) (r1 i64) (r2 i64)) -> (r/Option f64-vec)
+    (let* ((b (scale-rc a r0 r1 r2 0 0 0)) (n0 (max3 b 0 3)) (n1 (max3 b 1 3)) (n2 (max3 b 2 3)))
+      (if (not (and (f64> n0 0.0) (f64> n1 0.0) (f64> n2 0.0))) (r/None)
+        (let ((c0 (binade n0 0)) (c1 (binade n1 0)) (c2 (binade n2 0)))
+          (match (cofactor-inverse (scale-rc b 0 0 0 c0 c1 c2))
+            ((r/None) (r/None))
+            ((r/Some q)
+             (let* ((k (top-exp q c0 c1 c2 r0 r1 r2 0 -100000))
+                    (e (scale-rc q (fx- c0 k) (fx- c1 k) (fx- c2 k) r0 r1 r2)))
+               (if (and (fx> k -100000) (finite9? e)) (r/Some e) (r/None)))))))))
+
+  ;; Computes a three-by-three inverse, or for a finite matrix whose cofactor determinant under- or overflows a
+  ;; positive power-of-two multiple of it; its caller uses it projectively (invertibility and backward transfer).
+  (def- inverse3 ((a f64-vec)) -> (r/Option f64-vec)
+    (let ((c (cofactor-inverse a)))
+      (match c
+        ((r/Some _) c)
+        ((r/None)
+         (let ((m0 (max3 a 0 1)) (m1 (max3 a 3 1)) (m2 (max3 a 6 1)))
+           (if (and (finite9? a) (f64> m0 0.0) (f64> m1 0.0) (f64> m2 0.0))
+             (balanced-inverse a (binade m0 0) (binade m1 0) (binade m2 0))
+             (r/None)))))))
+
+  ;; Returns the centroid of bounded, prescaled image observations with BCE.
+  (def- center ((a f64-vec) (s f64) (i i64) (n i64) (x f64) (y f64)) -> (values f64 f64)
+    (if (fx>= i n) (let ((d (f64 (fx/ n 2)))) (values (f64/ x d) (f64/ y d)))
+      (center a s (fx+ i 2) n (f64+ x (f64/ (v a i) s)) (f64+ y (f64/ (v a (fx+ i 1)) s)))))
+
+  ;; Computes Hartley's mean Euclidean radius, not an axis-wise standard deviation.
+  (def- radius ((a f64-vec) (s f64) (x f64) (y f64) (i i64) (n i64) (acc f64)) -> f64
+    (if (fx>= i n) (f64/ acc (f64 (fx/ n 2)))
+      (let ((dx (f64- (f64/ (v a i) s) x)) (dy (f64- (f64/ (v a (fx+ i 1)) s) y)))
+        (radius a s x y (fx+ i 2) n (f64+ acc (f64sqrt (f64+ (f64* dx dx) (f64* dy dy))))))))
+
+  ;; Stores the image similarity as factored divisors to avoid premature overflow.
+  (struct Frame (x f64) (y f64) (pre f64) (gain f64))
+
+  ;; Finds the Hartley similarity, rejecting coincident or numerically unresolved observations.
+  (def- frame ((a f64-vec)) -> (r/Option Frame)
+    (let ((s (maxabs a)) (n (len a)))
+      (if (not (f64> s 0.0)) (r/None)
+        (bind (cx cy) (center a s 0 n 0.0 0.0)
+          (let ((d (radius a s cx cy 0 n 0.0)))
+            (if (f64> d 1.0e-15) (r/Some (make-frame cx cy s (f64/ 1.4142135623730951 d))) (r/None)))))))
+
+  ;; Assembles the homography design matrix directly in column-major order (rows x 9) with zero temporary rows.
+  (def- design-hom-cm ((a f64-vec) (b f64-vec) (fax f64) (fay f64) (fap f64) (fag f64)
+                       (fbx f64) (fby f64) (fbp f64) (fbg f64) (rows i64) (i i64) (n i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= i n) out
+      (let* ((x (f64* fag (f64- (f64/ (v a i) fap) fax))) (y (f64* fag (f64- (f64/ (v a (fx+ i 1)) fap) fay)))
+             (u (f64* fbg (f64- (f64/ (v b i) fbp) fbx))) (w (f64* fbg (f64- (f64/ (v b (fx+ i 1)) fbp) fby)))
+             (r0 i) (r1 (fx+ i 1))
+             ((o1 !f64-vec) (f64-vec-set out r0 x))
+             ((o2 !f64-vec) (f64-vec-set o1 (fx+ rows r0) y))
+             ((o3 !f64-vec) (f64-vec-set o2 (fx+ (fx* 2 rows) r0) 1.0))
+             ((o4 !f64-vec) (f64-vec-set o3 (fx+ (fx* 3 rows) r1) x))
+             ((o5 !f64-vec) (f64-vec-set o4 (fx+ (fx* 4 rows) r1) y))
+             ((o6 !f64-vec) (f64-vec-set o5 (fx+ (fx* 5 rows) r1) 1.0))
+             ((o7 !f64-vec) (f64-vec-set o6 (fx+ (fx* 6 rows) r0) (f64- 0.0 (f64* u x))))
+             ((o8 !f64-vec) (f64-vec-set o7 (fx+ (fx* 6 rows) r1) (f64- 0.0 (f64* w x))))
+             ((o9 !f64-vec) (f64-vec-set o8 (fx+ (fx* 7 rows) r0) (f64- 0.0 (f64* u y))))
+             ((o10 !f64-vec) (f64-vec-set o9 (fx+ (fx* 7 rows) r1) (f64- 0.0 (f64* w y))))
+             ((o11 !f64-vec) (f64-vec-set o10 (fx+ (fx* 8 rows) r0) (f64- 0.0 u)))
+             ((o12 !f64-vec) (f64-vec-set o11 (fx+ (fx* 8 rows) r1) (f64- 0.0 w))))
+        (design-hom-cm a b fax fay fap fag fbx fby fbp fbg rows (fx+ i 2) n o12))))
+
+  ;; Assembles the fundamental design matrix directly in column-major order (rows x 9) with zero temporary rows.
+  (def- design-fund-cm ((a f64-vec) (b f64-vec) (fax f64) (fay f64) (fap f64) (fag f64)
+                        (fbx f64) (fby f64) (fbp f64) (fbg f64) (rows i64) (i i64) (n i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= i n) out
+      (let* ((x (f64* fag (f64- (f64/ (v a i) fap) fax))) (y (f64* fag (f64- (f64/ (v a (fx+ i 1)) fap) fay)))
+             (u (f64* fbg (f64- (f64/ (v b i) fbp) fbx))) (w (f64* fbg (f64- (f64/ (v b (fx+ i 1)) fbp) fby)))
+             (r0 (fx/ i 2))
+             ((o1 !f64-vec) (f64-vec-set out r0 (f64* u x)))
+             ((o2 !f64-vec) (f64-vec-set o1 (fx+ rows r0) (f64* u y)))
+             ((o3 !f64-vec) (f64-vec-set o2 (fx+ (fx* 2 rows) r0) u))
+             ((o4 !f64-vec) (f64-vec-set o3 (fx+ (fx* 3 rows) r0) (f64* w x)))
+             ((o5 !f64-vec) (f64-vec-set o4 (fx+ (fx* 4 rows) r0) (f64* w y)))
+             ((o6 !f64-vec) (f64-vec-set o5 (fx+ (fx* 5 rows) r0) w))
+             ((o7 !f64-vec) (f64-vec-set o6 (fx+ (fx* 6 rows) r0) x))
+             ((o8 !f64-vec) (f64-vec-set o7 (fx+ (fx* 7 rows) r0) y))
+             ((o9 !f64-vec) (f64-vec-set o8 (fx+ (fx* 8 rows) r0) 1.0)))
+        (design-fund-cm a b fax fay fap fag fbx fby fbp fbg rows (fx+ i 2) n o9))))
+
+  ;; Scales every lane of a in place by two exact power-of-two factors for scale-invariant SVD.
+  (def- scale-2step! ((a !f64-vec) (s1 f64) (s2 f64) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) a
+      (let ((nv (f64* (f64* (v a i) s1) s2)))
+        (scale-2step! (f64-vec-set a i nv) s1 s2 (fx+ i 1) n))))
+
+  ;; Initializes an n x n row-major identity matrix in place.
+  (def- init-eye! ((v0 !f64-vec) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) v0 (init-eye! (f64-vec-set v0 (fx* i (fx+ n 1)) 1.0) (fx+ i 1) n)))
+
+  ;; Scales Householder reflector tail a[cb+i] /= q in place with unit-stride BCE.
+  (def- qr-scale-col! ((a !f64-vec) (cb i64) (i i64) (m i64) (inv-q f64)) -> !f64-vec
+    (if (fx>= i m) a
+      (let* ((idx (fx+ cb i)) (nv (f64* (v a idx) inv-q)))
+        (qr-scale-col! (f64-vec-set a idx nv) cb (fx+ i 1) m inv-q))))
+
+  ;; Applies Householder rank-1 update a[db+i] -= z * a[cb+i] in place with unit-stride BCE.
+  (def- qr-axpy-col! ((a !f64-vec) (cb i64) (db i64) (i i64) (m i64) (z f64)) -> !f64-vec
+    (if (fx>= i m) a
+      (let* ((di (fx+ db i)) (nv (f64- (v a di) (f64* z (v a (fx+ cb i))))))
+        (qr-axpy-col! (f64-vec-set a di nv) cb db (fx+ i 1) m z))))
+
+  ;; Computes dot product of reflector column cb and trailing column db over rows [j+1..m) with BCE.
+  (def- qr-dot-col ((a !f64-vec) (m i64) (n i64) (j i64) (cb i64) (tau f64) (d i64) (db i64)
+                    (i i64) (z f64)) -> !f64-vec
+    (if (fx>= i m)
+      (let* ((zt (f64* tau z)) (dj (fx+ db j)) (nv (f64- (v a dj) zt))
+             ((a1 !f64-vec) (qr-axpy-col! (f64-vec-set a dj nv) cb db (fx+ j 1) m zt)))
+        (qr-apply-cols a1 m n j cb tau (fx+ d 1)))
+      (let ((prod (f64* (v a (fx+ cb i)) (v a (fx+ db i)))))
+        (qr-dot-col a m n j cb tau d db (fx+ i 1) (f64+ z prod)))))
+
+  ;; Applies Householder reflector j across all trailing columns d = j+1..n-1.
+  (def- qr-apply-cols ((a !f64-vec) (m i64) (n i64) (j i64) (cb i64) (tau f64) (d i64)) -> !f64-vec
+    (if (fx>= d n) a
+      (let* ((db (fx* d m)) (z0 (v a (fx+ db j))))
+        (qr-dot-col a m n j cb tau d db (fx+ j 1) z0))))
+
+  ;; Accumulates squared column norm for Householder column j with unit-stride BCE.
+  (def- qr-norm-col ((a !f64-vec) (m i64) (n i64) (j i64) (cb i64) (i i64) (ss f64)) -> !f64-vec
+    (if (fx>= i m)
+      (let* ((ak (v a (fx+ cb j))) (h0 (f64sqrt ss)) (h (if (f64<= 0.0 ak) (f64- 0.0 h0) h0)))
+        (if (f64= h 0.0) (qr-reduce a m n (fx+ j 1))
+          (let* ((q (f64- ak h)) (tau (f64/ (f64- h ak) h))
+                 ((a1 !f64-vec) (qr-scale-col! a cb (fx+ j 1) m (f64/ 1.0 q)))
+                 ((a2 !f64-vec) (qr-apply-cols a1 m n j cb tau (fx+ j 1))))
+            (qr-reduce (f64-vec-set a2 (fx+ cb j) h) m n (fx+ j 1)))))
+      (let ((u (v a (fx+ cb i))))
+        (qr-norm-col a m n j cb (fx+ i 1) (f64+ ss (f64* u u))))))
+
+  ;; In-place column-major Householder QR reduction of an m x n matrix (m > 2*n).
+  (def- qr-reduce ((a !f64-vec) (m i64) (n i64) (j i64)) -> !f64-vec
+    (if (fx>= j n) a (qr-norm-col a m n j (fx* j m) j 0.0)))
+
+  ;; Evaluates x^2 in the scalar f64 path.
+  (defmacro sq (x) `(let ((_s ,x)) (f64* _s _s)))
+
+  ;; Applies a Givens rotation (c, s) to rows (r0, r1) of row-major n x n V^T: [c s; -s c] with BCE.
+  (def- gk-rot-vt! ((vt !f64-vec) (r0 i64) (r1 i64) (j i64) (n i64) (c f64) (s f64)) -> !f64-vec
+    (if (fx>= j n) vt
+      (let* ((i0 (fx+ r0 j)) (i1 (fx+ r1 j)) (x (v vt i0)) (y (v vt i1))
+             ((v1 !f64-vec) (f64-vec-set vt i0 (f64+ (f64* c x) (f64* s y)))))
+        (gk-rot-vt! (f64-vec-set v1 i1 (f64- (f64* c y) (f64* s x))) r0 r1 (fx+ j 1) n c s))))
+
+  ;; Compacts upper-triangular n x n R from column-major m x n QR output into row-major n x n.
+  (def- qr-pack-r-rm ((a f64-vec) (m i64) (n i64) (j i64) (i i64) (out !f64-vec)) -> !f64-vec
+    (cond
+      ((fx>= j n) out)
+      ((fx> i j) (qr-pack-r-rm a m n (fx+ j 1) 0 out))
+      (t (qr-pack-r-rm a m n j (fx+ i 1) (f64-vec-set out (fx+ (fx* i n) j) (v a (fx+ (fx* j m) i)))))))
+
+  ;; Transposes column-major m x n buffer into row-major m x n buffer when QR pre-reduction is skipped.
+  (def- cm->rm ((a f64-vec) (m i64) (n i64) (i i64) (j i64) (out !f64-vec)) -> !f64-vec
+    (cond
+      ((fx>= i m) out)
+      ((fx>= j n) (cm->rm a m n (fx+ i 1) 0 out))
+      (t (cm->rm a m n i (fx+ j 1) (f64-vec-set out (fx+ (fx* i n) j) (v a (fx+ (fx* j m) i)))))))
+
+  ;; Accumulates squared norm of column k of row-major A[k..rows, k], then tail-calls bidiag-left!.
+  (def- bd-col-ss! ((a !f64-vec) (rows i64) (n i64) (k i64) (i i64) (ss f64)
+                    (d !f64-vec) (e !f64-vec) (vt !f64-vec)) -> (r/Option (pair f64-vec f64-vec))
+    (if (fx>= i rows) (bidiag-left! a rows n k ss d e vt)
+      (let ((x (v a (fx+ (fx* i n) k))))
+        (bd-col-ss! a rows n k (fx+ i 1) (f64+ ss (f64* x x)) d e vt))))
+
+  ;; Scales column k of row-major rows x n matrix A over rows [i..rows) by inv-h in place.
+  (def- bd-col-scale! ((a !f64-vec) (rows i64) (n i64) (k i64) (i i64) (inv-h f64)) -> !f64-vec
+    (if (fx>= i rows) a
+      (let* ((idx (fx+ (fx* i n) k)) (nv (f64* (v a idx) inv-h)))
+        (bd-col-scale! (f64-vec-set a idx nv) rows n k (fx+ i 1) inv-h))))
+
+  ;; Applies left Householder reflector in column k to trailing columns j = k+1..n-1 of row-major A.
+  (def- bd-left-apply! ((a !f64-vec) (rows i64) (n i64) (k i64) (tau f64) (j i64) (i i64) (phase i64) (s f64)) -> !f64-vec
+    (cond
+      ((fx>= j n) a)
+      ((fx= phase 0)
+       (if (fx>= i rows)
+         (let* ((zt (f64* tau s)) (kj (fx+ (fx* k n) j)) (nv (f64- (v a kj) zt)))
+           (bd-left-apply! (f64-vec-set a kj nv) rows n k tau j (fx+ k 1) 1 zt))
+         (let ((p (f64* (v a (fx+ (fx* i n) k)) (v a (fx+ (fx* i n) j)))))
+           (bd-left-apply! a rows n k tau j (fx+ i 1) 0 (f64+ s p)))))
+      ((fx>= i rows)
+       (let ((nj (fx+ j 1)))
+         (if (fx>= nj n) a
+           (let ((s0 (v a (fx+ (fx* k n) nj))))
+             (bd-left-apply! a rows n k tau nj (fx+ k 1) 0 s0)))))
+      (t
+       (let* ((ij (fx+ (fx* i n) j)) (nv (f64- (v a ij) (f64* s (v a (fx+ (fx* i n) k))))))
+         (bd-left-apply! (f64-vec-set a ij nv) rows n k tau j (fx+ i 1) 1 s)))))
+
+  ;; Accumulates squared norm of row k of row-major A[k, k+1..n), then tail-calls bidiag-right!.
+  (def- bd-row-ss! ((a !f64-vec) (rows i64) (n i64) (k i64) (rk i64) (j i64) (ss f64)
+                    (d !f64-vec) (e !f64-vec) (vt !f64-vec)) -> (r/Option (pair f64-vec f64-vec))
+    (if (fx>= j n) (bidiag-right! a rows n k rk ss d e vt)
+      (let ((x (v a (fx+ rk j))))
+        (bd-row-ss! a rows n k rk (fx+ j 1) (f64+ ss (f64* x x)) d e vt))))
+
+  ;; Scales row k of row-major A over columns [j..n) by inv-h in place.
+  (def- bd-row-scale! ((a !f64-vec) (rk i64) (j i64) (n i64) (inv-h f64)) -> !f64-vec
+    (if (fx>= j n) a
+      (let* ((idx (fx+ rk j)) (nv (f64* (v a idx) inv-h)))
+        (bd-row-scale! (f64-vec-set a idx nv) rk (fx+ j 1) n inv-h))))
+
+  ;; Applies right Householder reflector stored in A[k, k+2..n) to rows i = k+1..rows-1 of row-major A.
+  (def- bd-right-apply-a! ((a !f64-vec) (rows i64) (n i64) (k i64) (rk i64) (tau f64)
+                           (i i64) (j i64) (phase i64) (s f64)) -> !f64-vec
+    (cond
+      ((fx>= i rows) a)
+      ((fx= phase 0)
+       (if (fx>= j n)
+         (let* ((zt (f64* tau s)) (ik1 (fx+ (fx* i n) (fx+ k 1))) (nv (f64- (v a ik1) zt)))
+           (bd-right-apply-a! (f64-vec-set a ik1 nv) rows n k rk tau i (fx+ k 2) 1 zt))
+         (let ((p (f64* (v a (fx+ rk j)) (v a (fx+ (fx* i n) j)))))
+           (bd-right-apply-a! a rows n k rk tau i (fx+ j 1) 0 (f64+ s p)))))
+      ((fx>= j n)
+       (let ((ni (fx+ i 1)))
+         (if (fx>= ni rows) a
+           (let ((s0 (v a (fx+ (fx* ni n) (fx+ k 1)))))
+             (bd-right-apply-a! a rows n k rk tau ni (fx+ k 2) 0 s0)))))
+      (t
+       (let* ((ij (fx+ (fx* i n) j)) (nv (f64- (v a ij) (f64* s (v a (fx+ rk j))))))
+         (bd-right-apply-a! (f64-vec-set a ij nv) rows n k rk tau i (fx+ j 1) 1 s)))))
+
+  ;; Applies right Householder reflector in A[rk + k+2..n) on the left to V^T, then continues bidiag!.
+  (def- bd-right-apply-vt! ((a !f64-vec) (rows i64) (n i64) (k i64) (rk i64) (tau f64)
+                            (c i64) (r i64) (phase i64) (s f64)
+                            (d !f64-vec) (e !f64-vec) (vt !f64-vec)) -> (r/Option (pair f64-vec f64-vec))
+    (cond
+      ((fx>= c n)
+       (let (((a3 !f64-vec)
+              (if (fx>= (fx+ k 1) rows) a
+                (let ((s0 (v a (fx+ (fx* (fx+ k 1) n) (fx+ k 1)))))
+                  (bd-right-apply-a! a rows n k rk tau (fx+ k 1) (fx+ k 2) 0 s0)))))
+         (bidiag! a3 rows n (fx+ k 1) d e vt)))
+      ((fx= phase 0)
+       (if (fx>= r n)
+         (let* ((zt (f64* tau s)) (k1c (fx+ (fx* (fx+ k 1) n) c)) (nv (f64- (v vt k1c) zt)))
+           (bd-right-apply-vt! a rows n k rk tau c (fx+ k 2) 1 zt d e (f64-vec-set vt k1c nv)))
+         (let ((p (f64* (v a (fx+ rk r)) (v vt (fx+ (fx* r n) c)))))
+           (bd-right-apply-vt! a rows n k rk tau c (fx+ r 1) 0 (f64+ s p) d e vt))))
+      ((fx>= r n)
+       (let ((nc (fx+ c 1)))
+         (if (fx>= nc n)
+           (bd-right-apply-vt! a rows n k rk tau nc (fx+ k 2) 0 0.0 d e vt)
+           (let ((s0 (v vt (fx+ (fx* (fx+ k 1) n) nc))))
+             (bd-right-apply-vt! a rows n k rk tau nc (fx+ k 2) 0 s0 d e vt)))))
+      (t
+       (let* ((rc (fx+ (fx* r n) c)) (nv (f64- (v vt rc) (f64* s (v a (fx+ rk r))))))
+         (bd-right-apply-vt! a rows n k rk tau c (fx+ r 1) 1 s d e (f64-vec-set vt rc nv))))))
+
+  ;; Finishes left Householder step k and dispatches right Householder scan for row k.
+  (def- bidiag-left! ((a !f64-vec) (rows i64) (n i64) (k i64) (css f64)
+                      (d !f64-vec) (e !f64-vec) (vt !f64-vec)) -> (r/Option (pair f64-vec f64-vec))
+    (let* ((rk (fx* k n))
+           (ak (v a (fx+ rk k)))
+           (last-row (fx>= (fx+ k 1) rows))
+           (cg0 (f64sqrt css))
+           (cg
+             (cond
+               (last-row ak)
+               ((f64<= 0.0 ak) (f64- 0.0 cg0))
+               (t cg0)))
+           ((d1 !f64-vec) (f64-vec-set d k cg))
+           ((a1 !f64-vec)
+            (if (or last-row (f64= cg 0.0)) a
+              (let* ((h (f64- ak cg)) (tau (f64/ (f64- cg ak) cg))
+                     ((as !f64-vec) (bd-col-scale! a rows n k (fx+ k 1) (f64/ 1.0 h))))
+                (if (fx>= (fx+ k 1) n) as
+                  (let ((s0 (v as (fx+ rk (fx+ k 1)))))
+                    (bd-left-apply! as rows n k tau (fx+ k 1) (fx+ k 1) 0 s0)))))))
+      (if (fx>= (fx+ k 1) n) (bidiag! a1 rows n (fx+ k 1) d1 e vt)
+        (bd-row-ss! a1 rows n k rk (fx+ k 1) 0.0 d1 e vt))))
+
+  ;; Finishes right Householder step k, updating V^T and trailing rows of A linearly.
+  (def- bidiag-right! ((a !f64-vec) (rows i64) (n i64) (k i64) (rk i64) (rss f64)
+                       (d !f64-vec) (e !f64-vec) (vt !f64-vec)) -> (r/Option (pair f64-vec f64-vec))
+    (let* ((ak1 (v a (fx+ rk (fx+ k 1))))
+           (last-col (fx>= (fx+ k 2) n))
+           (rg0 (f64sqrt rss))
+           (rg
+             (cond
+               (last-col ak1)
+               ((f64<= 0.0 ak1) (f64- 0.0 rg0))
+               (t rg0)))
+           ((e1 !f64-vec) (f64-vec-set e k rg)))
+      (if (or last-col (f64= rg 0.0))
+        (bidiag! a rows n (fx+ k 1) d e1 vt)
+        (let* ((h (f64- ak1 rg)) (tau (f64/ (f64- rg ak1) rg))
+               ((a2 !f64-vec) (bd-row-scale! a rk (fx+ k 2) n (f64/ 1.0 h)))
+               (s0 (v vt (fx+ (fx* (fx+ k 1) n) 1))))
+          (bd-right-apply-vt! a2 rows n k rk tau 1 (fx+ k 2) 0 s0 d e1 vt)))))
+
+  ;; Performs Householder bidiagonalization of row-major rows x n matrix A, then tail-calls bd-anorm-scan.
+  (def- bidiag! ((a !f64-vec) (rows i64) (n i64) (k i64) (d !f64-vec) (e !f64-vec) (vt !f64-vec))
+    -> (r/Option (pair f64-vec f64-vec))
+    (let ((lim (if (fx< rows n) rows n)))
+      (if (fx>= k lim) (bd-anorm-scan d e vt 0 n 0.0)
+        (bd-col-ss! a rows n k k 0.0 d e vt))))
+
+  ;; Computes max_k (|d[k]| + |e[k]|) and rejects non-finite bidiagonal entries before tail-calling gk-qr!.
+  (def- bd-anorm-scan ((d !f64-vec) (e !f64-vec) (vt !f64-vec) (k i64) (n i64) (mx f64))
+    -> (r/Option (pair f64-vec f64-vec))
+    (if (fx>= k n)
+      (if (finite-m mx) (gk-qr! d e vt n (fx- n 1) mx (fx* 30 n)) (r/None))
+      (let ((s (f64+ (absf-m (v d k)) (if (fx< k (fx- n 1)) (absf-m (v e k)) 0.0))))
+        (if (not (finite-m s)) (r/None)
+          (bd-anorm-scan d e vt (fx+ k 1) n (if (f64> s mx) s mx))))))
+
+  ;; Chases superdiagonal e[m] out to the right via left Givens rotations when d[m] is negligible.
+  (def- gk-zero-row! ((d !f64-vec) (e !f64-vec) (vt !f64-vec) (n i64) (j i64) (hi i64)
+                      (f f64) (anorm f64) (left i64)) -> (r/Option (pair f64-vec f64-vec))
+    (if (or (fx> j hi) (f64= f 0.0)) (gk-qr! d e vt n hi anorm left)
+      (let* ((dj (v d j)) (af (absf-m dj)) (ag (absf-m f)) (m0 (if (f64> af ag) af ag))
+             (r (cond ((f64= m0 0.0) 0.0)
+                      ((and (f64> m0 1.0e-140) (f64< m0 1.0e140)) (f64sqrt (f64+ (f64* dj dj) (f64* f f))))
+                      (t (let ((im (f64/ 1.0 m0))) (f64* m0 (f64sqrt (f64+ (sq (f64* dj im)) (sq (f64* f im)))))))))
+             (ir (if (f64> r 0.0) (f64/ 1.0 r) 0.0))
+             (c (if (f64> r 0.0) (f64* dj ir) 1.0)) (s (if (f64> r 0.0) (f64* f ir) 0.0))
+             ((d1 !f64-vec) (f64-vec-set d j r)))
+        (if (fx< j hi)
+          (let* ((ej (v e j)) ((e1 !f64-vec) (f64-vec-set e j (f64* c ej))))
+            (gk-zero-row! d1 e1 vt n (fx+ j 1) hi (f64- 0.0 (f64* s ej)) anorm left))
+          (gk-qr! d1 e vt n hi anorm left)))))
+
+  ;; Scans down from hi-1 to find unreduced block start lo, then tail-calls gk-scan-zero!.
+  (def- gk-scan-lo! ((d !f64-vec) (e !f64-vec) (vt !f64-vec) (n i64) (hi i64) (k i64)
+                     (anorm f64) (left i64)) -> (r/Option (pair f64-vec f64-vec))
+    (if (fx<= k 0) (gk-scan-zero! d e vt n hi 0 0 anorm left)
+      (let ((ek (absf-m (v e (fx- k 1))))
+            (thr (f64* 2.220446049250313e-16 (f64+ (absf-m (v d (fx- k 1))) (absf-m (v d k))))))
+        (if (or (f64<= ek thr) (f64<= ek (f64* 1.0e-300 anorm)))
+          (gk-scan-zero! d e vt n hi k k anorm left)
+          (gk-scan-lo! d e vt n hi (fx- k 1) anorm left)))))
+
+  ;; Checks [lo..hi) for a negligible diagonal d[m]; splits if found, else launches Golub-Kahan chase.
+  ;; Computes t12 * (t12 / den) instead of (sq t12) / den so the Wilkinson shift never overflows intermediate squares.
+  (def- gk-scan-zero! ((d !f64-vec) (e !f64-vec) (vt !f64-vec) (n i64) (hi i64) (lo i64) (m i64)
+                       (anorm f64) (left i64)) -> (r/Option (pair f64-vec f64-vec))
+    (cond
+      ((fx>= m hi)
+       (let* ((dm1 (v d (fx- hi 1))) (dm0 (v d hi)) (em1 (v e (fx- hi 1)))
+              (em2 (if (fx>= (fx- hi 2) lo) (v e (fx- hi 2)) 0.0))
+              (t11 (f64+ (sq dm1) (sq em2))) (t22 (f64+ (sq dm0) (sq em1))) (t12 (f64* dm1 em1))
+              (del (f64* 0.5 (f64- t11 t22)))
+              (shift (if (f64= t12 0.0) t22
+                       (let* ((ad (absf-m del)) (at (absf-m t12))
+                              (hyp (if (f64> ad at) (f64* ad (f64sqrt (f64+ 1.0 (sq (f64/ at ad)))))
+                                     (f64* at (f64sqrt (f64+ 1.0 (sq (f64/ ad at)))))))
+                              (den (if (f64< del 0.0) (f64- del hyp) (f64+ del hyp))))
+                         (f64- t22 (f64* t12 (f64/ t12 den))))))
+              (dlo (v d lo)) (f0 (f64- (sq dlo) shift)) (g0 (f64* dlo (v e lo))))
+         (if (and (finite-m f0) (finite-m g0))
+           (gk-chase! d e vt n lo hi lo f0 g0 anorm (fx- left 1))
+           (r/None))))
+      ((f64<= (absf-m (v d m)) (f64* 2.220446049250313e-16 anorm))
+       (let* ((em (v e m)) ((d1 !f64-vec) (f64-vec-set d m 0.0)) ((e1 !f64-vec) (f64-vec-set e m 0.0)))
+         (gk-zero-row! d1 e1 vt n (fx+ m 1) hi em anorm (fx- left 1))))
+      (t (gk-scan-zero! d e vt n hi lo (fx+ m 1) anorm left))))
+
+  ;; Executes one zero-alloc Golub-Kahan implicit QR bulge chase across [lo..hi], using 1 sqrt + 1 div per Givens.
+  (def- gk-chase! ((d !f64-vec) (e !f64-vec) (vt !f64-vec) (n i64) (lo i64) (hi i64) (k i64)
+                   (f f64) (g f64) (anorm f64) (left i64)) -> (r/Option (pair f64-vec f64-vec))
+    (if (fx>= k hi) (gk-qr! d e vt n hi anorm left)
+      (let* ((af (absf-m f)) (ag (absf-m g)) (m1 (if (f64> af ag) af ag))
+             (r1 (cond ((f64= m1 0.0) 0.0)
+                       ((and (f64> m1 1.0e-140) (f64< m1 1.0e140)) (f64sqrt (f64+ (f64* f f) (f64* g g))))
+                       (t (let ((im (f64/ 1.0 m1))) (f64* m1 (f64sqrt (f64+ (sq (f64* f im)) (sq (f64* g im)))))))))
+             (ir1 (if (f64> r1 0.0) (f64/ 1.0 r1) 0.0))
+             (c1 (if (f64> r1 0.0) (f64* f ir1) 1.0)) (s1 (if (f64> r1 0.0) (f64* g ir1) 0.0))
+             ((e1 !f64-vec) (if (fx> k lo) (f64-vec-set e (fx- k 1) r1) e))
+             (dk (v d k)) (ek (v e1 k)) (dk1 (v d (fx+ k 1)))
+             (fn (f64+ (f64* c1 dk) (f64* s1 ek))) (ekn (f64- (f64* c1 ek) (f64* s1 dk)))
+             (gn (f64* s1 dk1)) (dk1n (f64* c1 dk1))
+             ((vt1 !f64-vec) (gk-rot-vt! vt (fx* k n) (fx* (fx+ k 1) n) 0 n c1 s1))
+             (af2 (absf-m fn)) (ag2 (absf-m gn)) (m2 (if (f64> af2 ag2) af2 ag2))
+             (r2 (cond ((f64= m2 0.0) 0.0)
+                       ((and (f64> m2 1.0e-140) (f64< m2 1.0e140)) (f64sqrt (f64+ (f64* fn fn) (f64* gn gn))))
+                       (t (let ((im (f64/ 1.0 m2))) (f64* m2 (f64sqrt (f64+ (sq (f64* fn im)) (sq (f64* gn im)))))))))
+             (ir2 (if (f64> r2 0.0) (f64/ 1.0 r2) 0.0))
+             (c2 (if (f64> r2 0.0) (f64* fn ir2) 1.0)) (s2 (if (f64> r2 0.0) (f64* gn ir2) 0.0))
+             ((d1 !f64-vec) (f64-vec-set d k r2))
+             (fnext (f64+ (f64* c2 ekn) (f64* s2 dk1n)))
+             ((d2 !f64-vec) (f64-vec-set d1 (fx+ k 1) (f64- (f64* c2 dk1n) (f64* s2 ekn)))))
+        (if (fx< (fx+ k 1) hi)
+          (let* ((ek1 (v e1 (fx+ k 1)))
+                 ((e2 !f64-vec) (f64-vec-set e1 (fx+ k 1) (f64* c2 ek1))))
+            (gk-chase! d2 e2 vt1 n lo hi (fx+ k 1) fnext (f64* s2 ek1) anorm left))
+          (gk-qr! d2 (f64-vec-set e1 k fnext) vt1 n hi anorm left)))))
+
+  ;; Diagonalizes an n-element upper bidiagonal (d, e) by Golub-Kahan implicit QR, returning None on non-convergence.
+  (def- gk-qr! ((d !f64-vec) (e !f64-vec) (vt !f64-vec) (n i64) (hi i64) (anorm f64) (left i64))
+    -> (r/Option (pair f64-vec f64-vec))
+    (cond
+      ((fx<= hi 0) (r/Some (cons d vt)))
+      ((fx<= left 0) (r/None))
+      (t
+       (let* ((eh (absf-m (v e (fx- hi 1))))
+              (dthr (f64* 2.220446049250313e-16 (f64+ (absf-m (v d (fx- hi 1))) (absf-m (v d hi))))))
+         (cond
+           ((not (and (finite-m eh) (finite-m dthr))) (r/None))
+           ((or (f64<= eh dthr) (f64<= eh (f64* 1.0e-300 anorm)))
+            (gk-qr! d (f64-vec-set e (fx- hi 1) 0.0) vt n (fx- hi 1) anorm left))
+           (t (gk-scan-lo! d e vt n hi (fx- hi 1) anorm left)))))))
+
+  ;; Finds (min-idx, 2nd-min-val, max-val) over |d[0..n-1]| of converged Golub-Kahan diagonal.
+  (def- svd-extrema-d ((d f64-vec) (n i64) (j i64) (mi i64) (mv f64) (sv f64) (mx f64))
+    -> (values i64 f64 f64)
+    (if (fx>= j n) (values mi sv mx)
+      (let* ((s (absf-m (v d j))) (nmx (if (f64> s mx) s mx)))
+        (cond
+          ((fx= j 0) (svd-extrema-d d n 1 0 s (f64/ 1.0 0.0) s))
+          ((f64< s mv) (svd-extrema-d d n (fx+ j 1) j s mv nmx))
+          ((f64< s sv) (svd-extrema-d d n (fx+ j 1) mi mv s nmx))
+          (t (svd-extrema-d d n (fx+ j 1) mi mv sv nmx))))))
+
+  ;; Runs scale-invariant QR pre-reduction and Golub-Kahan bidiagonal QR SVD for the DLT nullspace vector.
+  (def- nullspace-cm-run ((data !f64-vec) (m i64) (n i64) (tot i64) (amax f64)) -> (r/Result f64-vec str)
+    (if (not (and (finite-m amax) (f64> amax 0.0))) (r/Err "mvg: degenerate DLT constraints")
+      (let* (((a0 !f64-vec)
+              (if (and (f64> amax 1.0e-60) (f64< amax 1.0e60)) data
+                (let ((sf (lc/pow2-scale-factors amax)))
+                  (scale-2step! data (at sf 0) (at sf 1) 0 tot))))
+             (tall (fx> m (fxshl n 1)))
+             (rows (if tall n m))
+             ((rm !f64-vec)
+              (if tall
+                (qr-pack-r-rm (qr-reduce a0 m n 0) m n 0 0 (f64-vec-make (fx* n n) 0.0))
+                (cm->rm a0 m n 0 0 (f64-vec-make (fx* m n) 0.0))))
+             ((v0 !f64-vec) (init-eye! (f64-vec-make (fx* n n) 0.0) 0 n)))
+        (match (bidiag! rm rows n 0 (f64-vec-make n 0.0) (f64-vec-make n 0.0) v0)
+          ((r/None) (r/Err "mvg: SVD did not converge"))
+          ((r/Some res)
+           (bind (mi sv mx) (svd-extrema-d (car res) n 0 0 0.0 0.0 0.0)
+             (if (and (finite-m mx) (f64> sv (f64* 1.0e-12 mx)))
+               (r/Ok (slice-lanes (cdr res) (fx* mi n) 0 n (f64-vec-make n 0.0)))
+               (r/Err "mvg: degenerate DLT constraints"))))))))
+
+  ;; Scans max absolute entry of unique column-major buffer with BCE, then tail-calls nullspace-cm-run.
+  (def- nullspace-cm-scan ((data !f64-vec) (m i64) (n i64) (i i64) (tot i64) (amax f64)) -> (r/Result f64-vec str)
+    (if (fx>= i tot) (nullspace-cm-run data m n tot amax)
+      (let ((x (absf-m (v data i))))
+        (nullspace-cm-scan data m n (fx+ i 1) tot (if (f64> x amax) x amax)))))
+
+  ;; Extracts the last right-singular vector using AVX2 norm range check in (1e-120, 1e120) + QR + Golub-Kahan QR.
+  (def- nullspace-cm ((data !f64-vec) (m i64) (n i64)) -> (r/Result f64-vec str)
+    (let ((tot (fx* m n)) (ss (f64-vec-dot data data)))
+      (if (and (f64> ss 1.0e-120) (f64< ss 1.0e120))
+        (nullspace-cm-run data m n tot 1.0)
+        (nullspace-cm-scan data m n 0 tot 0.0))))
+
+  ;; Reconstructs a rank-two matrix by omitting the third outer product entirely.
+  (def- rank2-loop ((u f64-vec) (vt f64-vec) (s f64) (t0 f64) (i i64) (out !f64-vec)) -> f64-vec
+    (if (fx>= i 9) out
+      (let ((j (fxmod i 3)) (k (fx* 3 (fx/ i 3))))
+        (rank2-loop u vt s t0 (fx+ i 1)
+          (f64-vec-set out i (f64+ (f64* (f64* (v u k) s) (v vt j))
+            (f64* (f64* (v u (fx+ k 1)) t0) (v vt (fx+ j 3)))))))))
+
+  ;; Projects onto the rank-two fundamental or equal-singular-value essential variety.
+  (def- rank2 ((a f64-vec) (essential bool)) -> (r/Result f64-vec str)
+    (match (ld/svd (lc/make-matrix 3 3 a))
+      ((r/Err msg) (r/Err msg))
+      ((r/Ok sv)
+       (let* ((ss (ld/svdresult-s sv)) (s (v ss 0)) (q (v ss 1))
+              (mean (f64+ (f64* 0.5 s) (f64* 0.5 q))))
+         (if (not (f64> q (f64* 1.0e-12 s))) (r/Err "mvg: rank below two")
+           (r/Ok (rank2-loop (lc/matrix-data (ld/svdresult-u sv)) (lc/matrix-data (ld/svdresult-vt sv))
+                   (if essential mean s) (if essential mean q) 0 (f64-vec-make 9 0.0))))))))
+
+  ;; Generates T or T^-1 only for composition, so a common projective scale can be omitted.
+  (def- sim ((f Frame) (inv bool)) -> f64-vec
+    (let ((x (frame-x f)) (y (frame-y f)) (s (frame-pre f)) (g (frame-gain f)))
+      (if inv
+        (let ((d (f64/ 1.0 g))) (vec9 d 0.0 x 0.0 d y 0.0 0.0 (f64/ 1.0 s)))
+        (let ((z (f64/ 1.0 g))) (vec9 1.0 0.0 (f64* -1.0 (f64* x s)) 0.0 1.0 (f64* -1.0 (f64* y s)) 0.0 0.0 (f64* z s))))))
+
+  ;; Checks the reciprocal Frobenius condition of the normalized DLT solution without an extra SVD or allocations.
+  (def- conditioned-h? ((h f64-vec)) -> bool
+    (let* ((a0 (v h 0)) (a1 (v h 1)) (a2 (v h 2)) (a3 (v h 3)) (a4 (v h 4)) (a5 (v h 5))
+           (a6 (v h 6)) (a7 (v h 7)) (a8 (v h 8))
+           (p0 (f64- (f64* a4 a8) (f64* a5 a7))) (p1 (f64- (f64* a5 a6) (f64* a3 a8))) (p2 (f64- (f64* a3 a7) (f64* a4 a6)))
+           (q0 (f64- (f64* a7 a2) (f64* a8 a1))) (q1 (f64- (f64* a8 a0) (f64* a6 a2))) (q2 (f64- (f64* a6 a1) (f64* a7 a0)))
+           (s0 (f64- (f64* a1 a5) (f64* a2 a4))) (s1 (f64- (f64* a2 a3) (f64* a0 a5))) (s2 (f64- (f64* a0 a4) (f64* a1 a3)))
+           (d (f64+ (f64+ (f64* a0 p0) (f64* a1 p1)) (f64* a2 p2)))
+           (h2 (f64+ (f64+ (f64+ (f64* a0 a0) (f64* a1 a1)) (f64+ (f64* a2 a2) (f64* a3 a3)))
+                     (f64+ (f64+ (f64* a4 a4) (f64* a5 a5)) (f64+ (f64* a6 a6) (f64+ (f64* a7 a7) (f64* a8 a8))))))
+           (adj2 (f64+ (f64+ (f64+ (f64* p0 p0) (f64* p1 p1)) (f64+ (f64* p2 p2) (f64* q0 q0)))
+                       (f64+ (f64+ (f64* q1 q1) (f64* q2 q2)) (f64+ (f64* s0 s0) (f64+ (f64* s1 s1) (f64* s2 s2)))))))
+      (f64> (f64* d d) (f64* 1.0e-24 (f64* h2 adj2)))))
+
+  ;; Exponent floor(log2 s) of a frame's input coordinate scale.
+  (def- scale-exp ((f Frame)) -> i64 (fx- 0 (binade (frame-pre f) 0)))
+
+  ;; True when the unit-scaled backward transfer e lost no significant entry, judged on the representable unscaled
+  ;; inverse T_a^-1 q^-1 T_b (up to scale) at the second image's coordinate scale.
+  (def- inverse-kept? ((e f64-vec) (q f64-vec) (fa Frame) (fb Frame)) -> bool
+    (match (cofactor-inverse q)
+      ((r/None) nil)
+      ((r/Some qi)
+       (let ((raw (mul3 (sim fa t) (mul3 qi (sim fb nil)))))
+         (and (finite9? raw) (range-kept? e raw (scale-exp fb)))))))
+
+  ;; Denormalizes only after checking the dimensionless condition; returns both H and H^-1 to avoid double inversion.
+  ;; Fails closed when the unit-scaled pixel-frame matrix or its inverse would lose a significant entry to the f64 range.
+  (def- finish-h-pair ((q f64-vec) (fa Frame) (fb Frame)) -> (r/Result (pair f64-vec f64-vec) str)
+    (if (not (conditioned-h? q)) (r/Err "mvg: singular homography")
+      (let ((raw (mul3 (sim fb t) (mul3 q (sim fa nil)))))
+        (match (unit-matrix raw)
+          ((r/Err msg) (r/Err msg))
+          ((r/Ok h)
+           (if (not (or (all-normal? h 0) (range-kept? h raw (scale-exp fa))))
+             (r/Err "mvg: homography exceeds the f64 range")
+             (match (inverse3 h)
+               ((r/None) (r/Err "mvg: singular homography"))
+               ((r/Some hi)
+                (if (or (all-normal? hi 0) (inverse-kept? hi q fa fb)) (r/Ok (cons h hi))
+                  (r/Err "mvg: homography exceeds the f64 range"))))))))))
+
+  ;; Returns the denormalized projective matrix and its reverse map (H^-1 or F^T), or a degeneracy error.
+  (def- fit-frames-pair ((a f64-vec) (b f64-vec) (fa Frame) (fb Frame) (hom bool)) -> (r/Result (pair f64-vec f64-vec) str)
+    (let* ((nr (if hom (len a) (fx/ (len a) 2))) (n (len a))
+           ((mat !f64-vec)
+            (if hom
+              (design-hom-cm a b (frame-x fa) (frame-y fa) (frame-pre fa) (frame-gain fa)
+                (frame-x fb) (frame-y fb) (frame-pre fb) (frame-gain fb) nr 0 n (f64-vec-make (fx* nr 9) 0.0))
+              (design-fund-cm a b (frame-x fa) (frame-y fa) (frame-pre fa) (frame-gain fa)
+                (frame-x fb) (frame-y fb) (frame-pre fb) (frame-gain fb) nr 0 n (f64-vec-make (fx* nr 9) 0.0)))))
+      (match (nullspace-cm mat nr 9)
+        ((r/Err msg) (r/Err msg))
+        ((r/Ok q)
+         (if hom
+           (finish-h-pair q fa fb)
+           (match (rank2 q nil)
+             ((r/Err msg) (r/Err msg))
+             ((r/Ok f)
+              (match (unit-matrix (mul3 (transpose3 (sim fb nil)) (mul3 f (sim fa nil))))
+                ((r/Err msg) (r/Err msg))
+                ((r/Ok fm) (r/Ok (cons fm (transpose3 fm))))))))))))
+
+  ;; Fits only after dimensions and numeric inputs were certified by the public boundary.
+  (def- fit-pair ((a f64-vec) (b f64-vec) (hom bool)) -> (r/Result (pair f64-vec f64-vec) str)
+    (match (frame a)
+      ((r/None) (r/Err "mvg: degenerate first image"))
+      ((r/Some fa) (match (frame b)
+                    ((r/None) (r/Err "mvg: degenerate second image"))
+                    ((r/Some fb) (fit-frames-pair a b fa fb hom))))))
+
+  ;; Checks shape and finite lanes before any packed DLT workspace is allocated.
+  (def- pair-input? ((a f64-vec) (b f64-vec) (hom bool) (cap i64)) -> bool
+    (let ((n (len a)))
+      (and (fx>= n (if hom 8 16)) (fx= (len b) n) (fx= (fxmod n 2) 0) (fx>= cap 81)
+        (fx<= (if hom n (fx/ n 2)) (fx/ cap 9))
+        (lc/f64-vec-all-finite-p a) (lc/f64-vec-all-finite-p b))))
+
+  ;; Estimates a nonsingular planar transfer using Hartley normalization and column-major QR+Golub-Kahan SVD.
+  (def (mvg-homography-dlt l) ((a f64-vec) (b f64-vec) (lim l)) -> (r/Result f64-vec str)
+    (let ((cap (mvg-lane-cap lim)))
+      (if (and (fixnump cap) (pair-input? a b t (fx+ cap 0)))
+        (match (fit-pair a b t) ((r/Err msg) (r/Err msg)) ((r/Ok p) (r/Ok (car p))))
+        (r/Err "mvg: invalid homography correspondences or limits"))))
+
+  ;; Estimates F in the convention x2^T F x1 = 0 and discards the third singular value.
+  (def (mvg-fundamental-8pt l) ((a f64-vec) (b f64-vec) (lim l)) -> (r/Result f64-vec str)
+    (let ((cap (mvg-lane-cap lim)))
+      (if (and (fixnump cap) (pair-input? a b nil (fx+ cap 0)))
+        (match (fit-pair a b nil) ((r/Err msg) (r/Err msg)) ((r/Ok p) (r/Ok (car p))))
+        (r/Err "mvg: invalid fundamental correspondences or limits"))))
+
+  ;; Forms K2^T F K1 and imposes the two equal nonzero essential singular values.
+  (def mvg-essential-from-fundamental ((f f64-vec) (k1 f64-vec) (k2 f64-vec)) -> (r/Result f64-vec str)
+    (if (not (and (fx= (len f) 9) (fx= (len k1) 9) (fx= (len k2) 9)
+                  (lc/f64-vec-all-finite-p f) (lc/f64-vec-all-finite-p k1) (lc/f64-vec-all-finite-p k2)))
+      (r/Err "mvg: invalid fundamental matrix or calibration")
+      (match (unit-matrix (mul3 (transpose3 k2) (mul3 f k1)))
+        ((r/Err msg) (r/Err msg))
+        ((r/Ok e) (rank2 e t)))))
+
+  ;; Stores the consensus plus sum of inlier errors for deterministic tie-breaking.
+  (struct Consensus (model f64-vec) (back f64-vec) (count int) (cost f64))
+
+  ;; Zero-call BCE leaf loop scoring symmetric homography transfer support with hoisted H and H^-1 lanes.
+  (def- score-hom ((m f64-vec) (bwd f64-vec) (a f64-vec) (b f64-vec) (tol f64) (i i64) (end i64) (n i64) (s f64)) -> Consensus
+    (if (fx>= i end) (make-consensus m bwd n s)
+      (let* ((x (v a i)) (y (v a (fx+ i 1))) (u (v b i)) (w (v b (fx+ i 1)))
+             (h1 (f64+ (f64+ (f64* (v m 6) x) (f64* (v m 7) y)) (v m 8)))
+             (dx1 (f64- (f64/ (f64+ (f64+ (f64* (v m 0) x) (f64* (v m 1) y)) (v m 2)) h1) u))
+             (dy1 (f64- (f64/ (f64+ (f64+ (f64* (v m 3) x) (f64* (v m 4) y)) (v m 5)) h1) w))
+             (h2 (f64+ (f64+ (f64* (v bwd 6) u) (f64* (v bwd 7) w)) (v bwd 8)))
+             (dx2 (f64- (f64/ (f64+ (f64+ (f64* (v bwd 0) u) (f64* (v bwd 1) w)) (v bwd 2)) h2) x))
+             (dy2 (f64- (f64/ (f64+ (f64+ (f64* (v bwd 3) u) (f64* (v bwd 4) w)) (v bwd 5)) h2) y))
+             (e (f64+ (f64+ (f64* dx1 dx1) (f64* dy1 dy1)) (f64+ (f64* dx2 dx2) (f64* dy2 dy2)))))
+        (if (and (finite-m e) (f64<= e tol))
+          (score-hom m bwd a b tol (fx+ i 2) end (fx+ n 1) (f64+ s e))
+          (score-hom m bwd a b tol (fx+ i 2) end n s)))))
+
+  ;; Zero-call BCE leaf loop scoring first-order Sampson epipolar support with hoisted F and F^T lanes.
+  (def- score-fund ((m f64-vec) (bwd f64-vec) (a f64-vec) (b f64-vec) (tol f64) (i i64) (end i64) (n i64) (s f64)) -> Consensus
+    (if (fx>= i end) (make-consensus m bwd n s)
+      (let* ((x (v a i)) (y (v a (fx+ i 1))) (u (v b i)) (w (v b (fx+ i 1)))
+             (p (f64+ (f64+ (f64* (v m 0) x) (f64* (v m 1) y)) (v m 2)))
+             (q (f64+ (f64+ (f64* (v m 3) x) (f64* (v m 4) y)) (v m 5)))
+             (s0 (f64+ (f64+ (f64* (v bwd 0) u) (f64* (v bwd 1) w)) (v bwd 2)))
+             (h0 (f64+ (f64+ (f64* (v bwd 3) u) (f64* (v bwd 4) w)) (v bwd 5)))
+             (er (f64+ (f64+ (f64* u p) (f64* w q)) (f64+ (f64+ (f64* (v m 6) x) (f64* (v m 7) y)) (v m 8))))
+             (e (f64/ (f64* er er) (f64+ (f64+ (f64* p p) (f64* q q)) (f64+ (f64* s0 s0) (f64* h0 h0))))))
+        (if (and (finite-m e) (f64<= e tol))
+          (score-fund m bwd a b tol (fx+ i 2) end (fx+ n 1) (f64+ s e))
+          (score-fund m bwd a b tol (fx+ i 2) end n s)))))
+
+  ;; Prefers maximum support, then the least inlier error; exact ties retain the earlier draw.
+  (def- better? ((a Consensus) (b Consensus)) -> bool
+    (let ((x (consensus-count a)) (y (consensus-count b)))
+      (or (> x y) (and (= x y) (f64< (consensus-cost a) (consensus-cost b))))))
+
+  ;; Produces an explicit 0/1 homography inlier mask with zero-call BCE.
+  (def- mask-hom ((m f64-vec) (bwd f64-vec) (a f64-vec) (b f64-vec) (tol f64) (i i64) (end i64) (out !i32-vec)) -> i32-vec
+    (if (fx>= i end) out
+      (let* ((x (v a i)) (y (v a (fx+ i 1))) (u (v b i)) (w (v b (fx+ i 1)))
+             (h1 (f64+ (f64+ (f64* (v m 6) x) (f64* (v m 7) y)) (v m 8)))
+             (dx1 (f64- (f64/ (f64+ (f64+ (f64* (v m 0) x) (f64* (v m 1) y)) (v m 2)) h1) u))
+             (dy1 (f64- (f64/ (f64+ (f64+ (f64* (v m 3) x) (f64* (v m 4) y)) (v m 5)) h1) w))
+             (h2 (f64+ (f64+ (f64* (v bwd 6) u) (f64* (v bwd 7) w)) (v bwd 8)))
+             (dx2 (f64- (f64/ (f64+ (f64+ (f64* (v bwd 0) u) (f64* (v bwd 1) w)) (v bwd 2)) h2) x))
+             (dy2 (f64- (f64/ (f64+ (f64+ (f64* (v bwd 3) u) (f64* (v bwd 4) w)) (v bwd 5)) h2) y))
+             (e (f64+ (f64+ (f64* dx1 dx1) (f64* dy1 dy1)) (f64+ (f64* dx2 dx2) (f64* dy2 dy2)))))
+        (mask-hom m bwd a b tol (fx+ i 2) end (i32-vec-set out (fx/ i 2) (if (and (finite-m e) (f64<= e tol)) 1 0))))))
+
+  ;; Produces an explicit 0/1 fundamental inlier mask with zero-call BCE.
+  (def- mask-fund ((m f64-vec) (bwd f64-vec) (a f64-vec) (b f64-vec) (tol f64) (i i64) (end i64) (out !i32-vec)) -> i32-vec
+    (if (fx>= i end) out
+      (let* ((x (v a i)) (y (v a (fx+ i 1))) (u (v b i)) (w (v b (fx+ i 1)))
+             (p (f64+ (f64+ (f64* (v m 0) x) (f64* (v m 1) y)) (v m 2)))
+             (q (f64+ (f64+ (f64* (v m 3) x) (f64* (v m 4) y)) (v m 5)))
+             (s0 (f64+ (f64+ (f64* (v bwd 0) u) (f64* (v bwd 1) w)) (v bwd 2)))
+             (h0 (f64+ (f64+ (f64* (v bwd 3) u) (f64* (v bwd 4) w)) (v bwd 5)))
+             (er (f64+ (f64+ (f64* u p) (f64* w q)) (f64+ (f64+ (f64* (v m 6) x) (f64* (v m 7) y)) (v m 8))))
+             (e (f64/ (f64* er er) (f64+ (f64+ (f64* p p) (f64* q q)) (f64+ (f64* s0 s0) (f64* h0 h0))))))
+        (mask-fund m bwd a b tol (fx+ i 2) end (i32-vec-set out (fx/ i 2) (if (and (finite-m e) (f64<= e tol)) 1 0))))))
+
+  ;; Dispatches mask construction for either homography or fundamental consensus.
+  (def- mask ((m Consensus) (a f64-vec) (b f64-vec) (hom bool) (tol f64)) -> i32-vec
+    (let (((out !i32-vec) (i32-vec-make (fx/ (len a) 2) 0)))
+      (if hom
+        (mask-hom (consensus-model m) (consensus-back m) a b tol 0 (len a) out)
+        (mask-fund (consensus-model m) (consensus-back m) a b tol 0 (len a) out))))
+
+  ;; Packs inlier observations in original input order for a least-squares refit.
+  (def- gather ((x f64-vec) (keep i32-vec) (i i64) (end i64) (j i64) (out !f64-vec)) -> f64-vec
+    (cond
+      ((fx>= i end) out)
+      ((fx= (i32-vec-ref keep i) 0) (gather x keep (fx+ i 1) end j out))
+      (t
+       (let* ((k (fx* 2 i)) ((next !f64-vec) (f64-vec-set out j (v x k))))
+         (gather x keep (fx+ i 1) end (fx+ j 2) (f64-vec-set next (fx+ j 1) (v x (fx+ k 1))))))))
+
+  ;; Scores one (model . back) estimate directly without re-inverting H.
+  (def- score-pair ((mb (pair f64-vec f64-vec)) (a f64-vec) (b f64-vec) (hom bool) (tol f64)) -> Consensus
+    (if hom
+      (score-hom (car mb) (cdr mb) a b tol 0 (len a) 0 0.0)
+      (score-fund (car mb) (cdr mb) a b tol 0 (len a) 0 0.0)))
+
+  ;; Alternates consensus and inlier least squares until neither support nor error improves.
+  (def- local-fit ((m Consensus) (a f64-vec) (b f64-vec) (hom bool) (tol f64) (left i64)) -> Consensus
+    (let ((n (consensus-count m)))
+      (if (not (and (fx> left 0) (fixnump n) (fx>= n (if hom 4 8)))) m
+        (let* ((k (mask m a b hom tol)) (nk (len k)) (sz (fx* n 2)))
+          (match (fit-pair (gather a k 0 nk 0 (f64-vec-make sz 0.0)) (gather b k 0 nk 0 (f64-vec-make sz 0.0)) hom)
+            ((r/Err _) m)
+            ((r/Ok mb)
+             (let ((q (score-pair mb a b hom tol)))
+               (if (better? q m) (local-fit q a b hom tol (fx- left 1)) m))))))))
+
+  ;; Portable unsigned-32 LCG; the full multiply fits in an Alien fixnum.
+  (def- lcg ((s i64)) -> i64 (fxand 4294967295 (fx+ 1013904223 (fx* 1664525 s))))
+
+  ;; Advances around collisions instead of allowing a draw to retry indefinitely.
+  (def- unused ((sample i32-vec) (k i64) (j i64) (i i64) (n i64)) -> i64
+    (cond
+      ((fx= j k) i)
+      ((fx= (i32-vec-ref sample j) i) (unused sample k 0 (if (fx= (fx+ i 1) n) 0 (fx+ i 1)) n))
+      (t (unused sample k (fx+ j 1) i n))))
+
+  ;; Draws a distinct minimal sample using multiply-high mapping, not low LCG bits.
+  (def- draw ((s i64) (n i64) (j i64) (k i64) (is i32-vec)) -> (pair i64 i32-vec)
+    (if (fx= j k) (cons s is)
+      (let* ((next (lcg s)) (i (unused is j 0 (fxshr (fx* next n) 32) n)))
+        (draw next n (fx+ j 1) k (i32-vec-set is j i)))))
+
+  ;; Copies the selected source or target pairs into minimal DLT workspaces.
+  (def- sample-pairs ((x f64-vec) (ix i32-vec) (i i64) (k i64) (out !f64-vec)) -> f64-vec
+    (if (fx>= i k) out
+      (let* ((s (fx* 2 (i32-vec-ref ix i))) (j (fx* 2 i)) ((next !f64-vec) (f64-vec-set out j (v x s))))
+        (sample-pairs x ix (fx+ i 1) k (f64-vec-set next (fx+ j 1) (v x (fx+ s 1)))))))
+
+  ;; Runs a fixed number of valid deterministic trials and locally optimizes each new record.
+  (def- robust ((a f64-vec) (b f64-vec) (hom bool) (tol f64) (s i64) (left i64) (best Consensus)) -> Consensus
+    (if (fx<= left 0) best
+      (let* ((k (if hom 4 8)) (n (fx/ (len a) 2)) (sr (draw s n 0 k (i32-vec-make k 0)))
+             (ix (cdr sr)) (sz (fx* k 2))
+             (f (fit-pair (sample-pairs a ix 0 k (f64-vec-make sz 0.0)) (sample-pairs b ix 0 k (f64-vec-make sz 0.0)) hom))
+             (next (match f
+                     ((r/Err _) best)
+                     ((r/Ok mb)
+                      (let ((q (score-pair mb a b hom tol)))
+                        (if (better? q best) (local-fit q a b hom tol 4) best))))))
+        (robust a b hom tol (car sr) (fx- left 1) next))))
+
+  ;; Checks scalar budgets before entering consensus or allocating the result mask.
+  (def- (ransac l) ((a f64-vec) (b f64-vec) (hom bool) (threshold f64) (trials int) (seed int) (lim l))
+    -> (r/Result (pair f64-vec i32-vec) str)
+    (let ((cap (mvg-lane-cap lim)) (steps (mvg-step-cap lim)) (tol (f64* threshold threshold)))
+      (if (not (and (fixnump cap) (fixnump steps) (in-range? trials 1 (fx+ steps 0)) (mvg-uint32? seed)
+                    (f64> tol 0.0) (finite-m (f64* tol (f64 (len a)))) (f64> threshold 0.0)
+                    (pair-input? a b hom (fx+ cap 0)) (fixnump seed) (fixnump trials)))
+        (r/Err "mvg: invalid consensus inputs or limits")
+        (let* ((empty (f64-vec-make 0 0.0)) (best (robust a b hom tol (fx+ seed 0) (fx+ trials 0) (make-consensus empty empty 0 0.0))))
+          (if (< (consensus-count best) (if hom 4 8)) (r/Err "mvg: no nondegenerate consensus")
+            (r/Ok (cons (consensus-model best) (mask best a b hom tol))))))))
+
+  ;; Returns an LO-RANSAC homography and a 0/1 mask using symmetric transfer distance.
+  (def (mvg-homography-ransac l) ((a f64-vec) (b f64-vec) (threshold f64) (trials int) (seed int) (lim l))
+    -> (r/Result (pair f64-vec i32-vec) str)
+    (ransac a b t threshold trials seed lim))
+
+  ;; Returns an LO-RANSAC fundamental matrix and a 0/1 mask using Sampson distance.
+  (def (mvg-fundamental-ransac l) ((a f64-vec) (b f64-vec) (threshold f64) (trials int) (seed int) (lim l))
+    -> (r/Result (pair f64-vec i32-vec) str)
+    (ransac a b nil threshold trials seed lim))
+
+  ;; Packs the triangulation design matrix into column-major 4-column homogeneous rows (rows x 4).
+  (def- tri-design-cm ((ps f64-vec) (xy f64-vec) (rows i64) (i i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= i rows) out
+      (let* ((p (fx* 6 i)) (r0 i) (r1 (fx+ i 1)) (u (v xy i)) (w (v xy r1))
+             (p8 (v ps (fx+ p 8))) (p9 (v ps (fx+ p 9))) (p10 (v ps (fx+ p 10))) (p11 (v ps (fx+ p 11)))
+             ((o1 !f64-vec) (f64-vec-set out r0 (f64- (f64* u p8) (v ps p))))
+             ((o2 !f64-vec) (f64-vec-set o1 (fx+ rows r0) (f64- (f64* u p9) (v ps (fx+ p 1)))))
+             ((o3 !f64-vec) (f64-vec-set o2 (fx+ (fx* 2 rows) r0) (f64- (f64* u p10) (v ps (fx+ p 2)))))
+             ((o4 !f64-vec) (f64-vec-set o3 (fx+ (fx* 3 rows) r0) (f64- (f64* u p11) (v ps (fx+ p 3)))))
+             ((o5 !f64-vec) (f64-vec-set o4 r1 (f64- (f64* w p8) (v ps (fx+ p 4)))))
+             ((o6 !f64-vec) (f64-vec-set o5 (fx+ rows r1) (f64- (f64* w p9) (v ps (fx+ p 5)))))
+             ((o7 !f64-vec) (f64-vec-set o6 (fx+ (fx* 2 rows) r1) (f64- (f64* w p10) (v ps (fx+ p 6)))))
+             ((o8 !f64-vec) (f64-vec-set o7 (fx+ (fx* 3 rows) r1) (f64- (f64* w p11) (v ps (fx+ p 7))))))
+        (tri-design-cm ps xy rows (fx+ i 2) o8))))
+
+  ;; Exponent d rebalancing the homogeneous column (lanes [p, n), largest magnitude mw) of a lent column-major
+  ;; triangulation design against its point columns (lanes [0, p), mx) when the world unit is more than 2^30 away from
+  ;; the camera scale (0 otherwise, keeping the unbalanced design for ordinary scenes).
+  (def- tri-shift ((a &f64-vec) (i i64) (p i64) (n i64) (mx f64) (mw f64)) -> i64
+    (cond
+      ((fx< i p) (tri-shift a (fx+ i 1) p n (let ((x (absf-m (v a i)))) (if (f64> x mx) x mx)) mw))
+      ((fx< i n) (tri-shift a (fx+ i 1) p n mx (let ((x (absf-m (v a i)))) (if (f64> x mw) x mw))))
+      ((not (and (f64> mx 0.0) (f64> mw 0.0) (finite-m mx) (finite-m mw))) 0)
+      (t (let ((d (fx- (binade mw 0) (binade mx 0)))) (if (or (fx> d 30) (fx< d -30)) d 0)))))
+
+  ;; Scales lanes [i, n) of a unique design by 2^d in place; d = 0 returns it untouched.
+  (def- tri-balance! ((a !f64-vec) (d i64) (i i64) (n i64)) -> !f64-vec
+    (if (or (fx= d 0) (fx>= i n)) a
+      (let ((x (scale2 (v a i) d)))
+        (tri-balance! (f64-vec-set a i x) d (fx+ i 1) n))))
+
+  ;; Executes DLT for internally bounded inputs, rejecting the plane at infinity. Column balancing by an exact power
+  ;; of two makes the nullspace and infinity tests independent of the world unit (the images of a scene and of the
+  ;; same scene in units 2^k smaller are identical), so only parallax relative to the camera scale decides.
+  (def- tri-fit ((ps f64-vec) (xy f64-vec)) -> (r/Result f64-vec str)
+    (let* ((rows (len xy)) ((a !f64-vec) (tri-design-cm ps xy rows 0 (f64-vec-make (fx* 4 rows) 0.0)))
+           (d (tri-shift a 0 (fx* 3 rows) (fx* 4 rows) 0.0 0.0)) (e (fx- 0 d)))
+      (match (nullspace-cm (tri-balance! a d (fx* 3 rows) (fx* 4 rows)) rows 4)
+        ((r/Err msg) (r/Err msg))
+        ((r/Ok x)
+         (let ((w (v x 3)) (xyz2 (dot3 x 0 x 0)))
+           (if (not (f64> (f64* w w) (f64* 1.0e-24 xyz2))) (r/Err "mvg: point at infinity")
+             (let ((p (vec3 (scale2 (f64/ (v x 0) w) e) (scale2 (f64/ (v x 1) w) e) (scale2 (f64/ (v x 2) w) e))))
+               (if (lc/f64-vec-all-finite-p p) (r/Ok p) (r/Err "mvg: point at infinity")))))))))
+
+  ;; Raw homogeneous projection used both for cheirality and reprojection derivatives.
+  (def- project-row ((ps f64-vec) (i i64) (x f64-vec)) -> f64
+    (f64+ (dot3 ps i x 0) (v ps (fx+ i 3))))
+
+  ;; Scales an absolute depth contribution before summing, so opposing large terms cannot overflow the bound.
+  (def- depth-allowance ((x f64)) -> f64
+    (f64* 1.0e-12 (absf-m x)))
+
+  ;; Requires depth above the cancellation scale; a common optical center is not a visible triangulation.
+  (def- depth? ((ps f64-vec) (x f64-vec) (i i64)) -> bool
+    (or (fx>= i (len ps))
+      (let* ((a (f64* (v ps (fx+ i 8)) (v x 0))) (b (f64* (v ps (fx+ i 9)) (v x 1)))
+             (c (f64* (v ps (fx+ i 10)) (v x 2))) (d (v ps (fx+ i 11)))
+             (z (f64+ (f64+ (f64+ a b) c) d))
+             (tol (f64+ (f64+ (depth-allowance a) (depth-allowance b))
+                    (f64+ (depth-allowance c) (depth-allowance d)))))
+        (and (finite-m z) (f64> z tol) (depth? ps x (fx+ i 12))))))
+
+  ;; Checks size before 4M DLT and the additional 3M Jacobian workspace can be allocated.
+  (def- (tri-input? l) ((ps f64-vec) (xy f64-vec) (lim l)) -> bool
+    (let ((cap (mvg-lane-cap lim)) (n (len xy)))
+      (and (fixnump cap) (fx>= cap 36) (fx>= n 4) (fx= (fxmod n 2) 0) (fx<= n (fx/ cap 6))
+        (fx= (len ps) (fx* n 6)) (lc/f64-vec-all-finite-p ps) (lc/f64-vec-all-finite-p xy))))
+
+  ;; Triangulates from two or more row-major 3x4 cameras with positive-depth convention.
+  (def (mvg-triangulate-dlt l) ((ps f64-vec) (xy f64-vec) (lim l)) -> (r/Result f64-vec str)
+    (if (not (tri-input? ps xy lim)) (r/Err "mvg: invalid triangulation views or limits")
+      (match (tri-fit ps xy)
+        ((r/Err msg) (r/Err msg))
+        ((r/Ok x) (if (depth? ps x 0) (r/Ok x) (r/Err "mvg: nonpositive triangulated depth"))))))
+
+  ;; Linearizes all calibrated or projective views at a Euclidean point with zero per-row allocations.
+  (def- tri-linear ((ps f64-vec) (xy f64-vec) (x f64-vec) (i i64) (n i64) (rr !f64-vec) (j !f64-vec)) -> (pair f64-vec f64-vec)
+    (if (fx>= i n) (cons rr j)
+      (let* ((p (fx+ (fx* 6 (fxand i -2)) (fx* 4 (fxand i 1)))) (zi (fx+ (fx* 6 (fxand i -2)) 8))
+             (z (project-row ps zi x)) (q (f64/ (project-row ps p x) z)) (jb (fx* i 3))
+             ((j1 !f64-vec) (f64-vec-set j jb (f64/ (f64- (v ps p) (f64* q (v ps zi))) z)))
+             ((j2 !f64-vec) (f64-vec-set j1 (fx+ jb 1) (f64/ (f64- (v ps (fx+ p 1)) (f64* q (v ps (fx+ zi 1)))) z)))
+             ((j3 !f64-vec) (f64-vec-set j2 (fx+ jb 2) (f64/ (f64- (v ps (fx+ p 2)) (f64* q (v ps (fx+ zi 2)))) z))))
+        (tri-linear ps xy x (fx+ i 1) n (f64-vec-set rr i (f64- q (v xy i))) j3))))
+
+  ;; Computes exact squared reprojection error, used to enforce monotone refinement.
+  (def- tri-cost ((ps f64-vec) (xy f64-vec) (x f64-vec) (i i64) (n i64) (s f64)) -> f64
+    (if (fx>= i n) s
+      (let* ((p (fx* 6 (fxand i -2))) (j (fx+ p (fx* 4 (fxand i 1))))
+             (e (f64- (f64/ (project-row ps j x) (project-row ps (fx+ p 8) x)) (v xy i))))
+        (tri-cost ps xy x (fx+ i 1) n (f64+ s (f64* e e))))))
+
+  ;; Levenberg-damped Gauss-Newton minimizes geometric error starting from the DLT point.
+  (def- tri-refine ((ps f64-vec) (xy f64-vec) (x f64-vec) (cost f64) (mu f64) (left i64)) -> f64-vec
+    (if (or (fx<= left 0) (f64<= cost 1.0e-30)) x
+      (let* ((n (len xy)) (d (tri-linear ps xy x 0 n (f64-vec-make n 0.0) (f64-vec-make (fx* 3 n) 0.0)))
+             (j (cdr d)) (h (nl/normal-hessian j 3 n)) (g (nl/normal-gradient j (car d) 3 n)))
+        (match (nl/cholesky-step h g (i32-vec-make 3 0) mu)
+          ((r/None) (tri-refine ps xy x cost (f64* mu 10.0) (fx- left 1)))
+          ((r/Some step)
+           (let* ((y (vec3 (f64+ (v x 0) (v step 0)) (f64+ (v x 1) (v step 1)) (f64+ (v x 2) (v step 2))))
+                  (val (tri-cost ps xy y 0 n 0.0)))
+             (cond
+               ((and (f64< val cost) (lc/f64-vec-all-finite-p y) (depth? ps y 0))
+                (tri-refine ps xy y val (f64* mu 0.25) (fx- left 1)))
+               ((f64<= (f64-vec-dot step step) 1.0e-30) x)
+               (t (tri-refine ps xy x cost (f64* mu 10.0) (fx- left 1))))))))))
+
+  ;; Refines the DLT seed for the local minimum of multi-view squared reprojection error.
+  (def (mvg-triangulate-optimal l) ((ps f64-vec) (xy f64-vec) (lim l)) -> (r/Result f64-vec str)
+    (match (mvg-triangulate-dlt ps xy lim)
+      ((r/Err msg) (r/Err msg))
+      ((r/Ok x)
+       (let ((s (mvg-step-cap lim)) (cost (tri-cost ps xy x 0 (len xy) 0.0)))
+         (if (and (fixnump s) (finite-m cost))
+           (r/Ok (tri-refine ps xy x cost 1.0e-8 (if (fx< s 40) (fx+ s 0) 40)))
+           (r/Err "mvg: invalid reprojection cost"))))))
+
+  ;; Packs the identity first camera and the candidate second camera.
+  (def- camera-pair ((rot f64-vec) (tr f64-vec)) -> f64-vec
+    (packed 1.0 0.0 0.0 0.0 0.0 1.0 0.0 0.0 0.0 0.0 1.0 0.0
+      (v rot 0) (v rot 1) (v rot 2) (v tr 0)
+      (v rot 3) (v rot 4) (v rot 5) (v tr 1)
+      (v rot 6) (v rot 7) (v rot 8) (v tr 2)))
+
+  ;; Counts only triangulations for which both camera-space depths are positive.
+  (def- votes ((ps f64-vec) (a f64-vec) (b f64-vec) (i i64) (n i64)) -> i64
+    (if (fx>= i (len a)) n
+      (let* ((t0 (tri-fit ps (packed (v a i) (v a (fx+ i 1)) (v b i) (v b (fx+ i 1)))))
+             (yes (match t0 ((r/Err _) nil) ((r/Ok x) (depth? ps x 0)))))
+        (votes ps a b (fx+ i 2) (if yes (fx+ n 1) n)))))
+
+  ;; Completes a proper rotation basis from the first two columns, even if SVD's null axis has opposite sign.
+  (def- proper-basis ((a f64-vec)) -> f64-vec
+    (let* ((x (vec3 (v a 0) (v a 3) (v a 6))) (y (vec3 (v a 1) (v a 4) (v a 7))) (z (cross x y)))
+      (vec9 (v x 0) (v y 0) (v z 0) (v x 1) (v y 1) (v z 1) (v x 2) (v y 2) (v z 2))))
+
+  ;; Chooses the unique best of four essential-matrix candidates; ambiguity is explicit.
+  (def- choose-pose ((u f64-vec) (v0 f64-vec) (a f64-vec) (b f64-vec)) -> (r/Result (pair f64-vec f64-vec) str)
+    (let* ((w (vec9 0.0 -1.0 0.0 1.0 0.0 0.0 0.0 0.0 1.0))
+           (p (mul3 (mul3 u w) v0)) (q (mul3 (mul3 u (transpose3 w)) v0))
+           (tr (vec3 (v u 2) (v u 5) (v u 8))) (neg (f64-vec-scale tr -1.0))
+           (na (votes (camera-pair p tr) a b 0 0)) (nb (votes (camera-pair p neg) a b 0 0))
+           (nc (votes (camera-pair q tr) a b 0 0)) (nd (votes (camera-pair q neg) a b 0 0)))
+      (cond
+        ((and (fx> na nb) (fx> na nc) (fx> na nd)) (r/Ok (cons p tr)))
+        ((and (fx> nb na) (fx> nb nc) (fx> nb nd)) (r/Ok (cons p neg)))
+        ((and (fx> nc na) (fx> nc nb) (fx> nc nd)) (r/Ok (cons q tr)))
+        ((and (fx> nd na) (fx> nd nb) (fx> nd nc)) (r/Ok (cons q neg)))
+        (t (r/Err "mvg: ambiguous essential pose")))))
+
+  ;; Decomposes calibrated E into world-to-camera R and unit t using normalized matches.
+  (def (mvg-essential-decompose l) ((e f64-vec) (a f64-vec) (b f64-vec) (lim l)) -> (r/Result (pair f64-vec f64-vec) str)
+    (let ((cap (mvg-lane-cap lim)) (n (len a)))
+      (if (not (and (fixnump cap) (fx>= cap 81) (fx<= n cap) (fx>= n 2) (fx= (fxmod n 2) 0) (fx= n (len b))
+                    (fx= (len e) 9) (lc/f64-vec-all-finite-p e) (lc/f64-vec-all-finite-p a) (lc/f64-vec-all-finite-p b)))
+        (r/Err "mvg: invalid essential decomposition inputs")
+        (match (ld/svd (lc/make-matrix 3 3 e))
+          ((r/Err msg) (r/Err msg))
+          ((r/Ok sv)
+           (let* ((s (ld/svdresult-s sv)) (u (proper-basis (lc/matrix-data (ld/svdresult-u sv))))
+                  (vt (transpose3 (proper-basis (transpose3 (lc/matrix-data (ld/svdresult-vt sv)))))))
+             (if (f64> (v s 1) (f64* 1.0e-12 (v s 0))) (choose-pose u vt a b)
+               (r/Err "mvg: essential matrix rank below two")))))))))

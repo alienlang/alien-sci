@@ -1,5 +1,5 @@
 // Go benchmark baseline for exact network flows & matching.
-// Uses the same contiguous CSR/array core algorithms as exp.netflow_* (verifying Dinic min-cut,
+// Uses the same contiguous CSR/array core algorithms as netflow_* (verifying Dinic min-cut,
 // Min-Cost complementary slackness, JV duals, and HK Konig cover; omitting input validation and
 // Blossom Tutte-Berge certification).
 package main

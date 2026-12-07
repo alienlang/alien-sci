@@ -1,6 +1,6 @@
 # Quantum Circuit Simulator 6-Language Benchmark (`bench/quantum/`)
 
-Apples-to-apples benchmark comparing Alien's pure zero-dependency quantum simulation suite (`lib/exp/quantum_sv.aln`, `lib/exp/quantum_dm.aln`, `lib/exp/quantum_stab.aln`, compiled with `-O2 --strict-types --caps none`) against C (`clang`/`gcc -O3 -march=native -ffp-contract=fast`), Rust (`rustc -C opt-level=3 -C target-cpu=native`), Go (`GOAMD64=v3`), warmed Node.js (V8), and Python/NumPy.
+Apples-to-apples benchmark comparing Alien's pure zero-dependency quantum simulation suite (`lib/quantum_sv.aln`, `lib/quantum_dm.aln`, `lib/quantum_stab.aln`, compiled with `-O2 --strict-types --caps none`) against C (`clang`/`gcc -O3 -march=native -ffp-contract=fast`), Rust (`rustc -C opt-level=3 -C target-cpu=native`), Go (`GOAMD64=v3`), warmed Node.js (V8), and Python/NumPy.
 
 ## Workloads
 

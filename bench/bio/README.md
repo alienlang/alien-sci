@@ -31,4 +31,4 @@ Three interleaved rounds on one pinned logical CPU (Linux x86-64). One-minute lo
 | Node 24.19.0 | 3.568078 | 0.477618 | 0.127712 |
 | Python 3.12.16 | 82.836158 | 20.740235 | 4.042852 |
 
-Run `./tests/run_exp_pkg_test.aln bio` for the independent textbook and brute-force oracles, full FASTA/FASTQ/BED checks, and malformed-input campaign.
+Run `./tests/run_pkg_test.aln bio` for the independent textbook and brute-force oracles, full FASTA/FASTQ/BED checks, and malformed-input campaign.

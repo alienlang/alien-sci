@@ -1,4 +1,4 @@
-/* bench/quant/quant.c: C arm of bench/quant, a line-by-line port of the exp.sobol, exp.pde_fd and exp.quant
+/* bench/quant/quant.c: C arm of bench/quant, a line-by-line port of the sobol, pde_fd and quant
  * algorithms (fdlibm exp/log/erfc kernels, Acklam plus Halley inverse normal, Joe-Kuo Sobol with Gray-code stepping,
  * Brownian bridge, Crank-Nicolson PSOR, Halley/Brent implied volatility) with the same operation order, so every
  * checksum matches the Alien arm bit for bit. Build with -ffp-contract=off. Usage: quant asian|psor|iv [threads]. */
