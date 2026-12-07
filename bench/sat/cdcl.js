@@ -1,7 +1,7 @@
 // bench/sat/cdcl.js -- MiniSat-class CDCL comparator for bench/sat (Node.js).
 //
 // A line-for-line port of bench/sat/cdcl.c implementing the exact search of bench/sat/README.md, so conflict,
-// decision and propagation counts match the C, Go, Python and Alien (lib/exp/sat_cdcl_kernel.aln) solvers. Every array
+// decision and propagation counts match the C, Go, Python and Alien (lib/sat_cdcl_kernel.aln) solvers. Every array
 // is a typed array; watch lists are growable Int32Array pairs (cref, blocker).
 //
 // Usage: node cdcl.js FILE.cnf [PROOF.drat]

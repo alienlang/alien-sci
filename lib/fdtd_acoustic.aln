@@ -1,0 +1,1483 @@
+;;; Pure 2D staggered velocity-stress acoustic wave FDTD engine (p, vx, vy) with heterogeneous
+;;; sound speed c(x,y) and density rho(x,y), Free/Rigid/Periodic/Roden-Gedney CPML boundaries,
+;;; exact symplectic energy diagnostics, and bit-exact temporal-halo pmap-vec parallelism.
+
+(module fdtd_acoustic
+  (export Acoustic2D acoustic2d-nx acoustic2d-ny acoustic2d-dx acoustic2d-dy acoustic2d-dt
+          acoustic2d-bc-x acoustic2d-bc-y acoustic2d-pml-width acoustic2d-step-count acoustic2d-time
+          acoustic2d-pressure acoustic2d-vx acoustic2d-vy acoustic2d-c acoustic2d-rho
+          acoustic2d-cfl-dt acoustic2d-init acoustic2d-init-uniform acoustic2d-set-fields
+          acoustic2d-run acoustic2d-step acoustic2d-energy acoustic2d-symplectic-energy
+          acoustic2d-sample acoustic2d-valid?)
+  (import result :as r)
+  (import fdtd_maxwell2d :as m2)
+
+  ;; Validated 2D staggered pressure-velocity acoustic FDTD grid state.
+  ;; Raw constructor make-acoustic2d is unexported; use acoustic2d-init or acoustic2d-init-uniform.
+  (struct Acoustic2D (nx int) (ny int) (dx f64) (dy f64) (dt f64)
+    (bc-x sym) (bc-y sym) (pml-width int) (step-count int) (time f64)
+    (c f64-vec) (rho f64-vec) (bulk f64-vec) (k-dt f64-vec) (bx f64-vec) (by f64-vec)
+    (pressure f64-vec) (vx f64-vec) (vy f64-vec)
+    (psi-p-x f64-vec) (psi-vx-x f64-vec) (psi-p-y f64-vec) (psi-vy-y f64-vec)
+    (cpml-x f64-vec) (cpml-y f64-vec) (limits m2/FdtdLimits))
+
+  ;; Internal packed 7-field output bundle returned by serial and parallel runners (never exported).
+  (struct AcFields (p f64-vec) (vx f64-vec) (vy f64-vec)
+    (pp-x f64-vec) (pvx-x f64-vec) (pp-y f64-vec) (pvy-y f64-vec))
+
+  ;; Internal pre-sliced static material strips built once before parallel waves.
+  (struct AcMatStrip (y0 i64) (y1 i64) (hy0 i64) (nh i64) (fix-lo bool) (fix-hi bool) (need-py bool)
+    (k-dt f64-vec) (bx f64-vec) (by f64-vec))
+
+  ;; Internal per-worker wave output holding owned rows [y0..y1) plus y-PML memory when touched.
+  (struct AcStrip (y0 i64) (y1 i64) (p f64-vec) (vx f64-vec) (vy f64-vec)
+    (pp-x f64-vec) (pvx-x f64-vec) (pp-y f64-vec) (pvy-y f64-vec))
+
+  ;; Internal per-worker input packet for pmap-vec (zero duplicate edge copies, zero full-grid capture).
+  (struct AcTask (mat AcMatStrip) (prev AcStrip) (cur AcStrip) (next AcStrip)
+    (pp-y f64-vec) (pvy-y f64-vec))
+
+  ;; Internal unpacked runtime context (scalars + 1D CPML only).
+  (struct AcCtx (nx i64) (ny i64) (dx f64) (dy f64) (dt f64) (inv-dx f64) (inv-dy f64)
+    (bc-x sym) (bc-y sym) (px i64) (py i64) (cpml-x f64-vec) (cpml-y f64-vec))
+
+  ;; Type-erasing cast used strictly after explicit runtime tag, arity, and field checks.
+  (def- (cast a b) ((x a)) -> b (let ((k 1)) (vec-ref (vec 0 x) k)))
+
+  ;; Narrow a validated fixnum integer to i64.
+  (def- to-i64 ((x int)) -> i64 (if (fixnump x) (fx+ x 0) 0))
+
+  ;; True when symbol names a supported 2D acoustic boundary condition.
+  (def- bc-ac? ((b sym)) -> bool
+    (or (eq b 'free) (eq b 'rigid) (eq b 'periodic) (eq b 'cpml)))
+
+  ;; True when boundary enforces Dirichlet p=0 on outer grid edges ('free or 'cpml).
+  (def- dirichlet? ((b sym)) -> bool (or (eq b 'free) (eq b 'cpml)))
+
+  ;; Clone an f64-vec into a fresh unique !f64-vec preserving exact IEEE-754 bits.
+  (def- clone-vec ((src f64-vec)) -> !f64-vec
+    (let ((n (len src))) (m2/fdtd-copy-slice src (f64-vec-make n 0.0) 0 0 0 n)))
+
+  ;; Slice count lanes from src starting at s0 into a fresh f64-vec.
+  (def- slice-out ((src f64-vec) (s0 i64) (count i64)) -> f64-vec
+    (if (fx<= count 0) (f64-vec-make 0 0.0)
+      (m2/fdtd-copy-slice src (f64-vec-make count 0.0) s0 0 0 count)))
+
+  ;; Concatenate tail hcnt of lo (if use-lo), all of mid, and head hcnt of hi (if use-hi).
+  (def- pack3-strip ((lo f64-vec) (mid f64-vec) (hi f64-vec) (hcnt i64) (use-lo bool) (use-hi bool)) -> !f64-vec
+    (let* ((nl (if use-lo hcnt 0)) (nm (len mid)) (nh (if use-hi hcnt 0))
+           ((b0 !f64-vec) (f64-vec-make (fx+ nl (fx+ nm nh)) 0.0))
+           ((b1 !f64-vec) (if (fx> nl 0) (m2/fdtd-copy-slice lo b0 (fx- (len lo) nl) 0 0 nl) b0))
+           ((b2 !f64-vec) (if (fx> nm 0) (m2/fdtd-copy-slice mid b1 0 nl 0 nm) b1)))
+      (if (fx> nh 0) (m2/fdtd-copy-slice hi b2 0 (fx+ nl nm) 0 nh) b2)))
+
+  ;; Compute exact CFL-compliant timestep dt = courant / (c_max * sqrt(1/dx^2 + 1/dy^2)).
+  (def acoustic2d-cfl-dt ((dx f64) (dy f64) (c-max f64) (courant f64)) -> (r/Result f64 str)
+    (m2/maxwell2d-cfl-dt dx dy c-max courant))
+
+  ;; Validate acoustic grid dimensions, PML thickness against half-grid, and limits before allocating.
+  (def- (ac-dims-ok? pol) ((nx int) (ny int) (bx sym) (by sym) (pml int) (lim pol)) -> (values bool i64 i64 i64 i64)
+    (bind (mc ms) (m2/fdtd-limits-budgets lim)
+      (if (not (and (fx> mc 0) (fx> ms 0) (fixnump nx) (fixnump ny) (fixnump pml)
+                    (bc-ac? bx) (bc-ac? by)))
+        (values nil 0 0 0 0)
+        (let* ((w (to-i64 nx)) (h (to-i64 ny)) (p (to-i64 pml))
+               (need-p (or (eq bx 'cpml) (eq by 'cpml)))
+               (px (if (eq bx 'cpml) p 0)) (py (if (eq by 'cpml) p 0))
+               (ok (and (fx>= w 4) (fx>= h 4) (fx<= w mc) (fx<= h (fx/ mc w))
+                        (fx>= p 0) (if need-p (fx>= p 1) t)
+                        (if (eq bx 'cpml) (fx<= p (fx/ (fx- w 1) 2)) t)
+                        (if (eq by 'cpml) (fx<= p (fx/ (fx- h 1) 2)) t)
+                        (if (not need-p)
+                          (or (fx= p 0) (and (fx<= p (fx/ (fx- w 1) 2)) (fx<= p (fx/ (fx- h 1) 2))))
+                          t)
+                        (fx<= w 5592405) (fx<= h 5592405))))
+          (values ok w h px py)))))
+
+  ;; Scan sound speed c > 0 and density rho > 0, verifying bulk modulus K = rho * c^2 is representable (inline).
+  (def- scan-ac-mat ((c f64-vec) (rho f64-vec) (dt f64) (i i64) (n i64) (c-max f64)) -> (values bool f64)
+    (if (fx>= i n) (values t c-max)
+      (let ((cv (f64-vec-ref c i)) (rv (f64-vec-ref rho i)))
+        (if (not (and (or (f64> cv 1.0e-100) (f64= cv 1.0e-100)) (or (f64< cv 1.0e100) (f64= cv 1.0e100))
+                      (or (f64> rv 1.0e-100) (f64= rv 1.0e-100)) (or (f64< rv 1.0e100) (f64= rv 1.0e100))))
+          (values nil 0.0)
+          (let* ((k (f64* rv (f64* cv cv))) (kdt (f64* k dt)))
+            (if (and (or (f64> k 1.0e-100) (f64= k 1.0e-100)) (or (f64< k 1.0e100) (f64= k 1.0e100))
+                     (or (f64> kdt 1.0e-100) (f64= kdt 1.0e-100)) (or (f64< kdt 1.0e100) (f64= kdt 1.0e100)))
+              (scan-ac-mat c rho dt (fx+ i 1) n (if (f64> cv c-max) cv c-max))
+              (values nil 0.0)))))))
+
+  ;; Fill bulk modulus bulk[i] = rho[i] * c[i]^2 (scale=1.0) or k-dt[i] = bulk[i] * dt.
+  (def- fill-bulk ((c f64-vec) (rho f64-vec) (scale f64) (out !f64-vec) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) out
+      (let* ((cv (f64-vec-ref c i)) (v (f64* scale (f64* (f64-vec-ref rho i) (f64* cv cv)))))
+        (fill-bulk c rho scale (f64-vec-set out i v) (fx+ i 1) n))))
+
+  ;; Fill staggered face inverse-density coefficient bx[j,i] = dt / (0.5 * (rho[j,i] + rho[j,i+1])).
+  (def- fill-bx ((rho f64-vec) (w i64) (h i64) (per-x bool) (dt f64) (out !f64-vec) (j i64) (i i64)) -> !f64-vec
+    (cond
+      ((fx>= j h) out)
+      ((fx>= i w) (fill-bx rho w h per-x dt out (fx+ j 1) 0))
+      (t
+       (let* ((row (fx* j w))
+              (k (fx+ row i))
+              (i1
+                (cond
+                  ((fx< (fx+ i 1) w) (fx+ i 1))
+                  (per-x 0)
+                  (t i)))
+              (rf (f64* 0.5 (f64+ (f64-vec-ref rho k) (f64-vec-ref rho (fx+ row i1))))))
+         (fill-bx rho w h per-x dt (f64-vec-set out k (f64/ dt rf)) j (fx+ i 1))))))
+
+  ;; Fill staggered face inverse-density coefficient by[j,i] = dt / (0.5 * (rho[j,i] + rho[j+1,i])).
+  (def- fill-by ((rho f64-vec) (w i64) (h i64) (per-y bool) (dt f64) (out !f64-vec) (j i64) (i i64)) -> !f64-vec
+    (cond
+      ((fx>= j h) out)
+      ((fx>= i w) (fill-by rho w h per-y dt out (fx+ j 1) 0))
+      (t
+       (let* ((k (fx+ (fx* j w) i))
+              (j1
+                (cond
+                  ((fx< (fx+ j 1) h) (fx+ j 1))
+                  (per-y 0)
+                  (t j)))
+              (rf (f64* 0.5 (f64+ (f64-vec-ref rho k) (f64-vec-ref rho (fx+ (fx* j1 w) i))))))
+         (fill-by rho w h per-y dt (f64-vec-set out k (f64/ dt rf)) j (fx+ i 1))))))
+
+  ;; Verify both uniform c_max CFL and exact heterogeneous staggered quadratic stability bound < 1.0.
+  (def- het-cfl-ok? ((kdt f64-vec) (bx f64-vec) (by f64-vec) (w i64) (h i64)
+                     (bx-sym sym) (by-sym sym) (inv-dx2 f64) (inv-dy2 f64) (j i64) (i i64)) -> bool
+    (cond
+      ((fx>= j h) t)
+      ((fx>= i w) (het-cfl-ok? kdt bx by w h bx-sym by-sym inv-dx2 inv-dy2 (fx+ j 1) 0))
+      (t (let* ((row (fx* j w)) (k (fx+ row i))
+                (per-x (eq bx-sym 'periodic)) (per-y (eq by-sym 'periodic))
+                (rig-x (eq bx-sym 'rigid)) (rig-y (eq by-sym 'rigid))
+                (br (if (and rig-x (fx= i (fx- w 1))) 0.0 (f64-vec-ref bx k)))
+                (bl (cond ((fx> i 0) (f64-vec-ref bx (fx- k 1)))
+                      (per-x (f64-vec-ref bx (fx+ row (fx- w 1))))
+                      (rig-x 0.0) (t (f64-vec-ref bx k))))
+                (bt (if (and rig-y (fx= j (fx- h 1))) 0.0 (f64-vec-ref by k)))
+                (bb (cond ((fx> j 0) (f64-vec-ref by (fx- k w)))
+                      (per-y (f64-vec-ref by (fx+ (fx* (fx- h 1) w) i)))
+                      (rig-y 0.0) (t (f64-vec-ref by k))))
+                (s2 (f64* (f64* 0.5 (f64-vec-ref kdt k))
+                          (f64+ (f64* (f64+ br bl) inv-dx2) (f64* (f64+ bt bb) inv-dy2)))))
+           (if (and (f64= (f64- s2 s2) 0.0) (f64< s2 1.0))
+             (het-cfl-ok? kdt bx by w h bx-sym by-sym inv-dx2 inv-dy2 j (fx+ i 1))
+             nil)))))
+
+  ;; Check uniform CFL c_max * dt * sqrt(1/dx^2 + 1/dy^2) < 1.0.
+  (def- unif-cfl-ok? ((dx f64) (dy f64) (dt f64) (c-max f64)) -> bool
+    (let* ((ix (f64/ 1.0 dx)) (iy (f64/ 1.0 dy))
+           (s (f64* (f64* c-max dt) (f64sqrt (f64+ (f64* ix ix) (f64* iy iy))))))
+      (and (m2/fdtd-finite? s) (f64> s 0.0) (f64< s 1.0))))
+
+  ;; Construct a validated heterogeneous 2D velocity-stress acoustic FDTD grid.
+  (def (acoustic2d-init pol) ((nx int) (ny int) (dx f64) (dy f64) (dt f64)
+                              (bc-x sym) (bc-y sym) (pml-width int)
+                              (c-field f64-vec) (rho-field f64-vec) (lim pol)) -> (r/Result Acoustic2D str)
+    (bind (dok w h px py) (ac-dims-ok? nx ny bc-x bc-y pml-width lim)
+      (if (not (and dok (m2/fdtd-pos? dx) (m2/fdtd-pos? dy) (m2/fdtd-pos? dt)
+                    (f64-vecp c-field) (f64-vecp rho-field)))
+        (r/Err "acoustic2d: invalid dimensions, spacings, timestep, BCs, PML width, or limits")
+        (let ((n (fx* w h)))
+          (if (not (and (fx= (len c-field) n) (fx= (len rho-field) n)))
+            (r/Err "acoustic2d: sound-speed or density array length mismatch")
+            (bind (mok c-max) (scan-ac-mat c-field rho-field dt 0 n 0.0)
+              (if (not (and mok (unif-cfl-ok? dx dy dt c-max)))
+                (r/Err "acoustic2d: invalid medium properties or CFL stability violated")
+                (let* ((c-cp (clone-vec c-field)) (r-cp (clone-vec rho-field))
+                       (bulk (fill-bulk c-cp r-cp 1.0 (f64-vec-make n 0.0) 0 n))
+                       (k-dt (fill-bulk c-cp r-cp dt (f64-vec-make n 0.0) 0 n))
+                       (bx (fill-bx r-cp w h (eq bc-x 'periodic) dt (f64-vec-make n 0.0) 0 0))
+                       (by (fill-by r-cp w h (eq bc-y 'periodic) dt (f64-vec-make n 0.0) 0 0))
+                       (ix (f64/ 1.0 dx)) (iy (f64/ 1.0 dy)))
+                  (if (not (and (m2/fdtd-all-in-scale? bx 0 n) (m2/fdtd-all-in-scale? by 0 n)
+                                (het-cfl-ok? k-dt bx by w h bc-x bc-y (f64* ix ix) (f64* iy iy) 0 0)))
+                    (r/Err "acoustic2d: heterogeneous CFL stability violated or coefficient overflow")
+                    (let* ((cx (m2/fdtd-cpml-coeffs w px dx dt c-max))
+                           (cy (m2/fdtd-cpml-coeffs h py dy dt c-max))
+                           ((lv m2/FdtdLimits) (cast lim)))
+                      (if (not (and (or (fx= px 0) (fx= (len cx) (fx* 6 w)))
+                                    (or (fx= py 0) (fx= (len cy) (fx* 6 h)))))
+                        (r/Err "acoustic2d: CPML coefficients out of representable range")
+                        (r/Ok (make-acoustic2d nx ny dx dy dt bc-x bc-y pml-width 0 0.0
+                                c-cp r-cp bulk k-dt bx by
+                                (f64-vec-make n 0.0) (f64-vec-make n 0.0) (f64-vec-make n 0.0)
+                                (f64-vec-make (fx* (fx* 2 px) h) 0.0) (f64-vec-make (fx* (fx* 2 px) h) 0.0)
+                                (f64-vec-make (fx* (fx* 2 py) w) 0.0) (f64-vec-make (fx* (fx* 2 py) w) 0.0)
+                                cx cy lv)))))))))))))
+
+  ;; Construct a validated uniform 2D acoustic FDTD grid with constant sound speed c0 and density rho0.
+  (def (acoustic2d-init-uniform pol) ((nx int) (ny int) (dx f64) (dy f64) (dt f64) (c0 f64) (rho0 f64)
+                                      (bc-x sym) (bc-y sym) (pml-width int) (lim pol)) -> (r/Result Acoustic2D str)
+    (bind (dok w h _px _py) (ac-dims-ok? nx ny bc-x bc-y pml-width lim)
+      (if (not (and dok (m2/fdtd-pos? c0) (m2/fdtd-pos? rho0)))
+        (r/Err "acoustic2d: invalid uniform grid parameters")
+        (let ((n (fx* w h)))
+          (acoustic2d-init nx ny dx dy dt bc-x bc-y pml-width
+            (f64-vec-make n c0) (f64-vec-make n rho0) lim)))))
+
+  ;; Safe runtime shape check for Acoustic2D rejecting forged parse-lisp structs without raising.
+  (def- (ac-shape? a) ((raw a)) -> bool
+    (if (not (acoustic2d-p raw)) nil
+      (let (((v (vec a)) (cast raw)))
+        (if (not (fx= (len v) 27)) nil
+          (and (fixnump (vec-ref v 1)) (fixnump (vec-ref v 2))
+               (f64p (vec-ref v 3)) (f64p (vec-ref v 4)) (f64p (vec-ref v 5))
+               (symbolp (vec-ref v 6)) (symbolp (vec-ref v 7)) (fixnump (vec-ref v 8))
+               (fixnump (vec-ref v 9)) (f64p (vec-ref v 10))
+               (f64-vecp (vec-ref v 11)) (f64-vecp (vec-ref v 12)) (f64-vecp (vec-ref v 13))
+               (f64-vecp (vec-ref v 14)) (f64-vecp (vec-ref v 15)) (f64-vecp (vec-ref v 16))
+               (f64-vecp (vec-ref v 17)) (f64-vecp (vec-ref v 18)) (f64-vecp (vec-ref v 19))
+               (f64-vecp (vec-ref v 20)) (f64-vecp (vec-ref v 21)) (f64-vecp (vec-ref v 22))
+               (f64-vecp (vec-ref v 23)) (f64-vecp (vec-ref v 24)) (f64-vecp (vec-ref v 25))
+               (m2/fdtd-limits-valid? (vec-ref v 26)))))))
+
+  ;; Verify full structural, length, medium, CFL, and finite invariants of an Acoustic2D state.
+  (def (acoustic2d-valid? a) ((raw a)) -> bool
+    (if (not (ac-shape? raw)) nil
+      (let* (((s Acoustic2D) (cast raw))
+             (bx (acoustic2d-bc-x s)) (by (acoustic2d-bc-y s)))
+        (bind (dok w h px py) (ac-dims-ok? (acoustic2d-nx s) (acoustic2d-ny s) bx by (acoustic2d-pml-width s) (acoustic2d-limits s))
+          (if (not dok) nil
+            (let ((n (fx* w h)) (st (to-i64 (acoustic2d-step-count s)))
+                  (pxl (fx* (fx* 2 px) h)) (pyl (fx* (fx* 2 py) w))
+                  (cx-len (if (fx> px 0) (fx* 6 w) 0)) (cy-len (if (fx> py 0) (fx* 6 h) 0)))
+              (if (not (and (fx>= st 0) (fx<= st 1000000000000) (m2/fdtd-nonneg? (acoustic2d-time s))
+                            (m2/fdtd-pos? (acoustic2d-dx s)) (m2/fdtd-pos? (acoustic2d-dy s)) (m2/fdtd-pos? (acoustic2d-dt s))
+                            (fx= (len (acoustic2d-c s)) n) (fx= (len (acoustic2d-rho s)) n)
+                            (fx= (len (acoustic2d-bulk s)) n) (fx= (len (acoustic2d-k-dt s)) n)
+                            (fx= (len (acoustic2d-bx s)) n) (fx= (len (acoustic2d-by s)) n)
+                            (fx= (len (acoustic2d-pressure s)) n) (fx= (len (acoustic2d-vx s)) n) (fx= (len (acoustic2d-vy s)) n)
+                            (fx= (len (acoustic2d-psi-p-x s)) pxl) (fx= (len (acoustic2d-psi-vx-x s)) pxl)
+                            (fx= (len (acoustic2d-psi-p-y s)) pyl) (fx= (len (acoustic2d-psi-vy-y s)) pyl)
+                            (fx= (len (acoustic2d-cpml-x s)) cx-len) (fx= (len (acoustic2d-cpml-y s)) cy-len)))
+                nil
+                (bind (mok c-max) (scan-ac-mat (acoustic2d-c s) (acoustic2d-rho s) (acoustic2d-dt s) 0 n 0.0)
+                  (let ((ix (f64/ 1.0 (acoustic2d-dx s))) (iy (f64/ 1.0 (acoustic2d-dy s))))
+                    (and mok (unif-cfl-ok? (acoustic2d-dx s) (acoustic2d-dy s) (acoustic2d-dt s) c-max)
+                         (het-cfl-ok? (acoustic2d-k-dt s) (acoustic2d-bx s) (acoustic2d-by s)
+                           w h bx by (f64* ix ix) (f64* iy iy) 0 0)
+                         (m2/fdtd-all-in-scale? (acoustic2d-pressure s) 0 n)
+                         (m2/fdtd-all-in-scale? (acoustic2d-vx s) 0 n)
+                         (m2/fdtd-all-in-scale? (acoustic2d-vy s) 0 n)
+                         (m2/fdtd-all-in-scale? (acoustic2d-psi-p-x s) 0 pxl)
+                         (m2/fdtd-all-in-scale? (acoustic2d-psi-vx-x s) 0 pxl)
+                         (m2/fdtd-all-in-scale? (acoustic2d-psi-p-y s) 0 pyl)
+                         (m2/fdtd-all-in-scale? (acoustic2d-psi-vy-y s) 0 pyl)
+                         (m2/fdtd-all-in-scale? (acoustic2d-cpml-x s) 0 cx-len)
+                         (m2/fdtd-all-in-scale? (acoustic2d-cpml-y s) 0 cy-len)))))))))))
+
+  ;; Zero Dirichlet pressure walls i=0 and i=w-1 across rows [j..j-end).
+  (def- zero-p-x-range ((p !f64-vec) (w i64) (j i64) (j-end i64)) -> !f64-vec
+    (if (fx>= j j-end) p
+      (let* ((row (fx* j w)) ((p1 !f64-vec) (f64-vec-set p row 0.0)))
+        (zero-p-x-range (f64-vec-set p1 (fx+ row (fx- w 1)) 0.0) w (fx+ j 1) j-end))))
+
+  ;; Zero Dirichlet bottom (j=0) and top (j=h-1) rows of p.
+  (def- zero-p-y ((p !f64-vec) (w i64) (top i64) (i i64)) -> !f64-vec
+    (if (fx>= i w) p
+      (let (((p1 !f64-vec) (f64-vec-set p i 0.0)))
+        (zero-p-y (f64-vec-set p1 (fx+ top i) 0.0) w top (fx+ i 1)))))
+
+  ;; Zero unused right-wall vx column i=w-1 across rows [j..j-end) for non-periodic x.
+  (def- zero-vx-wall ((vx !f64-vec) (w i64) (j i64) (j-end i64)) -> !f64-vec
+    (if (fx>= j j-end) vx
+      (zero-vx-wall (f64-vec-set vx (fx+ (fx* j w) (fx- w 1)) 0.0) w (fx+ j 1) j-end)))
+
+  ;; Zero unused top-wall vy row j=h-1 across columns [i..w) for non-periodic y.
+  (def- zero-vy-wall ((vy !f64-vec) (top i64) (i i64) (w i64)) -> !f64-vec
+    (if (fx>= i w) vy (zero-vy-wall (f64-vec-set vy (fx+ top i) 0.0) top (fx+ i 1) w)))
+
+  ;; Replace (p, vx, vy) fields with validated finite arrays, enforcing boundary zeros and resetting CPML.
+  (def (acoustic2d-set-fields st) ((raw st) (p f64-vec) (vx f64-vec) (vy f64-vec)) -> (r/Result Acoustic2D str)
+    (if (not (acoustic2d-valid? raw))
+      (r/Err "acoustic2d: invalid state")
+      (let* (((s Acoustic2D) (cast raw))
+             (w (to-i64 (acoustic2d-nx s))) (h (to-i64 (acoustic2d-ny s))) (n (fx* w h)))
+        (if (not (and (f64-vecp p) (f64-vecp vx) (f64-vecp vy)
+                      (fx= (len p) n) (fx= (len vx) n) (fx= (len vy) n)
+                      (m2/fdtd-all-in-scale? p 0 n) (m2/fdtd-all-in-scale? vx 0 n) (m2/fdtd-all-in-scale? vy 0 n)))
+          (r/Err "acoustic2d: invalid field lengths or nonfinite values")
+          (let* ((bx (acoustic2d-bc-x s)) (by (acoustic2d-bc-y s))
+                 ((p0 !f64-vec) (clone-vec p))
+                 ((p1 !f64-vec) (if (dirichlet? bx) (zero-p-x-range p0 w 0 h) p0))
+                 ((p2 !f64-vec) (if (dirichlet? by) (zero-p-y p1 w (fx* (fx- h 1) w) 0) p1))
+                 ((vx1 !f64-vec) (if (eq bx 'periodic) (clone-vec vx) (zero-vx-wall (clone-vec vx) w 0 h)))
+                 ((vy1 !f64-vec) (if (eq by 'periodic) (clone-vec vy) (zero-vy-wall (clone-vec vy) (fx* (fx- h 1) w) 0 w))))
+            (r/Ok (make-acoustic2d (acoustic2d-nx s) (acoustic2d-ny s) (acoustic2d-dx s) (acoustic2d-dy s)
+                    (acoustic2d-dt s) bx by (acoustic2d-pml-width s) (acoustic2d-step-count s) (acoustic2d-time s)
+                    (acoustic2d-c s) (acoustic2d-rho s) (acoustic2d-bulk s)
+                    (acoustic2d-k-dt s) (acoustic2d-bx s) (acoustic2d-by s) p2 vx1 vy1
+                    (f64-vec-make (len (acoustic2d-psi-p-x s)) 0.0) (f64-vec-make (len (acoustic2d-psi-vx-x s)) 0.0)
+                    (f64-vec-make (len (acoustic2d-psi-p-y s)) 0.0) (f64-vec-make (len (acoustic2d-psi-vy-y s)) 0.0)
+                    (acoustic2d-cpml-x s) (acoustic2d-cpml-y s) (acoustic2d-limits s))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Operator-split flat staggered acoustic + decoupled CPML kernels (4x SLP + col4 BCE)
+  ;; ---------------------------------------------------------------------------
+
+  ;; One staggered vx update lane for unit dx (inv_dx == 1.0, bit-exact).
+  (defmacro vx-unit-lane (vx p bx k)
+    `(f64- (f64-vec-ref ,vx ,k) (f64* (f64-vec-ref ,bx ,k) (f64- (f64-vec-ref ,p (fx+ ,k 1)) (f64-vec-ref ,p ,k)))))
+
+  ;; Pure flat staggered vx update for unit dx via 4x two-latch SLP (100% bit-exact).
+  (def- vx-flat-unit ((vx !f64-vec) (p &f64-vec) (bx &f64-vec) (k i64) (end i64)) -> !f64-vec
+    (cond
+      ((fx<= (fx+ k 4) end)
+       (let ((v0 (vx-unit-lane vx p bx k))
+             (v1 (vx-unit-lane vx p bx (fx+ k 1)))
+             (v2 (vx-unit-lane vx p bx (fx+ k 2)))
+             (v3 (vx-unit-lane vx p bx (fx+ k 3))))
+         (vx-flat-unit
+           (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set vx k v0) (fx+ k 1) v1) (fx+ k 2) v2) (fx+ k 3) v3)
+           p bx (fx+ k 4) end)))
+      ((fx< k end) (vx-flat-unit (f64-vec-set vx k (vx-unit-lane vx p bx k)) p bx (fx+ k 1) end))
+      (t vx)))
+
+  ;; General-spacing flat staggered vx update: vx[k] -= bx[k] * inv_dx * (p[k+1] - p[k]).
+  (def- vx-flat-gen ((vx !f64-vec) (p &f64-vec) (bx &f64-vec) (inv-dx f64) (k i64) (end i64)) -> !f64-vec
+    (if (fx>= k end) vx
+      (let ((v (f64- (f64-vec-ref vx k) (f64* (f64-vec-ref bx k) (f64* inv-dx (f64- (f64-vec-ref p (fx+ k 1)) (f64-vec-ref p k)))))))
+        (vx-flat-gen (f64-vec-set vx k v) p bx inv-dx (fx+ k 1) end))))
+
+  ;; Pure flat staggered vx update dispatching unit-dx 4x SLP fast path.
+  (def- vx-flat ((vx !f64-vec) (p &f64-vec) (bx &f64-vec) (inv-dx f64) (k i64) (end i64)) -> !f64-vec
+    (if (f64= inv-dx 1.0)
+      (vx-flat-unit vx p bx k end)
+      (vx-flat-gen vx p bx inv-dx k end)))
+
+  ;; Periodic-x wrap column i=nx-1 for vx over local rows [ly..hi).
+  (def- vx-wrap-x ((vx !f64-vec) (p &f64-vec) (bx &f64-vec) (nx i64) (inv-dx f64) (ly i64) (hi i64)) -> !f64-vec
+    (if (fx>= ly hi) vx
+      (let* ((row (fx* ly nx)) (last (fx+ row (fx- nx 1)))
+             (v (f64- (f64-vec-ref vx last) (f64* (f64-vec-ref bx last) (f64* inv-dx (f64- (f64-vec-ref p row) (f64-vec-ref p last)))))))
+        (vx-wrap-x (f64-vec-set vx last v) p bx nx inv-dx (fx+ ly 1) hi))))
+
+  ;; Update interior columns 0..nx-2 of vx across rows [r..hi) when x is rigid or periodic.
+  (def- vx-rows-inner ((vx !f64-vec) (p &f64-vec) (bx &f64-vec) (nx i64) (inv-dx f64) (r i64) (hi i64)) -> !f64-vec
+    (if (fx>= r hi) vx
+      (let ((row (fx* r nx)))
+        (vx-rows-inner (vx-flat vx p bx inv-dx row (fx+ row (fx- nx 1))) p bx nx inv-dx (fx+ r 1) hi))))
+
+  ;; Update 4 adjacent columns of psi_vx_x across cnt rows with hoisted coefficients (multi-affine BCE).
+  (def- psi-vx-col4 ((psi !f64-vec) (p &f64-vec) (nx i64) (px2 i64)
+                     (bh0 f64) (ah0 f64) (bh1 f64) (ah1 f64) (bh2 f64) (ah2 f64) (bh3 f64) (ah3 f64)
+                     (k0 i64) (p0 i64) (r i64) (cnt i64)) -> !f64-vec
+    (if (fx>= r cnt) psi
+      (let* ((k (fx+ k0 (fx* r nx))) (pk (fx+ p0 (fx* r px2)))
+             (q0 (f64-vec-ref p k)) (q1 (f64-vec-ref p (fx+ k 1))) (q2 (f64-vec-ref p (fx+ k 2)))
+             (q3 (f64-vec-ref p (fx+ k 3))) (q4 (f64-vec-ref p (fx+ k 4)))
+             (n0 (f64+ (f64* bh0 (f64-vec-ref psi pk)) (f64* ah0 (f64- q1 q0))))
+             (n1 (f64+ (f64* bh1 (f64-vec-ref psi (fx+ pk 1))) (f64* ah1 (f64- q2 q1))))
+             (n2 (f64+ (f64* bh2 (f64-vec-ref psi (fx+ pk 2))) (f64* ah2 (f64- q3 q2))))
+             (n3 (f64+ (f64* bh3 (f64-vec-ref psi (fx+ pk 3))) (f64* ah3 (f64- q4 q3)))))
+        (psi-vx-col4
+          (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set psi pk n0) (fx+ pk 1) n1) (fx+ pk 2) n2) (fx+ pk 3) n3)
+          p nx px2 bh0 ah0 bh1 ah1 bh2 ah2 bh3 ah3 k0 p0 (fx+ r 1) cnt))))
+
+  ;; Update 1 tail column of psi_vx_x across cnt rows with hoisted coefficients.
+  (def- psi-vx-col1 ((psi !f64-vec) (p &f64-vec) (nx i64) (px2 i64) (bh f64) (ah f64)
+                     (k0 i64) (p0 i64) (r i64) (cnt i64)) -> !f64-vec
+    (if (fx>= r cnt) psi
+      (let* ((k (fx+ k0 (fx* r nx))) (pk (fx+ p0 (fx* r px2)))
+             (np (f64+ (f64* bh (f64-vec-ref psi pk)) (f64* ah (f64- (f64-vec-ref p (fx+ k 1)) (f64-vec-ref p k))))))
+        (psi-vx-col1 (f64-vec-set psi pk np) p nx px2 bh ah k0 p0 (fx+ r 1) cnt))))
+
+  ;; General-spacing exact-order column update for psi_vx_x across cnt rows.
+  (def- psi-vx-col1-gen ((psi !f64-vec) (p &f64-vec) (nx i64) (px2 i64) (inv-dx f64) (bh f64) (ah f64)
+                         (k0 i64) (p0 i64) (r i64) (cnt i64)) -> !f64-vec
+    (if (fx>= r cnt) psi
+      (let* ((k (fx+ k0 (fx* r nx))) (pk (fx+ p0 (fx* r px2)))
+             (dp (f64* inv-dx (f64- (f64-vec-ref p (fx+ k 1)) (f64-vec-ref p k))))
+             (np (f64+ (f64* bh (f64-vec-ref psi pk)) (f64* ah dp))))
+        (psi-vx-col1-gen (f64-vec-set psi pk np) p nx px2 inv-dx bh ah k0 p0 (fx+ r 1) cnt))))
+
+  ;; Sweep one x-PML band of psi_vx_x across cnt rows (unit-dx col4 fast path, general exact-order fallback).
+  (def- psi-vx-band ((psi !f64-vec) (p &f64-vec) (cx &f64-vec) (nx i64) (px2 i64) (inv-dx f64)
+                     (k-base i64) (p-base i64) (b3 i64) (b4 i64) (q i64) (w i64) (cnt i64)) -> !f64-vec
+    (cond
+      ((f64= inv-dx 1.0)
+       (cond
+         ((fx<= (fx+ q 4) w)
+          (let* ((bh0 (f64-vec-ref cx (fx+ b3 q))) (ah0 (f64-vec-ref cx (fx+ b4 q)))
+                 (bh1 (f64-vec-ref cx (fx+ b3 (fx+ q 1)))) (ah1 (f64-vec-ref cx (fx+ b4 (fx+ q 1))))
+                 (bh2 (f64-vec-ref cx (fx+ b3 (fx+ q 2)))) (ah2 (f64-vec-ref cx (fx+ b4 (fx+ q 2))))
+                 (bh3 (f64-vec-ref cx (fx+ b3 (fx+ q 3)))) (ah3 (f64-vec-ref cx (fx+ b4 (fx+ q 3))))
+                 ((p1 !f64-vec) (psi-vx-col4 psi p nx px2 bh0 ah0 bh1 ah1 bh2 ah2 bh3 ah3 (fx+ k-base q) (fx+ p-base q) 0 cnt)))
+            (psi-vx-band p1 p cx nx px2 inv-dx k-base p-base b3 b4 (fx+ q 4) w cnt)))
+         ((fx< q w)
+          (let* ((bh (f64-vec-ref cx (fx+ b3 q))) (ah (f64-vec-ref cx (fx+ b4 q)))
+                 ((p1 !f64-vec) (psi-vx-col1 psi p nx px2 bh ah (fx+ k-base q) (fx+ p-base q) 0 cnt)))
+            (psi-vx-band p1 p cx nx px2 inv-dx k-base p-base b3 b4 (fx+ q 1) w cnt)))
+         (t psi)))
+      ((fx>= q w) psi)
+      (t
+       (let* ((bh (f64-vec-ref cx (fx+ b3 q))) (ah (f64-vec-ref cx (fx+ b4 q)))
+              ((p1 !f64-vec) (psi-vx-col1-gen psi p nx px2 inv-dx bh ah (fx+ k-base q) (fx+ p-base q) 0 cnt)))
+         (psi-vx-band p1 p cx nx px2 inv-dx k-base p-base b3 b4 (fx+ q 1) w cnt)))))
+
+  ;; Sweep psi_vx_x over rows [ly..hi) in col4 tiles.
+  (def- sweep-psi-vx ((psi !f64-vec) (p &f64-vec) (cx &f64-vec) (nx i64) (px i64) (px2 i64)
+                      (rstart i64) (inv-dx f64) (ly i64) (hi i64)) -> !f64-vec
+    (let ((cnt (fx- hi ly)))
+      (if (fx<= cnt 0) psi
+        (let* ((row (fx* ly nx)) (prow (fx* ly px2)) (b3 (fx* 3 nx)) (b4 (fx* 4 nx))
+               ((p1 !f64-vec) (psi-vx-band psi p cx nx px2 inv-dx row prow b3 b4 0 px cnt)))
+          (psi-vx-band p1 p cx nx px2 inv-dx (fx+ row rstart) (fx+ prow px) (fx+ b3 rstart) (fx+ b4 rstart) 0 px cnt)))))
+
+  ;; Apply CPML-x correction to 4 adjacent columns of vx across cnt rows with hoisted coefficients.
+  (def- vx-corr-col4 ((vx !f64-vec) (psi &f64-vec) (p &f64-vec) (bx &f64-vec) (nx i64) (px2 i64)
+                      (dk0 f64) (dk1 f64) (dk2 f64) (dk3 f64)
+                      (k0 i64) (p0 i64) (r i64) (cnt i64)) -> !f64-vec
+    (if (fx>= r cnt) vx
+      (let* ((k (fx+ k0 (fx* r nx))) (pk (fx+ p0 (fx* r px2)))
+             (q0 (f64-vec-ref p k)) (q1 (f64-vec-ref p (fx+ k 1))) (q2 (f64-vec-ref p (fx+ k 2)))
+             (q3 (f64-vec-ref p (fx+ k 3))) (q4 (f64-vec-ref p (fx+ k 4)))
+             (v0 (f64- (f64-vec-ref vx k) (f64* (f64-vec-ref bx k) (f64+ (f64* dk0 (f64- q1 q0)) (f64-vec-ref psi pk)))))
+             (v1 (f64- (f64-vec-ref vx (fx+ k 1)) (f64* (f64-vec-ref bx (fx+ k 1)) (f64+ (f64* dk1 (f64- q2 q1)) (f64-vec-ref psi (fx+ pk 1))))))
+             (v2 (f64- (f64-vec-ref vx (fx+ k 2)) (f64* (f64-vec-ref bx (fx+ k 2)) (f64+ (f64* dk2 (f64- q3 q2)) (f64-vec-ref psi (fx+ pk 2))))))
+             (v3 (f64- (f64-vec-ref vx (fx+ k 3)) (f64* (f64-vec-ref bx (fx+ k 3)) (f64+ (f64* dk3 (f64- q4 q3)) (f64-vec-ref psi (fx+ pk 3)))))))
+        (vx-corr-col4
+          (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set vx k v0) (fx+ k 1) v1) (fx+ k 2) v2) (fx+ k 3) v3)
+          psi p bx nx px2 dk0 dk1 dk2 dk3 k0 p0 (fx+ r 1) cnt))))
+
+  ;; Apply CPML-x correction to 1 tail column of vx across cnt rows with hoisted coefficient.
+  (def- vx-corr-col1 ((vx !f64-vec) (psi &f64-vec) (p &f64-vec) (bx &f64-vec) (nx i64) (px2 i64) (dk f64)
+                      (k0 i64) (p0 i64) (r i64) (cnt i64)) -> !f64-vec
+    (if (fx>= r cnt) vx
+      (let* ((k (fx+ k0 (fx* r nx))) (pk (fx+ p0 (fx* r px2)))
+             (v (f64- (f64-vec-ref vx k)
+                  (f64* (f64-vec-ref bx k) (f64+ (f64* dk (f64- (f64-vec-ref p (fx+ k 1)) (f64-vec-ref p k))) (f64-vec-ref psi pk))))))
+        (vx-corr-col1 (f64-vec-set vx k v) psi p bx nx px2 dk k0 p0 (fx+ r 1) cnt))))
+
+  ;; General-spacing exact-order CPML-x vx correction column across cnt rows.
+  (def- vx-corr-col1-gen ((vx !f64-vec) (psi &f64-vec) (p &f64-vec) (bx &f64-vec) (nx i64) (px2 i64)
+                          (inv-dx f64) (dk f64) (k0 i64) (p0 i64) (r i64) (cnt i64)) -> !f64-vec
+    (if (fx>= r cnt) vx
+      (let* ((k (fx+ k0 (fx* r nx))) (pk (fx+ p0 (fx* r px2)))
+             (dp (f64* inv-dx (f64- (f64-vec-ref p (fx+ k 1)) (f64-vec-ref p k))))
+             (v (f64- (f64-vec-ref vx k) (f64* (f64-vec-ref bx k) (f64+ (f64* dk dp) (f64-vec-ref psi pk))))))
+        (vx-corr-col1-gen (f64-vec-set vx k v) psi p bx nx px2 inv-dx dk k0 p0 (fx+ r 1) cnt))))
+
+  ;; Apply CPML-x vx corrections across one x-PML band (unit-dx col4 fast path, general exact-order fallback).
+  (def- vx-corr-band ((vx !f64-vec) (psi &f64-vec) (p &f64-vec) (bx &f64-vec) (cx &f64-vec) (nx i64) (px2 i64)
+                      (inv-dx f64) (k-base i64) (p-base i64) (b5 i64) (q i64) (w i64) (cnt i64)) -> !f64-vec
+    (cond
+      ((f64= inv-dx 1.0)
+       (cond
+         ((fx<= (fx+ q 4) w)
+          (let* ((dk0 (f64- (f64-vec-ref cx (fx+ b5 q)) 1.0))
+                 (dk1 (f64- (f64-vec-ref cx (fx+ b5 (fx+ q 1))) 1.0))
+                 (dk2 (f64- (f64-vec-ref cx (fx+ b5 (fx+ q 2))) 1.0))
+                 (dk3 (f64- (f64-vec-ref cx (fx+ b5 (fx+ q 3))) 1.0))
+                 ((v1 !f64-vec) (vx-corr-col4 vx psi p bx nx px2 dk0 dk1 dk2 dk3 (fx+ k-base q) (fx+ p-base q) 0 cnt)))
+            (vx-corr-band v1 psi p bx cx nx px2 inv-dx k-base p-base b5 (fx+ q 4) w cnt)))
+         ((fx< q w)
+          (let* ((dk (f64- (f64-vec-ref cx (fx+ b5 q)) 1.0))
+                 ((v1 !f64-vec) (vx-corr-col1 vx psi p bx nx px2 dk (fx+ k-base q) (fx+ p-base q) 0 cnt)))
+            (vx-corr-band v1 psi p bx cx nx px2 inv-dx k-base p-base b5 (fx+ q 1) w cnt)))
+         (t vx)))
+      ((fx>= q w) vx)
+      (t
+       (let* ((dk (f64- (f64-vec-ref cx (fx+ b5 q)) 1.0))
+              ((v1 !f64-vec) (vx-corr-col1-gen vx psi p bx nx px2 inv-dx dk (fx+ k-base q) (fx+ p-base q) 0 cnt)))
+         (vx-corr-band v1 psi p bx cx nx px2 inv-dx k-base p-base b5 (fx+ q 1) w cnt)))))
+
+  ;; Apply CPML-x vx corrections across rows [ly..hi) in col4 tiles.
+  (def- corr-vx-rows ((vx !f64-vec) (psi &f64-vec) (p &f64-vec) (bx &f64-vec) (cx &f64-vec)
+                      (nx i64) (px i64) (px2 i64) (rstart i64) (inv-dx f64) (ly i64) (hi i64)) -> !f64-vec
+    (let ((cnt (fx- hi ly)))
+      (if (fx<= cnt 0) vx
+        (let* ((row (fx* ly nx)) (prow (fx* ly px2)) (b5 (fx* 5 nx))
+               ((v1 !f64-vec) (vx-corr-band vx psi p bx cx nx px2 inv-dx row prow b5 0 px cnt)))
+          (vx-corr-band v1 psi p bx cx nx px2 inv-dx (fx+ row rstart) (fx+ prow px) (fx+ b5 rstart) 0 px cnt)))))
+
+  ;; Compute active row interval [lo..hi) for p and vx (excluding Dirichlet bottom/top walls).
+  (def- ac-y-span ((ly i64) (ly-end i64) (gy0 i64) (ny i64) (dir-y bool)) -> (values i64 i64)
+    (if (not dir-y) (values ly ly-end)
+      (let ((lo (let ((g (fx- 1 gy0))) (if (fx> g ly) g ly)))
+            (hi (let ((g (fx- (fx- ny 1) gy0))) (if (fx< g ly-end) g ly-end))))
+        (values lo hi))))
+
+  ;; Full vx step on local rows [ly..ly-end).
+  (def- step-vx ((vx !f64-vec) (pvx-x &f64-vec) (p &f64-vec) (bx &f64-vec) (c AcCtx)
+                 (ly i64) (ly-end i64) (gy0 i64)) -> !f64-vec
+    (let* ((nx (acctx-nx c))
+           (ny (acctx-ny c))
+           (px (acctx-px c))
+           (inv-dx (acctx-inv-dx c))
+           (dir-x (dirichlet? (acctx-bc-x c)))
+           (dir-y (dirichlet? (acctx-bc-y c))))
+      (bind (lo hi) (ac-y-span ly ly-end gy0 ny dir-y)
+        (cond
+          ((fx>= lo hi) vx)
+          (dir-x
+           (let (((v1 !f64-vec) (vx-flat vx p bx inv-dx (fx* lo nx) (fx- (fx* hi nx) 1))))
+             (if (fx> px 0)
+               (corr-vx-rows v1 pvx-x p bx (acctx-cpml-x c) nx px (fx* 2 px) (fx- (fx- nx 1) px) inv-dx lo hi)
+               v1)))
+          ((eq (acctx-bc-x c) 'periodic)
+           (vx-wrap-x (vx-rows-inner vx p bx nx inv-dx lo hi) p bx nx inv-dx lo hi))
+          (t (vx-rows-inner vx p bx nx inv-dx lo hi))))))
+
+  ;; One staggered vy update lane for unit dy (inv_dy == 1.0, bit-exact).
+  (defmacro vy-unit-lane (vy p by nx k)
+    `(f64- (f64-vec-ref ,vy ,k) (f64* (f64-vec-ref ,by ,k) (f64- (f64-vec-ref ,p (fx+ ,k ,nx)) (f64-vec-ref ,p ,k)))))
+
+  ;; Pure flat staggered vy update for unit dy via 4x two-latch SLP (100% bit-exact).
+  (def- vy-flat-unit ((vy !f64-vec) (p &f64-vec) (by &f64-vec) (nx i64) (k i64) (end i64)) -> !f64-vec
+    (cond
+      ((fx<= (fx+ k 4) end)
+       (let ((v0 (vy-unit-lane vy p by nx k))
+             (v1 (vy-unit-lane vy p by nx (fx+ k 1)))
+             (v2 (vy-unit-lane vy p by nx (fx+ k 2)))
+             (v3 (vy-unit-lane vy p by nx (fx+ k 3))))
+         (vy-flat-unit
+           (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set vy k v0) (fx+ k 1) v1) (fx+ k 2) v2) (fx+ k 3) v3)
+           p by nx (fx+ k 4) end)))
+      ((fx< k end) (vy-flat-unit (f64-vec-set vy k (vy-unit-lane vy p by nx k)) p by nx (fx+ k 1) end))
+      (t vy)))
+
+  ;; General-spacing flat staggered vy update: vy[k] -= by[k] * inv_dy * (p[k+nx] - p[k]).
+  (def- vy-flat-gen ((vy !f64-vec) (p &f64-vec) (by &f64-vec) (nx i64) (inv-dy f64) (k i64) (end i64)) -> !f64-vec
+    (if (fx>= k end) vy
+      (let ((v (f64- (f64-vec-ref vy k) (f64* (f64-vec-ref by k) (f64* inv-dy (f64- (f64-vec-ref p (fx+ k nx)) (f64-vec-ref p k)))))))
+        (vy-flat-gen (f64-vec-set vy k v) p by nx inv-dy (fx+ k 1) end))))
+
+  ;; Pure flat staggered vy update dispatching unit-dy 4x SLP fast path.
+  (def- vy-flat ((vy !f64-vec) (p &f64-vec) (by &f64-vec) (nx i64) (inv-dy f64) (k i64) (end i64)) -> !f64-vec
+    (if (f64= inv-dy 1.0)
+      (vy-flat-unit vy p by nx k end)
+      (vy-flat-gen vy p by nx inv-dy k end)))
+
+  ;; Periodic-y wrap vy update on serial row j=ny-1 reading p[0..nx).
+  (def- vy-row-wrap ((vy !f64-vec) (p &f64-vec) (by &f64-vec) (inv-dy f64) (row i64) (i i64) (end i64)) -> !f64-vec
+    (if (fx>= i end) vy
+      (let* ((k (fx+ row i))
+             (v (f64- (f64-vec-ref vy k) (f64* (f64-vec-ref by k) (f64* inv-dy (f64- (f64-vec-ref p i) (f64-vec-ref p k)))))))
+        (vy-row-wrap (f64-vec-set vy k v) p by inv-dy row (fx+ i 1) end))))
+
+  ;; One psi_vy_y row lane: bh * psi[pk] + ah_d * (p[k+nx] - p[k]).
+  (defmacro psi-vy-lane (psi p nx bh ah-d k pk)
+    `(f64+ (f64* ,bh (f64-vec-ref ,psi ,pk)) (f64* ,ah-d (f64- (f64-vec-ref ,p (fx+ ,k ,nx)) (f64-vec-ref ,p ,k)))))
+
+  ;; Update psi_vy_y along a single y-PML row [k0..k0+cnt) via 4x two-latch SLP.
+  (def- psi-vy-row ((psi !f64-vec) (p &f64-vec) (nx i64) (bh f64) (ah-d f64)
+                    (k0 i64) (p0 i64) (j i64) (cnt i64)) -> !f64-vec
+    (cond
+      ((fx<= (fx+ j 4) cnt)
+       (let* ((k (fx+ k0 j)) (pk (fx+ p0 j))
+              (v0 (psi-vy-lane psi p nx bh ah-d k pk))
+              (v1 (psi-vy-lane psi p nx bh ah-d (fx+ k 1) (fx+ pk 1)))
+              (v2 (psi-vy-lane psi p nx bh ah-d (fx+ k 2) (fx+ pk 2)))
+              (v3 (psi-vy-lane psi p nx bh ah-d (fx+ k 3) (fx+ pk 3))))
+         (psi-vy-row
+           (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set psi pk v0) (fx+ pk 1) v1) (fx+ pk 2) v2) (fx+ pk 3) v3)
+           p nx bh ah-d k0 p0 (fx+ j 4) cnt)))
+      ((fx< j cnt)
+       (psi-vy-row (f64-vec-set psi (fx+ p0 j) (psi-vy-lane psi p nx bh ah-d (fx+ k0 j) (fx+ p0 j)))
+         p nx bh ah-d k0 p0 (fx+ j 1) cnt))
+      (t psi)))
+
+  ;; General-spacing exact-order psi_vy_y row update: bh * psi + ah * (inv_dy * (p[k+nx] - p[k])).
+  (def- psi-vy-row-gen ((psi !f64-vec) (p &f64-vec) (nx i64) (inv-dy f64) (bh f64) (ah f64)
+                        (k0 i64) (p0 i64) (j i64) (cnt i64)) -> !f64-vec
+    (if (fx>= j cnt) psi
+      (let* ((k (fx+ k0 j)) (pk (fx+ p0 j))
+             (dp (f64* inv-dy (f64- (f64-vec-ref p (fx+ k nx)) (f64-vec-ref p k))))
+             (np (f64+ (f64* bh (f64-vec-ref psi pk)) (f64* ah dp))))
+        (psi-vy-row-gen (f64-vec-set psi pk np) p nx inv-dy bh ah k0 p0 (fx+ j 1) cnt))))
+
+  ;; Sweep psi_vy_y over active y-PML rows within [ly..ly-end).
+  (def- sweep-psi-vy ((pvy-y !f64-vec) (p &f64-vec) (cy &f64-vec) (nx i64) (ny i64) (py i64)
+                      (inv-dy f64) (xlo i64) (xhi i64) (ly i64) (ly-end i64) (gy0 i64)) -> !f64-vec
+    (if (fx>= ly ly-end) pvy-y
+      (let ((gy (fx+ gy0 ly)))
+        (if (and (fx< gy (fx- ny 1)) (or (fx< gy py) (fx>= gy (fx- (fx- ny 1) py))))
+          (let* ((row (fx* ly nx)) (pr (if (fx< gy py) gy (fx+ py (fx- gy (fx- (fx- ny 1) py)))))
+                 (bh (f64-vec-ref cy (fx+ (fx* 3 ny) gy))) (ah (f64-vec-ref cy (fx+ (fx* 4 ny) gy)))
+                 (k0 (fx+ row xlo)) (p0 (fx+ (fx* pr nx) xlo)) (cnt (fx- xhi xlo))
+                 ((p1 !f64-vec) (if (f64= inv-dy 1.0)
+                                  (psi-vy-row pvy-y p nx bh ah k0 p0 0 cnt)
+                                  (psi-vy-row-gen pvy-y p nx inv-dy bh ah k0 p0 0 cnt))))
+            (sweep-psi-vy p1 p cy nx ny py inv-dy xlo xhi (fx+ ly 1) ly-end gy0))
+          (sweep-psi-vy pvy-y p cy nx ny py inv-dy xlo xhi (fx+ ly 1) ly-end gy0)))))
+
+  ;; One vy y-PML correction lane: vy[k] - by[k] * (dk_d * (p[k+nx] - p[k]) + psi[pk]).
+  (defmacro vy-corr-lane (vy psi p by nx dk-d k pk)
+    `(f64- (f64-vec-ref ,vy ,k)
+       (f64* (f64-vec-ref ,by ,k)
+         (f64+ (f64* ,dk-d (f64- (f64-vec-ref ,p (fx+ ,k ,nx)) (f64-vec-ref ,p ,k))) (f64-vec-ref ,psi ,pk)))))
+
+  ;; Apply CPML-y correction to vy along a y-PML row [k0..k0+cnt) via 4x two-latch SLP.
+  (def- vy-corr-row ((vy !f64-vec) (psi &f64-vec) (p &f64-vec) (by &f64-vec) (nx i64)
+                     (dk-d f64) (k0 i64) (p0 i64) (j i64) (cnt i64)) -> !f64-vec
+    (cond
+      ((fx<= (fx+ j 4) cnt)
+       (let* ((k (fx+ k0 j)) (pk (fx+ p0 j))
+              (v0 (vy-corr-lane vy psi p by nx dk-d k pk))
+              (v1 (vy-corr-lane vy psi p by nx dk-d (fx+ k 1) (fx+ pk 1)))
+              (v2 (vy-corr-lane vy psi p by nx dk-d (fx+ k 2) (fx+ pk 2)))
+              (v3 (vy-corr-lane vy psi p by nx dk-d (fx+ k 3) (fx+ pk 3))))
+         (vy-corr-row
+           (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set vy k v0) (fx+ k 1) v1) (fx+ k 2) v2) (fx+ k 3) v3)
+           psi p by nx dk-d k0 p0 (fx+ j 4) cnt)))
+      ((fx< j cnt)
+       (vy-corr-row (f64-vec-set vy (fx+ k0 j) (vy-corr-lane vy psi p by nx dk-d (fx+ k0 j) (fx+ p0 j)))
+         psi p by nx dk-d k0 p0 (fx+ j 1) cnt))
+      (t vy)))
+
+  ;; General-spacing exact-order CPML-y vy correction row: vy -= by * (dk * (inv_dy * dp) + psi).
+  (def- vy-corr-row-gen ((vy !f64-vec) (psi &f64-vec) (p &f64-vec) (by &f64-vec) (nx i64)
+                         (inv-dy f64) (dk f64) (k0 i64) (p0 i64) (j i64) (cnt i64)) -> !f64-vec
+    (if (fx>= j cnt) vy
+      (let* ((k (fx+ k0 j)) (pk (fx+ p0 j))
+             (dp (f64* inv-dy (f64- (f64-vec-ref p (fx+ k nx)) (f64-vec-ref p k))))
+             (v (f64- (f64-vec-ref vy k) (f64* (f64-vec-ref by k) (f64+ (f64* dk dp) (f64-vec-ref psi pk))))))
+        (vy-corr-row-gen (f64-vec-set vy k v) psi p by nx inv-dy dk k0 p0 (fx+ j 1) cnt))))
+
+  ;; Apply CPML-y vy corrections over active y-PML rows within [ly..ly-end).
+  (def- corr-vy-y ((vy !f64-vec) (pvy-y &f64-vec) (p &f64-vec) (by &f64-vec) (cy &f64-vec)
+                   (nx i64) (ny i64) (py i64) (inv-dy f64) (xlo i64) (xhi i64)
+                   (ly i64) (ly-end i64) (gy0 i64)) -> !f64-vec
+    (if (fx>= ly ly-end) vy
+      (let ((gy (fx+ gy0 ly)))
+        (if (and (fx< gy (fx- ny 1)) (or (fx< gy py) (fx>= gy (fx- (fx- ny 1) py))))
+          (let* ((row (fx* ly nx)) (pr (if (fx< gy py) gy (fx+ py (fx- gy (fx- (fx- ny 1) py)))))
+                 (dk (f64- (f64-vec-ref cy (fx+ (fx* 5 ny) gy)) 1.0))
+                 (k0 (fx+ row xlo)) (p0 (fx+ (fx* pr nx) xlo)) (cnt (fx- xhi xlo))
+                 ((v1 !f64-vec) (if (f64= inv-dy 1.0)
+                                  (vy-corr-row vy pvy-y p by nx dk k0 p0 0 cnt)
+                                  (vy-corr-row-gen vy pvy-y p by nx inv-dy dk k0 p0 0 cnt))))
+            (corr-vy-y v1 pvy-y p by cy nx ny py inv-dy xlo xhi (fx+ ly 1) ly-end gy0))
+          (corr-vy-y vy pvy-y p by cy nx ny py inv-dy xlo xhi (fx+ ly 1) ly-end gy0)))))
+
+  ;; Full vy step on local rows [ly..ly-end).
+  (def- step-vy ((vy !f64-vec) (pvy-y &f64-vec) (p &f64-vec) (by &f64-vec) (c AcCtx)
+                 (ly i64) (ly-end i64) (gy0 i64) (wrap-y bool) (need-py bool)) -> !f64-vec
+    (let* ((nx (acctx-nx c)) (ny (acctx-ny c)) (py (acctx-py c)) (inv-dy (acctx-inv-dy c))
+           (dir-x (dirichlet? (acctx-bc-x c))) (per-y (eq (acctx-bc-y c) 'periodic))
+           (xlo (if dir-x 1 0)) (xhi (if dir-x (fx- nx 1) nx))
+           (hi-yee (if (and (not per-y) (fx> (fx+ gy0 ly-end) (fx- ny 1))) (fx- (fx- ny 1) gy0) ly-end))
+           (hi-yee2 (if (and per-y (not wrap-y) (fx= ly-end ny)) (fx- ny 1) hi-yee))
+           ((v1 !f64-vec) (if (fx< ly hi-yee2) (vy-flat vy p by nx inv-dy (fx* ly nx) (fx* hi-yee2 nx)) vy))
+           ((v2 !f64-vec) (if (and per-y (not wrap-y) (fx= ly-end ny))
+                            (vy-row-wrap v1 p by inv-dy (fx* (fx- ny 1) nx) xlo xhi) v1)))
+      (if (and need-py (fx> py 0))
+        (corr-vy-y v2 pvy-y p by (acctx-cpml-y c) nx ny py inv-dy xlo xhi ly ly-end gy0)
+        v2)))
+
+  ;; Update 4 adjacent columns of psi_p_x across cnt rows with hoisted coefficients (multi-affine BCE).
+  (def- psi-px-col4 ((psi !f64-vec) (vx &f64-vec) (nx i64) (px2 i64)
+                     (be0 f64) (ae0 f64) (be1 f64) (ae1 f64) (be2 f64) (ae2 f64) (be3 f64) (ae3 f64)
+                     (k0 i64) (p0 i64) (r i64) (cnt i64)) -> !f64-vec
+    (if (fx>= r cnt) psi
+      (let* ((k (fx+ k0 (fx* r nx))) (pk (fx+ p0 (fx* r px2)))
+             (vm (f64-vec-ref vx (fx- k 1))) (v0 (f64-vec-ref vx k)) (v1 (f64-vec-ref vx (fx+ k 1)))
+             (v2 (f64-vec-ref vx (fx+ k 2))) (v3 (f64-vec-ref vx (fx+ k 3)))
+             (n0 (f64+ (f64* be0 (f64-vec-ref psi pk)) (f64* ae0 (f64- v0 vm))))
+             (n1 (f64+ (f64* be1 (f64-vec-ref psi (fx+ pk 1))) (f64* ae1 (f64- v1 v0))))
+             (n2 (f64+ (f64* be2 (f64-vec-ref psi (fx+ pk 2))) (f64* ae2 (f64- v2 v1))))
+             (n3 (f64+ (f64* be3 (f64-vec-ref psi (fx+ pk 3))) (f64* ae3 (f64- v3 v2)))))
+        (psi-px-col4
+          (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set psi pk n0) (fx+ pk 1) n1) (fx+ pk 2) n2) (fx+ pk 3) n3)
+          vx nx px2 be0 ae0 be1 ae1 be2 ae2 be3 ae3 k0 p0 (fx+ r 1) cnt))))
+
+  ;; Update 3 adjacent columns of psi_p_x across cnt rows with hoisted coefficients.
+  (def- psi-px-col3 ((psi !f64-vec) (vx &f64-vec) (nx i64) (px2 i64)
+                     (be0 f64) (ae0 f64) (be1 f64) (ae1 f64) (be2 f64) (ae2 f64)
+                     (k0 i64) (p0 i64) (r i64) (cnt i64)) -> !f64-vec
+    (if (fx>= r cnt) psi
+      (let* ((k (fx+ k0 (fx* r nx))) (pk (fx+ p0 (fx* r px2)))
+             (vm (f64-vec-ref vx (fx- k 1))) (v0 (f64-vec-ref vx k))
+             (v1 (f64-vec-ref vx (fx+ k 1))) (v2 (f64-vec-ref vx (fx+ k 2)))
+             (n0 (f64+ (f64* be0 (f64-vec-ref psi pk)) (f64* ae0 (f64- v0 vm))))
+             (n1 (f64+ (f64* be1 (f64-vec-ref psi (fx+ pk 1))) (f64* ae1 (f64- v1 v0))))
+             (n2 (f64+ (f64* be2 (f64-vec-ref psi (fx+ pk 2))) (f64* ae2 (f64- v2 v1)))))
+        (psi-px-col3
+          (f64-vec-set (f64-vec-set (f64-vec-set psi pk n0) (fx+ pk 1) n1) (fx+ pk 2) n2)
+          vx nx px2 be0 ae0 be1 ae1 be2 ae2 k0 p0 (fx+ r 1) cnt))))
+
+  ;; Update 1 tail column of psi_p_x across cnt rows with hoisted coefficients.
+  (def- psi-px-col1 ((psi !f64-vec) (vx &f64-vec) (nx i64) (px2 i64) (be f64) (ae f64)
+                     (k0 i64) (p0 i64) (r i64) (cnt i64)) -> !f64-vec
+    (if (fx>= r cnt) psi
+      (let* ((k (fx+ k0 (fx* r nx))) (pk (fx+ p0 (fx* r px2)))
+             (np (f64+ (f64* be (f64-vec-ref psi pk)) (f64* ae (f64- (f64-vec-ref vx k) (f64-vec-ref vx (fx- k 1)))))))
+        (psi-px-col1 (f64-vec-set psi pk np) vx nx px2 be ae k0 p0 (fx+ r 1) cnt))))
+
+  ;; General-spacing exact-order column update for psi_p_x across cnt rows.
+  (def- psi-px-col1-gen ((psi !f64-vec) (vx &f64-vec) (nx i64) (px2 i64) (inv-dx f64) (be f64) (ae f64)
+                         (k0 i64) (p0 i64) (r i64) (cnt i64)) -> !f64-vec
+    (if (fx>= r cnt) psi
+      (let* ((k (fx+ k0 (fx* r nx))) (pk (fx+ p0 (fx* r px2)))
+             (dvx (f64* inv-dx (f64- (f64-vec-ref vx k) (f64-vec-ref vx (fx- k 1)))))
+             (np (f64+ (f64* be (f64-vec-ref psi pk)) (f64* ae dvx))))
+        (psi-px-col1-gen (f64-vec-set psi pk np) vx nx px2 inv-dx be ae k0 p0 (fx+ r 1) cnt))))
+
+  ;; Sweep one x-PML band of psi_p_x across cnt rows (unit-dx col4/col3 fast path, general exact-order fallback).
+  (def- psi-px-band ((psi !f64-vec) (vx &f64-vec) (cx &f64-vec) (nx i64) (px2 i64) (inv-dx f64)
+                     (k-base i64) (p-base i64) (be0 i64) (ae0 i64) (q i64) (w i64) (cnt i64)) -> !f64-vec
+    (cond
+      ((f64= inv-dx 1.0)
+       (cond
+         ((fx<= (fx+ q 4) w)
+          (let* ((b0 (f64-vec-ref cx (fx+ be0 q))) (a0 (f64-vec-ref cx (fx+ ae0 q)))
+                 (b1 (f64-vec-ref cx (fx+ be0 (fx+ q 1)))) (a1 (f64-vec-ref cx (fx+ ae0 (fx+ q 1))))
+                 (b2 (f64-vec-ref cx (fx+ be0 (fx+ q 2)))) (a2 (f64-vec-ref cx (fx+ ae0 (fx+ q 2))))
+                 (b3 (f64-vec-ref cx (fx+ be0 (fx+ q 3)))) (a3 (f64-vec-ref cx (fx+ ae0 (fx+ q 3))))
+                 ((p1 !f64-vec) (psi-px-col4 psi vx nx px2 b0 a0 b1 a1 b2 a2 b3 a3 (fx+ k-base q) (fx+ p-base q) 0 cnt)))
+            (psi-px-band p1 vx cx nx px2 inv-dx k-base p-base be0 ae0 (fx+ q 4) w cnt)))
+         ((fx<= (fx+ q 3) w)
+          (let* ((b0 (f64-vec-ref cx (fx+ be0 q))) (a0 (f64-vec-ref cx (fx+ ae0 q)))
+                 (b1 (f64-vec-ref cx (fx+ be0 (fx+ q 1)))) (a1 (f64-vec-ref cx (fx+ ae0 (fx+ q 1))))
+                 (b2 (f64-vec-ref cx (fx+ be0 (fx+ q 2)))) (a2 (f64-vec-ref cx (fx+ ae0 (fx+ q 2))))
+                 ((p1 !f64-vec) (psi-px-col3 psi vx nx px2 b0 a0 b1 a1 b2 a2 (fx+ k-base q) (fx+ p-base q) 0 cnt)))
+            (psi-px-band p1 vx cx nx px2 inv-dx k-base p-base be0 ae0 (fx+ q 3) w cnt)))
+         ((fx< q w)
+          (let* ((be (f64-vec-ref cx (fx+ be0 q))) (ae (f64-vec-ref cx (fx+ ae0 q)))
+                 ((p1 !f64-vec) (psi-px-col1 psi vx nx px2 be ae (fx+ k-base q) (fx+ p-base q) 0 cnt)))
+            (psi-px-band p1 vx cx nx px2 inv-dx k-base p-base be0 ae0 (fx+ q 1) w cnt)))
+         (t psi)))
+      ((fx>= q w) psi)
+      (t
+       (let* ((be (f64-vec-ref cx (fx+ be0 q))) (ae (f64-vec-ref cx (fx+ ae0 q)))
+              ((p1 !f64-vec) (psi-px-col1-gen psi vx nx px2 inv-dx be ae (fx+ k-base q) (fx+ p-base q) 0 cnt)))
+         (psi-px-band p1 vx cx nx px2 inv-dx k-base p-base be0 ae0 (fx+ q 1) w cnt)))))
+
+  ;; Sweep psi_p_x over rows [ly..hi) in col4 tiles.
+  (def- sweep-psi-px ((psi !f64-vec) (vx &f64-vec) (cx &f64-vec) (nx i64) (px i64) (px2 i64)
+                      (rstart i64) (inv-dx f64) (ly i64) (hi i64)) -> !f64-vec
+    (let ((cnt (fx- hi ly)) (pm1 (fx- px 1)))
+      (if (or (fx<= cnt 0) (fx<= pm1 0)) psi
+        (let* ((row (fx* ly nx)) (prow (fx* ly px2))
+               ((p1 !f64-vec) (psi-px-band psi vx cx nx px2 inv-dx (fx+ row 1) (fx+ prow 1) 1 (fx+ nx 1) 0 pm1 cnt)))
+          (psi-px-band p1 vx cx nx px2 inv-dx (fx+ row rstart) (fx+ prow px) rstart (fx+ nx rstart) 0 pm1 cnt)))))
+
+  ;; One psi_p_y row lane: be * psi[pk] + ae_d * (vy[k] - vy[k-nx]).
+  (defmacro psi-py-lane (psi vy nx be ae-d k pk)
+    `(f64+ (f64* ,be (f64-vec-ref ,psi ,pk)) (f64* ,ae-d (f64- (f64-vec-ref ,vy ,k) (f64-vec-ref ,vy (fx- ,k ,nx))))))
+
+  ;; Update psi_p_y along a single y-PML row [k0..k0+cnt) via 4x two-latch SLP.
+  (def- psi-py-row ((psi !f64-vec) (vy &f64-vec) (nx i64) (be f64) (ae-d f64)
+                    (k0 i64) (p0 i64) (j i64) (cnt i64)) -> !f64-vec
+    (cond
+      ((fx<= (fx+ j 4) cnt)
+       (let* ((k (fx+ k0 j)) (pk (fx+ p0 j))
+              (v0 (psi-py-lane psi vy nx be ae-d k pk))
+              (v1 (psi-py-lane psi vy nx be ae-d (fx+ k 1) (fx+ pk 1)))
+              (v2 (psi-py-lane psi vy nx be ae-d (fx+ k 2) (fx+ pk 2)))
+              (v3 (psi-py-lane psi vy nx be ae-d (fx+ k 3) (fx+ pk 3))))
+         (psi-py-row
+           (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set psi pk v0) (fx+ pk 1) v1) (fx+ pk 2) v2) (fx+ pk 3) v3)
+           vy nx be ae-d k0 p0 (fx+ j 4) cnt)))
+      ((fx< j cnt)
+       (psi-py-row (f64-vec-set psi (fx+ p0 j) (psi-py-lane psi vy nx be ae-d (fx+ k0 j) (fx+ p0 j)))
+         vy nx be ae-d k0 p0 (fx+ j 1) cnt))
+      (t psi)))
+
+  ;; General-spacing exact-order psi_p_y row update: be * psi + ae * (inv_dy * (vy[k] - vy[k-nx])).
+  (def- psi-py-row-gen ((psi !f64-vec) (vy &f64-vec) (nx i64) (inv-dy f64) (be f64) (ae f64)
+                        (k0 i64) (p0 i64) (j i64) (cnt i64)) -> !f64-vec
+    (if (fx>= j cnt) psi
+      (let* ((k (fx+ k0 j)) (pk (fx+ p0 j))
+             (dvy (f64* inv-dy (f64- (f64-vec-ref vy k) (f64-vec-ref vy (fx- k nx)))))
+             (np (f64+ (f64* be (f64-vec-ref psi pk)) (f64* ae dvy))))
+        (psi-py-row-gen (f64-vec-set psi pk np) vy nx inv-dy be ae k0 p0 (fx+ j 1) cnt))))
+
+  ;; Sweep psi_p_y over active y-PML rows within [ly..ly-end).
+  (def- sweep-psi-py ((pp-y !f64-vec) (vy &f64-vec) (cy &f64-vec) (nx i64) (ny i64) (py i64)
+                      (inv-dy f64) (xlo i64) (xhi i64) (ly i64) (ly-end i64) (gy0 i64)) -> !f64-vec
+    (if (fx>= ly ly-end) pp-y
+      (let ((gy (fx+ gy0 ly)))
+        (if (and (fx> gy 0) (fx< gy (fx- ny 1)) (or (fx< gy py) (fx>= gy (fx- ny py))))
+          (let* ((row (fx* ly nx)) (pr (if (fx< gy py) gy (fx+ py (fx- gy (fx- ny py)))))
+                 (be (f64-vec-ref cy gy)) (ae (f64-vec-ref cy (fx+ ny gy)))
+                 (k0 (fx+ row xlo)) (p0 (fx+ (fx* pr nx) xlo)) (cnt (fx- xhi xlo))
+                 ((p1 !f64-vec) (if (f64= inv-dy 1.0)
+                                  (psi-py-row pp-y vy nx be ae k0 p0 0 cnt)
+                                  (psi-py-row-gen pp-y vy nx inv-dy be ae k0 p0 0 cnt))))
+            (sweep-psi-py p1 vy cy nx ny py inv-dy xlo xhi (fx+ ly 1) ly-end gy0))
+          (sweep-psi-py pp-y vy cy nx ny py inv-dy xlo xhi (fx+ ly 1) ly-end gy0)))))
+
+  ;; One pressure update lane for unit cell spacing (inv_dx == inv_dy == 1.0, bit-exact).
+  (defmacro p-unit-lane (p vx vy kdt nx k)
+    `(f64- (f64-vec-ref ,p ,k)
+       (f64* (f64-vec-ref ,kdt ,k)
+         (f64+ (f64- (f64-vec-ref ,vx ,k) (f64-vec-ref ,vx (fx- ,k 1)))
+               (f64- (f64-vec-ref ,vy ,k) (f64-vec-ref ,vy (fx- ,k ,nx)))))))
+
+  ;; Pure flat pressure update for unit spacing via 4x two-latch SLP (100% bit-exact).
+  (def- p-flat-unit ((p !f64-vec) (vx &f64-vec) (vy &f64-vec) (kdt &f64-vec) (nx i64)
+                     (k i64) (end i64)) -> !f64-vec
+    (cond
+      ((fx<= (fx+ k 4) end)
+       (let ((v0 (p-unit-lane p vx vy kdt nx k))
+             (v1 (p-unit-lane p vx vy kdt nx (fx+ k 1)))
+             (v2 (p-unit-lane p vx vy kdt nx (fx+ k 2)))
+             (v3 (p-unit-lane p vx vy kdt nx (fx+ k 3))))
+         (p-flat-unit
+           (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set p k v0) (fx+ k 1) v1) (fx+ k 2) v2) (fx+ k 3) v3)
+           vx vy kdt nx (fx+ k 4) end)))
+      ((fx< k end) (p-flat-unit (f64-vec-set p k (p-unit-lane p vx vy kdt nx k)) vx vy kdt nx (fx+ k 1) end))
+      (t p)))
+
+  ;; General-spacing pure flat pressure update on contiguous slice [k..end).
+  (def- p-flat-gen ((p !f64-vec) (vx &f64-vec) (vy &f64-vec) (kdt &f64-vec) (nx i64)
+                    (inv-dx f64) (inv-dy f64) (k i64) (end i64)) -> !f64-vec
+    (if (fx>= k end) p
+      (let* ((dvx (f64* inv-dx (f64- (f64-vec-ref vx k) (f64-vec-ref vx (fx- k 1)))))
+             (dvy (f64* inv-dy (f64- (f64-vec-ref vy k) (f64-vec-ref vy (fx- k nx)))))
+             (v (f64- (f64-vec-ref p k) (f64* (f64-vec-ref kdt k) (f64+ dvx dvy)))))
+        (p-flat-gen (f64-vec-set p k v) vx vy kdt nx inv-dx inv-dy (fx+ k 1) end))))
+
+  ;; Pure flat pressure update dispatching unit-spacing 4x SLP fast path.
+  (def- p-flat ((p !f64-vec) (vx &f64-vec) (vy &f64-vec) (kdt &f64-vec) (nx i64)
+                (inv-dx f64) (inv-dy f64) (k i64) (end i64)) -> !f64-vec
+    (if (and (f64= inv-dx 1.0) (f64= inv-dy 1.0))
+      (p-flat-unit p vx vy kdt nx k end)
+      (p-flat-gen p vx vy kdt nx inv-dx inv-dy k end)))
+
+  ;; General boundary-row pressure update for row ly (handles rigid/periodic x and rigid/periodic y at j=0 or j=ny-1).
+  (def- p-row-gen ((p !f64-vec) (vx &f64-vec) (vy &f64-vec) (kdt &f64-vec) (nx i64)
+                   (bx sym) (by sym) (inv-dx f64) (inv-dy f64) (row i64) (vprev i64)
+                   (use-vp bool) (use-vc bool) (i i64) (end i64)) -> !f64-vec
+    (if (fx>= i end) p
+      (let* ((k (fx+ row i)) (per-x (eq bx 'periodic)) (rig-x (eq bx 'rigid))
+             (vr (if (and rig-x (fx= i (fx- nx 1))) 0.0 (f64-vec-ref vx k)))
+             (vl (cond ((fx> i 0) (f64-vec-ref vx (fx- k 1)))
+                   (per-x (f64-vec-ref vx (fx+ row (fx- nx 1))))
+                   (t 0.0)))
+             (vt (if use-vc (f64-vec-ref vy k) 0.0))
+             (vb (if use-vp (f64-vec-ref vy (fx+ vprev i)) 0.0))
+             (dvx (f64* inv-dx (f64- vr vl))) (dvy (f64* inv-dy (f64- vt vb)))
+             (v (f64- (f64-vec-ref p k) (f64* (f64-vec-ref kdt k) (f64+ dvx dvy)))))
+        (p-row-gen (f64-vec-set p k v) vx vy kdt nx bx by inv-dx inv-dy row vprev use-vp use-vc (fx+ i 1) end))))
+
+  ;; Update interior rows [r..hi) when x is rigid or periodic (columns 1..nx-2 flat, plus edges i=0, nx-1).
+  (def- p-rows-non-dir-x ((p !f64-vec) (vx &f64-vec) (vy &f64-vec) (kdt &f64-vec) (nx i64)
+                          (bx sym) (by sym) (inv-dx f64) (inv-dy f64) (r i64) (hi i64)) -> !f64-vec
+    (if (fx>= r hi) p
+      (let* ((row (fx* r nx)) (prev (fx- row nx))
+             ((p1 !f64-vec) (p-flat p vx vy kdt nx inv-dx inv-dy (fx+ row 1) (fx+ row (fx- nx 1))))
+             ((p2 !f64-vec) (p-row-gen p1 vx vy kdt nx bx by inv-dx inv-dy row prev t t 0 1))
+             ((p3 !f64-vec) (p-row-gen p2 vx vy kdt nx bx by inv-dx inv-dy row prev t t (fx- nx 1) nx)))
+        (p-rows-non-dir-x p3 vx vy kdt nx bx by inv-dx inv-dy (fx+ r 1) hi))))
+
+  ;; Apply CPML-x correction to 4 adjacent columns of p across cnt rows with hoisted coefficients.
+  (def- p-corr-col4 ((p !f64-vec) (psi &f64-vec) (vx &f64-vec) (kdt &f64-vec) (nx i64) (px2 i64)
+                     (dk0 f64) (dk1 f64) (dk2 f64) (dk3 f64)
+                     (k0 i64) (p0 i64) (r i64) (cnt i64)) -> !f64-vec
+    (if (fx>= r cnt) p
+      (let* ((k (fx+ k0 (fx* r nx))) (pk (fx+ p0 (fx* r px2)))
+             (vm (f64-vec-ref vx (fx- k 1))) (u0 (f64-vec-ref vx k)) (u1 (f64-vec-ref vx (fx+ k 1)))
+             (u2 (f64-vec-ref vx (fx+ k 2))) (u3 (f64-vec-ref vx (fx+ k 3)))
+             (v0 (f64- (f64-vec-ref p k) (f64* (f64-vec-ref kdt k) (f64+ (f64* dk0 (f64- u0 vm)) (f64-vec-ref psi pk)))))
+             (v1 (f64- (f64-vec-ref p (fx+ k 1)) (f64* (f64-vec-ref kdt (fx+ k 1)) (f64+ (f64* dk1 (f64- u1 u0)) (f64-vec-ref psi (fx+ pk 1))))))
+             (v2 (f64- (f64-vec-ref p (fx+ k 2)) (f64* (f64-vec-ref kdt (fx+ k 2)) (f64+ (f64* dk2 (f64- u2 u1)) (f64-vec-ref psi (fx+ pk 2))))))
+             (v3 (f64- (f64-vec-ref p (fx+ k 3)) (f64* (f64-vec-ref kdt (fx+ k 3)) (f64+ (f64* dk3 (f64- u3 u2)) (f64-vec-ref psi (fx+ pk 3)))))))
+        (p-corr-col4
+          (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set p k v0) (fx+ k 1) v1) (fx+ k 2) v2) (fx+ k 3) v3)
+          psi vx kdt nx px2 dk0 dk1 dk2 dk3 k0 p0 (fx+ r 1) cnt))))
+
+  ;; Apply CPML-x correction to 3 adjacent columns of p across cnt rows with hoisted coefficients.
+  (def- p-corr-col3 ((p !f64-vec) (psi &f64-vec) (vx &f64-vec) (kdt &f64-vec) (nx i64) (px2 i64)
+                     (dk0 f64) (dk1 f64) (dk2 f64) (k0 i64) (p0 i64) (r i64) (cnt i64)) -> !f64-vec
+    (if (fx>= r cnt) p
+      (let* ((k (fx+ k0 (fx* r nx))) (pk (fx+ p0 (fx* r px2)))
+             (vm (f64-vec-ref vx (fx- k 1))) (u0 (f64-vec-ref vx k))
+             (u1 (f64-vec-ref vx (fx+ k 1))) (u2 (f64-vec-ref vx (fx+ k 2)))
+             (v0 (f64- (f64-vec-ref p k) (f64* (f64-vec-ref kdt k) (f64+ (f64* dk0 (f64- u0 vm)) (f64-vec-ref psi pk)))))
+             (v1 (f64- (f64-vec-ref p (fx+ k 1)) (f64* (f64-vec-ref kdt (fx+ k 1)) (f64+ (f64* dk1 (f64- u1 u0)) (f64-vec-ref psi (fx+ pk 1))))))
+             (v2 (f64- (f64-vec-ref p (fx+ k 2)) (f64* (f64-vec-ref kdt (fx+ k 2)) (f64+ (f64* dk2 (f64- u2 u1)) (f64-vec-ref psi (fx+ pk 2)))))))
+        (p-corr-col3
+          (f64-vec-set (f64-vec-set (f64-vec-set p k v0) (fx+ k 1) v1) (fx+ k 2) v2)
+          psi vx kdt nx px2 dk0 dk1 dk2 k0 p0 (fx+ r 1) cnt))))
+
+  ;; Apply CPML-x correction to 1 tail column of p across cnt rows with hoisted coefficient.
+  (def- p-corr-col1 ((p !f64-vec) (psi &f64-vec) (vx &f64-vec) (kdt &f64-vec) (nx i64) (px2 i64) (dk f64)
+                     (k0 i64) (p0 i64) (r i64) (cnt i64)) -> !f64-vec
+    (if (fx>= r cnt) p
+      (let* ((k (fx+ k0 (fx* r nx))) (pk (fx+ p0 (fx* r px2)))
+             (v (f64- (f64-vec-ref p k)
+                  (f64* (f64-vec-ref kdt k) (f64+ (f64* dk (f64- (f64-vec-ref vx k) (f64-vec-ref vx (fx- k 1)))) (f64-vec-ref psi pk))))))
+        (p-corr-col1 (f64-vec-set p k v) psi vx kdt nx px2 dk k0 p0 (fx+ r 1) cnt))))
+
+  ;; General-spacing exact-order CPML-x pressure correction column across cnt rows.
+  (def- p-corr-col1-gen ((p !f64-vec) (psi &f64-vec) (vx &f64-vec) (kdt &f64-vec) (nx i64) (px2 i64)
+                         (inv-dx f64) (dk f64) (k0 i64) (p0 i64) (r i64) (cnt i64)) -> !f64-vec
+    (if (fx>= r cnt) p
+      (let* ((k (fx+ k0 (fx* r nx))) (pk (fx+ p0 (fx* r px2)))
+             (dvx (f64* inv-dx (f64- (f64-vec-ref vx k) (f64-vec-ref vx (fx- k 1)))))
+             (v (f64- (f64-vec-ref p k) (f64* (f64-vec-ref kdt k) (f64+ (f64* dk dvx) (f64-vec-ref psi pk))))))
+        (p-corr-col1-gen (f64-vec-set p k v) psi vx kdt nx px2 inv-dx dk k0 p0 (fx+ r 1) cnt))))
+
+  ;; Apply CPML-x pressure corrections across one x-PML band (unit-dx col4/col3 fast path, general exact-order fallback).
+  (def- p-corr-band ((p !f64-vec) (psi &f64-vec) (vx &f64-vec) (kdt &f64-vec) (cx &f64-vec) (nx i64) (px2 i64)
+                     (inv-dx f64) (k-base i64) (p-base i64) (ke0 i64) (q i64) (w i64) (cnt i64)) -> !f64-vec
+    (cond
+      ((f64= inv-dx 1.0)
+       (cond
+         ((fx<= (fx+ q 4) w)
+          (let* ((dk0 (f64- (f64-vec-ref cx (fx+ ke0 q)) 1.0))
+                 (dk1 (f64- (f64-vec-ref cx (fx+ ke0 (fx+ q 1))) 1.0))
+                 (dk2 (f64- (f64-vec-ref cx (fx+ ke0 (fx+ q 2))) 1.0))
+                 (dk3 (f64- (f64-vec-ref cx (fx+ ke0 (fx+ q 3))) 1.0))
+                 ((p1 !f64-vec) (p-corr-col4 p psi vx kdt nx px2 dk0 dk1 dk2 dk3 (fx+ k-base q) (fx+ p-base q) 0 cnt)))
+            (p-corr-band p1 psi vx kdt cx nx px2 inv-dx k-base p-base ke0 (fx+ q 4) w cnt)))
+         ((fx<= (fx+ q 3) w)
+          (let* ((dk0 (f64- (f64-vec-ref cx (fx+ ke0 q)) 1.0))
+                 (dk1 (f64- (f64-vec-ref cx (fx+ ke0 (fx+ q 1))) 1.0))
+                 (dk2 (f64- (f64-vec-ref cx (fx+ ke0 (fx+ q 2))) 1.0))
+                 ((p1 !f64-vec) (p-corr-col3 p psi vx kdt nx px2 dk0 dk1 dk2 (fx+ k-base q) (fx+ p-base q) 0 cnt)))
+            (p-corr-band p1 psi vx kdt cx nx px2 inv-dx k-base p-base ke0 (fx+ q 3) w cnt)))
+         ((fx< q w)
+          (let* ((dk (f64- (f64-vec-ref cx (fx+ ke0 q)) 1.0))
+                 ((p1 !f64-vec) (p-corr-col1 p psi vx kdt nx px2 dk (fx+ k-base q) (fx+ p-base q) 0 cnt)))
+            (p-corr-band p1 psi vx kdt cx nx px2 inv-dx k-base p-base ke0 (fx+ q 1) w cnt)))
+         (t p)))
+      ((fx>= q w) p)
+      (t
+       (let* ((dk (f64- (f64-vec-ref cx (fx+ ke0 q)) 1.0))
+              ((p1 !f64-vec) (p-corr-col1-gen p psi vx kdt nx px2 inv-dx dk (fx+ k-base q) (fx+ p-base q) 0 cnt)))
+         (p-corr-band p1 psi vx kdt cx nx px2 inv-dx k-base p-base ke0 (fx+ q 1) w cnt)))))
+
+  ;; Apply CPML-x pressure corrections over rows [ly..hi) in col4 tiles.
+  (def- corr-p-x-rows ((p !f64-vec) (psi &f64-vec) (vx &f64-vec) (kdt &f64-vec) (cx &f64-vec)
+                       (nx i64) (px i64) (px2 i64) (rstart i64) (inv-dx f64) (ly i64) (hi i64)) -> !f64-vec
+    (let ((cnt (fx- hi ly)) (pm1 (fx- px 1)))
+      (if (or (fx<= cnt 0) (fx<= pm1 0)) p
+        (let* ((row (fx* ly nx)) (prow (fx* ly px2)) (b2 (fx* 2 nx))
+               ((p1 !f64-vec) (p-corr-band p psi vx kdt cx nx px2 inv-dx (fx+ row 1) (fx+ prow 1) (fx+ b2 1) 0 pm1 cnt)))
+          (p-corr-band p1 psi vx kdt cx nx px2 inv-dx (fx+ row rstart) (fx+ prow px) (fx+ b2 rstart) 0 pm1 cnt)))))
+
+  ;; One pressure y-PML correction lane: p[k] - kdt[k] * (dk_d * (vy[k] - vy[k-nx]) + psi[pk]).
+  (defmacro p-corr-y-lane (p psi vy kdt nx dk-d k pk)
+    `(f64- (f64-vec-ref ,p ,k)
+       (f64* (f64-vec-ref ,kdt ,k)
+         (f64+ (f64* ,dk-d (f64- (f64-vec-ref ,vy ,k) (f64-vec-ref ,vy (fx- ,k ,nx)))) (f64-vec-ref ,psi ,pk)))))
+
+  ;; Apply CPML-y correction to p along a y-PML row [k0..k0+cnt) via 4x two-latch SLP.
+  (def- p-corr-y-row ((p !f64-vec) (psi &f64-vec) (vy &f64-vec) (kdt &f64-vec) (nx i64)
+                      (dk-d f64) (k0 i64) (p0 i64) (j i64) (cnt i64)) -> !f64-vec
+    (cond
+      ((fx<= (fx+ j 4) cnt)
+       (let* ((k (fx+ k0 j)) (pk (fx+ p0 j))
+              (v0 (p-corr-y-lane p psi vy kdt nx dk-d k pk))
+              (v1 (p-corr-y-lane p psi vy kdt nx dk-d (fx+ k 1) (fx+ pk 1)))
+              (v2 (p-corr-y-lane p psi vy kdt nx dk-d (fx+ k 2) (fx+ pk 2)))
+              (v3 (p-corr-y-lane p psi vy kdt nx dk-d (fx+ k 3) (fx+ pk 3))))
+         (p-corr-y-row
+           (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set p k v0) (fx+ k 1) v1) (fx+ k 2) v2) (fx+ k 3) v3)
+           psi vy kdt nx dk-d k0 p0 (fx+ j 4) cnt)))
+      ((fx< j cnt)
+       (p-corr-y-row (f64-vec-set p (fx+ k0 j) (p-corr-y-lane p psi vy kdt nx dk-d (fx+ k0 j) (fx+ p0 j)))
+         psi vy kdt nx dk-d k0 p0 (fx+ j 1) cnt))
+      (t p)))
+
+  ;; General-spacing exact-order CPML-y pressure correction row: p -= kdt * (dk * (inv_dy * dvy) + psi).
+  (def- p-corr-y-row-gen ((p !f64-vec) (psi &f64-vec) (vy &f64-vec) (kdt &f64-vec) (nx i64)
+                          (inv-dy f64) (dk f64) (k0 i64) (p0 i64) (j i64) (cnt i64)) -> !f64-vec
+    (if (fx>= j cnt) p
+      (let* ((k (fx+ k0 j)) (pk (fx+ p0 j))
+             (dvy (f64* inv-dy (f64- (f64-vec-ref vy k) (f64-vec-ref vy (fx- k nx)))))
+             (v (f64- (f64-vec-ref p k) (f64* (f64-vec-ref kdt k) (f64+ (f64* dk dvy) (f64-vec-ref psi pk))))))
+        (p-corr-y-row-gen (f64-vec-set p k v) psi vy kdt nx inv-dy dk k0 p0 (fx+ j 1) cnt))))
+
+  ;; Apply CPML-y pressure corrections over active y-PML rows within [ly..ly-end).
+  (def- corr-p-y ((p !f64-vec) (pp-y &f64-vec) (vy &f64-vec) (kdt &f64-vec) (cy &f64-vec)
+                  (nx i64) (ny i64) (py i64) (inv-dy f64) (xlo i64) (xhi i64)
+                  (ly i64) (ly-end i64) (gy0 i64)) -> !f64-vec
+    (if (fx>= ly ly-end) p
+      (let ((gy (fx+ gy0 ly)))
+        (if (and (fx> gy 0) (fx< gy (fx- ny 1)) (or (fx< gy py) (fx>= gy (fx- ny py))))
+          (let* ((row (fx* ly nx)) (pr (if (fx< gy py) gy (fx+ py (fx- gy (fx- ny py)))))
+                 (dk (f64- (f64-vec-ref cy (fx+ (fx* 2 ny) gy)) 1.0))
+                 (k0 (fx+ row xlo)) (p0 (fx+ (fx* pr nx) xlo)) (cnt (fx- xhi xlo))
+                 ((p1 !f64-vec) (if (f64= inv-dy 1.0)
+                                  (p-corr-y-row p pp-y vy kdt nx dk k0 p0 0 cnt)
+                                  (p-corr-y-row-gen p pp-y vy kdt nx inv-dy dk k0 p0 0 cnt))))
+            (corr-p-y p1 pp-y vy kdt cy nx ny py inv-dy xlo xhi (fx+ ly 1) ly-end gy0))
+          (corr-p-y p pp-y vy kdt cy nx ny py inv-dy xlo xhi (fx+ ly 1) ly-end gy0)))))
+
+  ;; Full pressure step on local rows [ly..ly-end): flat interior pass + boundary rows + CPML corrections.
+  (def- step-p ((p !f64-vec) (pp-x &f64-vec) (pp-y &f64-vec) (vx &f64-vec) (vy &f64-vec)
+                (kdt &f64-vec) (c AcCtx) (ly i64) (ly-end i64) (gy0 i64) (wrap-y bool) (need-py bool)) -> !f64-vec
+    (let* ((nx (acctx-nx c))
+           (ny (acctx-ny c))
+           (px (acctx-px c))
+           (py (acctx-py c))
+           (bx (acctx-bc-x c))
+           (by (acctx-bc-y c))
+           (inv-dx (acctx-inv-dx c))
+           (inv-dy (acctx-inv-dy c))
+           (dir-x (dirichlet? bx))
+           (dir-y (dirichlet? by))
+           (per-y (eq by 'periodic))
+           (rig-y (eq by 'rigid))
+           (xlo (if dir-x 1 0))
+           (xhi (if dir-x (fx- nx 1) nx)))
+      (bind (lo0 hi0) (ac-y-span ly ly-end gy0 ny dir-y)
+        (let* ((do-bot-per (and per-y (not wrap-y) (fx= lo0 0) (fx> hi0 0)))
+               (do-bot-rig (and rig-y (fx= (fx+ gy0 lo0) 0) (fx< lo0 hi0)))
+               (do-top-rig (and rig-y (fx< lo0 hi0) (fx= (fx+ gy0 (fx- hi0 1)) (fx- ny 1))))
+               (lo (if (or do-bot-per do-bot-rig) (fx+ lo0 1) lo0))
+               (hi (if do-top-rig (fx- hi0 1) hi0))
+               ((p0 !f64-vec)
+                (cond
+                  (do-bot-per
+                   (let (((pw !f64-vec) (p-row-gen p vx vy kdt nx bx by inv-dx inv-dy 0 (fx* (fx- ny 1) nx) t t xlo xhi)))
+                     (if dir-x (zero-p-x-range pw nx 0 1) pw)))
+                  (do-bot-rig
+                   (let (((pw !f64-vec) (p-row-gen p vx vy kdt nx bx by inv-dx inv-dy (fx* lo0 nx) 0 nil t xlo xhi)))
+                     (if dir-x (zero-p-x-range pw nx lo0 (fx+ lo0 1)) pw)))
+                  (t p)))
+               ((p1 !f64-vec)
+                 (cond
+                   ((fx>= lo hi) p0)
+                   (dir-x
+                    (zero-p-x-range (p-flat p0 vx vy kdt nx inv-dx inv-dy (fx+ (fx* lo nx) 1) (fx- (fx* hi nx) 1))
+                      nx lo hi))
+                   (t
+                    (p-rows-non-dir-x p0 vx vy kdt nx bx by inv-dx inv-dy lo hi))))
+               ((p2 !f64-vec)
+                (if do-top-rig
+                  (let* ((top-r (fx- hi0 1)) (top-row (fx* top-r nx))
+                         ((pw !f64-vec) (p-row-gen p1 vx vy kdt nx bx by inv-dx inv-dy top-row (fx- top-row nx) t nil xlo xhi)))
+                    (if dir-x (zero-p-x-range pw nx top-r hi0) pw))
+                  p1))
+               ((p3 !f64-vec)
+                (if (and (fx> px 0) (fx< lo0 hi0))
+                  (corr-p-x-rows p2 pp-x vx kdt (acctx-cpml-x c) nx px (fx* 2 px) (fx- nx px) inv-dx lo0 hi0)
+                  p2)))
+          (if (and need-py (fx> py 0))
+            (corr-p-y p3 pp-y vy kdt (acctx-cpml-y c) nx ny py inv-dy xlo xhi ly ly-end gy0)
+            p3)))))
+
+  ;; Apply one pre-evaluated source scalar across columns [i..x1] of local row.
+  (def- apply-ac-row ((p !f64-vec) (row i64) (i i64) (x1 i64) (val f64) (hard bool)) -> !f64-vec
+    (if (fx> i x1) p
+      (let* ((k (fx+ row i)) (nv (if hard val (f64+ (f64-vec-ref p k) val))))
+        (apply-ac-row (f64-vec-set p k nv) row (fx+ i 1) x1 val hard))))
+
+  ;; Apply one acoustic pressure source over active non-Dirichlet local rows [ly..ly-end).
+  (def- apply-one-ac-src ((p !f64-vec) (s m2/FdtdSource) (nx i64) (ny i64) (dir-x bool) (dir-y bool)
+                          (ly i64) (ly-end i64) (gy0 i64) (wrap-y bool) (val f64)) -> !f64-vec
+    (if (fx>= ly ly-end) p
+      (let* ((raw-gy (fx+ gy0 ly)) (gy (if wrap-y (fxmod (fx+ raw-gy ny) ny) raw-gy))
+             (sy0 (to-i64 (m2/fdtdsource-y0 s))) (sy1 (to-i64 (m2/fdtdsource-y1 s)))
+             (y-active (or (not dir-y) (and (fx> gy 0) (fx< gy (fx- ny 1))))))
+        (if (and y-active (fx>= gy sy0) (fx<= gy sy1))
+          (let* ((sx0 (to-i64 (m2/fdtdsource-x0 s))) (sx1 (to-i64 (m2/fdtdsource-x1 s)))
+                 (x0 (if (and dir-x (fx< sx0 1)) 1 sx0))
+                 (x1 (if (and dir-x (fx> sx1 (fx- nx 2))) (fx- nx 2) sx1)))
+            (if (fx<= x0 x1)
+              (apply-one-ac-src (apply-ac-row p (fx* ly nx) x0 x1 val (eq (m2/fdtdsource-mode s) 'hard))
+                s nx ny dir-x dir-y (fx+ ly 1) ly-end gy0 wrap-y val)
+              (apply-one-ac-src p s nx ny dir-x dir-y (fx+ ly 1) ly-end gy0 wrap-y val)))
+          (apply-one-ac-src p s nx ny dir-x dir-y (fx+ ly 1) ly-end gy0 wrap-y val)))))
+
+  ;; Evaluate all acoustic pressure sources at physical time t.
+  (def- eval-ac-srcs ((srcs (vec m2/FdtdSource)) (t f64) (i i64) (ns i64) (out !f64-vec)) -> (r/Result f64-vec str)
+    (if (fx>= i ns) (r/Ok out)
+      (match (m2/fdtd-source-eval (at srcs i) t)
+        ((r/Err e) (r/Err e))
+        ((r/Ok v) (eval-ac-srcs srcs t (fx+ i 1) ns (f64-vec-set out i v))))))
+
+  ;; Inject pre-evaluated source values into active non-Dirichlet pressure nodes.
+  (def- inject-ac-srcs ((p !f64-vec) (srcs (vec m2/FdtdSource)) (vals f64-vec) (nx i64) (ny i64)
+                        (dir-x bool) (dir-y bool) (lo i64) (hi i64) (gy0 i64) (wrap-y bool)
+                        (i i64) (ns i64)) -> !f64-vec
+    (if (fx>= i ns) p
+      (inject-ac-srcs (apply-one-ac-src p (at srcs i) nx ny dir-x dir-y lo hi gy0 wrap-y (f64-vec-ref vals i))
+        srcs vals nx ny dir-x dir-y lo hi gy0 wrap-y (fx+ i 1) ns)))
+
+  ;; Validate every acoustic source against forged structs and grid bounds.
+  (def- (ac-srcs-ok? a) ((srcs (vec a)) (nx i64) (ny i64) (i i64) (n i64)) -> bool
+    (if (fx>= i n) t
+      (let ((raw (at srcs i)))
+        (if (and (m2/fdtd-source-valid? raw) (m2/fdtd-source-in-bounds? (cast raw) nx ny))
+          (ac-srcs-ok? srcs nx ny (fx+ i 1) n)
+          nil))))
+
+  ;; Run k serial in-place velocity-stress + CPML timesteps (zero per-step allocations).
+  (def- run-ac-serial ((p !f64-vec) (vx !f64-vec) (vy !f64-vec)
+                       (pp-x !f64-vec) (pvx-x !f64-vec) (pp-y !f64-vec) (pvy-y !f64-vec)
+                       (kdt f64-vec) (bx f64-vec) (by f64-vec) (c AcCtx)
+                       (srcs (vec m2/FdtdSource)) (ns i64) (step i64) (left i64)) -> (r/Result AcFields str)
+    (if (fx<= left 0) (r/Ok (make-acfields p vx vy pp-x pvx-x pp-y pvy-y))
+      (let* ((nx (acctx-nx c)) (ny (acctx-ny c)) (px (acctx-px c)) (py (acctx-py c))
+             (dir-x (dirichlet? (acctx-bc-x c))) (dir-y (dirichlet? (acctx-bc-y c)))
+             (xlo (if dir-x 1 0)) (xhi (if dir-x (fx- nx 1) nx))
+             (alo (if dir-y 1 0)) (ahi (if dir-y (fx- ny 1) ny))
+             ((pvx1 !f64-vec) (if (fx> px 0)
+                                (sweep-psi-vx pvx-x p (acctx-cpml-x c) nx px (fx* 2 px) (fx- (fx- nx 1) px)
+                                  (acctx-inv-dx c) alo ahi)
+                                pvx-x))
+             ((vx1 !f64-vec) (step-vx vx pvx1 p bx c 0 ny 0))
+             ((pvy1 !f64-vec) (if (fx> py 0)
+                                (sweep-psi-vy pvy-y p (acctx-cpml-y c) nx ny py (acctx-inv-dy c) xlo xhi 0 ny 0)
+                                pvy-y))
+             ((vy1 !f64-vec) (step-vy vy pvy1 p by c 0 ny 0 nil (fx> py 0)))
+             ((ppx1 !f64-vec) (if (fx> px 0)
+                                (sweep-psi-px pp-x vx1 (acctx-cpml-x c) nx px (fx* 2 px) (fx- nx px)
+                                  (acctx-inv-dx c) alo ahi)
+                                pp-x))
+             ((ppy1 !f64-vec) (if (fx> py 0)
+                                (sweep-psi-py pp-y vy1 (acctx-cpml-y c) nx ny py (acctx-inv-dy c) xlo xhi 0 ny 0)
+                                pp-y))
+             ((p1 !f64-vec) (step-p p ppx1 ppy1 vx1 vy1 kdt c 0 ny 0 nil (fx> py 0))))
+        (if (fx= ns 0)
+          (run-ac-serial p1 vx1 vy1 ppx1 pvx1 ppy1 pvy1 kdt bx by c srcs ns (fx+ step 1) (fx- left 1))
+          (let ((t-now (f64* (f64 (fx+ step 1)) (acctx-dt c))))
+            (match (eval-ac-srcs srcs t-now 0 ns (f64-vec-make ns 0.0))
+              ((r/Err e) (r/Err e))
+              ((r/Ok vals)
+               (let (((p2 !f64-vec) (inject-ac-srcs p1 srcs vals nx ny dir-x dir-y 0 ny 0 nil 0 ns)))
+                 (run-ac-serial p2 vx1 vy1 ppx1 pvx1 ppy1 pvy1 kdt bx by c srcs ns (fx+ step 1) (fx- left 1))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Bit-exact persistent-strip temporal-halo pmap-vec parallel runner
+  ;; ---------------------------------------------------------------------------
+
+  ;; Extract rows [hy0..hy0+nh) (wrapping modulo ny when wrap-y is true) from src of stride rlen.
+  (def- extract-rows ((src f64-vec) (dst !f64-vec) (rlen i64) (ny i64) (hy0 i64) (wrap-y bool)
+                      (ly i64) (nh i64)) -> !f64-vec
+    (if (fx>= ly nh) dst
+      (let* ((raw (fx+ hy0 ly)) (gy (if wrap-y (fxmod (fx+ raw ny) ny) raw)))
+        (extract-rows src (m2/fdtd-copy-slice src dst (fx* gy rlen) (fx* ly rlen) 0 rlen)
+          rlen ny hy0 wrap-y (fx+ ly 1) nh))))
+
+  ;; Run tau temporal-halo acoustic substeps in place on a strip covering global rows [hy0..hy0+nh).
+  (def- ac-strip-march ((p !f64-vec) (vx !f64-vec) (vy !f64-vec)
+                        (pp-x !f64-vec) (pvx-x !f64-vec) (pp-y !f64-vec) (pvy-y !f64-vec)
+                        (kdt f64-vec) (bx f64-vec) (by f64-vec) (c AcCtx)
+                        (srcs (vec m2/FdtdSource)) (ns i64) (hy0 i64) (nh i64)
+                        (wrap-y bool) (fix-lo bool) (fix-hi bool) (need-py bool)
+                        (s i64) (tau i64) (step0 i64)) -> (r/Result AcFields str)
+    (if (fx>= s tau) (r/Ok (make-acfields p vx vy pp-x pvx-x pp-y pvy-y))
+      (let* ((nx (acctx-nx c)) (ny (acctx-ny c)) (px (acctx-px c)) (py (acctx-py c))
+             (dir-x (dirichlet? (acctx-bc-x c))) (dir-y (dirichlet? (acctx-bc-y c)))
+             (xlo (if dir-x 1 0)) (xhi (if dir-x (fx- nx 1) nx))
+             (lo-v (if fix-lo 0 s)) (hi-v (if fix-hi nh (fx- (fx- nh 1) s)))
+             (lo-p (if fix-lo 0 (fx+ s 1))) (hi-p hi-v))
+        (bind (vlo vhi) (ac-y-span lo-v hi-v hy0 ny dir-y)
+          (bind (plo phi) (ac-y-span lo-p hi-p hy0 ny dir-y)
+            (let* (((pvx1 !f64-vec) (if (and (fx> px 0) (fx< vlo vhi))
+                                      (sweep-psi-vx pvx-x p (acctx-cpml-x c) nx px (fx* 2 px) (fx- (fx- nx 1) px)
+                                        (acctx-inv-dx c) vlo vhi)
+                                      pvx-x))
+                   ((vx1 !f64-vec) (step-vx vx pvx1 p bx c lo-v hi-v hy0))
+                   ((pvy1 !f64-vec) (if need-py
+                                      (sweep-psi-vy pvy-y p (acctx-cpml-y c) nx ny py (acctx-inv-dy c) xlo xhi lo-v hi-v hy0)
+                                      pvy-y))
+                   ((vy1 !f64-vec) (step-vy vy pvy1 p by c lo-v hi-v hy0 wrap-y need-py))
+                   ((ppx1 !f64-vec) (if (and (fx> px 0) (fx< plo phi))
+                                      (sweep-psi-px pp-x vx1 (acctx-cpml-x c) nx px (fx* 2 px) (fx- nx px)
+                                        (acctx-inv-dx c) plo phi)
+                                      pp-x))
+                   ((ppy1 !f64-vec) (if need-py
+                                      (sweep-psi-py pp-y vy1 (acctx-cpml-y c) nx ny py (acctx-inv-dy c) xlo xhi lo-p hi-p hy0)
+                                      pp-y))
+                   ((p1 !f64-vec) (step-p p ppx1 ppy1 vx1 vy1 kdt c lo-p hi-p hy0 wrap-y need-py)))
+              (if (fx= ns 0)
+                (ac-strip-march p1 vx1 vy1 ppx1 pvx1 ppy1 pvy1 kdt bx by c srcs ns hy0 nh wrap-y fix-lo fix-hi need-py
+                  (fx+ s 1) tau step0)
+                (let ((t-now (f64* (f64 (fx+ (fx+ step0 s) 1)) (acctx-dt c))))
+                  (match (eval-ac-srcs srcs t-now 0 ns (f64-vec-make ns 0.0))
+                    ((r/Err e) (r/Err e))
+                    ((r/Ok vals)
+                     (let (((p2 !f64-vec) (inject-ac-srcs p1 srcs vals nx ny dir-x dir-y lo-p hi-p hy0 wrap-y 0 ns)))
+                       (ac-strip-march p2 vx1 vy1 ppx1 pvx1 ppy1 pvy1 kdt bx by c srcs ns hy0 nh wrap-y fix-lo fix-hi need-py
+                         (fx+ s 1) tau step0))))))))))))
+
+  ;; Build pre-sliced static material strips once before parallel waves.
+  (def- build-ac-mats ((kdt f64-vec) (bx f64-vec) (by f64-vec) (c AcCtx) (spans (vec (pair i64 i64)))
+                       (max-tau i64) (i i64) (acc (list AcMatStrip))) -> (vec AcMatStrip)
+    (if (fx< i 0) (apply vec acc)
+      (let* ((sp (at spans i)) (y0 (car sp)) (y1 (cdr sp))
+             (nx (acctx-nx c)) (ny (acctx-ny c)) (py (acctx-py c))
+             (per-y (eq (acctx-bc-y c) 'periodic))
+             (fix-lo (and (not per-y) (fx= y0 0))) (fix-hi (and (not per-y) (fx= y1 ny)))
+             (hy0 (if fix-lo 0 (fx- y0 max-tau))) (hy1 (if fix-hi ny (fx+ y1 max-tau)))
+             (nh (fx- hy1 hy0)) (cells (fx* nh nx))
+             (need-py (and (fx> py 0) (or (fx< hy0 py) (fx> hy1 (fx- (fx- ny 1) py)))))
+             (lkdt (extract-rows kdt (f64-vec-make cells 0.0) nx ny hy0 per-y 0 nh))
+             (lbx (extract-rows bx (f64-vec-make cells 0.0) nx ny hy0 per-y 0 nh))
+             (lby (extract-rows by (f64-vec-make cells 0.0) nx ny hy0 per-y 0 nh)))
+        (build-ac-mats kdt bx by c spans max-tau (fx- i 1)
+          (cons (make-acmatstrip y0 y1 hy0 nh fix-lo fix-hi need-py lkdt lbx lby) acc)))))
+
+  ;; Build initial AcStrip state vector once before wave 0 (owned rows only).
+  (def- build-ac-strips ((p f64-vec) (vx f64-vec) (vy f64-vec)
+                         (pp-x f64-vec) (pvx-x f64-vec) (pp-y f64-vec) (pvy-y f64-vec)
+                         (c AcCtx) (spans (vec (pair i64 i64))) (i i64) (acc (list AcStrip))) -> (vec AcStrip)
+    (if (fx< i 0) (apply vec acc)
+      (let* ((sp (at spans i)) (y0 (car sp)) (y1 (cdr sp)) (rows (fx- y1 y0))
+             (nx (acctx-nx c)) (px2 (fx* 2 (acctx-px c))) (cnt (fx* rows nx)) (pcnt (fx* rows px2)))
+        (build-ac-strips p vx vy pp-x pvx-x pp-y pvy-y c spans (fx- i 1)
+          (cons (make-acstrip y0 y1 (slice-out p (fx* y0 nx) cnt) (slice-out vx (fx* y0 nx) cnt)
+                  (slice-out vy (fx* y0 nx) cnt)
+                  (if (fx> px2 0) (slice-out pp-x (fx* y0 px2) pcnt) (f64-vec-make 0 0.0))
+                  (if (fx> px2 0) (slice-out pvx-x (fx* y0 px2) pcnt) (f64-vec-make 0 0.0))
+                  pp-y pvy-y) acc)))))
+
+  ;; Package O(1) neighbor strip references into AcTask vector (zero Core-0 array copying).
+  (def- wire-ac-tasks ((strips (vec AcStrip)) (mats (vec AcMatStrip)) (pp-y f64-vec) (pvy-y f64-vec)
+                       (nw i64) (i i64) (acc (list AcTask))) -> (vec AcTask)
+    (if (fx< i 0) (apply vec acc)
+      (let* ((st (at strips i)) (ms (at mats i)) (empty-v (f64-vec-make 0 0.0))
+             (empty (make-acstrip 0 0 empty-v empty-v empty-v empty-v empty-v empty-v empty-v))
+             (prev (if (acmatstrip-fix-lo ms) empty (at strips (if (fx= i 0) (fx- nw 1) (fx- i 1)))))
+             (next (if (acmatstrip-fix-hi ms) empty (at strips (if (fx= i (fx- nw 1)) 0 (fx+ i 1)))))
+             (npy (acmatstrip-need-py ms)))
+        (wire-ac-tasks strips mats pp-y pvy-y nw (fx- i 1)
+          (cons (make-actask ms prev st next (if npy pp-y empty-v) (if npy pvy-y empty-v)) acc)))))
+
+  ;; Execute one acoustic temporal-halo wave inside a pmap-vec worker.
+  (def- run-ac-task ((tk AcTask) (c AcCtx) (srcs (vec m2/FdtdSource)) (ns i64)
+                     (max-tau i64) (tau i64) (step0 i64)) -> (r/Result AcStrip str)
+    (let* ((ms (actask-mat tk)) (pr (actask-prev tk)) (cu (actask-cur tk)) (nx-s (actask-next tk))
+           (nx (acctx-nx c)) (px2 (fx* 2 (acctx-px c))) (hcnt (fx* max-tau nx)) (phcnt (fx* max-tau px2))
+           (ulo (not (acmatstrip-fix-lo ms))) (uhi (not (acmatstrip-fix-hi ms)))
+           ((lp !f64-vec) (pack3-strip (acstrip-p pr) (acstrip-p cu) (acstrip-p nx-s) hcnt ulo uhi))
+           ((lvx !f64-vec) (pack3-strip (acstrip-vx pr) (acstrip-vx cu) (acstrip-vx nx-s) hcnt ulo uhi))
+           ((lvy !f64-vec) (pack3-strip (acstrip-vy pr) (acstrip-vy cu) (acstrip-vy nx-s) hcnt ulo uhi))
+           ((lppx !f64-vec) (if (fx> px2 0) (pack3-strip (acstrip-pp-x pr) (acstrip-pp-x cu) (acstrip-pp-x nx-s) phcnt ulo uhi)
+                              (f64-vec-make 0 0.0)))
+           ((lpvx !f64-vec) (if (fx> px2 0) (pack3-strip (acstrip-pvx-x pr) (acstrip-pvx-x cu) (acstrip-pvx-x nx-s) phcnt ulo uhi)
+                              (f64-vec-make 0 0.0)))
+           ((lppy !f64-vec) (if (acmatstrip-need-py ms) (clone-vec (actask-pp-y tk)) (f64-vec-make 0 0.0)))
+           ((lpvy !f64-vec) (if (acmatstrip-need-py ms) (clone-vec (actask-pvy-y tk)) (f64-vec-make 0 0.0))))
+      (match (ac-strip-march lp lvx lvy lppx lpvx lppy lpvy (acmatstrip-k-dt ms) (acmatstrip-bx ms) (acmatstrip-by ms)
+               c srcs ns (acmatstrip-hy0 ms) (acmatstrip-nh ms) (eq (acctx-bc-y c) 'periodic)
+               (acmatstrip-fix-lo ms) (acmatstrip-fix-hi ms) (acmatstrip-need-py ms) 0 tau step0)
+        ((r/Err e) (r/Err e))
+        ((r/Ok f)
+         (let* ((y0 (acmatstrip-y0 ms)) (y1 (acmatstrip-y1 ms)) (srow (fx- y0 (acmatstrip-hy0 ms)))
+                (rows (fx- y1 y0)) (cnt (fx* rows nx)) (pcnt (fx* rows px2)))
+           (r/Ok (make-acstrip y0 y1 (slice-out (acfields-p f) (fx* srow nx) cnt)
+                   (slice-out (acfields-vx f) (fx* srow nx) cnt) (slice-out (acfields-vy f) (fx* srow nx) cnt)
+                   (if (fx> px2 0) (slice-out (acfields-pp-x f) (fx* srow px2) pcnt) (f64-vec-make 0 0.0))
+                   (if (fx> px2 0) (slice-out (acfields-pvx-x f) (fx* srow px2) pcnt) (f64-vec-make 0 0.0))
+                   (acfields-pp-y f) (acfields-pvy-y f))))))))
+
+  ;; Verify all acoustic strip workers succeeded and unwrap into (vec AcStrip).
+  (def- unwrap-ac-strips ((parts (vec (r/Result AcStrip str))) (i i64) (acc (list AcStrip))) -> (r/Result (vec AcStrip) str)
+    (if (fx< i 0) (r/Ok (apply vec acc))
+      (match (at parts i) ((r/Err e) (r/Err e)) ((r/Ok st) (unwrap-ac-strips parts (fx- i 1) (cons st acc))))))
+
+  ;; Stitch one row-major acoustic field (tag 0=p, 1=vx, 2=vy, 3=pp-x, 4=pvx-x) once after all waves complete.
+  (def- join-ac-field ((strips (vec AcStrip)) (i i64) (nw i64) (rlen i64) (tag i64) (dst !f64-vec)) -> !f64-vec
+    (if (fx>= i nw) dst
+      (let* ((st (at strips i)) (y0 (acstrip-y0 st)) (y1 (acstrip-y1 st))
+             (src (case tag ((0) (acstrip-p st)) ((1) (acstrip-vx st)) ((2) (acstrip-vy st))
+                    ((3) (acstrip-pp-x st)) (t (acstrip-pvx-x st)))))
+        (join-ac-field strips (fx+ i 1) nw rlen tag
+          (m2/fdtd-copy-slice src dst 0 (fx* y0 rlen) 0 (fx* (fx- y1 y0) rlen))))))
+
+  ;; Stitch owned y-PML rows of psi_p_y (for-vy=nil) or psi_vy_y (for-vy=t) for one strip.
+  (def- merge-ac-py ((dst !f64-vec) (src f64-vec) (nx i64) (ny i64) (py i64) (for-vy bool)
+                     (gy i64) (y1 i64)) -> !f64-vec
+    (if (fx>= gy y1) dst
+      (let* ((top-lo (if for-vy (fx- (fx- ny 1) py) (fx- ny py)))
+             (top-hi (if for-vy (fx- ny 1) ny))
+             ((d1 !f64-vec)
+              (cond ((fx< gy py) (m2/fdtd-copy-slice src dst (fx* gy nx) (fx* gy nx) 0 nx))
+                ((and (fx>= gy top-lo) (fx< gy top-hi))
+                 (let ((off (fx* (fx+ py (fx- gy top-lo)) nx))) (m2/fdtd-copy-slice src dst off off 0 nx)))
+                (t dst))))
+        (merge-ac-py d1 src nx ny py for-vy (fx+ gy 1) y1))))
+
+  ;; Stitch owned y-PML rows across all strips into global psi_p_y or psi_vy_y.
+  (def- join-ac-py ((strips (vec AcStrip)) (i i64) (nw i64) (nx i64) (ny i64) (py i64)
+                    (for-vy bool) (dst !f64-vec)) -> !f64-vec
+    (if (fx>= i nw) dst
+      (let* ((st (at strips i)) (src (if for-vy (acstrip-pvy-y st) (acstrip-pp-y st))))
+        (if (fx= (len src) 0)
+          (join-ac-py strips (fx+ i 1) nw nx ny py for-vy dst)
+          (join-ac-py strips (fx+ i 1) nw nx ny py for-vy
+            (merge-ac-py dst src nx ny py for-vy (acstrip-y0 st) (acstrip-y1 st)))))))
+
+  ;; Build worker row partition spans covering [0..ny).
+  (def- make-spans ((i i64) (nw i64) (ny i64) (acc (list (pair i64 i64)))) -> (vec (pair i64 i64))
+    (if (fx< i 0) (apply vec acc)
+      (make-spans (fx- i 1) nw ny (cons (cons (fx/ (fx* i ny) nw) (fx/ (fx* (fx+ i 1) ny) nw)) acc))))
+
+  ;; Persistent-strip acoustic parallel wave loop (zero Core-0 field copies between waves).
+  (def- run-ac-waves ((strips (vec AcStrip)) (mats (vec AcMatStrip)) (pp-y f64-vec) (pvy-y f64-vec)
+                      (c AcCtx) (srcs (vec m2/FdtdSource)) (ns i64) (nw i64) (max-tau i64) (step i64) (left i64))
+      -> (r/Result AcFields str)
+    (let ((nx (acctx-nx c)) (ny (acctx-ny c)) (px2 (fx* 2 (acctx-px c))) (py (acctx-py c)))
+      (if (fx<= left 0)
+        (let* ((n (fx* nx ny)) (pxn (fx* px2 ny))
+               (p1 (join-ac-field strips 0 nw nx 0 (f64-vec-make n 0.0)))
+               (vx1 (join-ac-field strips 0 nw nx 1 (f64-vec-make n 0.0)))
+               (vy1 (join-ac-field strips 0 nw nx 2 (f64-vec-make n 0.0)))
+               (ppx1 (if (fx> px2 0) (join-ac-field strips 0 nw px2 3 (f64-vec-make pxn 0.0)) (f64-vec-make 0 0.0)))
+               (pvx1 (if (fx> px2 0) (join-ac-field strips 0 nw px2 4 (f64-vec-make pxn 0.0)) (f64-vec-make 0 0.0))))
+          (r/Ok (make-acfields p1 vx1 vy1 ppx1 pvx1 pp-y pvy-y)))
+        (let* ((tau (if (fx< left max-tau) left max-tau))
+               (tasks (wire-ac-tasks strips mats pp-y pvy-y nw (fx- nw 1) nil))
+               (parts (pmap-vec (lambda ((tk AcTask)) -> (r/Result AcStrip str)
+                                  (run-ac-task tk c srcs ns max-tau tau step)) tasks)))
+          (match (unwrap-ac-strips parts (fx- nw 1) nil)
+            ((r/Err e) (r/Err e))
+            ((r/Ok next-strips)
+             (let ((ppy1 (if (fx> py 0) (join-ac-py next-strips 0 nw nx ny py nil (clone-vec pp-y)) pp-y))
+                   (pvy1 (if (fx> py 0) (join-ac-py next-strips 0 nw nx ny py t (clone-vec pvy-y)) pvy-y)))
+               (run-ac-waves next-strips mats ppy1 pvy1 c srcs ns nw max-tau (fx+ step tau) (fx- left tau)))))))))
+
+  ;; Construct internal monomorphic AcCtx from a validated Acoustic2D state.
+  (def- make-acctx-from ((s Acoustic2D)) -> AcCtx
+    (let* ((w (to-i64 (acoustic2d-nx s))) (h (to-i64 (acoustic2d-ny s)))
+           (dx (acoustic2d-dx s)) (dy (acoustic2d-dy s)) (dt (acoustic2d-dt s))
+           (bx (acoustic2d-bc-x s)) (by (acoustic2d-bc-y s)) (p (to-i64 (acoustic2d-pml-width s))))
+      (make-acctx w h dx dy dt (f64/ 1.0 dx) (f64/ 1.0 dy) bx by
+        (if (eq bx 'cpml) p 0) (if (eq by 'cpml) p 0) (acoustic2d-cpml-x s) (acoustic2d-cpml-y s))))
+
+  ;; Advance a 2D velocity-stress acoustic FDTD state by steps iterations using 1..8 workers.
+  (def (acoustic2d-run st sv) ((raw st) (steps int) (sources (vec sv)) (workers int)) -> (r/Result Acoustic2D str)
+    (if (not (and (acoustic2d-valid? raw) (fixnump steps) (fixnump workers) (vecp sources)))
+      (r/Err "acoustic2d: invalid state, steps, sources, or workers")
+      (let* (((s Acoustic2D) (cast raw))
+             (nsteps (to-i64 steps))
+             (nw-req (to-i64 workers))
+             (w (to-i64 (acoustic2d-nx s)))
+             (h (to-i64 (acoustic2d-ny s)))
+             (n (fx* w h))
+             (ns (len sources))
+             (st0 (to-i64 (acoustic2d-step-count s))))
+        (bind (mc ms) (m2/fdtd-limits-budgets (acoustic2d-limits s))
+          (cond
+            ((not (and (fx>= nsteps 0) (fx<= nsteps ms) (fx>= nw-req 1) (fx<= nw-req 8)
+                       (fx<= (fx+ st0 nsteps) 1000000000000)
+                       (m2/fdtd-nonneg? (f64* (f64 (fx+ st0 nsteps)) (acoustic2d-dt s)))
+                       (ac-srcs-ok? sources w h 0 ns)))
+             (r/Err "acoustic2d: step budget, time range, worker count, or source bounds invalid"))
+            ((fx= nsteps 0) (r/Ok s))
+            (t
+             (let* ((c (make-acctx-from s))
+                    ((sv-ok (vec m2/FdtdSource)) (cast sources))
+                    (nw (if (fx< nw-req h) nw-req h))
+                    (res
+                      (if (fx<= nw 1)
+                        (run-ac-serial (clone-vec (acoustic2d-pressure s)) (clone-vec (acoustic2d-vx s))
+                          (clone-vec (acoustic2d-vy s)) (clone-vec (acoustic2d-psi-p-x s))
+                          (clone-vec (acoustic2d-psi-vx-x s)) (clone-vec (acoustic2d-psi-p-y s))
+                          (clone-vec (acoustic2d-psi-vy-y s)) (acoustic2d-k-dt s) (acoustic2d-bx s)
+                          (acoustic2d-by s) c sv-ok ns st0 nsteps)
+                        (let* ((spans (make-spans (fx- nw 1) nw h nil))
+                               (strip-min (fx/ h nw))
+                               (tau0
+                                 (cond
+                                   ((fx>= strip-min 24) 16)
+                                   ((fx>= strip-min 8) 6)
+                                   ((fx>= strip-min 3) 2)
+                                   (t 1)))
+                               (tau1 (if (fx< nsteps tau0) nsteps tau0))
+                               (tau (if (fx> tau1 strip-min) strip-min tau1))
+                               (mats (build-ac-mats (acoustic2d-k-dt s) (acoustic2d-bx s) (acoustic2d-by s)
+                                       c spans tau (fx- nw 1) nil))
+                               (strips (build-ac-strips (acoustic2d-pressure s) (acoustic2d-vx s) (acoustic2d-vy s)
+                                         (acoustic2d-psi-p-x s) (acoustic2d-psi-vx-x s)
+                                         (acoustic2d-psi-p-y s) (acoustic2d-psi-vy-y s) c spans (fx- nw 1) nil)))
+                          (run-ac-waves strips mats (acoustic2d-psi-p-y s) (acoustic2d-psi-vy-y s)
+                            c sv-ok ns nw tau st0 nsteps)))))
+               (match res
+                 ((r/Err e) (r/Err e))
+                 ((r/Ok f)
+                  (let ((p1 (acfields-p f)) (vx1 (acfields-vx f)) (vy1 (acfields-vy f))
+                        (ppx1 (acfields-pp-x f)) (pvxx1 (acfields-pvx-x f))
+                        (ppy1 (acfields-pp-y f)) (pvyy1 (acfields-pvy-y f)))
+                    (if (and (m2/fdtd-all-in-scale? p1 0 n) (m2/fdtd-all-in-scale? vx1 0 n) (m2/fdtd-all-in-scale? vy1 0 n)
+                             (m2/fdtd-all-in-scale? ppx1 0 (len ppx1)) (m2/fdtd-all-in-scale? pvxx1 0 (len pvxx1))
+                             (m2/fdtd-all-in-scale? ppy1 0 (len ppy1)) (m2/fdtd-all-in-scale? pvyy1 0 (len pvyy1)))
+                      (let ((st1 (fx+ st0 nsteps)))
+                        (r/Ok (make-acoustic2d (acoustic2d-nx s) (acoustic2d-ny s) (acoustic2d-dx s) (acoustic2d-dy s)
+                                (acoustic2d-dt s) (acoustic2d-bc-x s) (acoustic2d-bc-y s) (acoustic2d-pml-width s)
+                                st1 (f64* (f64 st1) (acoustic2d-dt s))
+                                (acoustic2d-c s) (acoustic2d-rho s) (acoustic2d-bulk s)
+                                (acoustic2d-k-dt s) (acoustic2d-bx s) (acoustic2d-by s) p1 vx1 vy1
+                                ppx1 pvxx1 ppy1 pvyy1
+                                (acoustic2d-cpml-x s) (acoustic2d-cpml-y s) (acoustic2d-limits s))))
+                      (r/Err "acoustic2d: numerical overflow during stepping"))))))))))))
+
+  ;; Convenience single-step advance of a 2D acoustic FDTD grid.
+  (def (acoustic2d-step st sv) ((raw st) (sources (vec sv)) (workers int)) -> (r/Result Acoustic2D str)
+    (acoustic2d-run raw 1 sources workers))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Exact acoustic instantaneous energy, symplectic energy, and probe APIs
+  ;; ---------------------------------------------------------------------------
+
+  ;; Accumulate instantaneous or symplectic acoustic energy across all active cells.
+  (def- ac-energy-loop ((s Acoustic2D) (w i64) (h i64) (inv-dx f64) (inv-dy f64) (dt f64)
+                        (symp bool) (j i64) (i i64) (acc f64)) -> f64
+    (cond
+      ((fx>= j h) acc)
+      ((fx>= i w) (ac-energy-loop s w h inv-dx inv-dy dt symp (fx+ j 1) 0 acc))
+      (t (let* ((k (fx+ (fx* j w) i))
+                (p (acoustic2d-pressure s)) (vx (acoustic2d-vx s)) (vy (acoustic2d-vy s))
+                (bulk (acoustic2d-bulk s)) (bx (acoustic2d-bx s)) (by (acoustic2d-by s))
+                (dir-x (dirichlet? (acoustic2d-bc-x s))) (dir-y (dirichlet? (acoustic2d-bc-y s)))
+                (per-x (eq (acoustic2d-bc-x s) 'periodic)) (per-y (eq (acoustic2d-bc-y s) 'periodic))
+                (p-act (and (or (not dir-x) (and (fx> i 0) (fx< i (fx- w 1))))
+                            (or (not dir-y) (and (fx> j 0) (fx< j (fx- h 1))))))
+                (vx-act (and (or per-x (fx< i (fx- w 1))) (or (not dir-y) (and (fx> j 0) (fx< j (fx- h 1))))))
+                (vy-act (and (or (not dir-x) (and (fx> i 0) (fx< i (fx- w 1)))) (or per-y (fx< j (fx- h 1)))))
+                (pv (f64-vec-ref p k)) (vxv (f64-vec-ref vx k)) (vyv (f64-vec-ref vy k))
+                (up (if p-act (f64/ (f64* pv pv) (f64-vec-ref bulk k)) 0.0))
+                (rhox (f64/ dt (f64-vec-ref bx k))) (rhoy (f64/ dt (f64-vec-ref by k)))
+                (vx1 (if (and symp vx-act)
+                       (let ((i1 (if (fx= (fx+ i 1) w) 0 (fx+ i 1))))
+                         (f64- vxv (f64* (f64-vec-ref bx k) (f64* inv-dx (f64- (f64-vec-ref p (fx+ (fx* j w) i1)) pv)))))
+                       vxv))
+                (vy1 (if (and symp vy-act)
+                       (let ((j1 (if (fx= (fx+ j 1) h) 0 (fx+ j 1))))
+                         (f64- vyv (f64* (f64-vec-ref by k) (f64* inv-dy (f64- (f64-vec-ref p (fx+ (fx* j1 w) i)) pv)))))
+                       vyv))
+                (uv (f64+ (if vx-act (f64* rhox (f64* vxv vx1)) 0.0)
+                          (if vy-act (f64* rhoy (f64* vyv vy1)) 0.0))))
+           (ac-energy-loop s w h inv-dx inv-dy dt symp j (fx+ i 1) (f64+ acc (f64+ up uv)))))))
+
+  ;; Compute instantaneous acoustic energy (dx*dy/2) * sum(p^2/K + rho_x*vx^2 + rho_y*vy^2).
+  (def (acoustic2d-energy st) ((raw st)) -> (r/Result f64 str)
+    (if (not (acoustic2d-valid? raw))
+      (r/Err "acoustic2d: invalid state")
+      (let* (((s Acoustic2D) (cast raw))
+             (w (to-i64 (acoustic2d-nx s))) (h (to-i64 (acoustic2d-ny s)))
+             (dx (acoustic2d-dx s)) (dy (acoustic2d-dy s))
+             (v (f64* (f64* 0.5 (f64* dx dy))
+                  (ac-energy-loop s w h (f64/ 1.0 dx) (f64/ 1.0 dy) (acoustic2d-dt s) nil 0 0 0.0))))
+        (if (m2/fdtd-finite? v) (r/Ok v) (r/Err "acoustic2d: energy overflowed")))))
+
+  ;; Compute exact discrete symplectic acoustic energy (conserved to < 1e-14 on lossless domains).
+  (def (acoustic2d-symplectic-energy st) ((raw st)) -> (r/Result f64 str)
+    (if (not (acoustic2d-valid? raw))
+      (r/Err "acoustic2d: invalid state")
+      (let* (((s Acoustic2D) (cast raw))
+             (w (to-i64 (acoustic2d-nx s))) (h (to-i64 (acoustic2d-ny s)))
+             (dx (acoustic2d-dx s)) (dy (acoustic2d-dy s))
+             (v (f64* (f64* 0.5 (f64* dx dy))
+                  (ac-energy-loop s w h (f64/ 1.0 dx) (f64/ 1.0 dy) (acoustic2d-dt s) t 0 0 0.0))))
+        (if (m2/fdtd-finite? v) (r/Ok v) (r/Err "acoustic2d: symplectic energy overflowed")))))
+
+  ;; Copy probed pressure values at validated (ix, iy) integer coordinates.
+  (def- ac-sample-loop ((p f64-vec) (ix i64-vec) (iy i64-vec) (w i64) (i i64) (n i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= i n) out
+      (let ((x (to-i64 (i64-vec-ref ix i))) (y (to-i64 (i64-vec-ref iy i))))
+        (ac-sample-loop p ix iy w (fx+ i 1) n (f64-vec-set out i (f64-vec-ref p (fx+ (fx* y w) x)))))))
+
+  ;; Sample pressure p at packed i64-vec coordinates (ix, iy), rejecting wide 64-bit or OOB indices.
+  (def (acoustic2d-sample st) ((raw st) (ix i64-vec) (iy i64-vec)) -> (r/Result f64-vec str)
+    (if (not (and (acoustic2d-valid? raw) (i64-vecp ix) (i64-vecp iy) (fx= (len ix) (len iy))))
+      (r/Err "acoustic2d: invalid state or sample coordinate vectors")
+      (let* (((s Acoustic2D) (cast raw))
+             (w (to-i64 (acoustic2d-nx s))) (h (to-i64 (acoustic2d-ny s))) (n (len ix)))
+        (if (not (and (m2/fdtd-i64-vec-coords-ok? ix w 0 n) (m2/fdtd-i64-vec-coords-ok? iy h 0 n)))
+          (r/Err "acoustic2d: sample index non-fixnum or out of bounds")
+          (r/Ok (ac-sample-loop (acoustic2d-pressure s) ix iy w 0 n (f64-vec-make n 0.0))))))))

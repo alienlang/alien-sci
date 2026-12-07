@@ -1,0 +1,613 @@
+;;; Persistent ground congruence closure. Snapshots share the hash-consed term DAG
+;;; and premise lists; euf-check runs flat-arena closure and backtrackable core minimization.
+(module smt_euf
+  (import result :as r)
+  (export Euf EufAnswer EufModel EufConflict euf-new euf-const euf-app euf-last euf-count
+    euf-assert-eq euf-assert-neq euf-post-eq euf-post-neq euf-push euf-pop euf-check)
+
+  ;; Interned application or constant with integer symbol ID and argument list.
+  (struct Term (fn-id i64) (args (list i64)) (arity i64))
+
+  ;; A ground equality or disequality retains its signed SAT premise (or caller's proof label).
+  (struct Premise (a i64) (b i64) (reason i64))
+
+  ;; Immutable snapshot state; push/pop are O(1) value copies with zero forest copying.
+  (struct Euf (capacity i64) (n i64) (app-count i64) (arg-total i64) (terms (list Term))
+    (fn-ids (map str i64)) (const-keys (map str i64)) (app-keys-i (map i64 i64))
+    (app-keys (map (pair i64 (list i64)) i64))
+    (eqs (list Premise)) (eq-count i64) (neqs (list Premise)) (premises i64) (recent i64) (weight i64))
+
+  ;; Representatives are indexed by term ID; cores consist of signed assertion labels.
+  (data EufAnswer (EufModel (classes (vec int))) (EufConflict (premises (list int))))
+
+  ;; Flat read-only view of all application terms and argument use-lists packed in one i32-vec.
+  (struct Graph (n i64) (m i64) (total-args i64) (buf i32-vec)
+    (app-id i64) (app-fn i64) (app-off i64) (app-len i64) (arg-buf i64)
+    (use-head i64) (use-app i64) (use-next i64) (ht-mask i64))
+
+  ;; Offsets into the single flat !i32-vec arena for main proof-producing closure.
+  ;; Header slots w[0..4]: 0=ptop, 1=epoch, 2=changed, 3=err, 4=res.
+  (struct MainL (n i64) (par i64) (sz i64) (ep i64) (ht-e i64) (ht-t i64)
+    (pl i64) (pr i64) (pcap i64))
+
+  ;; Offsets into the single flat !i32-vec arena for backtrackable core minimization.
+  ;; Header slots w[0..4]: 0=utop, 1=htop, 2=qtail, 3=qovf, 4=epoch.
+  (struct BccL (n i64) (par i64) (sz i64) (c-next i64) (c-tail i64) (tr-buf i64)
+    (ht-head i64) (ht-bkt i64) (ht-app i64) (ht-prev i64) (seen i64) (q-a i64) (q-b i64) (qcap i64) (kept i64))
+
+  ;; Rejects wide or oversized capacities before constructing any indexed storage.
+  (def euf-new ((capacity int)) -> (r/Result Euf str)
+    (if (and (fixnump capacity) (>= capacity 0) (<= capacity 16384))
+      (r/Ok (make-euf (fx+ capacity 0) 0 0 0 nil (map) (map) (map) (map) nil 0 nil 0 -1 0))
+      (r/Err "EUF: invalid capacity")))
+
+  ;; Reports the result of the previous successful interning request, or -1 initially.
+  (def euf-last ((e Euf)) -> int (euf-recent e))
+
+  ;; Reports unique terms, not the number of interning requests.
+  (def euf-count ((e Euf)) -> int (euf-n e))
+
+  ;; The immutable state value itself is a backtracking checkpoint.
+  (def euf-push ((e Euf)) -> Euf e)
+
+  ;; Restores declarations and premises, without mutating prospective sibling branches.
+  (def euf-pop ((checkpoint Euf)) -> Euf checkpoint)
+
+  ;; Narrows an exact integer only after checking the runtime representation.
+  (def- ix ((x int)) -> i64 (if (fixnump x) x 0))
+
+  ;; Checks validity before reading a term-indexed collection.
+  (def- id? ((e Euf) (id int)) -> bool
+    (and (fixnump id) (>= id 0) (< id (euf-n e))))
+
+  ;; Validates source argument lists and bounds individual signature construction.
+  (def- arguments ((e Euf) (xs (list int)) (left i64) (out (list i64)) (cnt i64)) -> (r/Result (pair (list i64) i64) str)
+    (cond ((null xs) (r/Ok (cons (reverse out) cnt)))
+      ((or (not (pairp xs)) (fx= left 0)) (r/Err "EUF: invalid argument list"))
+      (t (let ((x (car xs)))
+           (if (and (fixnump x) (id? e x)) (arguments e (cdr xs) (fx- left 1) (cons (ix x) out) (fx+ cnt 1))
+             (r/Err "EUF: invalid argument ID"))))))
+
+  ;; Packs an application of arity 1..3 with fid < 4096 and term IDs < 16384 into one unboxed i64 key, or -1.
+  (def- pack-app-key ((fid i64) (args (list i64)) (argc i64)) -> i64
+    (if (or (fx>= fid 4096) (fx> argc 3)) -1
+      (let ((a0 (car args)))
+        (cond
+          ((fx= argc 1) (fxor (fxshl (fxor (fxshl fid 2) 1) 42) a0))
+          ((fx= argc 2) (fxor (fxshl (fxor (fxshl fid 2) 2) 42) (fxor (fxshl a0 14) (car (cdr args)))))
+          (t (let ((r1 (cdr args)))
+               (fxor (fxshl (fxor (fxshl fid 2) 3) 42)
+                 (fxor (fxshl a0 28) (fxor (fxshl (car r1) 14) (car (cdr r1)))))))))))
+
+  ;; Interns a nullary constant without string concatenation, fn-id table updates, or pvec copies.
+  (def- intern-const ((e Euf) (name str)) -> (r/Result Euf str)
+    (let ((old (get-or (euf-const-keys e) name -1)) (n (euf-n e)) (w (fx+ (euf-weight e) 1)))
+      (cond
+        ((fx>= old 0)
+         (r/Ok (make-euf (euf-capacity e) n (euf-app-count e) (euf-arg-total e) (euf-terms e)
+                 (euf-fn-ids e) (euf-const-keys e) (euf-app-keys-i e) (euf-app-keys e) (euf-eqs e) (euf-eq-count e)
+                 (euf-neqs e) (euf-premises e) old (euf-weight e))))
+        ((or (fx>= n (euf-capacity e)) (fx> w 131072)) (r/Err "EUF: term limit"))
+        (t (r/Ok (make-euf (euf-capacity e) (fx+ n 1) (euf-app-count e) (euf-arg-total e)
+                   (cons (make-term -1 nil 0) (euf-terms e)) (euf-fn-ids e)
+                   (put (euf-const-keys e) name n) (euf-app-keys-i e) (euf-app-keys e) (euf-eqs e) (euf-eq-count e)
+                   (euf-neqs e) (euf-premises e) n w))))))
+
+  ;; Interprets an empty argument list as a constant and shares duplicate terms.
+  (def euf-app ((e Euf) (name str) (xs (list int))) -> (r/Result Euf str)
+    (cond
+      ((or (fx= (len name) 0) (fx> (len name) 256)) (r/Err "EUF: invalid symbol length"))
+      ((null xs) (intern-const e name))
+      (t
+       (match (arguments e xs 64 nil 0)
+         ((r/Err why) (r/Err why))
+         ((r/Ok got)
+           (let* ((args (car got))
+                  (argc (cdr got))
+                  (fmap (euf-fn-ids e))
+                  (fid0 (get-or fmap name -1))
+                  (fid (if (fx>= fid0 0) fid0 (len fmap)))
+                  (fmap2 (if (fx>= fid0 0) fmap (put fmap name fid)))
+                  (pkey (pack-app-key fid args argc))
+                  (old
+                    (cond
+                      ((fx< fid0 0) -1)
+                      ((fx>= pkey 0) (get-or (euf-app-keys-i e) pkey -1))
+                      (t (get-or (euf-app-keys e) (cons fid args) -1))))
+                  (n (euf-n e))
+                  (w (fx+ (euf-weight e) (fx+ 1 argc))))
+             (cond
+               ((fx>= old 0)
+                (r/Ok (make-euf (euf-capacity e) n (euf-app-count e) (euf-arg-total e) (euf-terms e)
+                        fmap (euf-const-keys e) (euf-app-keys-i e) (euf-app-keys e) (euf-eqs e) (euf-eq-count e)
+                        (euf-neqs e) (euf-premises e) old (euf-weight e))))
+               ((or (fx>= n (euf-capacity e)) (fx> w 131072)) (r/Err "EUF: term limit"))
+               (t (r/Ok (make-euf (euf-capacity e) (fx+ n 1) (fx+ (euf-app-count e) 1)
+                          (fx+ (euf-arg-total e) argc) (cons (make-term fid args argc) (euf-terms e))
+                          fmap2 (euf-const-keys e)
+                          (if (fx>= pkey 0) (put (euf-app-keys-i e) pkey n) (euf-app-keys-i e))
+                          (if (fx>= pkey 0) (euf-app-keys e) (put (euf-app-keys e) (cons fid args) n))
+                          (euf-eqs e) (euf-eq-count e) (euf-neqs e) (euf-premises e) n w))))))))))
+
+  ;; Interns the nullary case without leaving a separate symbol namespace.
+  (def euf-const ((e Euf) (name str)) -> (r/Result Euf str) (euf-app e name nil))
+
+  ;; Validates signed reasons and preflights cumulative premise storage.
+  (def- assert-relation ((e Euf) (a int) (b int) (reason int) (eq? bool)) -> (r/Result Euf str)
+    (let ((n (euf-n e)))
+      (cond
+        ((not (and (fixnump a) (fixnump b) (fixnump reason)
+                (let ((ia (ix a)) (ib (ix b)) (ir (ix reason)))
+                  (and (fx>= ia 0) (fx< ia n) (fx>= ib 0) (fx< ib n) (not (fx= ir 0))))))
+         (r/Err "EUF: invalid premise"))
+        ((fx>= (euf-premises e) 16384) (r/Err "EUF: premise limit"))
+        (t (let ((pr (make-premise (ix a) (ix b) (ix reason))))
+             (r/Ok (make-euf (euf-capacity e) n (euf-app-count e) (euf-arg-total e) (euf-terms e)
+                     (euf-fn-ids e) (euf-const-keys e) (euf-app-keys-i e) (euf-app-keys e)
+                     (if eq? (cons pr (euf-eqs e)) (euf-eqs e))
+                     (if eq? (fx+ (euf-eq-count e) 1) (euf-eq-count e))
+                     (if eq? (euf-neqs e) (cons pr (euf-neqs e)))
+                     (fx+ (euf-premises e) 1) (euf-recent e) (euf-weight e))))))))
+
+  ;; Adds an equality immediately; induced congruences are materialized by euf-check.
+  (def euf-post-eq ((e Euf) (a int) (b int) (reason int)) -> (r/Result Euf str)
+    (assert-relation e a b reason t))
+
+  ;; Batches a disequality for conflict detection when the closure reaches a fixed point.
+  (def euf-post-neq ((e Euf) (a int) (b int) (reason int)) -> (r/Result Euf str)
+    (assert-relation e a b reason nil))
+
+  ;; Next power of two at least x for open-addressing and chained bucket masks.
+  (def- next-pow2 ((x i64) (p i64)) -> i64 (if (fx>= p x) p (next-pow2 x (fxshl p 1))))
+
+  ;; Fills slice [p .. stop) with a constant value using a BCE-friendly exit.
+  (def- fill-const ((w !i32-vec) (p i64) (stop i64) (val i64)) -> !i32-vec
+    (if (fx>= p stop) w (fill-const (put w p val) (fx+ p 1) stop val)))
+
+  ;; Fills slice [base .. base + n) with 0..n-1 using a BCE-friendly exit.
+  (def- fill-iota ((w !i32-vec) (base i64) (i i64) (n i64)) -> !i32-vec
+    (if (fx>= i n) w (fill-iota (put w (fx+ base i) i) base (fx+ i 1) n)))
+
+  ;; Copies one application's arguments into gbuf and prepends each argument's use-list entry.
+  (def- fill-args ((xs (list i64)) (k i64) (pos i64) (ab i64) (uh i64) (ua i64) (un i64) (w !i32-vec)) -> !i32-vec
+    (if (null xs) w
+      (let* ((arg (car xs)) (prev (at w (fx+ uh arg)))
+             ((w1 !i32-vec) (put (put (put (put w (fx+ ab pos) arg) (fx+ uh arg) pos) (fx+ ua pos) k) (fx+ un pos) prev)))
+        (fill-args (cdr xs) k (fx+ pos 1) ab uh ua un w1))))
+
+  ;; Walks the reversed term list so application arrays land in ascending topological ID order.
+  (def- build-graph-loop ((ts (list Term)) (tid i64) (k i64) (aend i64)
+                          (aid i64) (afn i64) (aoff i64) (alen i64) (ab i64) (uh i64) (ua i64) (un i64)
+                          (w !i32-vec)) -> i32-vec
+    (if (null ts) w
+      (let* ((tm (car ts)) (argc (term-arity tm)))
+        (if (fx= argc 0)
+          (build-graph-loop (cdr ts) (fx- tid 1) k aend aid afn aoff alen ab uh ua un w)
+          (let* ((k1 (fx- k 1)) (off (fx- aend argc))
+                 ((w1 !i32-vec) (put (put (put (put w (fx+ aid k1) tid) (fx+ afn k1) (term-fn-id tm))
+                                        (fx+ aoff k1) off) (fx+ alen k1) argc))
+                 ((w2 !i32-vec) (fill-args (term-args tm) k1 off ab uh ua un w1)))
+            (build-graph-loop (cdr ts) (fx- tid 1) k1 off aid afn aoff alen ab uh ua un w2))))))
+
+  ;; Packs all application descriptors and argument use-lists into one flat i32-vec.
+  (def- build-graph ((e Euf)) -> Graph
+    (let* ((n (euf-n e)) (m (euf-app-count e)) (ta (euf-arg-total e))
+           (aid 0) (afn m) (aoff (fx* 2 m)) (alen (fx* 3 m)) (ab (fx* 4 m))
+           (uh (fx+ ab ta)) (ua (fx+ uh n)) (un (fx+ ua ta)) (tot (fx+ un ta))
+           ((w0 !i32-vec) (fill-const (i32-vec-make tot 0) uh (fx+ uh n) -1))
+           ((w1 !i32-vec) (fill-const w0 un tot -1))
+           (buf (build-graph-loop (euf-terms e) (fx- n 1) m ta aid afn aoff alen ab uh ua un w1))
+           (hcap (next-pow2 (if (fx> (fxshl m 1) 16) (fxshl m 1) 16) 16)))
+      (make-graph n m ta buf aid afn aoff alen ab uh ua un (fx- hcap 1))))
+
+  ;; Copies the reversed equality list into flat chronological endpoint arrays (a, b packed in one i32-vec).
+  (def- fill-eq-ab ((xs (list Premise)) (i i64) (cnt i64) (w !i32-vec)) -> i32-vec
+    (if (null xs) w
+      (let ((p (car xs)))
+        (fill-eq-ab (cdr xs) (fx- i 1) cnt (put (put w i (premise-a p)) (fx+ cnt i) (premise-b p))))))
+
+  ;; Copies the reversed equality list's signed proof reasons into a flat chronological i64-vec.
+  (def- fill-eq-r ((xs (list Premise)) (i i64) (w !i64-vec)) -> i64-vec
+    (if (null xs) w (fill-eq-r (cdr xs) (fx- i 1) (put w i (premise-reason (car xs))))))
+
+  ;; Follows parent pointers two hops at a time without path compression to keep proof paths and undo exact.
+  (def- uf-root ((w &i32-vec) (par i64) (i i64)) -> i64
+    (let ((p (at w (fx+ par i))))
+      (if (fx= i p) i
+        (let ((pp (at w (fx+ par p))))
+          (if (fx= p pp) p (uf-root w par pp))))))
+
+  ;; Hashes an application's current canonical signature using integer mixing (zero string allocation).
+  (def- sig-hash ((w &i32-vec) (par i64) (gb i32-vec) (off i64) (end i64) (h i64)) -> i64
+    (if (fx>= off end) h
+      (let* ((r (uf-root w par (at gb off)))
+             (h2 (fxand (fx* (fxxor h (fx+ r 1)) 1099511628211) 1152921504606846975)))
+        (sig-hash w par gb (fx+ off 1) end (fxxor h2 (fxshr h2 27))))))
+
+  ;; Compares canonical argument roots of two same-function, same-arity applications.
+  (def- sig-args-eq? ((w &i32-vec) (par i64) (gb i32-vec) (o1 i64) (o2 i64) (left i64)) -> bool
+    (cond ((fx<= left 0) t)
+      ((fx= (uf-root w par (at gb o1)) (uf-root w par (at gb o2)))
+       (sig-args-eq? w par gb (fx+ o1 1) (fx+ o2 1) (fx- left 1)))
+      (t nil)))
+
+  ;; Tests whether applications k1 and k2 currently share the same canonical signature.
+  (def- sig-eq? ((g Graph) (w &i32-vec) (par i64) (k1 i64) (k2 i64)) -> bool
+    (let ((gb (graph-buf g)))
+      (and (fx= (at gb (fx+ (graph-app-fn g) k1)) (at gb (fx+ (graph-app-fn g) k2)))
+        (let ((l1 (at gb (fx+ (graph-app-len g) k1))))
+          (and (fx= l1 (at gb (fx+ (graph-app-len g) k2)))
+            (let ((ab (graph-arg-buf g)))
+              (sig-args-eq? w par gb (fx+ ab (at gb (fx+ (graph-app-off g) k1)))
+                (fx+ ab (at gb (fx+ (graph-app-off g) k2))) l1)))))))
+
+  ;; Computes the starting hash for application k under current roots.
+  (def- app-hash ((g Graph) (w &i32-vec) (par i64) (k i64)) -> i64
+    (let* ((gb (graph-buf g)) (off (fx+ (graph-arg-buf g) (at gb (fx+ (graph-app-off g) k))))
+           (ln (at gb (fx+ (graph-app-len g) k)))
+           (seed (fxand (fx* (fx+ (at gb (fx+ (graph-app-fn g) k)) (fxshl ln 20)) 2654435761) 1152921504606846975)))
+      (sig-hash w par gb off (fx+ off ln) seed)))
+
+  ;; Joins two proof DAG nodes in the flat main arena, placing the resulting proof ID in w[4].
+  (def- join-pid ((ml MainL) (w !i32-vec) (a i64) (b i64)) -> !i32-vec
+    (cond ((fx< a 0) (put w 4 b))
+      ((or (fx< b 0) (fx= a b)) (put w 4 a))
+      (t (let ((ptop (at w 0)))
+           (put (put (put (put w (fx+ (mainl-pl ml) ptop) a) (fx+ (mainl-pr ml) ptop) b) 0 (fx+ ptop 1)) 4 ptop)))))
+
+  ;; Walks two nodes up the union-by-size forest to their lowest common ancestor, joining edge proofs into w[4].
+  (def- path-pid ((ml MainL) (w !i32-vec) (a i64) (b i64)) -> !i32-vec
+    (if (fx= a b) w
+      (let* ((par (mainl-par ml)) (sz (mainl-sz ml)) (ep (mainl-ep ml))
+             (na (at w (fx+ par a))) (nb (at w (fx+ par b))))
+        (cond
+          ((and (fx= a na) (fx= b nb)) w)
+          ((or (fx= b nb) (and (fx< (at w (fx+ sz a)) (at w (fx+ sz b))) (not (fx= a na))))
+           (let ((cw (at w 4)) (ea (at w (fx+ ep a))))
+             (path-pid ml (join-pid ml w cw ea) na b)))
+          (t (let ((cw (at w 4)) (eb (at w (fx+ ep b))))
+               (path-pid ml (join-pid ml w cw eb) a nb)))))))
+
+  ;; Collects proofs for every pair of corresponding arguments of congruent applications into w[4].
+  (def- cong-pid ((ml MainL) (gb i32-vec) (w !i32-vec) (o1 i64) (o2 i64) (left i64)) -> !i32-vec
+    (if (fx<= left 0) w
+      (cong-pid ml gb (path-pid ml w (at gb o1) (at gb o2)) (fx+ o1 1) (fx+ o2 1) (fx- left 1))))
+
+  ;; Links smaller root under larger root with edge proof why.
+  (def- link-main ((ml MainL) (w !i32-vec) (ra i64) (rb i64) (why i64)) -> !i32-vec
+    (let* ((par (mainl-par ml)) (sz (mainl-sz ml)) (ep (mainl-ep ml))
+           (sa (at w (fx+ sz ra))) (sb (at w (fx+ sz rb))))
+      (if (fx< sa sb)
+        (put (put (put w (fx+ par ra) rb) (fx+ sz rb) (fx+ sa sb)) (fx+ ep ra) why)
+        (put (put (put w (fx+ par rb) ra) (fx+ sz ra) (fx+ sa sb)) (fx+ ep rb) why))))
+
+  ;; Applies all asserted equalities chronologically into the flat main union-find.
+  (def- apply-eqs-main ((ml MainL) (eab i32-vec) (i i64) (cnt i64) (w !i32-vec)) -> !i32-vec
+    (if (fx>= i cnt) w
+      (let* ((par (mainl-par ml)) (a (at eab i)) (b (at eab (fx+ cnt i)))
+             (ra (uf-root w par a)) (rb (uf-root w par b)))
+        (if (fx= ra rb) (apply-eqs-main ml eab (fx+ i 1) cnt w)
+          (let ((ptop (at w 0)))
+            (if (fx> (fx+ ptop 32) (mainl-pcap ml)) (put w 3 2)
+              (let* (((w1 !i32-vec) (put (put (put (put w (fx+ (mainl-pl ml) ptop) -1)
+                                                (fx+ (mainl-pr ml) ptop) i) 0 (fx+ ptop 1)) 4 ptop))
+                     ((w2 !i32-vec) (path-pid ml w1 a b))
+                     (why (at w2 4)))
+                (apply-eqs-main ml eab (fx+ i 1) cnt (link-main ml w2 ra rb why)))))))))
+
+  ;; Probes the epoch-stamped open-addressing signature table; stores matching app index or -1 in w[4].
+  (def- probe-main ((g Graph) (ml MainL) (w !i32-vec) (ep i64) (k i64) (slot i64)) -> !i32-vec
+    (let ((he (fx+ (mainl-ht-e ml) slot)) (ht (fx+ (mainl-ht-t ml) slot)))
+      (if (not (fx= (at w he) ep))
+        (put (put (put w he ep) ht k) 4 -1)
+        (let ((other (at w ht)))
+          (if (sig-eq? g w (mainl-par ml) k other) (put w 4 other)
+            (probe-main g ml w ep k (fxand (fx+ slot 1) (graph-ht-mask g))))))))
+
+  ;; One topological sweep over all application terms using the flat integer signature table.
+  (def- sweep-main ((g Graph) (ml MainL) (w !i32-vec) (k i64) (m i64)) -> !i32-vec
+    (if (fx>= k m) w
+      (let* ((par (mainl-par ml)) (ep (at w 1)) (slot (fxand (app-hash g w par k) (graph-ht-mask g)))
+             ((w1 !i32-vec) (probe-main g ml w ep k slot)) (other (at w1 4)))
+        (if (fx< other 0) (sweep-main g ml w1 (fx+ k 1) m)
+          (let* ((gb (graph-buf g)) (aid (graph-app-id g))
+                 (ti (at gb (fx+ aid k))) (tj (at gb (fx+ aid other)))
+                 (ra (uf-root w1 par ti)) (rb (uf-root w1 par tj)))
+            (if (fx= ra rb) (sweep-main g ml w1 (fx+ k 1) m)
+              (let ((ln (at gb (fx+ (graph-app-len g) k))) (ptop (at w1 0)))
+                (if (fx> (fx+ ptop (fx* 32 (fx+ ln 1))) (mainl-pcap ml)) (put w1 3 1)
+                  (let* ((ab (graph-arg-buf g)) (aoff (graph-app-off g))
+                         ((w2 !i32-vec) (cong-pid ml gb (put w1 4 -1) (fx+ ab (at gb (fx+ aoff k)))
+                                          (fx+ ab (at gb (fx+ aoff other))) ln))
+                         ((w3 !i32-vec) (path-pid ml w2 ti tj))
+                         (why (at w3 4)))
+                    (sweep-main g ml (put (link-main ml w3 ra rb why) 2 1) (fx+ k 1) m))))))))))
+
+  ;; Repeats flat signature sweeps until congruence fixpoint or work budget exhaustion.
+  (def- close-main ((g Graph) (ml MainL) (weight i64) (fuel i64) (w !i32-vec)) -> !i32-vec
+    (let ((m (graph-m g)))
+      (cond
+        ((or (fx= m 0) (not (fx= (at w 3) 0))) w)
+        ((fx< fuel weight) (put w 3 3))
+        (t (let* ((ep1 (fx+ (at w 1) 1))
+                  ((w1 !i32-vec) (sweep-main g ml (put (put w 1 ep1) 2 0) 0 m)))
+             (cond
+               ((not (fx= (at w1 3) 0)) w1)
+               ((not (fx= (at w1 2) 0)) (close-main g ml weight (fx- fuel weight) w1))
+               (t w1)))))))
+
+  ;; Returns the first failed disequality in list order, or nil if all hold.
+  (def- find-contradicted ((w &i32-vec) (par i64) (xs (list Premise))) -> (list Premise)
+    (cond ((null xs) nil)
+      ((fx= (uf-root w par (premise-a (car xs))) (uf-root w par (premise-b (car xs)))) xs)
+      (t (find-contradicted w par (cdr xs)))))
+
+  ;; Builds the final representative vector in term-ID order.
+  (def- extract-classes ((w &i32-vec) (par i64) (i i64) (n i64) (out (!vec int))) -> (!vec int)
+    (if (fx>= i n) out (extract-classes w par (fx+ i 1) n (put out i (uf-root w par i)))))
+
+  ;; Walks the flat proof DAG once with an explicit integer stack to collect antecedent premise indices.
+  ;; buf layout: [out-len, seen (pt2+1), stk (pt2+2), out (eqc)], writing final antecedent count to buf[0].
+  (def- collect-ants ((mw &i32-vec) (pl i64) (pr i64) (buf !i32-vec) (seen-b i64) (stk-b i64)
+                      (out-b i64) (sp i64) (ocnt i64)) -> !i32-vec
+    (if (fx<= sp 0) (put buf 0 ocnt)
+      (let* ((sp1 (fx- sp 1)) (pid (at buf (fx+ stk-b sp1))))
+        (if (or (fx< pid 0) (not (fx= (at buf (fx+ seen-b pid)) 0)))
+          (collect-ants mw pl pr buf seen-b stk-b out-b sp1 ocnt)
+          (let* (((b1 !i32-vec) (put buf (fx+ seen-b pid) 1))
+                 (l (at mw (fx+ pl pid))) (r (at mw (fx+ pr pid))))
+            (if (fx< l 0)
+              (collect-ants mw pl pr (put b1 (fx+ out-b ocnt) r) seen-b stk-b out-b sp1 (fx+ ocnt 1))
+              (collect-ants mw pl pr (put (put b1 (fx+ stk-b sp1) r) (fx+ stk-b (fx+ sp1 1)) l)
+                seen-b stk-b out-b (fx+ sp1 2) ocnt)))))))
+
+  ;; Reverses slice [base + lo .. base + hi] in place to match left-to-right deletion order.
+  (def- reverse-slice ((w !i32-vec) (base i64) (lo i64) (hi i64)) -> i32-vec
+    (if (fx>= lo hi) w
+      (let* ((p1 (fx+ base lo)) (p2 (fx+ base hi)) (a (at w p1)) (b (at w p2)))
+        (reverse-slice (put (put w p1 b) p2 a) base (fx+ lo 1) (fx- hi 1)))))
+
+  ;; Appends one merge pair (ti, tj) to the backtrackable queue if roots differ, guarding qcap overflow in w[3].
+  (def- bcc-enqueue ((bl BccL) (w !i32-vec) (ti i64) (tj i64)) -> !i32-vec
+    (if (fx= (uf-root w (bccl-par bl) ti) (uf-root w (bccl-par bl) tj)) w
+      (let ((qt (at w 2)))
+        (if (fx>= qt (bccl-qcap bl)) (put w 3 1)
+          (put (put (put w (fx+ (bccl-q-a bl) qt) ti) (fx+ (bccl-q-b bl) qt) tj) 2 (fx+ qt 1))))))
+
+  ;; Scans an entire bucket chain for app k, queuing merges with every congruent entry (stopping early on an epoch-linked hub).
+  (def- bcc-scan-bucket ((g Graph) (bl BccL) (w !i32-vec) (bkt i64) (k i64) (ti i64) (ep i64)
+                         (node i64) (seen-self bool) (found bool)) -> !i32-vec
+    (if (fx< node 0)
+      (if (or seen-self found) w
+        (let* ((hth (bccl-ht-head bl)) (htop (at w 1)) (prev (at w (fx+ hth bkt))))
+          (put (put (put (put (put w (fx+ hth bkt) htop) (fx+ (bccl-ht-bkt bl) htop) bkt)
+                           (fx+ (bccl-ht-app bl) htop) k) (fx+ (bccl-ht-prev bl) htop) prev)
+            1 (fx+ htop 1))))
+      (let ((other (at w (fx+ (bccl-ht-app bl) node))) (nxt (at w (fx+ (bccl-ht-prev bl) node))))
+        (cond
+          ((fx= other k) (bcc-scan-bucket g bl w bkt k ti ep nxt t found))
+          ((sig-eq? g w (bccl-par bl) k other)
+           (let* ((sn (fx+ (bccl-seen bl) other)) (was-ep (fx= (at w sn) ep))
+                  (tj (at (graph-buf g) (fx+ (graph-app-id g) other)))
+                  ((w1 !i32-vec) (bcc-enqueue bl w ti tj)))
+             (if was-ep w1
+               (bcc-scan-bucket g bl (put w1 sn ep) bkt k ti ep nxt seen-self t))))
+          (t (bcc-scan-bucket g bl w bkt k ti ep nxt seen-self found))))))
+
+  ;; Rehashes application k once per class-merge epoch, linking it to all congruent bucket entries or inserting k.
+  (def- bcc-rehash-app ((g Graph) (bl BccL) (w !i32-vec) (k i64)) -> !i32-vec
+    (let ((ep (at w 4)) (sn (fx+ (bccl-seen bl) k)))
+      (if (or (not (fx= (at w 3) 0)) (fx= (at w sn) ep)) w
+        (let* ((par (bccl-par bl)) (bkt (fxand (app-hash g w par k) (graph-ht-mask g)))
+               (ti (at (graph-buf g) (fx+ (graph-app-id g) k)))
+               (head (at w (fx+ (bccl-ht-head bl) bkt))))
+          (bcc-scan-bucket g bl (put w sn ep) bkt k ti ep head nil nil)))))
+
+  ;; Rehashes every application term in the use-list of element x.
+  (def- bcc-rehash-uses ((g Graph) (bl BccL) (w !i32-vec) (u i64)) -> !i32-vec
+    (if (fx< u 0) w
+      (let ((gb (graph-buf g)))
+        (bcc-rehash-uses g bl (bcc-rehash-app g bl w (at gb (fx+ (graph-use-app g) u)))
+          (at gb (fx+ (graph-use-next g) u))))))
+
+  ;; Walks every element of the merged smaller class and rehashes all incident applications.
+  (def- bcc-rehash-class ((g Graph) (bl BccL) (w !i32-vec) (x i64)) -> !i32-vec
+    (if (fx< x 0) w
+      (let ((nxt (at w (fx+ (bccl-c-next bl) x))) (u (at (graph-buf g) (fx+ (graph-use-head g) x))))
+        (bcc-rehash-class g bl (bcc-rehash-uses g bl w u) nxt))))
+
+  ;; Drains the congruence merge queue in the backtrackable union-find.
+  (def- bcc-drain ((g Graph) (bl BccL) (w !i32-vec) (qhead i64)) -> !i32-vec
+    (if (fx>= qhead (at w 2)) w
+      (let* ((par (bccl-par bl)) (a (at w (fx+ (bccl-q-a bl) qhead))) (c (at w (fx+ (bccl-q-b bl) qhead)))
+             (ra0 (uf-root w par a)) (rb0 (uf-root w par c)))
+        (if (fx= ra0 rb0) (bcc-drain g bl w (fx+ qhead 1))
+          (let* ((sz (bccl-sz bl)) (sa (at w (fx+ sz ra0))) (sb (at w (fx+ sz rb0)))
+                 (ra (if (fx< sa sb) rb0 ra0)) (rb (if (fx< sa sb) ra0 rb0))
+                 (cn (bccl-c-next bl)) (ct (bccl-c-tail bl)) (old-tail (at w (fx+ ct ra)))
+                 (rb-tail (at w (fx+ ct rb))) (ut (at w 0)) (tb (fx+ (bccl-tr-buf bl) ut))
+                 ((w1 !i32-vec) (put (put (put (put w tb ra) (fx+ tb 1) rb) (fx+ tb 2) old-tail) 0 (fx+ ut 3)))
+                 (ep1 (fx+ (at w1 4) 1))
+                 ((w2 !i32-vec) (put (put (put (put (put w1 (fx+ par rb) ra) (fx+ sz ra) (fx+ sa sb))
+                                                 (fx+ cn old-tail) rb) (fx+ ct ra) rb-tail) 4 ep1)))
+            (bcc-drain g bl (bcc-rehash-class g bl w2 rb) (fx+ qhead 1)))))))
+
+  ;; Merges one equality edge (a, c) and saturates all induced congruences incrementally.
+  (def- bcc-merge ((g Graph) (bl BccL) (w !i32-vec) (a i64) (c i64)) -> !i32-vec
+    (if (fx= (uf-root w (bccl-par bl) a) (uf-root w (bccl-par bl) c)) w
+      (bcc-drain g bl (put (put (put w (bccl-q-a bl) a) (bccl-q-b bl) c) 2 1) 0)))
+
+  ;; Unwinds hash-table insertions back to saved-htop in O(1) per entry.
+  (def- bcc-undo-ht ((bl BccL) (w !i32-vec) (cur i64) (target i64)) -> !i32-vec
+    (if (fx<= cur target) (put w 1 target)
+      (let* ((idx (fx- cur 1)) (bkt (at w (fx+ (bccl-ht-bkt bl) idx)))
+             (prev (at w (fx+ (bccl-ht-prev bl) idx))))
+        (bcc-undo-ht bl (put w (fx+ (bccl-ht-head bl) bkt) prev) idx target))))
+
+  ;; Unwinds union-find merges and class splices back to saved-utop in O(1) per merge.
+  (def- bcc-undo-uf ((bl BccL) (w !i32-vec) (cur i64) (target i64)) -> !i32-vec
+    (if (fx<= cur target) (put w 0 target)
+      (let* ((u (fx- cur 3)) (tb (fx+ (bccl-tr-buf bl) u))
+             (ra (at w tb)) (rb (at w (fx+ tb 1))) (ot (at w (fx+ tb 2)))
+             (sz (bccl-sz bl)) (nsz (fx- (at w (fx+ sz ra)) (at w (fx+ sz rb)))))
+        (bcc-undo-uf bl (put (put (put (put w (fx+ (bccl-par bl) rb) rb) (fx+ sz ra) nsz)
+                               (fx+ (bccl-c-next bl) ot) -1) (fx+ (bccl-c-tail bl) ra) ot) u target))))
+
+  ;; Restores a backtrackable congruence closure checkpoint in time proportional to changes made.
+  (def- bcc-restore ((bl BccL) (w !i32-vec) (saved-utop i64) (saved-htop i64)) -> !i32-vec
+    (let* ((cur-h (at w 1)) (cur-u (at w 0)) ((w1 !i32-vec) (bcc-undo-ht bl w cur-h saved-htop)))
+      (bcc-undo-uf bl w1 cur-u saved-utop)))
+
+  ;; Inserts all m applications into the initial empty backtrackable signature table.
+  (def- bcc-seed-apps ((g Graph) (bl BccL) (w !i32-vec) (k i64) (m i64)) -> !i32-vec
+    (if (fx>= k m) w
+      (let (((w1 !i32-vec) (bcc-rehash-app g bl (put w 2 0) k)))
+        (bcc-seed-apps g bl (if (fx> (at w1 2) 0) (bcc-drain g bl w1 0) w1) (fx+ k 1) m))))
+
+  ;; Merges premise slice ants[out-b + lo .. out-b + hi) into the backtrackable closure state.
+  (def- bcc-merge-range ((g Graph) (bl BccL) (ants i32-vec) (ab i64) (eab i32-vec) (eqc i64)
+                         (w !i32-vec) (lo i64) (hi i64)) -> !i32-vec
+    (if (fx>= lo hi) w
+      (let ((pidx (at ants (fx+ ab lo))))
+        (bcc-merge-range g bl ants ab eab eqc (bcc-merge g bl w (at eab pidx) (at eab (fx+ eqc pidx)))
+          (fx+ lo 1) hi))))
+
+  ;; Merges only premises recorded as kept in kept[lo..hi) into the backtrackable closure state.
+  (def- bcc-merge-kept ((g Graph) (bl BccL) (eab i32-vec) (eqc i64) (w !i32-vec) (lo i64) (hi i64)) -> !i32-vec
+    (if (fx>= lo hi) w
+      (let ((pidx (at w (fx+ (bccl-kept bl) lo))))
+        (bcc-merge-kept g bl eab eqc
+          (if (fx>= pidx 0) (bcc-merge g bl w (at eab pidx) (at eab (fx+ eqc pidx))) w) (fx+ lo 1) hi))))
+
+  ;; Binary divide-and-conquer deletion: visits leaves left-to-right with exact same state as naive deletion.
+  (def- minimize-dc ((g Graph) (bl BccL) (ants i32-vec) (ab i64) (eab i32-vec) (eqc i64)
+                     (ba i64) (bb i64) (w !i32-vec) (lo i64) (hi i64)) -> !i32-vec
+    (if (fx= (fx+ lo 1) hi)
+      (let ((v (if (fx= (uf-root w (bccl-par bl) ba) (uf-root w (bccl-par bl) bb)) -1 (at ants (fx+ ab lo)))))
+        (put w (fx+ (bccl-kept bl) lo) v))
+      (let* ((mid (fxshr (fx+ lo hi) 1)) (ut (at w 0)) (ht (at w 1))
+             ((w1 !i32-vec) (bcc-merge-range g bl ants ab eab eqc w mid hi))
+             ((w2 !i32-vec) (minimize-dc g bl ants ab eab eqc ba bb w1 lo mid))
+             ((w3 !i32-vec) (bcc-restore bl w2 ut ht))
+             ((w4 !i32-vec) (bcc-merge-kept g bl eab eqc w3 lo mid))
+             ((w5 !i32-vec) (minimize-dc g bl ants ab eab eqc ba bb w4 mid hi)))
+        (bcc-restore bl w5 ut ht))))
+
+  ;; Collects kept premise reasons in left-to-right cons order, matching naive deletion output order.
+  (def- gather-kept ((w &i32-vec) (kp i64) (er i64-vec) (i i64) (kcnt i64) (out (list int))) -> (list int)
+    (if (fx>= i kcnt) out
+      (let ((pidx (at w (fx+ kp i))))
+        (gather-kept w kp er (fx+ i 1) kcnt (if (fx>= pidx 0) (cons (at er pidx) out) out)))))
+
+  ;; Computes ceil(log2(max(n, 2))) + 1 to bound class-doubling hash insertions tightly.
+  (def- ilog2-bound ((n i64) (acc i64)) -> i64
+    (if (fx<= n 1) (fx+ acc 1) (ilog2-bound (fxshr n 1) (fx+ acc 1))))
+
+  ;; Initializes the single-arena backtrackable engine and extracts the exact subset-minimal core.
+  (def- minimize-conflict ((g Graph) (ants i32-vec) (ab i64) (kcnt i64) (eab i32-vec) (eqc i64)
+                           (er i64-vec) (bad Premise)) -> (r/Result EufAnswer str)
+    (let* ((n (graph-n g))
+           (m (graph-m g))
+           (ba (premise-a bad))
+           (bb (premise-b bad))
+           (base-out (list (premise-reason bad))))
+      (if (fx= kcnt 0)
+        (if (fx= ba bb) (r/Ok (EufConflict base-out)) (r/Err "EUF: proof replay failed"))
+        (let* ((hcap (fx+ (fx+ m 64) (fx* (ilog2-bound n 0) (graph-total-args g))))
+               (qcap (fx+ (fxshl hcap 1) (fxshl m 2)))
+               (ht-cap (fx+ (graph-ht-mask g) 1))
+               (par 8)
+               (sz (fx+ par n))
+               (cn (fx+ sz n))
+               (ct (fx+ cn n))
+               (tb (fx+ ct n))
+               (hth (fx+ tb (fx* 3 n)))
+               (htb (fx+ hth ht-cap))
+               (hta (fx+ htb hcap))
+               (htp (fx+ hta hcap))
+               (sn (fx+ htp hcap))
+               (qa (fx+ sn m))
+               (qb (fx+ qa qcap))
+               (kp (fx+ qb qcap))
+               (tot (fx+ kp kcnt))
+               (bl (make-bccl n par sz cn ct tb hth htb hta htp sn qa qb qcap kp))
+               ((w0 !i32-vec) (put (fill-iota (i32-vec-make tot 0) par 0 n) 4 1))
+               ((w1 !i32-vec) (fill-const w0 sz (fx+ sz n) 1))
+               ((w2 !i32-vec) (fill-const w1 cn (fx+ cn n) -1))
+               ((w3 !i32-vec) (fill-iota w2 ct 0 n))
+               ((w4 !i32-vec) (fill-const w3 hth (fx+ hth ht-cap) -1))
+               ((w5 !i32-vec) (fill-const w4 kp tot -1))
+               ((w6 !i32-vec) (bcc-seed-apps g bl w5 0 m))
+               ((w7 !i32-vec) (minimize-dc g bl ants ab eab eqc ba bb w6 0 kcnt))
+               ((w8 !i32-vec) (bcc-merge-kept g bl eab eqc w7 0 kcnt)))
+          (cond
+            ((not (fx= (at w8 3) 0)) (r/Err "EUF: closure work limit"))
+            ((fx= (uf-root w8 par ba) (uf-root w8 par bb))
+             (r/Ok (EufConflict (gather-kept w8 kp er 0 kcnt base-out))))
+            (t (r/Err "EUF: proof replay failed")))))))
+
+  ;; Checks a closed flat union-find and minimizes a subset-minimal core on conflict.
+  (def- finish-check ((e Euf) (g Graph) (ml MainL) (mw !i32-vec) (eab i32-vec) (er i64-vec)) -> (r/Result EufAnswer str)
+    (let* ((err (at mw 3)) (par (mainl-par ml)))
+      (cond
+        ((fx= err 1) (r/Err "EUF: proof storage limit"))
+        ((fx= err 2) (r/Err "EUF: premise limit"))
+        ((fx= err 3) (r/Err "EUF: closure work limit"))
+        (t (let ((bad (find-contradicted mw par (euf-neqs e))))
+             (if (null bad) (r/Ok (EufModel (extract-classes mw par 0 (graph-n g) (vec-make (graph-n g) 0))))
+               (let* ((x (car bad))
+                      ((mw2 !i32-vec) (path-pid ml (put mw 4 -1) (premise-a x) (premise-b x)))
+                      (why (at mw2 4)) (pt2 (at mw2 0)) (eqc (euf-eq-count e))
+                      (seen-b 1) (stk-b (fx+ seen-b (fx+ pt2 1))) (out-b (fx+ stk-b (fx+ pt2 2)))
+                      (tot (fx+ out-b (if (fx> eqc 0) eqc 1)))
+                      ((abuf0 !i32-vec) (put (i32-vec-make tot 0) stk-b why))
+                      ((abuf1 !i32-vec) (collect-ants mw2 (mainl-pl ml) (mainl-pr ml) abuf0 seen-b stk-b out-b
+                                          (if (fx< why 0) 0 1) 0))
+                      (acnt (at abuf1 0))
+                      (ants (if (fx> acnt 1) (reverse-slice abuf1 out-b 0 (fx- acnt 1)) abuf1)))
+                 (minimize-conflict g ants out-b acnt eab eqc er x))))))))
+
+  ;; Runs the flat main closure with the requested proof-table capacity. The closure never lets the proof top pass
+  ;; pcap, and each table has 32 slots past pcap, so the final conflict path (at most 28 joins: union by size keeps
+  ;; the forest of at most 16384 terms 14 deep) always fits.
+  (def- run-main ((e Euf) (g Graph) (eab i32-vec) (er i64-vec) (pcap i64)) -> (r/Result EufAnswer str)
+    (let* ((n (graph-n g)) (eqc (euf-eq-count e)) (ht-cap (fx+ (graph-ht-mask g) 1))
+           (par 8) (sz (fx+ par n)) (ep (fx+ sz n)) (ht-e (fx+ ep n)) (ht-t (fx+ ht-e ht-cap))
+           (pl (fx+ ht-t ht-cap)) (pr (fx+ pl (fx+ pcap 32))) (tot (fx+ pr (fx+ pcap 32)))
+           (ml (make-mainl n par sz ep ht-e ht-t pl pr pcap))
+           ((w0 !i32-vec) (fill-iota (i32-vec-make tot 0) par 0 n))
+           ((w1 !i32-vec) (fill-const w0 sz (fx+ sz n) 1))
+           ((w2 !i32-vec) (fill-const w1 ep (fx+ ep n) -1))
+           ((w3 !i32-vec) (apply-eqs-main ml eab 0 eqc w2))
+           ((w4 !i32-vec) (close-main g ml (euf-weight e) 12000000 w3)))
+      (if (and (fx< pcap 262144) (or (fx= (at w4 3) 1) (fx= (at w4 3) 2)))
+        (run-main e g eab er 262144)
+        (finish-check e g ml w4 eab er))))
+
+  ;; Decides all posted premises without materializing a separate public snapshot.
+  (def euf-check ((e Euf)) -> (r/Result EufAnswer str)
+    (let ((n (euf-n e)) (eqc (euf-eq-count e)))
+      (if (and (fx= n 0) (null (euf-neqs e))) (r/Ok (EufModel (vec)))
+        (let* ((g (build-graph e))
+               (eab (fill-eq-ab (euf-eqs e) (fx- eqc 1) eqc (i32-vec-make (fx* 2 eqc) 0)))
+               (er (fill-eq-r (euf-eqs e) (fx- eqc 1) (i64-vec-make eqc 0)))
+               (pcap0 (fx+ 512 (fx* 4 (fx+ (fx+ n eqc) (graph-total-args g)))))
+               (pcap (if (fx> pcap0 262144) 262144 pcap0)))
+          (run-main e g eab er pcap)))))
+
+  ;; Checks a posted assertion and returns both the immutable snapshot and its decision.
+  (def- checked-state ((posted (r/Result Euf str))) -> (r/Result (pair Euf EufAnswer) str)
+    (match posted
+      ((r/Err why) (r/Err why))
+      ((r/Ok e)
+       (match (euf-check e)
+         ((r/Err why) (r/Err why))
+         ((r/Ok out) (r/Ok (cons e out)))))))
+
+  ;; Posts an equality and runs congruence closure, immediately detecting any resulting disequality conflict.
+  (def euf-assert-eq ((e Euf) (a int) (b int) (reason int)) -> (r/Result (pair Euf EufAnswer) str)
+    (checked-state (euf-post-eq e a b reason)))
+
+  ;; Posts a disequality and runs congruence closure, immediately explaining any already implied equality.
+  (def euf-assert-neq ((e Euf) (a int) (b int) (reason int)) -> (r/Result (pair Euf EufAnswer) str)
+    (checked-state (euf-post-neq e a b reason))))

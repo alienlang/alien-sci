@@ -1,4 +1,4 @@
-"""Reproduce the correlated-box and regular EVT pins in exp_dist_copula_test.aln.
+"""Reproduce the correlated-box and regular EVT pins in dist_copula_test.aln.
 
 Optional reference only: NumPy and SciPy are not required by the Alien tests.
 The normal boxes are independent conditional on a shared N(0,1) score. The

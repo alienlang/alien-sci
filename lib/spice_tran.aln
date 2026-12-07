@@ -1,0 +1,105 @@
+;;; Pure fixed-grid transient simulation with backward Euler and trapezoidal companions.
+(module spice_tran
+  (import result :as r)
+  (import spice_netlist :as nl)
+  (import spice_dc :as dc)
+  (export SpiceSample spicesample-time spicesample-op spice-transient)
+
+  ;; Each sample contains the exact grid time, node voltages, branch currents and residual certificate.
+  (struct SpiceSample (time f64) (op dc/SpiceOp))
+
+  ;; Frozen integration metadata plus precomputed layout reused on every time step.
+  (struct Integration (c nl/SpiceCircuit) (limits nl/SpiceLimits) (layout nl/SpiceLayout) (stop f64) (dt f64)
+                      (method sym) (uic bool) (steps int))
+
+  ;; Body-only inline finiteness check avoiding cross-module boxing in transient inner loops.
+  (defmacro fin-v (x) `(f64= (f64- ,x ,x) 0.0))
+
+  ;; Narrows only within the fixnum domain; rejects boxed selectors before arithmetic.
+  (def- lane ((x int)) -> i64 (if (fixnump x) x -1))
+
+  ;; Validates a packed initial condition before it is sent to the companion equations.
+  (def- finite-state ((x f64-vec) (i i64) (n i64)) -> bool
+    (or (fx>= i n)
+      (let ((v (f64-vec-ref x i))) (and (fin-v v) (finite-state x (fx+ i 1) n)))))
+
+  ;; Reads a previous terminal voltage difference from validated node indices.
+  (def- difference ((x f64-vec) (d nl/SpiceDevice)) -> f64
+    (f64- (f64-vec-ref x (lane (nl/spicedevice-p d))) (f64-vec-ref x (lane (nl/spicedevice-n d)))))
+
+  ;; Records the current actually delivered by each capacitor companion, in the same sign convention as DC.
+  (def- cap-history ((a (vec nl/SpiceDevice)) (x0 f64-vec) (x1 f64-vec) (old f64-vec)
+                     (dt f64) (trap bool) (i i64) (out !f64-vec)) -> (r/Result f64-vec str)
+    (if (fx>= i (len a)) (r/Ok out)
+      (let ((d (at a i)))
+        (if (not (eq (nl/spicedevice-kind d) 'c)) (cap-history a x0 x1 old dt trap (fx+ i 1) out)
+          (let* ((c (f64-vec-ref (nl/spicedevice-params d) 0))
+                 (g (f64/ (f64* (if trap 2.0 1.0) c) dt))
+                 (i0 (if trap (f64-vec-ref old i) 0.0))
+                 (value (if (f64= c 0.0) 0.0 (f64- (f64* g (f64- (difference x1 d) (difference x0 d))) i0))))
+            (if (fin-v value)
+              (cap-history a x0 x1 old dt trap (fx+ i 1) (f64-vec-set out i value))
+              (r/Err "spice: non-finite capacitor current")))))))
+
+  ;; Accepts only strictly advancing times and stores no partial trace when a solve fails, reusing the frozen layout.
+  (def- march ((plan Integration) (i i64) (tm0 f64) (x0 f64-vec) (history f64-vec) (out (!vec SpiceSample)))
+      -> (r/Result (vec SpiceSample) str)
+    (let ((n (lane (integration-steps plan))))
+      (if (fx> i n) (r/Ok out)
+        (let* ((tm (if (fx= i n) (integration-stop plan) (f64* (integration-dt plan) (f64 i))))
+               (dt (f64- tm tm0)) (c (integration-c plan))
+               (trap (and (eq (integration-method plan) 'trap) (not (and (integration-uic plan) (fx= i 1))))))
+          (if (not (f64> dt 0.0)) (r/Err "spice: transient time grid did not advance")
+            (match (dc/spice-step-with-layout c (integration-layout plan)
+                     (dc/make-spicestep tm dt (if trap 'trap 'be) x0 history))
+              ((r/Err e) (r/Err (cat e " at t=" (str tm))))
+              ((r/Ok op)
+               (let ((x1 (dc/spiceop-solution op)) (ds (nl/spicecircuit-devices c)))
+                 (if (and (eq (integration-method plan) 'trap) (fx< i n))
+                   (match (cap-history ds x0 x1 history dt trap 0 (f64-vec-make (len ds) 0.0))
+                     ((r/Err e) (r/Err e))
+                     ((r/Ok h) (march plan (fx+ i 1) tm x1 h (put out i (make-spicesample tm op)))))
+                   (march plan (fx+ i 1) tm x1 history (put out i (make-spicesample tm op))))))))))))
+
+  ;; Records the unmodified start state; a UIC sample is not a solved operating point.
+  (def- begin-run ((plan Integration) (x f64-vec) (op dc/SpiceOp)) -> (r/Result (vec SpiceSample) str)
+    (march plan 1 0.0 x (f64-vec-make (len (nl/spicecircuit-devices (integration-c plan))) 0.0)
+      (vec-make (fx+ 1 (lane (integration-steps plan))) (make-spicesample 0.0 op))))
+
+  ;; Snaps near-multiples before checking the integer step budget, avoiding roundoff-sized companion steps.
+  (def- step-count ((stop f64) (dt f64) (budget i64)) -> i64
+    (let ((q (f64/ stop dt)))
+      (if (or (not (fin-v q)) (f64> q (f64 (fx+ budget 1)))) -1
+        (let* ((k (f64->int q)) (sliver (f64- stop (f64* (f64 k) dt)))
+               (n (if (or (fx= k 0) (f64> sliver (f64* 1e-12 dt))) (fx+ k 1) k)))
+          (if (fx> n budget) -1 n)))))
+
+  ;; Selects a calculated bias or a full user state; UIC uses a BE startup before trapezoidal history exists.
+  (def- init-run ((plan Integration) (size i64) (initial (? f64-vec))) -> (r/Result (vec SpiceSample) str)
+    (if initial
+      (if (and (fx= (f64-vec-len initial) size) (f64= (f64-vec-ref initial 0) 0.0) (finite-state initial 0 size))
+        (begin-run plan initial (dc/make-spiceop initial 0.0 0.0))
+        (r/Err "spice: bad UIC state"))
+      (match (dc/spice-transient-bias (integration-c plan) (integration-limits plan))
+        ((r/Err e) (r/Err e))
+        ((r/Ok op) (begin-run plan (dc/spiceop-solution op) op)))))
+
+  ;; Computes a fixed-step trace through stop (with a shortened final step), checking all output sizes first.
+  (def spice-transient ((c nl/SpiceCircuit) (limits nl/SpiceLimits) (stop f64) (dt f64) (method sym)
+                        (max-steps int) (initial (? f64-vec))) -> (r/Result (vec SpiceSample) str)
+    (cond
+      ((not (and (nl/spice-check-limits limits) (fixnump max-steps) (> max-steps 0)
+              (< max-steps (nl/spicelimits-samples limits)) (fin-v stop) (f64> stop 0.0)
+              (fin-v dt) (f64> dt 0.0) (case method ((be trap) t) (else nil))))
+       (r/Err "spice: bad transient bounds or method"))
+      (t
+       (let ((steps (step-count stop dt (lane max-steps))))
+         (if (or (fx< steps 1) (fx> steps (lane max-steps))) (r/Err "spice: transient step budget exceeded")
+           (match (nl/spice-layout c limits nil)
+             ((r/Err e) (r/Err e))
+             ((r/Ok l)
+              (let ((n (lane (nl/spicelayout-size l))))
+                (if (fx> (fx+ steps 1) (fx/ (lane (nl/spicelimits-cells limits)) n))
+                  (r/Err "spice: transient storage exceeds limit")
+                  (init-run (make-integration c limits l stop dt method (if initial t nil) steps) n initial))))))))))
+)

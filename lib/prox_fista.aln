@@ -1,0 +1,275 @@
+;;; First-order composite least-squares solvers with monotone step backtracking.
+(module prox_fista
+  (export FistaFit fistafit-x fistafit-iterations fistafit-restarts fistafit-step fistafit-residual fistafit-relative
+          fistafit-matrix-scale prox-fista-lasso prox-fista-group-lasso prox-fista-nnls prox-fista-svt-complete prox-lasso-fixed)
+  (import result :as r)
+  (import prox_ops :as p)
+  (import mesh_core :as mc)
+
+  ;; Use scalar binary64 comparisons in the deterministic reductions.
+  (def- f64abs ((a f64)) -> f64 (if (f64< a 0.0) (f64- 0.0 a) a))
+
+  ;; Return the larger numeric argument.
+  (def- f64max ((a f64) (b f64)) -> f64 (if (f64> a b) a b))
+
+  ;; Step and raw residual use normalized objective units; the recorded divisor recovers input units.
+  (struct FistaFit (x f64-vec) (iterations int) (restarts int) (step f64) (residual f64) (relative f64) (matrix-scale f64))
+
+  ;; Private model: dense least squares or the diagonal observation mask for matrix completion.
+  (struct Model (a f64-vec) (at f64-vec) (b f64-vec) (mask u8-vec) (groups i64-vec) (rows i64) (cols i64)
+    (kind sym) (penalty f64) (limits p/ProxLimits) (divisor f64))
+
+  ;; Checked entry points convert the validated wire representation to the model policy type.
+  (def- (cast lim) ((l lim)) -> p/ProxLimits
+    (let ((k 1)) (vec-ref (vec 0 l) k)))
+
+  ;; Pack the transpose once so both matvecs visit contiguous rows in deterministic order.
+  (def- transpose ((a f64-vec) (rows i64) (cols i64) (i i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i (f64-vec-len a)) out
+      (transpose a rows cols (fx+ i 1)
+                 (f64-vec-set out i (f64-vec-ref a (fx+ (fx* (fxmod i rows) cols) (fx/ i rows)))))))
+
+  ;; Scalar accumulation deliberately avoids backend-dependent fused reductions.
+  (def- row-dot ((a f64-vec) (x f64-vec) (base i64) (i i64) (n i64) (s f64)) -> f64
+    (if (fx= i n) s
+      (row-dot a x base (fx+ i 1) n (f64+ s (f64* (f64-vec-ref a (fx+ base i)) (f64-vec-ref x i))))))
+
+  ;; Row i of Ax - b (or of Ax when b is empty).
+  (defmacro residual (b i dot) `(if (fx= (f64-vec-len ,b) 0) ,dot (f64- ,dot (f64-vec-ref ,b ,i))))
+
+  ;; Rows r..r+3 of Ax - b in one sweep: four independent chains, each accumulated in `row-dot`'s order, so their
+  ;; latencies overlap and every x lane is read once; the four residuals are stored at the end.
+  (def- row-dot4 ((a f64-vec) (x f64-vec) (b f64-vec) (r i64) (n i64) (k i64) (s0 f64) (s1 f64) (s2 f64) (s3 f64)
+                  (out !f64-vec)) -> !f64-vec
+    (if (fx>= k n)
+      (let (((o !f64-vec) (f64-vec-set (f64-vec-set out r (residual b r s0)) (fx+ r 1) (residual b (fx+ r 1) s1))))
+        (f64-vec-set (f64-vec-set o (fx+ r 2) (residual b (fx+ r 2) s2)) (fx+ r 3) (residual b (fx+ r 3) s3)))
+      (let ((xk (f64-vec-ref x k)) (q (fx+ (fx* r n) k)))
+        (row-dot4 a x b r n (fx+ k 1)
+                  (f64+ s0 (f64* (f64-vec-ref a q) xk))
+                  (f64+ s1 (f64* (f64-vec-ref a (fx+ q n)) xk))
+                  (f64+ s2 (f64* (f64-vec-ref a (fx+ q (fx* 2 n))) xk))
+                  (f64+ s3 (f64* (f64-vec-ref a (fx+ q (fx* 3 n))) xk)) out))))
+
+  ;; Form Ax-b, or just Ax when b is empty (used by the quadratic line search), four rows per sweep.
+  (def- dense-mul ((a f64-vec) (x f64-vec) (b f64-vec) (n i64) (i i64) (out !f64-vec)) -> f64-vec
+    (let ((rows (f64-vec-len out)))
+      (cond
+        ((fx>= i rows) out)
+        ((fx<= (fx+ i 4) rows) (dense-mul a x b n (fx+ i 4) (row-dot4 a x b i n 0 0.0 0.0 0.0 0.0 out)))
+        (t (let ((dot (row-dot a x (fx* i n) 0 n 0.0)))
+             (dense-mul a x b n (fx+ i 1) (f64-vec-set out i (residual b i dot))))))))
+
+  ;; Observe only the entries selected by nonzero bytes.
+  (def- masked ((x f64-vec) (b f64-vec) (mask u8-vec) (i i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i (f64-vec-len x)) out
+      (let ((v (if (fx= (u8-vec-ref mask i) 0) 0.0
+                 (f64- (f64-vec-ref x i) (if (fx= (f64-vec-len b) 0) 0.0 (f64-vec-ref b i))))))
+        (masked x b mask (fx+ i 1) (f64-vec-set out i v)))))
+
+  ;; Completion's decision dimension is the number of matrix entries, not its column count.
+  (def- dimension ((m Model)) -> i64
+    (if (eq (model-kind m) 'svt) (f64-vec-len (model-b m)) (model-cols m)))
+
+  ;; Evaluate the exact smooth gradient in the chosen floating-point coordinates.
+  (def- gradient ((m Model) (x f64-vec) (empty f64-vec)) -> f64-vec
+    (let ((n (dimension m)))
+      (if (eq (model-kind m) 'svt)
+        (masked x (model-b m) (model-mask m) 0 (f64-vec-make n 0.0))
+        (let* ((rows (model-rows m)) (cols (model-cols m))
+               (e (dense-mul (model-a m) x (model-b m) cols 0 (f64-vec-make rows 0.0))))
+          (dense-mul (model-at m) e empty rows 0 (f64-vec-make n 0.0))))))
+
+  ;; General affine two-vector operation, used by the gradient step and extrapolation.
+  (def- affine ((x f64-vec) (g f64-vec) (s f64) (i i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i (f64-vec-len x)) out
+      (affine x g s (fx+ i 1) (f64-vec-set out i (f64+ (f64-vec-ref x i) (f64* s (f64-vec-ref g i)))))))
+
+  ;; Local difference norms and squared norms use the same deterministic reduction order in every build.
+  (def- norm-inf ((x f64-vec) (i i64) (best f64)) -> f64
+    (if (fx= i (f64-vec-len x)) best
+      (norm-inf x (fx+ i 1) (f64max best (f64abs (f64-vec-ref x i))))))
+
+  ;; Establish a scale-covariant initial step from the largest diagonal of A^T A.
+  (def- diag-max ((a f64-vec) (rows i64) (i i64) (sum f64) (best f64)) -> f64
+    (if (fx= i (f64-vec-len a)) best
+      (let* ((q (f64-vec-ref a i)) (s (f64+ sum (f64* q q))) (j (fx+ i 1)))
+        (if (fx= (fxmod j rows) 0) (diag-max a rows j 0.0 (f64max best s))
+          (diag-max a rows j s best)))))
+
+  ;; Dispatch through the same validated shrinkage maps exposed to callers.
+  (def- proximal ((m Model) (x f64-vec) (step f64)) -> (r/Result f64-vec str)
+    (let ((l (model-limits m)) (pen (f64* step (model-penalty m))))
+      (cond
+        ((not (and (mc/f64-finite? pen) (or (f64> pen 0.0) (f64= (model-penalty m) 0.0))))
+         (r/Err "prox: scaled penalty is not representable"))
+        ((eq (model-kind m) 'svt) (p/prox-nuclear x (model-rows m) (model-cols m) pen l))
+        ((eq (model-kind m) 'group) (p/prox-group-l21 x (model-groups m) pen l))
+        ((eq (model-kind m) 'nnls) (p/proj-box x 0.0 1.7976931348623157e308 l))
+        (t (p/prox-l1 x pen l)))))
+
+  ;; Compute a candidate at the requested step, preserving nonfinite failures as Err.
+  (def- trial ((m Model) (x f64-vec) (g f64-vec) (step f64)) -> (r/Result f64-vec str)
+    (proximal m (affine x g (f64- 0.0 step) 0 (f64-vec-make (dimension m) 0.0)) step))
+
+  ;; For a quadratic, majorization reduces to step * ||A(z-y)||^2 <= ||z-y||^2.
+  (def- majorizes? ((m Model) (x f64-vec) (y f64-vec) (step f64) (empty f64-vec)) -> bool
+    (if (eq (model-kind m) 'svt) t
+      (let* ((dx (affine x y -1.0 0 (f64-vec-make (dimension m) 0.0)))
+             (a (dense-mul (model-a m) dx empty (model-cols m) 0 (f64-vec-make (model-rows m) 0.0)))
+             (xx (row-dot dx dx 0 0 (f64-vec-len dx) 0.0))
+             (ax (f64* step (row-dot a a 0 0 (f64-vec-len a) 0.0))))
+        (and (mc/f64-finite? xx) (mc/f64-finite? ax) (not (f64> ax (f64* 1.000000000000002 xx)))))))
+
+  ;; Halve until the local majorizer holds; exhaustion never masquerades as convergence.
+  (def- backtrack ((m Model) (y f64-vec) (g f64-vec) (step f64) (empty f64-vec) (left i64))
+    -> (r/Result (pair f64-vec f64) str)
+    (if (or (fx= left 0) (not (f64> step 0.0))) (r/Err "prox: FISTA backtracking exhausted")
+      (match (trial m y g step)
+        ((r/Ok x) (if (majorizes? m x y step empty) (r/Ok (cons x step))
+                    (backtrack m y g (f64* 0.5 step) empty (fx- left 1))))
+        ((r/Err e) (if (eq (model-kind m) 'svt) (r/Err e)
+                     (backtrack m y g (f64* 0.5 step) empty (fx- left 1)))))))
+
+  ;; O'Donoghue-Candes criterion: restart if the extrapolation and accepted step disagree.
+  (def- restart-dot ((x f64-vec) (y f64-vec) (z f64-vec) (i i64) (s f64)) -> f64
+    (if (fx= i (f64-vec-len x)) s
+      (let ((a (f64-vec-ref z i)))
+        (restart-dot x y z (fx+ i 1) (f64+ s (f64* (f64- (f64-vec-ref y i) a) (f64- a (f64-vec-ref x i))))))))
+
+  ;; Check the gradient mapping at the accepted point, not the momentum candidate.
+  (def- certificate ((m Model) (x f64-vec) (step f64) (scale f64) (empty f64-vec) (i i64) (restarts i64))
+    -> (r/Result FistaFit str)
+    (match (trial m x (gradient m x empty) step)
+      ((r/Err e) (r/Err e))
+      ((r/Ok z)
+       (let* ((d (affine x z -1.0 0 (f64-vec-make (dimension m) 0.0)))
+              (raw (f64/ (norm-inf d 0 0.0) step)) (rel (if (f64= scale 0.0) raw (f64/ raw scale))))
+         (if (and (mc/f64-finite? raw) (mc/f64-finite? rel)) (r/Ok (make-fistafit x i restarts step raw rel (model-divisor m)))
+           (r/Err "prox: FISTA residual is not representable"))))))
+
+  ;; Extrapolates z + beta (z - x) in one pass, each difference lane formed as affine's z + (-1) x, so no
+  ;; difference vector is allocated.
+  (def- momentum ((z f64-vec) (x f64-vec) (beta f64) (i i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i (f64-vec-len z)) out
+      (let ((zi (f64-vec-ref z i)))
+        (momentum z x beta (fx+ i 1) (f64-vec-set out i (f64+ zi (f64* beta (f64+ zi (f64* -1.0 (f64-vec-ref x i))))))))))
+
+  ;; Starts the next sweep from the accepted point z: plainly after a restart or without acceleration, else from
+  ;; the Nesterov extrapolation with the next momentum parameter.
+  (def- advance ((m Model) (x f64-vec) (z f64-vec) (step f64) (theta f64) (tol f64) (scale f64) (empty f64-vec)
+                 (i i64) (max-steps i64) (nr i64) (accelerated bool) (restart bool)) -> (r/Result FistaFit str)
+    (if (or restart (not accelerated)) (iterate m z z step 1.0 tol scale empty (fx+ i 1) max-steps nr accelerated)
+      (let* ((next (f64* 0.5 (f64+ 1.0 (f64sqrt (f64+ 1.0 (f64* 4.0 (f64* theta theta)))))))
+             (beta (f64/ (f64- theta 1.0) next)))
+        (iterate m z (momentum z x beta 0 (f64-vec-make (dimension m) 0.0)) step next tol scale empty (fx+ i 1)
+                 max-steps nr accelerated))))
+
+  ;; One accelerated sweep and optional certificate; the fixed mode certifies only its last sweep and builds no
+  ;; result before it.
+  (def- iterate ((m Model) (x f64-vec) (y f64-vec) (step f64) (theta f64) (tol f64) (scale f64) (empty f64-vec)
+                  (i i64) (max-steps i64) (restarts i64) (accelerated bool)) -> (r/Result FistaFit str)
+    (match (backtrack m y (gradient m y empty) step empty 64)
+      ((r/Err e) (r/Err e))
+      ((r/Ok trial)
+       (let* ((z (car trial)) (next-step (cdr trial))
+              (restart (and accelerated (f64> (restart-dot x y z 0 0.0) 0.0)))
+              (nr (if restart (fx+ restarts 1) restarts)) (fixed (f64= tol 0.0)))
+         (if (and fixed (fx< i max-steps)) (advance m x z next-step theta tol scale empty i max-steps nr accelerated restart)
+           (match (certificate m z next-step scale empty i nr)
+             ((r/Err e) (r/Err e))
+             ((r/Ok f)
+              (cond
+                ((or (and fixed (fx= i max-steps)) (and (not fixed) (f64< (fistafit-relative f) tol))) (r/Ok f))
+                ((fx= i max-steps) (r/Err "prox: FISTA tolerance not reached"))
+                (t (advance m x z next-step theta tol scale empty i max-steps nr accelerated restart))))))))))
+
+  ;; Initialize with zero and normalize the certificate by the gradient at zero or the penalty.
+  (def- solve ((m Model) (tol f64) (steps i64) (accelerated bool)) -> (r/Result FistaFit str)
+    (let* ((empty (f64-vec-make 0 0.0)) (zero (f64-vec-make (dimension m) 0.0)) (g0 (gradient m zero empty))
+           (scale (f64max (model-penalty m) (norm-inf g0 0 0.0)))
+           (d (if (eq (model-kind m) 'svt) 1.0 (diag-max (model-at m) (model-rows m) 0 0.0 0.0)))
+           (step (if (f64= d 0.0) 1.0 (f64/ 1.0 d))))
+      (if (and (mc/f64-vec-all-finite? g0) (mc/f64-finite? step) (f64> step 0.0))
+        (iterate m zero zero step 1.0 tol scale empty 1 steps 0 accelerated)
+        (r/Err "prox: nonrepresentable least-squares scale"))))
+
+  ;; Divide directly, not by a reciprocal that can overflow with a subnormal divisor.
+  (def- divide-lanes ((x f64-vec) (d f64) (i i64) (out !f64-vec)) -> (r/Result f64-vec str)
+    (if (fx= i (f64-vec-len x)) (r/Ok out)
+      (let* ((v (f64-vec-ref x i)) (q (f64/ v d)))
+        (if (and (mc/f64-finite? q) (or (not (f64= q 0.0)) (f64= v 0.0)))
+          (divide-lanes x d (fx+ i 1) (f64-vec-set out i q))
+          (r/Err "prox: nonrepresentable least-squares scale")))))
+
+  ;; Do not allocate a redundant copy at unit scale.
+  (def- normalize ((x f64-vec) (d f64)) -> (r/Result f64-vec str)
+    (if (f64= d 1.0) (r/Ok x)
+      (divide-lanes x d 0 (f64-vec-make (f64-vec-len x) 0.0))))
+
+  ;; Density scaling preserves x while avoiding underflow in the initial column squares and A^T b.
+  (def- normalized-dense ((a f64-vec) (b f64-vec) (rows i64) (cols i64) (groups i64-vec) (kind sym) (penalty f64)
+                           (tol f64) (steps i64) (l p/ProxLimits) (accelerated bool)) -> (r/Result FistaFit str)
+    (let* ((max-entry (norm-inf a 0 0.0)) (d (if (f64= max-entry 0.0) 1.0 max-entry))
+           (scaled-penalty (f64/ (f64/ penalty d) d)))
+      (cond
+        ((not (and (mc/f64-finite? scaled-penalty) (or (f64> scaled-penalty 0.0) (f64= penalty 0.0))))
+         (r/Err "prox: nonrepresentable least-squares scale"))
+        (t (match (normalize a d)
+             ((r/Err e) (r/Err e))
+             ((r/Ok a1)
+              (match (normalize b d)
+                ((r/Err e) (r/Err e))
+                ((r/Ok b1)
+                 (let ((at (transpose a1 rows cols 0 (f64-vec-make (f64-vec-len a1) 0.0))))
+                   (solve (make-model a1 at b1 (u8-vec-make 0 0) groups rows cols kind scaled-penalty l d)
+                          tol steps accelerated))))))))))
+
+  ;; Check all scalar, shape, and group arguments before any workspace allocation.
+  (def- (dense lim) ((a f64-vec) (b f64-vec) (rows i64) (cols i64) (groups i64-vec) (kind sym) (penalty f64)
+                (tol f64) (steps i64) (l lim) (accelerated bool)) -> (r/Result FistaFit str)
+    (if (and (p/prox-shape-valid? rows cols l) (p/prox-iterations-valid? steps l)
+             (fx= (f64-vec-len a) (fx* rows cols)) (fx= (f64-vec-len b) rows)
+             (mc/f64-finite? penalty) (not (f64< penalty 0.0)) (mc/f64-finite? tol) (not (f64< tol 0.0))
+             (or (not (eq kind 'group)) (p/prox-groups-valid? groups cols l))
+             (mc/f64-vec-all-finite? a) (mc/f64-vec-all-finite? b))
+      (let (((checked p/ProxLimits) (cast l)))
+        (normalized-dense a b rows cols groups kind penalty tol steps checked accelerated))
+      (r/Err "prox: invalid least-squares input")))
+
+  ;; Certify the l1-regularized least-squares solution to a positive relative tolerance.
+  (def (prox-fista-lasso lim) ((a f64-vec) (b f64-vec) (rows int) (cols int) (lambda f64) (tol f64) (steps int) (l lim))
+    -> (r/Result FistaFit str)
+    (if (and (fixnump rows) (fixnump cols) (fixnump steps) (f64> tol 0.0))
+      (dense a b rows cols (i64-vec-make 0 0) 'lasso lambda tol steps l t)
+      (r/Err "prox: invalid LASSO dimensions or tolerance")))
+
+  ;; Fixed-sweep comparison with FISTA (t) or ISTA (nil); residual is diagnostic, not a pass threshold.
+  (def (prox-lasso-fixed lim) ((a f64-vec) (b f64-vec) (rows int) (cols int) (lambda f64) (steps int) (accelerated bool) (l lim))
+    -> (r/Result FistaFit str)
+    (if (and (fixnump rows) (fixnump cols) (fixnump steps))
+      (dense a b rows cols (i64-vec-make 0 0) 'lasso lambda 0.0 steps l accelerated)
+      (r/Err "prox: invalid LASSO dimensions")))
+
+  ;; Group-regularized least squares with adjacent groups defined by exclusive ends.
+  (def (prox-fista-group-lasso lim) ((a f64-vec) (b f64-vec) (rows int) (cols int) (groups i64-vec) (lambda f64)
+                             (tol f64) (steps int) (l lim)) -> (r/Result FistaFit str)
+    (if (and (fixnump rows) (fixnump cols) (fixnump steps) (f64> tol 0.0))
+      (dense a b rows cols groups 'group lambda tol steps l t) (r/Err "prox: invalid group LASSO dimensions or tolerance")))
+
+  ;; Nonnegative least squares projects each gradient step onto the positive orthant.
+  (def (prox-fista-nnls lim) ((a f64-vec) (b f64-vec) (rows int) (cols int) (tol f64) (steps int) (l lim))
+    -> (r/Result FistaFit str)
+    (if (and (fixnump rows) (fixnump cols) (fixnump steps) (f64> tol 0.0))
+      (dense a b rows cols (i64-vec-make 0 0) 'nnls 0.0 tol steps l t) (r/Err "prox: invalid NNLS dimensions or tolerance")))
+
+  ;; Fit a low-rank row-major matrix to observed entries with a nuclear-norm penalty.
+  (def (prox-fista-svt-complete lim) ((b f64-vec) (mask u8-vec) (rows int) (cols int) (lambda f64) (tol f64) (steps int) (l lim))
+    -> (r/Result FistaFit str)
+    (if (and (fixnump rows) (fixnump cols) (fixnump steps) (p/prox-shape-valid? rows cols l)
+             (p/prox-iterations-valid? steps l) (fx= (f64-vec-len b) (fx* rows cols)) (fx= (u8-vec-len mask) (f64-vec-len b))
+             (let ((n (if (fx< rows cols) rows cols))) (p/prox-shape-valid? (fx+ rows cols) n l))
+             (mc/f64-finite? lambda) (not (f64< lambda 0.0)) (mc/f64-finite? tol) (f64> tol 0.0) (mc/f64-vec-all-finite? b))
+      (let ((empty (f64-vec-make 0 0.0)) ((checked p/ProxLimits) (cast l)))
+        (solve (make-model empty empty b mask (i64-vec-make 0 0) rows cols 'svt lambda checked 1.0) tol steps t))
+      (r/Err "prox: invalid completion input"))))

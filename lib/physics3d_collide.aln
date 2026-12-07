@@ -1,0 +1,652 @@
+;;; Discrete, deterministic contact generation and bounded sweep-and-prune for physics3d.
+(module physics3d_collide
+  (import physics3d_quat :as q)
+  (import result :as r)
+  (export Shape Sphere Box Capsule Plane shape-valid? Collider place collider-shape collider-center collider-orientation
+          Aabb aabb-min aabb-max bounds overlap? Contact contact-point contact-depth Manifold manifold-normal manifold-points collide
+          Physics3dLimits make-physics3dlimits physics3dlimits-bodies physics3dlimits-joints physics3dlimits-pairs
+          physics3dlimits-checks physics3dlimits-iterations limits-valid? p3d-limits p3d-default-limits
+          BroadItem make-broaditem Candidate candidate-a candidate-b candidate-ca candidate-cb broadphase)
+
+  ;; Capsule segment is local Y in [-half, half]; Plane bounds the local negative Y half-space.
+  (data Shape (Sphere (radius f64)) (Box (half q/V3)) (Capsule (radius f64) (half f64)) (Plane))
+
+  ;; Module-private inline unboxed scalar macros avoiding cross-block f64 boxing in sweep and SAT loops.
+  (defmacro fabs (x) `(let ((x# ,x)) (if (f64< x# 0.0) (f64- 0.0 x#) x#)))
+  ;; Inline unboxed minimum.
+  (defmacro fmin (a b) `(let ((a# ,a) (b# ,b)) (if (f64< a# b#) a# b#)))
+  ;; Inline unboxed maximum.
+  (defmacro fmax (a b) `(let ((a# ,a) (b# ,b)) (if (f64> a# b#) a# b#)))
+  ;; Inline unboxed clamp onto [lo, hi].
+  (defmacro fclamp (x lo hi) `(fmin ,hi (fmax ,lo ,x)))
+  ;; Inline unboxed non-strict comparison excluding NaN.
+  (defmacro fle (a b) `(let ((a# ,a) (b# ,b)) (or (f64< a# b#) (f64= a# b#))))
+  ;; Inline unboxed finiteness check.
+  (defmacro ffin? (x) `(let ((x# ,x)) (f64= (f64- x# x#) 0.0)))
+  ;; Module-private unboxed Euclidean inner product of two typed V3 parameters in exact order.
+  (def- vdot ((a q/V3) (b q/V3)) -> f64
+    (f64+ (f64+ (f64* (q/v3-x a) (q/v3-x b)) (f64* (q/v3-y a) (q/v3-y b))) (f64* (q/v3-z a) (q/v3-z b))))
+  ;; Inline unboxed inner product of typed V3 parameter and scalar triple.
+  (defmacro sdot (a x y z)
+    `(f64+ (f64+ (f64* (q/v3-x ,a) ,x) (f64* (q/v3-y ,a) ,y)) (f64* (q/v3-z ,a) ,z)))
+  ;; Module-private unboxed squared distance between two typed V3 parameters.
+  (def- dist2 ((a q/V3) (b q/V3)) -> f64
+    (let ((dx (f64- (q/v3-x a) (q/v3-x b))) (dy (f64- (q/v3-y a) (q/v3-y b))) (dz (f64- (q/v3-z a) (q/v3-z b))))
+      (f64+ (f64+ (f64* dx dx) (f64* dy dy)) (f64* dz dz))))
+
+  ;; Check all dimensions before placing shapes or deriving mass properties.
+  (def shape-valid? ((s Shape)) -> bool
+    (match s
+      ((Sphere rad) (and (fle 1.0e-6 rad) (fle rad 1.0e6)))
+      ((Box h) (let ((x (q/v3-x h)) (y (q/v3-y h)) (z (q/v3-z h)))
+                 (and (fle 1.0e-6 x) (fle x 1.0e6) (fle 1.0e-6 y) (fle y 1.0e6) (fle 1.0e-6 z) (fle z 1.0e6))))
+      ((Capsule rad h) (and (fle 1.0e-6 rad) (fle rad 1.0e6) (fle 0.0 h) (fle h 1.0e6)))
+      ((Plane) t)))
+
+  ;; Cache the world axes for repeated projections against the same shape.
+  (struct Collider (shape Shape) (center q/V3) (orientation q/Quat) (frame q/M3))
+
+  ;; Check a pose once before it can reach broad- or narrow-phase arithmetic.
+  (def place ((s Shape) (center q/V3) (rot q/Quat)) -> (r/Result Collider str)
+    (if (and (shape-valid? s) (q/bounded-v? center 1.0e9) (q/unit-quat? rot))
+      (r/Ok (make-collider s center rot (q/rotation-matrix rot)))
+      (r/Err "physics3d: invalid shape or pose")))
+
+  ;; Undirected Cartesian bounds for a finite shape.
+  (struct Aabb (min q/V3) (max q/V3))
+  ;; Projection radius around the box center along a scalar unit direction using typed V3 axes (zero float boxing).
+  (def- box-radius-v ((mx q/V3) (my q/V3) (mz q/V3) (h q/V3) (dx f64) (dy f64) (dz f64)) -> f64
+    (f64+ (f64+ (f64* (q/v3-x h) (fabs (sdot mx dx dy dz)))
+                (f64* (q/v3-y h) (fabs (sdot my dx dy dz))))
+          (f64* (q/v3-z h) (fabs (sdot mz dx dy dz)))))
+  ;; Projection radius wrapper unpacking M3 columns into typed V3 parameters.
+  (def- box-radius-s ((m q/M3) (h q/V3) (dx f64) (dy f64) (dz f64)) -> f64
+    (box-radius-v (q/m3-x m) (q/m3-y m) (q/m3-z m) h dx dy dz))
+  ;; Precompute intervals projected onto world axes; infinite half-spaces use a separate sweep lane.
+  (def bounds ((c Collider)) -> (r/Option Aabb)
+    (let* ((p (collider-center c)) (px (q/v3-x p)) (py (q/v3-y p)) (pz (q/v3-z p)) (m (collider-frame c)))
+      (match (collider-shape c)
+        ((Plane) (r/None))
+        ((Sphere rad)
+         (r/Some (make-aabb (q/make-v3 (f64- px rad) (f64- py rad) (f64- pz rad))
+                   (q/make-v3 (f64+ px rad) (f64+ py rad) (f64+ pz rad)))))
+        ((Capsule rad h)
+         (let* ((my (q/m3-y m))
+                (ex (f64+ rad (f64* (fabs (q/v3-x my)) h)))
+                (ey (f64+ rad (f64* (fabs (q/v3-y my)) h)))
+                (ez (f64+ rad (f64* (fabs (q/v3-z my)) h))))
+           (r/Some (make-aabb (q/make-v3 (f64- px ex) (f64- py ey) (f64- pz ez))
+                     (q/make-v3 (f64+ px ex) (f64+ py ey) (f64+ pz ez))))))
+        ((Box h)
+         (let* ((mx (q/m3-x m)) (my (q/m3-y m)) (mz (q/m3-z m))
+                (hx (q/v3-x h)) (hy (q/v3-y h)) (hz (q/v3-z h))
+                (ex (f64+ (f64+ (f64* (fabs (q/v3-x mx)) hx) (f64* (fabs (q/v3-x my)) hy)) (f64* (fabs (q/v3-x mz)) hz)))
+                (ey (f64+ (f64+ (f64* (fabs (q/v3-y mx)) hx) (f64* (fabs (q/v3-y my)) hy)) (f64* (fabs (q/v3-y mz)) hz)))
+                (ez (f64+ (f64+ (f64* (fabs (q/v3-z mx)) hx) (f64* (fabs (q/v3-z my)) hy)) (f64* (fabs (q/v3-z mz)) hz))))
+           (r/Some (make-aabb (q/make-v3 (f64- px ex) (f64- py ey) (f64- pz ez))
+                     (q/make-v3 (f64+ px ex) (f64+ py ey) (f64+ pz ez)))))))))
+  ;; Inclusive bounds retain touching pairs for restitution and resting contact.
+  (def overlap? ((a Aabb) (b Aabb)) -> bool
+    (let ((al (aabb-min a)) (ah (aabb-max a)) (bl (aabb-min b)) (bh (aabb-max b)))
+      (and (fle (q/v3-x al) (q/v3-x bh)) (fle (q/v3-x bl) (q/v3-x ah))
+           (fle (q/v3-y al) (q/v3-y bh)) (fle (q/v3-y bl) (q/v3-y ah))
+           (fle (q/v3-z al) (q/v3-z bh)) (fle (q/v3-z bl) (q/v3-z ah)))))
+
+  ;; Both bodies receive impulses at the same world point; depth is nonnegative.
+  (struct Contact (point q/V3) (depth f64))
+  ;; Normal points A to B. Points are deterministic and contain at most four entries.
+  (struct Manifold (normal q/V3) (points (list Contact)))
+  ;; Empty pairs have no physical direction.
+  (def- miss () -> Manifold (make-manifold (q/make-v3 0.0 0.0 0.0) nil))
+  ;; Reverse pair order without translating the common impulse points.
+  (def- flip ((m Manifold)) -> Manifold
+    (let ((n (manifold-normal m)))
+      (make-manifold (q/make-v3 (f64* (q/v3-x n) -1.0) (f64* (q/v3-y n) -1.0) (f64* (q/v3-z n) -1.0))
+        (manifold-points m))))
+  ;; One witness pair, with projected penetration and the midpoint as the impulse location.
+  (def- hit ((n q/V3) (a q/V3) (b q/V3) (d f64)) -> Manifold
+    (let ((ax (q/v3-x a)) (ay (q/v3-y a)) (az (q/v3-z a)))
+      (make-manifold n (list (make-contact
+        (q/make-v3 (f64+ ax (f64* (f64- (q/v3-x b) ax) 0.5))
+                   (f64+ ay (f64* (f64- (q/v3-y b) ay) 0.5))
+                   (f64+ az (f64* (f64- (q/v3-z b) az) 0.5))) d)))))
+  ;; Projected closest points on two spherical primitives, zero allocations on miss.
+  (def- round-round ((a q/V3) (ra f64) (b q/V3) (rb f64) (fallback q/V3)) -> Manifold
+    (let* ((ax (q/v3-x a)) (ay (q/v3-y a)) (az (q/v3-z a))
+           (bx (q/v3-x b)) (by (q/v3-y b)) (bz (q/v3-z b))
+           (dx (f64- bx ax)) (dy (f64- by ay)) (dz (f64- bz az))
+           (d2 (f64+ (f64+ (f64* dx dx) (f64* dy dy)) (f64* dz dz)))
+           (rr (f64+ ra rb)))
+      (if (f64> d2 (f64* rr rr)) (miss)
+        (let* ((l (f64sqrt d2))
+               (valid (and (f64> d2 1.0e-300) (ffin? d2)))
+               (inv (if valid (f64/ 1.0 l) 0.0))
+               (nx (if valid (f64* dx inv) (q/v3-x fallback)))
+               (ny (if valid (f64* dy inv) (q/v3-y fallback)))
+               (nz (if valid (f64* dz inv) (q/v3-z fallback)))
+               (pax (f64+ ax (f64* nx ra))) (pay (f64+ ay (f64* ny ra))) (paz (f64+ az (f64* nz ra)))
+               (pbx (f64- bx (f64* nx rb))) (pby (f64- by (f64* ny rb))) (pbz (f64- bz (f64* nz rb)))
+               (mx (f64+ pax (f64* (f64- pbx pax) 0.5)))
+               (my (f64+ pay (f64* (f64- pby pay) 0.5)))
+               (mz (f64+ paz (f64* (f64- pbz paz) 0.5))))
+          (make-manifold (q/make-v3 nx ny nz)
+            (list (make-contact (q/make-v3 mx my mz) (fmax 0.0 (f64- rr l)))))))))
+  ;; Point signed distance to a plane expressed from a nearby origin.
+  (def- plane-d ((p q/V3) (origin q/V3) (n q/V3)) -> f64
+    (f64+ (f64+ (f64* (f64- (q/v3-x p) (q/v3-x origin)) (q/v3-x n))
+                (f64* (f64- (q/v3-y p) (q/v3-y origin)) (q/v3-y n)))
+          (f64* (f64- (q/v3-z p) (q/v3-z origin)) (q/v3-z n))))
+  ;; Add a sphere cap's deepest witness if its surface reaches the plane (zero allocations on miss).
+  (def- cap-plane ((p q/V3) (rad f64) (o q/V3) (n q/V3) (out (list Contact))) -> (list Contact)
+    (let ((sd (f64- (plane-d p o n) rad)))
+      (if (f64> sd 0.0) out
+        (let* ((nx (q/v3-x n)) (ny (q/v3-y n)) (nz (q/v3-z n))
+               (sx (f64- (q/v3-x p) (f64* nx rad))) (sy (f64- (q/v3-y p) (f64* ny rad))) (sz (f64- (q/v3-z p) (f64* nz rad))))
+          (cons (make-contact (q/make-v3 (f64- sx (f64* nx sd)) (f64- sy (f64* ny sd)) (f64- sz (f64* nz sd)))
+                  (fmax 0.0 (f64- 0.0 sd))) out)))))
+
+  ;; Cartesian lane selection is private; callers supply only 0, 1, or 2.
+  (def- lane ((a q/V3) (i i64)) -> f64 (case i ((0) (q/v3-x a)) ((1) (q/v3-y a)) (else (q/v3-z a))))
+  ;; Extract a world-space box axis by its local lane.
+  (def- axis ((m q/M3) (i i64)) -> q/V3 (case i ((0) (q/m3-x m)) ((1) (q/m3-y m)) (else (q/m3-z m))))
+  ;; Signed value chooses a stable face even at a coincident center.
+  (def- sgn ((x f64)) -> f64 (if (f64< x 0.0) -1.0 1.0))
+  ;; Replace the selected center projection with the surface coordinate.
+  (def- set-lane ((v q/V3) (i i64) (x f64)) -> q/V3
+    (case i ((0) (q/make-v3 x (q/v3-y v) (q/v3-z v))) ((1) (q/make-v3 (q/v3-x v) x (q/v3-z v)))
+      (else (q/make-v3 (q/v3-x v) (q/v3-y v) x))))
+  ;; A sphere center inside the box needs the nearest exit face, not a zero-distance normal.
+  (def- inside-box ((u q/V3) (h q/V3) (m q/M3) (b q/V3) (p q/V3) (rr f64)) -> Manifold
+    (let* ((gx (f64- (q/v3-x h) (fabs (q/v3-x u))))
+           (gy (f64- (q/v3-y h) (fabs (q/v3-y u))))
+           (gz (f64- (q/v3-z h) (fabs (q/v3-z u))))
+           (i (cond ((fle gx gy) (if (fle gx gz) 0 2)) ((fle gy gz) 1) (t 2)))
+           (gi (case i ((0) gx) ((1) gy) (else gz)))
+           (s (sgn (lane u i)))
+           (n (q/scale (axis m i) (f64* -1.0 s)))
+           (surface (q/v+ b (q/mv m (set-lane u i (f64* s (lane h i)))))))
+      (hit n (q/v+ p (q/scale n rr)) surface (f64+ rr gi))))
+  ;; Sphere vs OBB inner kernel with typed V3 axes (zero float boxing, zero allocs on miss).
+  (def- sphere-box-v ((p q/V3) (rr f64) (b Collider) (o q/V3) (mx q/V3) (my q/V3) (mz q/V3) (h q/V3)) -> Manifold
+    (let* ((rx (f64- (q/v3-x p) (q/v3-x o))) (ry (f64- (q/v3-y p) (q/v3-y o))) (rz (f64- (q/v3-z p) (q/v3-z o)))
+           (ux (sdot mx rx ry rz)) (uy (sdot my rx ry rz)) (uz (sdot mz rx ry rz))
+           (hx (q/v3-x h)) (hy (q/v3-y h)) (hz (q/v3-z h))
+           (vx (fclamp ux (f64- 0.0 hx) hx)) (vy (fclamp uy (f64- 0.0 hy) hy)) (vz (fclamp uz (f64- 0.0 hz) hz))
+           (dx (f64- vx ux)) (dy (f64- vy uy)) (dz (f64- vz uz))
+           (d2 (f64+ (f64+ (f64* dx dx) (f64* dy dy)) (f64* dz dz))))
+      (cond ((f64> d2 (f64* rr rr)) (miss))
+            ((f64= d2 0.0) (inside-box (q/make-v3 ux uy uz) h (collider-frame b) o p rr))
+            (t (let* ((l (f64sqrt d2)) (inv (f64/ 1.0 l))
+                      (lx (f64* dx inv)) (ly (f64* dy inv)) (lz (f64* dz inv))
+                      (nx (f64+ (f64+ (f64* (q/v3-x mx) lx) (f64* (q/v3-x my) ly)) (f64* (q/v3-x mz) lz)))
+                      (ny (f64+ (f64+ (f64* (q/v3-y mx) lx) (f64* (q/v3-y my) ly)) (f64* (q/v3-y mz) lz)))
+                      (nz (f64+ (f64+ (f64* (q/v3-z mx) lx) (f64* (q/v3-z my) ly)) (f64* (q/v3-z mz) lz)))
+                      (sx (f64+ (q/v3-x o) (f64+ (f64+ (f64* (q/v3-x mx) vx) (f64* (q/v3-x my) vy)) (f64* (q/v3-x mz) vz))))
+                      (sy (f64+ (q/v3-y o) (f64+ (f64+ (f64* (q/v3-y mx) vx) (f64* (q/v3-y my) vy)) (f64* (q/v3-y mz) vz))))
+                      (sz (f64+ (q/v3-z o) (f64+ (f64+ (f64* (q/v3-z mx) vx) (f64* (q/v3-z my) vy)) (f64* (q/v3-z mz) vz))))
+                      (pax (f64+ (q/v3-x p) (f64* nx rr))) (pay (f64+ (q/v3-y p) (f64* ny rr))) (paz (f64+ (q/v3-z p) (f64* nz rr))))
+                 (make-manifold (q/make-v3 nx ny nz)
+                   (list (make-contact
+                           (q/make-v3 (f64+ pax (f64* (f64- sx pax) 0.5))
+                                      (f64+ pay (f64* (f64- sy pay) 0.5))
+                                      (f64+ paz (f64* (f64- sz paz) 0.5)))
+                           (fmax 0.0 (f64- rr l))))))))))
+  ;; Sphere vs OBB uses an exact closest-point clamp in registers with zero allocations on miss.
+  (def- sphere-box ((p q/V3) (rr f64) (b Collider) (h q/V3)) -> Manifold
+    (let ((m (collider-frame b)))
+      (sphere-box-v p rr b (collider-center b) (q/m3-x m) (q/m3-y m) (q/m3-z m) h)))
+
+  ;; Prefer the deepest point, then progressively spread the other points across the contact patch.
+  (def- spread ((p q/V3) (selected (list Contact))) -> f64
+    (if (null selected) 1.0e300
+      (fmin (dist2 p (contact-point (car selected))) (spread p (cdr selected)))))
+  ;; The first reduction pass chooses the deepest witness, subsequent passes maximize planar coverage.
+  (def- score ((c Contact) (selected (list Contact))) -> f64
+    (if (null selected) (contact-depth c) (spread (contact-point c) selected)))
+  ;; Remove the chosen point as well as exact duplicate witnesses produced by boundary clipping.
+  (def- without ((points (list Contact)) (p q/V3)) -> (list Contact)
+    (cond ((null points) nil)
+      ((f64= (dist2 p (contact-point (car points))) 0.0) (without (cdr points) p))
+      (t (cons (car points) (without (cdr points) p)))))
+  ;; Select a deterministic extreme from the bounded candidate polygon.
+  (def- best-point ((xs (list Contact)) (selected (list Contact)) (best Contact) (hi f64)) -> Contact
+    (if (null xs) best
+      (let* ((x (car xs)) (s (score x selected)))
+        (if (f64> s hi) (best-point (cdr xs) selected x s) (best-point (cdr xs) selected best hi)))))
+  ;; Four-point manifold reduction with deterministic ties and no redundant coincident points.
+  (def- reduce-points ((xs (list Contact)) (out (list Contact)) (left i64)) -> (list Contact)
+    (if (or (null xs) (fx= left 0)) (reverse out)
+      (let ((p (best-point (cdr xs) out (car xs) (score (car xs) out))))
+        (reduce-points (without xs (contact-point p)) (cons p out) (fx- left 1)))))
+  ;; Enumerate the penetrating vertices of an OBB against a half-space using typed V3 axes (zero float boxing).
+  (def- box-plane-loop ((i i64) (mx q/V3) (my q/V3) (mz q/V3) (h q/V3) (cx f64) (cy f64) (cz f64) (o q/V3) (n q/V3)
+                        (out (list Contact))) -> (list Contact)
+    (if (fx= i 8) (reduce-points (reverse out) nil 4)
+      (let* ((x (f64* (q/v3-x h) (if (fx= (fxand i 1) 0) -1.0 1.0)))
+             (y (f64* (q/v3-y h) (if (fx= (fxand i 2) 0) -1.0 1.0)))
+             (z (f64* (q/v3-z h) (if (fx= (fxand i 4) 0) -1.0 1.0)))
+             (px (f64+ cx (f64+ (f64+ (f64* (q/v3-x mx) x) (f64* (q/v3-x my) y)) (f64* (q/v3-x mz) z))))
+             (py (f64+ cy (f64+ (f64+ (f64* (q/v3-y mx) x) (f64* (q/v3-y my) y)) (f64* (q/v3-y mz) z))))
+             (pz (f64+ cz (f64+ (f64+ (f64* (q/v3-z mx) x) (f64* (q/v3-z my) y)) (f64* (q/v3-z mz) z))))
+             (sd (f64+ (f64+ (f64* px (q/v3-x n)) (f64* py (q/v3-y n))) (f64* pz (q/v3-z n)))))
+        (box-plane-loop (fx+ i 1) mx my mz h cx cy cz o n
+          (if (f64> sd 0.0) out
+            (cons (make-contact
+                    (q/make-v3 (f64+ (q/v3-x o) (f64- px (f64* (q/v3-x n) sd)))
+                               (f64+ (q/v3-y o) (f64- py (f64* (q/v3-y n) sd)))
+                               (f64+ (q/v3-z o) (f64- pz (f64* (q/v3-z n) sd))))
+                    (f64- 0.0 sd)) out))))))
+  ;; Box-vs-plane check using typed V3 center/origin/normal parameters (zero float boxing).
+  (def- box-plane-v ((m q/M3) (h q/V3) (p q/V3) (o q/V3) (n q/V3)) -> (list Contact)
+    (let ((dx (f64- (q/v3-x p) (q/v3-x o)))
+          (dy (f64- (q/v3-y p) (q/v3-y o)))
+          (dz (f64- (q/v3-z p) (q/v3-z o))))
+      (if (f64> (f64+ (f64+ (f64* dx (q/v3-x n)) (f64* dy (q/v3-y n))) (f64* dz (q/v3-z n)))
+                (box-radius-s m h (q/v3-x n) (q/v3-y n) (q/v3-z n)))
+        nil
+        (box-plane-loop 0 (q/m3-x m) (q/m3-y m) (q/m3-z m) h dx dy dz o n nil))))
+  ;; Narrow phase for all supported shapes against an oriented half-space.
+  (def- against-plane ((a Collider) (b Collider)) -> Manifold
+    (let* ((n (q/m3-y (collider-frame b))) (o (collider-center b)) (p (collider-center a)) (m (collider-frame a))
+           (ps (match (collider-shape a)
+                 ((Sphere rad) (cap-plane p rad o n nil))
+                 ((Capsule rad h) (let ((d (q/scale (q/m3-y m) h)))
+                                    (if (f64= h 0.0) (cap-plane p rad o n nil)
+                                      (cap-plane (q/v- p d) rad o n (cap-plane (q/v+ p d) rad o n nil)))))
+                 ((Box h) (box-plane-v m h p o n))
+                 ((Plane) nil))))
+      (if (null ps) (miss) (make-manifold (q/scale n -1.0) ps))))
+
+  ;; Internal box geometry shares the frame with broad-phase bounds.
+  (struct Obb (center q/V3) (frame q/M3) (half q/V3))
+  ;; Winning SAT axis. Indices -1 indicate that side supplies the reference face or no edge.
+  (struct Sat (normal q/V3) (depth f64) (ia i64) (ib i64))
+  ;; Squared sine below this threshold cannot give a well-conditioned edge normal or closest-point solve.
+  (def- parallel-edge? ((len2 f64)) -> bool (fle len2 1.0e-12))
+  ;; Inline SAT axis evaluation avoiding >8 f64 parameter boxing and V3 case-join boxing.
+  (defmacro sat-try (i stop ax0 ax1 ax2 ha bx0 bx1 bx2 hb ux uy uz ia ib edge dx dy dz bnx bny bnz bdep bia bib)
+    `(let* ((ux# ,ux) (uy# ,uy) (uz# ,uz)
+            (len2# (f64+ (f64+ (f64* ux# ux#) (f64* uy# uy#)) (f64* uz# uz#))))
+       (if (or (f64= len2# 0.0) (and ,edge (fle len2# 1.0e-12)))
+         (sat-scan (fx+ ,i 1) ,stop ,ax0 ,ax1 ,ax2 ,ha ,bx0 ,bx1 ,bx2 ,hb ,dx ,dy ,dz ,bnx ,bny ,bnz ,bdep ,bia ,bib)
+         (let* ((inv# (f64/ 1.0 (f64sqrt len2#)))
+                (nx# (f64* ux# inv#)) (ny# (f64* uy# inv#)) (nz# (f64* uz# inv#))
+                (d# (f64+ (f64+ (f64* ,dx nx#) (f64* ,dy ny#)) (f64* ,dz nz#)))
+                (dep# (f64- (f64+ (box-radius-v ,ax0 ,ax1 ,ax2 ,ha nx# ny# nz#)
+                                  (box-radius-v ,bx0 ,bx1 ,bx2 ,hb nx# ny# nz#)) (fabs d#)))
+                (eb# (if (and ,edge (or (fx< ,bia 0) (fx< ,bib 0))) (f64* 0.05 ,bdep) 0.0)))
+           (if (or (f64< dep# 0.0) (f64< dep# (f64- ,bdep eb#)))
+             (let ((s# (if (f64< d# 0.0) -1.0 1.0)))
+               (sat-scan (fx+ ,i 1) ,stop ,ax0 ,ax1 ,ax2 ,ha ,bx0 ,bx1 ,bx2 ,hb ,dx ,dy ,dz
+                 (f64* nx# s#) (f64* ny# s#) (f64* nz# s#) dep# ,ia ,ib))
+             (sat-scan (fx+ ,i 1) ,stop ,ax0 ,ax1 ,ax2 ,ha ,bx0 ,bx1 ,bx2 ,hb ,dx ,dy ,dz
+               ,bnx ,bny ,bnz ,bdep ,bia ,bib))))))
+  ;; Inline cross-axis SAT test on two typed V3 parameters (zero V3 joins, zero boxing).
+  (defmacro sat-try-cross (i stop ax0 ax1 ax2 ha bx0 bx1 bx2 hb a b ia ib dx dy dz bnx bny bnz bdep bia bib)
+    `(sat-try ,i ,stop ,ax0 ,ax1 ,ax2 ,ha ,bx0 ,bx1 ,bx2 ,hb
+       (f64- (f64* (q/v3-y ,a) (q/v3-z ,b)) (f64* (q/v3-z ,a) (q/v3-y ,b)))
+       (f64- (f64* (q/v3-z ,a) (q/v3-x ,b)) (f64* (q/v3-x ,a) (q/v3-z ,b)))
+       (f64- (f64* (q/v3-x ,a) (q/v3-y ,b)) (f64* (q/v3-y ,a) (q/v3-x ,b)))
+       ,ia ,ib t ,dx ,dy ,dz ,bnx ,bny ,bnz ,bdep ,bia ,bib))
+  ;; Register-only SAT loop testing axes [i, stop) with all 6 box axes as typed V3 params (zero float boxing).
+  (def- sat-scan ((i i64) (stop i64) (ax0 q/V3) (ax1 q/V3) (ax2 q/V3) (ha q/V3)
+                  (bx0 q/V3) (bx1 q/V3) (bx2 q/V3) (hb q/V3)
+                  (dx f64) (dy f64) (dz f64) (bnx f64) (bny f64) (bnz f64)
+                  (bdep f64) (bia i64) (bib i64)) -> Sat
+    (if (or (fx= i stop) (f64< bdep 0.0))
+      (make-sat (q/make-v3 bnx bny bnz) bdep bia bib)
+      (case i
+        ((0) (sat-try i stop ax0 ax1 ax2 ha bx0 bx1 bx2 hb (q/v3-x ax0) (q/v3-y ax0) (q/v3-z ax0) 0 -1 nil dx dy dz bnx bny bnz bdep bia bib))
+        ((1) (sat-try i stop ax0 ax1 ax2 ha bx0 bx1 bx2 hb (q/v3-x ax1) (q/v3-y ax1) (q/v3-z ax1) 1 -1 nil dx dy dz bnx bny bnz bdep bia bib))
+        ((2) (sat-try i stop ax0 ax1 ax2 ha bx0 bx1 bx2 hb (q/v3-x ax2) (q/v3-y ax2) (q/v3-z ax2) 2 -1 nil dx dy dz bnx bny bnz bdep bia bib))
+        ((3) (sat-try i stop ax0 ax1 ax2 ha bx0 bx1 bx2 hb (q/v3-x bx0) (q/v3-y bx0) (q/v3-z bx0) -1 0 nil dx dy dz bnx bny bnz bdep bia bib))
+        ((4) (sat-try i stop ax0 ax1 ax2 ha bx0 bx1 bx2 hb (q/v3-x bx1) (q/v3-y bx1) (q/v3-z bx1) -1 1 nil dx dy dz bnx bny bnz bdep bia bib))
+        ((5) (sat-try i stop ax0 ax1 ax2 ha bx0 bx1 bx2 hb (q/v3-x bx2) (q/v3-y bx2) (q/v3-z bx2) -1 2 nil dx dy dz bnx bny bnz bdep bia bib))
+        ((6) (sat-try-cross i stop ax0 ax1 ax2 ha bx0 bx1 bx2 hb ax0 bx0 0 0 dx dy dz bnx bny bnz bdep bia bib))
+        ((7) (sat-try-cross i stop ax0 ax1 ax2 ha bx0 bx1 bx2 hb ax0 bx1 0 1 dx dy dz bnx bny bnz bdep bia bib))
+        ((8) (sat-try-cross i stop ax0 ax1 ax2 ha bx0 bx1 bx2 hb ax0 bx2 0 2 dx dy dz bnx bny bnz bdep bia bib))
+        ((9) (sat-try-cross i stop ax0 ax1 ax2 ha bx0 bx1 bx2 hb ax1 bx0 1 0 dx dy dz bnx bny bnz bdep bia bib))
+        ((10) (sat-try-cross i stop ax0 ax1 ax2 ha bx0 bx1 bx2 hb ax1 bx1 1 1 dx dy dz bnx bny bnz bdep bia bib))
+        ((11) (sat-try-cross i stop ax0 ax1 ax2 ha bx0 bx1 bx2 hb ax1 bx2 1 2 dx dy dz bnx bny bnz bdep bia bib))
+        ((12) (sat-try-cross i stop ax0 ax1 ax2 ha bx0 bx1 bx2 hb ax2 bx0 2 0 dx dy dz bnx bny bnz bdep bia bib))
+        ((13) (sat-try-cross i stop ax0 ax1 ax2 ha bx0 bx1 bx2 hb ax2 bx1 2 1 dx dy dz bnx bny bnz bdep bia bib))
+        (else (sat-try-cross i stop ax0 ax1 ax2 ha bx0 bx1 bx2 hb ax2 bx2 2 2 dx dy dz bnx bny bnz bdep bia bib)))))
+  ;; The box face whose normal most closely opposes the reference normal is incident.
+  (def- incident-index ((m q/M3) (n q/V3)) -> i64
+    (let ((x (fabs (vdot (q/m3-x m) n))) (y (fabs (vdot (q/m3-y m) n))) (z (fabs (vdot (q/m3-z m) n))))
+      (cond ((fle y x) (if (fle z x) 0 2)) ((fle z y) 1) (t 2))))
+  ;; Ordered face corners in the reference center's frame, avoiding a large world-space cancellation.
+  (def- incident-quad ((b Obb) (o q/V3) (n q/V3)) -> (list q/V3)
+    (let* ((m (obb-frame b)) (h (obb-half b)) (i (incident-index m n)) (j (fxmod (fx+ i 1) 3)) (k (fxmod (fx+ i 2) 3))
+           (u (axis m i)) (v (q/scale (axis m j) (lane h j))) (w (q/scale (axis m k) (lane h k)))
+           (c (q/v- (q/v- (obb-center b) o) (q/scale u (f64* (sgn (vdot u n)) (lane h i))))))
+      (list (q/v- (q/v- c v) w) (q/v- (q/v+ c v) w) (q/v+ (q/v+ c v) w) (q/v+ (q/v- c v) w))))
+  ;; Find the previous vertex for the first edge in a closed clipping polygon.
+  (def- last-point ((xs (list q/V3)) (prev q/V3)) -> q/V3
+    (if (null xs) prev (last-point (cdr xs) (car xs))))
+  ;; Sutherland-Hodgman interpolation, with no division on a parallel or same-side edge.
+  (def- clip-edges ((xs (list q/V3)) (prev q/V3) (pd f64) (n q/V3) (d f64) (out (list q/V3))) -> (list q/V3)
+    (if (null xs) (reverse out)
+      (let* ((p (car xs)) (sd (f64- (vdot p n) d)) (pin (fle pd 0.0)) (inside (fle sd 0.0))
+             (next (if (eq pin inside) out
+                     (let ((t0 (f64/ pd (f64- pd sd))) (px (q/v3-x prev)) (py (q/v3-y prev)) (pz (q/v3-z prev)))
+                       (cons (q/make-v3 (f64+ px (f64* (f64- (q/v3-x p) px) t0))
+                                        (f64+ py (f64* (f64- (q/v3-y p) py) t0))
+                                        (f64+ pz (f64* (f64- (q/v3-z p) pz) t0))) out)))))
+        (clip-edges (cdr xs) p sd n d (if inside (cons p next) next)))))
+  ;; Clip a cyclic polygon against n dot p <= d.
+  (def- clip-side ((xs (list q/V3)) (n q/V3) (d f64)) -> (list q/V3)
+    (if (null xs) nil
+      (let ((p (last-point (cdr xs) (car xs)))) (clip-edges xs p (f64- (vdot p n) d) n d nil))))
+  ;; Keep points on or behind the reference face, pairing their projection with their incident vertex.
+  (def- face-witnesses ((xs (list q/V3)) (o q/V3) (n q/V3) (plane f64) (out (list Contact))) -> (list Contact)
+    (if (null xs) (reduce-points (reverse out) nil 4)
+      (let* ((p (car xs)) (dep (f64- plane (vdot p n))))
+        (face-witnesses (cdr xs) o n plane
+          (if (f64< dep -1.0e-10) out
+            (let ((hd (f64* 0.5 dep)))
+              (cons (make-contact
+                      (q/make-v3 (f64+ (q/v3-x o) (f64+ (q/v3-x p) (f64* (q/v3-x n) hd)))
+                                 (f64+ (q/v3-y o) (f64+ (q/v3-y p) (f64* (q/v3-y n) hd)))
+                                 (f64+ (q/v3-z o) (f64+ (q/v3-z p) (f64* (q/v3-z n) hd))))
+                      (fmax 0.0 dep)) out)))))))
+  ;; Clip the incident face against the four side planes of the reference rectangle.
+  (def- face-contact ((a Obb) (b Obb) (i i64) (n q/V3)) -> (list Contact)
+    (let* ((m (obb-frame a)) (h (obb-half a)) (o (obb-center a)) (j (fxmod (fx+ i 1) 3)) (k (fxmod (fx+ i 2) 3))
+           (u (axis m j)) (v (axis m k)) (du (lane h j)) (dv (lane h k)))
+      (face-witnesses (clip-side (clip-side (clip-side (clip-side (incident-quad b o n) u du)
+        (q/scale u -1.0) du) v dv) (q/scale v -1.0) dv) o n (lane h i) nil)))
+  ;; A support edge parallel to lane i uses the extremal signs in the other lanes.
+  (def- edge-center ((a Obb) (i i64) (n q/V3)) -> q/V3
+    (let* ((m (obb-frame a)) (h (obb-half a)) (j (fxmod (fx+ i 1) 3)) (k (fxmod (fx+ i 2) 3))
+           (u (axis m j)) (v (axis m k)))
+      (q/v+ (obb-center a) (q/v+ (q/scale u (f64* (sgn (vdot u n)) (lane h j)))
+                            (q/scale v (f64* (sgn (vdot v n)) (lane h k)))))))
+  ;; Solve the closest-point system on finite supporting edges, clamping and reprojecting at endpoints.
+  (def- edge-contact ((a Obb) (b Obb) (sat Sat) (face Sat)) -> Manifold
+    (let* ((n (sat-normal sat)) (ia (sat-ia sat)) (ib (sat-ib sat))
+           (u (axis (obb-frame a) ia)) (v (axis (obb-frame b) ib)) (det (q/norm2 (q/cross u v))))
+      (if (parallel-edge? det) (face-manifold a b face)
+        (let* ((hh (lane (obb-half a) ia)) (kk (lane (obb-half b) ib))
+               (p (edge-center a ia n)) (s (edge-center b ib (q/scale n -1.0))) (d (q/v- p s))
+               (uv (vdot u v)) (ud (vdot u d)) (vd (vdot v d))
+               (x (fclamp (f64/ (f64- (f64* uv vd) ud) det) (f64- 0.0 hh) hh))
+               (y (fclamp (f64+ vd (f64* uv x)) (f64- 0.0 kk) kk))
+               (xx (fclamp (f64- (f64* uv y) ud) (f64- 0.0 hh) hh)))
+          (hit n (q/v+ p (q/scale u xx)) (q/v+ s (q/scale v y)) (sat-depth sat))))))
+  ;; Pick the incident support vertex nearest the reference plane along its normal.
+  (def- support ((a Obb) (n q/V3)) -> q/V3
+    (let* ((m (obb-frame a)) (h (obb-half a)) (u (axis m 0)))
+      (q/v+ (edge-center a 0 n) (q/scale u (f64* (sgn (vdot u n)) (q/v3-x h))))))
+  ;; Project an incident vertex onto the finite reference face rather than an unrelated far corner.
+  (def- clamp-to-face ((a Obb) (i i64) (n q/V3) (p q/V3)) -> q/V3
+    (let* ((m (obb-frame a)) (h (obb-half a)) (o (obb-center a))
+           (j (fxmod (fx+ i 1) 3)) (k (fxmod (fx+ i 2) 3))
+           (u (axis m i)) (v (axis m j)) (w (axis m k)) (d (q/v- p o))
+           (hv (lane h j)) (hw (lane h k))
+           (y (fclamp (vdot d v) (f64- 0.0 hv) hv)) (z (fclamp (vdot d w) (f64- 0.0 hw) hw)))
+      (q/v+ (q/add-scaled o u (f64* (sgn (vdot u n)) (lane h i))) (q/v+ (q/scale v y) (q/scale w z)))))
+  ;; Clip the polygon or return a single clamped witness, always oriented from reference to incident.
+  (def- face-or-fallback ((a Obb) (b Obb) (i i64) (n q/V3) (depth f64)) -> Manifold
+    (let ((points (face-contact a b i n)))
+      (if (null points)
+        (let ((p (support b (q/scale n -1.0)))) (hit n (clamp-to-face a i n p) p depth))
+        (make-manifold n points))))
+  ;; Restore A-to-B orientation when B owns the reference face.
+  (def- face-manifold ((a Obb) (b Obb) (face Sat)) -> Manifold
+    (let ((n (sat-normal face)) (d (sat-depth face)) (i (sat-ia face)) (j (sat-ib face)))
+      (if (fx>= i 0) (face-or-fallback a b i n d) (flip (face-or-fallback b a j (q/scale n -1.0) d)))))
+  ;; Runs edge SAT pass with typed face-normal V3 parameter (zero float boxing).
+  (def- box-box-edge ((ca Collider) (cb Collider) (oa q/V3) (ob q/V3) (ma q/M3) (mb q/M3)
+                      (ax0 q/V3) (ax1 q/V3) (ax2 q/V3) (ha q/V3) (bx0 q/V3) (bx1 q/V3) (bx2 q/V3) (hb q/V3)
+                      (dx f64) (dy f64) (dz f64) (face Sat) (fn q/V3)) -> Manifold
+    (let ((sat (sat-scan 6 15 ax0 ax1 ax2 ha bx0 bx1 bx2 hb dx dy dz
+                 (q/v3-x fn) (q/v3-y fn) (q/v3-z fn) (sat-depth face) (sat-ia face) (sat-ib face))))
+      (cond ((f64< (sat-depth sat) 0.0) (miss))
+        ((and (fx>= (sat-ia sat) 0) (fx>= (sat-ib sat) 0))
+         (edge-contact (make-obb oa ma ha) (make-obb ob mb hb) sat face))
+        (t (face-manifold (make-obb oa ma ha) (make-obb ob mb hb) face)))))
+  ;; Box-box entry with typed V3 centers (zero float boxing on center delta).
+  (def- box-box-v ((ca Collider) (cb Collider) (oa q/V3) (ob q/V3) (ma q/M3) (mb q/M3) (ha q/V3) (hb q/V3)) -> Manifold
+    (let* ((dx (f64- (q/v3-x ob) (q/v3-x oa))) (dy (f64- (q/v3-y ob) (q/v3-y oa))) (dz (f64- (q/v3-z ob) (q/v3-z oa)))
+           (ax0 (q/m3-x ma)) (ax1 (q/m3-y ma)) (ax2 (q/m3-z ma))
+           (bx0 (q/m3-x mb)) (bx1 (q/m3-y mb)) (bx2 (q/m3-z mb))
+           (face (sat-scan 0 6 ax0 ax1 ax2 ha bx0 bx1 bx2 hb dx dy dz 1.0 0.0 0.0 1.0e300 -1 -1)))
+      (if (f64< (sat-depth face) 0.0) (miss)
+        (box-box-edge ca cb oa ob ma mb ax0 ax1 ax2 ha bx0 bx1 bx2 hb dx dy dz face (sat-normal face)))))
+  ;; Retain the best face as a safe alternative to an ill-conditioned edge solve, zero allocations on separation.
+  (def- box-box ((ca Collider) (ha q/V3) (cb Collider) (hb q/V3)) -> Manifold
+    (box-box-v ca cb (collider-center ca) (collider-center cb) (collider-frame ca) (collider-frame cb) ha hb))
+  ;; Project the sphere center onto the capsule's finite center segment.
+  (def- capsule-sphere ((a Collider) (rad f64) (half f64) (p q/V3) (rr f64)) -> Manifold
+    (let* ((u (q/m3-y (collider-frame a))) (c (collider-center a))
+           (d (fclamp (f64+ (f64+ (f64* (f64- (q/v3-x p) (q/v3-x c)) (q/v3-x u))
+                                  (f64* (f64- (q/v3-y p) (q/v3-y c)) (q/v3-y u)))
+                            (f64* (f64- (q/v3-z p) (q/v3-z c)) (q/v3-z u)))
+                (f64- 0.0 half) half)))
+      (round-round (q/add-scaled c u d) rad p rr (q/m3-x (collider-frame a)))))
+  ;; Dispatch the supported exact primitive pairs. Unsupported pairs produce an empty manifold.
+  (def collide ((a Collider) (b Collider)) -> Manifold
+    (match (collider-shape b)
+      ((Plane) (against-plane a b))
+      ((Sphere rb)
+       (match (collider-shape a)
+         ((Plane) (flip (against-plane b a)))
+         ((Sphere ra) (round-round (collider-center a) ra (collider-center b) rb (q/ex)))
+         ((Box h) (flip (sphere-box (collider-center b) rb a h)))
+         ((Capsule ra h) (capsule-sphere a ra h (collider-center b) rb))))
+      ((Box hb)
+       (match (collider-shape a)
+         ((Plane) (flip (against-plane b a)))
+         ((Sphere ra) (sphere-box (collider-center a) ra b hb))
+         ((Box ha) (box-box a ha b hb))
+         ((Capsule _ _) (miss))))
+      ((Capsule rb h)
+       (match (collider-shape a)
+         ((Plane) (flip (against-plane b a)))
+         ((Sphere ra) (flip (capsule-sphere b rb h (collider-center a) ra)))
+         (_ (miss))))))
+
+  ;; Independent admission, output, solver and candidate-check budgets, all below the vector ceiling.
+  (struct Physics3dLimits (bodies int) (joints int) (pairs int) (checks int) (iterations int))
+  ;; Do not enter fixnum arithmetic until the boundary rejects wide integers.
+  (def- cap? ((x int) (lo i64) (hi i64)) -> bool (and (fixnump x) (fx>= x lo) (fx<= x hi)))
+  ;; At most four contact rows per pair and five bilateral rows per joint.
+  (def limits-valid? ((l Physics3dLimits)) -> bool
+    (and (cap? (physics3dlimits-bodies l) 0 65536) (cap? (physics3dlimits-joints l) 0 65536)
+         (cap? (physics3dlimits-pairs l) 0 262144) (cap? (physics3dlimits-checks l) 0 33554432)
+         (cap? (physics3dlimits-iterations l) 1 128)))
+  ;; Checked policy constructor, including all wide-int inputs.
+  (def p3d-limits ((bodies int) (joints int) (pairs int) (checks int) (iterations int)) -> (r/Result Physics3dLimits str)
+    (let ((l (make-physics3dlimits bodies joints pairs checks iterations)))
+      (if (limits-valid? l) (r/Ok l) (r/Err "physics3d: invalid limits"))))
+  ;; Defaults for small and medium simulations, with independent output and work caps.
+  (def p3d-default-limits () -> Physics3dLimits (make-physics3dlimits 4096 4096 65536 2097152 32))
+  ;; A broad item marks fixtures so their mutually immobile pairs can be skipped.
+  (struct BroadItem (shape Collider) (fixed bool))
+  ;; Stable array index and placed shape for one canonical pair.
+  (struct Candidate (a int) (b int) (ca Collider) (cb Collider))
+
+  ;; Narrow budgets only on the guarded fixnum path.
+  (def- fixed ((x int)) -> i64 (if (fixnump x) x 0))
+
+  ;; Stores a sphere AABB into boxes[o..o+5] with typed V3 center parameter (zero float boxing).
+  (def- pack-sph-aabb ((boxes !f64-vec) (o i64) (p q/V3) (rad f64)) -> !f64-vec
+    (let* ((px (q/v3-x p)) (py (q/v3-y p)) (pz (q/v3-z p))
+           ((b1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set boxes o (f64- px rad)) (fx+ o 1) (f64- py rad)) (fx+ o 2) (f64- pz rad))))
+      (f64-vec-set (f64-vec-set (f64-vec-set b1 (fx+ o 3) (f64+ px rad)) (fx+ o 4) (f64+ py rad)) (fx+ o 5) (f64+ pz rad))))
+
+  ;; Stores a capsule AABB into boxes[o..o+5] with typed V3 parameters (zero float boxing).
+  (def- pack-cap-aabb ((boxes !f64-vec) (o i64) (p q/V3) (my q/V3) (rad f64) (h f64)) -> !f64-vec
+    (let* ((px (q/v3-x p)) (py (q/v3-y p)) (pz (q/v3-z p))
+           (ex (f64+ rad (f64* (fabs (q/v3-x my)) h)))
+           (ey (f64+ rad (f64* (fabs (q/v3-y my)) h)))
+           (ez (f64+ rad (f64* (fabs (q/v3-z my)) h)))
+           ((b1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set boxes o (f64- px ex)) (fx+ o 1) (f64- py ey)) (fx+ o 2) (f64- pz ez))))
+      (f64-vec-set (f64-vec-set (f64-vec-set b1 (fx+ o 3) (f64+ px ex)) (fx+ o 4) (f64+ py ey)) (fx+ o 5) (f64+ pz ez))))
+
+  ;; Stores an OBB AABB into boxes[o..o+5] with typed V3 parameters (zero float boxing).
+  (def- pack-box-aabb ((boxes !f64-vec) (o i64) (p q/V3) (mx q/V3) (my q/V3) (mz q/V3) (h q/V3)) -> !f64-vec
+    (let* ((px (q/v3-x p)) (py (q/v3-y p)) (pz (q/v3-z p))
+           (hx (q/v3-x h)) (hy (q/v3-y h)) (hz (q/v3-z h))
+           (ex (f64+ (f64+ (f64* (fabs (q/v3-x mx)) hx) (f64* (fabs (q/v3-x my)) hy)) (f64* (fabs (q/v3-x mz)) hz)))
+           (ey (f64+ (f64+ (f64* (fabs (q/v3-y mx)) hx) (f64* (fabs (q/v3-y my)) hy)) (f64* (fabs (q/v3-y mz)) hz)))
+           (ez (f64+ (f64+ (f64* (fabs (q/v3-z mx)) hx) (f64* (fabs (q/v3-z my)) hy)) (f64* (fabs (q/v3-z mz)) hz)))
+           ((b1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set boxes o (f64- px ex)) (fx+ o 1) (f64- py ey)) (fx+ o 2) (f64- pz ez))))
+      (f64-vec-set (f64-vec-set (f64-vec-set b1 (fx+ o 3) (f64+ px ex)) (fx+ o 4) (f64+ py ey)) (fx+ o 5) (f64+ pz ez))))
+
+  ;; Writes AABB min/max directly into boxes[6*i..6*i+5] and partitions finite ids vs plane ids (zero Proxy/Aabb allocs);
+  ;; each item's collider and fixed flag are captured once into cols and fix for constant-time reads by the sweep.
+  (def- pack-broad ((items (pvec BroadItem)) (i i64) (n i64) (nf i64) (np i64)
+                    (boxes !f64-vec) (fids !i32-vec) (pids !i32-vec) (cols (!vec Collider)) (fix !i32-vec)
+                    (max-pairs i64) (max-checks i64)) -> (r/Result (list Candidate) str)
+    (if (fx= i n)
+      (broad-sort-and-sweep cols fix boxes fids pids nf np max-pairs max-checks)
+      (let* ((bi (pvec-ref items i)) (co (broaditem-shape bi)) (p (collider-center co)) (m (collider-frame co)) (o (fx* i 6))
+             ((cs (!vec Collider)) (put cols i co)) ((fx1 !i32-vec) (i32-vec-set fix i (if (broaditem-fixed bi) 1 0))))
+        (match (collider-shape co)
+          ((Plane) (pack-broad items (fx+ i 1) n nf (fx+ np 1) boxes fids (i32-vec-set pids np i) cs fx1 max-pairs max-checks))
+          ((Sphere rad)
+           (pack-broad items (fx+ i 1) n (fx+ nf 1) np (pack-sph-aabb boxes o p rad) (i32-vec-set fids nf i) pids cs fx1
+             max-pairs max-checks))
+          ((Capsule rad h)
+           (pack-broad items (fx+ i 1) n (fx+ nf 1) np (pack-cap-aabb boxes o p (q/m3-y m) rad h) (i32-vec-set fids nf i) pids
+             cs fx1 max-pairs max-checks))
+          ((Box h)
+           (pack-broad items (fx+ i 1) n (fx+ nf 1) np (pack-box-aabb boxes o p (q/m3-x m) (q/m3-y m) (q/m3-z m) h)
+             (i32-vec-set fids nf i) pids cs fx1 max-pairs max-checks))))))
+
+  ;; Stable in-place insertion shift placing key into fids[0..j] ordered by boxes[6*id].
+  (def- ins-shift ((boxes f64-vec) (fids !i32-vec) (j i64) (key i64) (kx f64)) -> !i32-vec
+    (if (fx< j 0) (i32-vec-set fids 0 key)
+      (let* ((prev (i32-vec-ref fids j)) (px (f64-vec-ref boxes (fx* prev 6))))
+        (if (fle px kx) (i32-vec-set fids (fx+ j 1) key)
+          (ins-shift boxes (i32-vec-set fids (fx+ j 1) prev) (fx- j 1) key kx)))))
+
+  ;; Stable in-place insertion sort over fids[0..nf-1] by AABB min-X (zero allocations).
+  (def- ins-sort ((boxes f64-vec) (fids !i32-vec) (i i64) (nf i64)) -> !i32-vec
+    (if (fx>= i nf) fids
+      (let* ((key (i32-vec-ref fids i)) (kx (f64-vec-ref boxes (fx* key 6))))
+        (ins-sort boxes (ins-shift boxes fids (fx- i 1) key kx) (fx+ i 1) nf))))
+
+  ;; Merges two sorted runs buf[a..mid) and buf[b..hi) stably into buf[k..k+(hi-a)) inside a single 2*nf buffer.
+  (def- merge-run ((boxes f64-vec) (buf !i32-vec) (a i64) (mid i64) (b i64) (hi i64) (k i64)) -> !i32-vec
+    (cond
+      ((fx>= a mid)
+       (if (fx>= b hi) buf (merge-run boxes (i32-vec-set buf k (i32-vec-ref buf b)) a mid (fx+ b 1) hi (fx+ k 1))))
+      ((fx>= b hi)
+       (merge-run boxes (i32-vec-set buf k (i32-vec-ref buf a)) (fx+ a 1) mid b hi (fx+ k 1)))
+      (t (let ((ia (i32-vec-ref buf a)) (ib (i32-vec-ref buf b)))
+           (if (fle (f64-vec-ref boxes (fx* ia 6)) (f64-vec-ref boxes (fx* ib 6)))
+             (merge-run boxes (i32-vec-set buf k ia) (fx+ a 1) mid b hi (fx+ k 1))
+             (merge-run boxes (i32-vec-set buf k ib) a mid (fx+ b 1) hi (fx+ k 1)))))))
+
+  ;; One bottom-up merge pass of width `w` from buf[osrc..] into buf[odst..].
+  (def- msort-pass ((boxes f64-vec) (buf !i32-vec) (osrc i64) (odst i64) (nf i64) (w i64) (lo i64)) -> !i32-vec
+    (if (fx>= lo nf) buf
+      (let* ((mid0 (fx+ lo w)) (mid (if (fx< mid0 nf) mid0 nf))
+             (hi0 (fx+ mid0 w)) (hi (if (fx< hi0 nf) hi0 nf)))
+        (msort-pass boxes
+          (merge-run boxes buf (fx+ osrc lo) (fx+ osrc mid) (fx+ osrc mid) (fx+ osrc hi) (fx+ odst lo))
+          osrc odst nf w hi))))
+
+  ;; Copies buf[src..src+nf-1] into buf[0..nf-1] when the final sorted run landed in the upper half.
+  (def- msort-finish ((buf !i32-vec) (osrc i64) (i i64) (nf i64)) -> i32-vec
+    (if (or (fx= osrc 0) (fx>= i nf)) buf
+      (msort-finish (i32-vec-set buf i (i32-vec-ref buf (fx+ osrc i))) osrc (fx+ i 1) nf)))
+
+  ;; Bottom-up stable O(N log N) merge sort inside one 2*nf i32-vec buffer (zero cons cells).
+  (def- msort-loop ((boxes f64-vec) (buf !i32-vec) (osrc i64) (odst i64) (nf i64) (w i64)) -> i32-vec
+    (if (fx>= w nf)
+      (msort-finish buf osrc 0 nf)
+      (msort-loop boxes (msort-pass boxes buf osrc odst nf w 0) odst osrc nf (fxshl w 1))))
+
+  ;; Copies fids[0..nf-1] into the lower half of a 2*nf merge-sort buffer.
+  (def- init-msort ((fids i32-vec) (buf !i32-vec) (i i64) (nf i64)) -> !i32-vec
+    (if (fx>= i nf) buf (init-msort fids (i32-vec-set buf i (i32-vec-ref fids i)) (fx+ i 1) nf)))
+
+  ;; Emits a canonical Candidate(min(a,b), max(a,b)).
+  (def- make-cand-pair ((cols (vec Collider)) (a i64) (b i64)) -> Candidate
+    (if (fx< a b)
+      (make-candidate a b (at cols a) (at cols b))
+      (make-candidate b a (at cols b) (at cols a))))
+
+  ;; Rejects a plane pair directly from flat AABB bounds with typed V3 normal and origin (zero float boxing).
+  (def- plane-overlap-v? ((boxes f64-vec) (oa i64) (n q/V3) (o q/V3)) -> bool
+    (let* ((nx (q/v3-x n)) (ny (q/v3-y n)) (nz (q/v3-z n))
+           (px (if (f64< nx 0.0) (f64-vec-ref boxes (fx+ oa 3)) (f64-vec-ref boxes oa)))
+           (py (if (f64< ny 0.0) (f64-vec-ref boxes (fx+ oa 4)) (f64-vec-ref boxes (fx+ oa 1))))
+           (pz (if (f64< nz 0.0) (f64-vec-ref boxes (fx+ oa 5)) (f64-vec-ref boxes (fx+ oa 2)))))
+      (fle (f64+ (f64+ (f64* (f64- px (q/v3-x o)) nx) (f64* (f64- py (q/v3-y o)) ny))
+                 (f64* (f64- pz (q/v3-z o)) nz)) 0.0)))
+
+  ;; Rejects a plane pair directly from flat AABB bounds in boxes[oa..oa+5].
+  (def- plane-overlap-flat? ((boxes f64-vec) (oa i64) (c Collider)) -> bool
+    (plane-overlap-v? boxes oa (q/m3-y (collider-frame c)) (collider-center c)))
+
+  ;; Sweeps item i against all planes p = 0..np-1 without allocating Sweep structs, then sweeps finite neighbors.
+  (def- sweep-planes ((cols (vec Collider)) (fix i32-vec) (boxes f64-vec) (fids i32-vec) (pids i32-vec)
+                      (nf i64) (np i64) (i i64) (ia i64) (oa i64) (afix bool) (ahi f64)
+                      (p i64) (pairs (list Candidate)) (left i64) (checks i64)) -> (r/Result (list Candidate) str)
+    (cond
+      ((fx>= p np)
+       (sweep-finite cols fix boxes fids pids nf np i ia oa afix ahi (fx+ i 1) pairs left checks))
+      ((fx= checks 0) (r/Err "physics3d: broadphase check limit"))
+      (t (let* ((ib (i32-vec-ref pids p))
+                (ok (and (not (and afix (fx= (i32-vec-ref fix ib) 1))) (plane-overlap-flat? boxes oa (at cols ib)))))
+           (cond
+             ((not ok) (sweep-planes cols fix boxes fids pids nf np i ia oa afix ahi (fx+ p 1) pairs left (fx- checks 1)))
+             ((fx= left 0) (r/Err "physics3d: broadphase pair limit"))
+             (t (sweep-planes cols fix boxes fids pids nf np i ia oa afix ahi (fx+ p 1)
+                  (cons (make-cand-pair cols ia ib) pairs) (fx- left 1) (fx- checks 1))))))))
+
+  ;; Sweeps finite item i against j = i+1..nf-1 while bmin_x[j] <= ahi, zero allocations on rejected pairs.
+  (def- sweep-finite ((cols (vec Collider)) (fix i32-vec) (boxes f64-vec) (fids i32-vec) (pids i32-vec)
+                      (nf i64) (np i64) (i i64) (ia i64) (oa i64) (afix bool) (ahi f64)
+                      (j i64) (pairs (list Candidate)) (left i64) (checks i64)) -> (r/Result (list Candidate) str)
+    (if (fx>= j nf)
+      (sweep-next cols fix boxes fids pids nf np (fx+ i 1) pairs left checks)
+      (let* ((ib (i32-vec-ref fids j)) (ob (fx* ib 6)) (blo (f64-vec-ref boxes ob)))
+        (cond
+          ((f64> blo ahi) (sweep-next cols fix boxes fids pids nf np (fx+ i 1) pairs left checks))
+          ((fx= checks 0) (r/Err "physics3d: broadphase check limit"))
+          (t (let ((ok (and (not (and afix (fx= (i32-vec-ref fix ib) 1)))
+                            (fle (f64-vec-ref boxes oa) (f64-vec-ref boxes (fx+ ob 3)))
+                            (fle (f64-vec-ref boxes (fx+ oa 1)) (f64-vec-ref boxes (fx+ ob 4)))
+                            (fle (f64-vec-ref boxes (fx+ ob 1)) (f64-vec-ref boxes (fx+ oa 4)))
+                            (fle (f64-vec-ref boxes (fx+ oa 2)) (f64-vec-ref boxes (fx+ ob 5)))
+                            (fle (f64-vec-ref boxes (fx+ ob 2)) (f64-vec-ref boxes (fx+ oa 5))))))
+               (cond
+                 ((not ok) (sweep-finite cols fix boxes fids pids nf np i ia oa afix ahi (fx+ j 1) pairs left (fx- checks 1)))
+                 ((fx= left 0) (r/Err "physics3d: broadphase pair limit"))
+                 (t (sweep-finite cols fix boxes fids pids nf np i ia oa afix ahi (fx+ j 1)
+                      (cons (make-cand-pair cols ia ib) pairs) (fx- left 1) (fx- checks 1))))))))))
+
+  ;; Advances the outer sweep index i = 0..nf-1 across sorted finite bodies.
+  (def- sweep-next ((cols (vec Collider)) (fix i32-vec) (boxes f64-vec) (fids i32-vec) (pids i32-vec)
+                    (nf i64) (np i64) (i i64) (pairs (list Candidate)) (left i64) (checks i64))
+    -> (r/Result (list Candidate) str)
+    (if (fx>= i nf) (r/Ok (reverse pairs))
+      (let* ((ia (i32-vec-ref fids i)) (oa (fx* ia 6))
+             (afix (fx= (i32-vec-ref fix ia) 1)) (ahi (f64-vec-ref boxes (fx+ oa 3))))
+        (sweep-planes cols fix boxes fids pids nf np i ia oa afix ahi 0 pairs left checks))))
+
+  ;; Freezes flat box bounds, stably sorts finite ids by min-X, and runs the bounded sweep-and-prune pass.
+  (def- broad-sort-and-sweep ((cols (vec Collider)) (fix i32-vec) (boxes f64-vec) (fids !i32-vec) (pids i32-vec)
+                              (nf i64) (np i64) (max-pairs i64) (max-checks i64)) -> (r/Result (list Candidate) str)
+    (let ((sorted (if (fx<= nf 64)
+                    (ins-sort boxes fids 1 nf)
+                    (msort-loop boxes (init-msort fids (i32-vec-make (fxshl nf 1) 0) 0 nf) 0 nf nf 1))))
+      (sweep-next cols fix boxes sorted pids nf np 0 nil max-pairs max-checks)))
+
+  ;; Checked broadphase for arbitrary collections of placed shapes, not just solver-owned worlds.
+  (def broadphase ((items (pvec BroadItem)) (limits Physics3dLimits)) -> (r/Result (list Candidate) str)
+    (let ((n (pvec-len items)))
+      (cond
+        ((or (not (limits-valid? limits)) (> n (physics3dlimits-bodies limits)))
+         (r/Err "physics3d: broadphase limits"))
+        ((fx= n 0) (r/Ok nil))
+        (t
+         (pack-broad items 0 n 0 0 (f64-vec-make (fx* n 6) 0.0) (i32-vec-make n 0) (i32-vec-make n 0)
+           (vec-make n (broaditem-shape (pvec-ref items 0))) (i32-vec-make n 0)
+           (fixed (physics3dlimits-pairs limits)) (fixed (physics3dlimits-checks limits))))))))

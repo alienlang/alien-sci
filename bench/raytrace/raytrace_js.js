@@ -1,7 +1,7 @@
 #!/usr/bin/env node
-// bench/raytrace/raytrace_js.js -- Node.js baseline for bench/raytrace (exp.mesh + exp.bvh + exp.raytrace).
+// bench/raytrace/raytrace_js.js -- Node.js baseline for bench/raytrace (mesh + bvh + raytrace).
 //
-// Same algorithms (stackless skip-link traversal included) and floating-point evaluation order as raytrace_c.c and lib/exp/{bvh_build,bvh,raytrace}.aln;
+// Same algorithms (stackless skip-link traversal included) and floating-point evaluation order as raytrace_c.c and lib/{bvh_build,bvh,raytrace}.aln;
 // the RGBA output is bit-identical. Multi-core rendering uses worker_threads over SharedArrayBuffers (the BVH is
 // built once on the main thread and shared read-only; rows are claimed with Atomics.add).
 //

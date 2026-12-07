@@ -1,0 +1,459 @@
+;;; Bounded polynomial-basis Reed-Solomon and systematic striped erasure codes.
+;;; Codewords are high coefficient first. Polynomials used internally are low coefficient first.
+
+(module ecc_rs
+  (export EccLimits ecc-limits ecc-default-limits ecc-budget?
+          ecc-rs-encode ecc-rs-decode ecc-erasure-encode ecc-erasure-reconstruct)
+  (import result :as r)
+
+  ;; Reject oversized scratch buffers and bound the algorithmic work before allocating.
+  (struct EccLimits (lanes int) (work int))
+
+  ;; Narrow a dynamic value only after a structural predicate has accepted it.
+  (def- (narrow a b) ((x a)) -> b (let ((k 1)) (vec-ref (vec 0 x) k)))
+
+  ;; Check a policy field against the packed-vector runtime ceiling.
+  (def- capacity? ((x int)) -> bool
+    (and (fixnump x) (fx>= x 1) (fx<= x 33554432)))
+
+  ;; Build a policy with independent live-lane and algorithmic work budgets.
+  (def ecc-limits ((lanes int) (work int)) -> (r/Result EccLimits str)
+    (if (and (capacity? lanes) (capacity? work)) (r/Ok (make-ecclimits lanes work))
+      (r/Err "ecc: invalid limits")))
+
+  ;; Use the maximum supported budget, not an unchecked runtime vector allocation.
+  (def ecc-default-limits () -> EccLimits (make-ecclimits 33554432 33554432))
+
+  ;; Check shape and fields before accessing any forged policy; dimensions have already been computed without overflow.
+  (def (ecc-budget? a) ((limits a) (lanes int) (work int)) -> bool
+    (and (ecclimits-p limits) (fixnump lanes) (fixnump work) (fx>= lanes 0) (fx>= work 0)
+         (let (((v (vec a)) (narrow limits)))
+           (and (fx= (len v) 3)
+                (fixnump (at v 1)) (fixnump (at v 2))
+                (let (((x i64) (narrow (at v 1))) ((y i64) (narrow (at v 2))))
+                  (and (capacity? x) (capacity? y) (fx<= (small lanes) x) (fx<= (small work) y)))))))
+
+  ;; Narrow after a shape check without assuming that the type checker tracks facts across calls.
+  (def- small ((x int)) -> i64 (if (fixnump x) (fx+ x 0) 0))
+
+  ;; The exponent period is repeated so a multiplication does not need a modulus.
+  (struct Field (exp u8-vec) (log u8-vec))
+
+  ;; Unpack bytes explicitly before any fixnum operation, including those in table lookups (inline at every use).
+  (defmacro u (v i) `(let ((x# (u8-vec-ref ,v ,i))) (if (fixnump x#) (fx+ x# 0) 0)))
+
+  ;; XOR a byte into a unique vector without using the vector after its ownership has moved.
+  (def- xor-at ((i i64) (delta i64) (v !u8-vec)) -> !u8-vec
+    (let ((x (fxxor (u v i) delta))) (u8-vec-set v i x)))
+
+  ;; Enumerate powers of x; zero or an early return to one signals a nonprimitive polynomial.
+  (def- field-loop ((poly i64) (i i64) (x i64) (ex !u8-vec) (lg !u8-vec)) -> (r/Result Field str)
+    (cond
+      ((fx= i 255) (if (fx= x 1) (r/Ok (make-field ex lg)) (r/Err "ecc: nonprimitive polynomial")))
+      ((or (fx= x 0) (and (fx> i 0) (fx= x 1))) (r/Err "ecc: nonprimitive polynomial"))
+      (t (let* ((twice (fxshl x 1)) ((ex1 !u8-vec) (u8-vec-set ex i x)))
+           (field-loop poly (fx+ i 1) (if (fx>= twice 256) (fxxor twice poly) twice)
+                       (u8-vec-set ex1 (fx+ i 255) x) (u8-vec-set lg x i))))))
+
+  ;; Validate the reduction polynomial before constructing the exact tables.
+  (def- field ((poly int)) -> (r/Result Field str)
+    (if (and (fixnump poly) (fx>= poly 257) (fx<= poly 511) (fx= (fxand poly 1) 1))
+      (field-loop (fx+ poly 0) 0 1 (u8-vec-make 510 0) (u8-vec-make 256 0))
+      (r/Err "ecc: expected an odd degree-eight polynomial")))
+
+  ;; Look up a nonnegative power in the order-255 multiplicative group.
+  (def- alpha ((f Field) (n i64)) -> i64 (u (field-exp f) (fxmod n 255)))
+
+  ;; Multiply polynomial-basis symbols by adding their discrete logarithms (inline at every use).
+  (defmacro mul (f a b)
+    `(let ((a# ,a) (b# ,b))
+       (if (or (fx= a# 0) (fx= b# 0)) 0
+         (let ((log# (field-log ,f))) (u (field-exp ,f) (fx+ (u log# a#) (u log# b#)))))))
+
+  ;; Divide symbols when the caller has established a nonzero denominator (inline at every use).
+  (defmacro div (f a b)
+    `(let ((a# ,a) (b# ,b))
+       (if (fx= a# 0) 0
+         (let ((log# (field-log ,f))) (u (field-exp ,f) (fx+ 255 (fx- (u log# a#) (u log# b#))))))))
+
+  ;; Euclid's algorithm checks that root spacing permutes all nonzero field elements.
+  (def- gcd ((a i64) (b i64)) -> i64 (if (fx= b 0) a (gcd b (fxmod a b))))
+
+  ;; Guard user dimensions and bound polynomial and packed-vector work before constructing the field.
+  (def- (rs-shape? a) ((n int) (k int) (first int) (step int) (lim a)) -> bool
+    (and (fixnump n) (fixnump k) (fixnump first) (fixnump step)
+         (fx>= k 1) (fx< k n) (fx<= n 255) (fx>= first 0) (fx< first 255)
+         (fx>= step 1) (fx< step 255) (fx= (gcd (fx+ step 0) 255) 1)
+         (let ((p (fx- n k))) (ecc-budget? lim (fx+ 1024 (fx* 12 n)) (fx+ 255 (fx* 12 (fx* n p)))))))
+
+  ;; Multiply an ascending polynomial by (a + b z), updating high coefficients first.
+  (def- linear ((f Field) (a i64) (b i64) (j i64) (v !u8-vec)) -> !u8-vec
+    (let* ((here (mul f a (u v j))) (left (if (fx= j 0) 0 (mul f b (u v (fx- j 1))))))
+      (if (fx= j 0) (u8-vec-set v 0 here)
+        (linear f a b (fx- j 1) (u8-vec-set v j (fxxor here left))))))
+
+  ;; Build the generator from its consecutive (possibly stepped) roots.
+  (def- generator ((f Field) (first i64) (step i64) (p i64) (i i64) (v !u8-vec)) -> u8-vec
+    (if (fx= i p) v
+      (generator f first step p (fx+ i 1) (linear f (alpha f (fx+ first (fx* i step))) 1 (fx+ i 1) v))))
+
+  ;; Add one scaled, shifted generator row to the dividend below its canceled lead byte. `ll` is the lead's
+  ;; logarithm and `glog` the coefficient logarithms (255 for a zero coefficient), so each term is one table read.
+  (def- divide-row ((ex &u8-vec) (glog &u8-vec) (ll i64) (i i64) (j i64) (v !u8-vec)) -> !u8-vec
+    (if (fx< j 0) v
+      (let* ((next (fx+ i 1)) (gl (u glog j)) (x (u v next))
+             (y (if (fx= gl 255) x (fxxor x (u ex (fx+ ll gl))))))
+        (divide-row ex glog ll next (fx- j 1) (u8-vec-set v next y)))))
+
+  ;; Reduce the padded message in place and retain the untouched message as a systematic prefix.
+  (def- divide-message ((ex &u8-vec) (lg &u8-vec) (glog u8-vec) (p i64) (i i64) (msg str) (v !u8-vec)) -> str
+    (if (fx= i (len msg)) (cat msg (bytes-from-tvec v i p))
+      (let ((lead (u v i)))
+        (divide-message ex lg glog p (fx+ i 1) msg (if (fx= lead 0) v (divide-row ex glog (u lg lead) i (fx- p 1) v))))))
+
+  ;; Logarithms of polynomial coefficients, with 255 marking a zero coefficient.
+  (def- coeff-logs ((lg &u8-vec) (poly &u8-vec) (d i64) (v !u8-vec)) -> u8-vec
+    (if (fx= d (len poly)) v
+      (coeff-logs lg poly (fx+ d 1) (u8-vec-set v d (let ((c (u poly d))) (if (fx= c 0) 255 (u lg c)))))))
+
+  ;; Encode k bytes with n-k parity bytes. Root i is x^(first+i*step).
+  (def (ecc-rs-encode a) ((poly int) (n int) (k int) (first int) (step int) (msg str) (lim a)) -> (r/Result str str)
+    (if (not (and (rs-shape? n k first step lim) (= k (len msg)))) (r/Err "ecc-rs: invalid shape or limits")
+      (match (field poly)
+        ((r/Err e) (r/Err e))
+        ((r/Ok f)
+         (let* ((p (fx- (small n) (small k))) (g (generator f (small first) (small step) p 0 (u8-vec-set (u8-vec-make (fx+ p 1) 0) 0 1))))
+           (r/Ok (divide-message (field-exp f) (field-log f) (coeff-logs (field-log f) g 0 (u8-vec-make (fx+ p 1) 0)) p 0 msg
+                   (u8-vec-copy-str (u8-vec-make (small n) 0) 0 msg))))))))
+
+  ;; One syndrome term: a byte with logarithm l (255 for a zero byte) times x^(c e), where res = c e mod 255.
+  (defmacro syn-term (ex l res acc) `(let ((l# ,l) (a# ,acc)) (if (fx= l# 255) a# (fxxor a# (u ,ex (fx+ l# ,res))))))
+
+  ;; The exponent residue after the power e drops by one: res - c mod 255.
+  (defmacro back-mod (res c) `(let ((w# (fx- ,res ,c))) (if (fx< w# 0) (fx+ w# 255) w#)))
+
+  ;; Sum four syndromes over the logarithm form of a word: byte j has power e = n-1-j and contributes
+  ;; x^(l_j + c_k e) to root k, whose logarithm c_k is byte k of `logs` and whose residue t_k = c_k e mod 255 steps
+  ;; down with j. Every term is independent, so there is no Horner multiplication chain; the result packs the four
+  ;; syndromes one per byte.
+  (def- direct4 ((ex &u8-vec) (lw &u8-vec) (logs i64) (j i64) (t0 i64) (t1 i64) (t2 i64) (t3 i64) (a0 i64) (a1 i64)
+                 (a2 i64) (a3 i64)) -> i64
+    (if (fx= j (len lw)) (fxor a0 (fxor (fxshl a1 8) (fxor (fxshl a2 16) (fxshl a3 24))))
+      (let ((l (u lw j)))
+        (direct4 ex lw logs (fx+ j 1) (back-mod t0 (fxand logs 255)) (back-mod t1 (fxand (fxshr logs 8) 255))
+                 (back-mod t2 (fxand (fxshr logs 16) 255)) (back-mod t3 (fxshr logs 24))
+                 (syn-term ex l t0 a0) (syn-term ex l t1 a1) (syn-term ex l t2 a2) (syn-term ex l t3 a3)))))
+
+  ;; Logarithm form of a word, 255 marking a zero byte.
+  (def- word-logs ((lg &u8-vec) (s str) (i i64) (v !u8-vec)) -> u8-vec
+    (if (fx= i (len s)) v
+      (word-logs lg s (fx+ i 1) (u8-vec-set v i (let ((b (byte s i))) (if (fx= b 0) 255 (u lg b)))))))
+
+  ;; Root logarithms (first + r * step) mod 255 for r in [i, i + 4), packed one per byte.
+  (def- root-logs ((first i64) (step i64) (i i64) (r i64) (out i64)) -> i64
+    (if (fx= r 4) out
+      (root-logs first step i (fx+ r 1) (fxor out (fxshl (fxmod (fx+ first (fx* (fx+ i r) step)) 255) (fx* 8 r))))))
+
+  ;; Store the packed values of roots [i, i + 4) that lie inside the syndrome vector.
+  (def- unpack-syndromes ((acc i64) (i i64) (r i64) (v !u8-vec)) -> !u8-vec
+    (if (or (fx= r 4) (fx>= (fx+ i r) (len v))) v
+      (unpack-syndromes acc i (fx+ r 1) (u8-vec-set v (fx+ i r) (fxand (fxshr acc (fx* 8 r)) 255)))))
+
+  ;; Initial residue c (n-1) mod 255 of the root packed at byte k of `logs`, for the word's first (highest) power.
+  (defmacro top-residue (logs k e) `(fxmod (fx* (fxand (fxshr ,logs (fx* 8 ,k)) 255) ,e) 255))
+
+  ;; Collect the syndromes S_r = word(x^(first + r*step)) in ascending root order, four roots per pass over the
+  ;; logarithm form `lw` of the word.
+  (def- syndromes-of ((ex &u8-vec) (lw &u8-vec) (first i64) (step i64) (i i64) (v !u8-vec)) -> !u8-vec
+    (if (fx>= i (len v)) v
+      (let* ((logs (root-logs first step i 0 0)) (e (fx- (len lw) 1))
+             (acc (direct4 ex lw logs 0 (top-residue logs 0 e) (top-residue logs 1 e) (top-residue logs 2 e)
+                           (top-residue logs 3 e) 0 0 0 0)))
+        (syndromes-of ex lw first step (fx+ i 4) (unpack-syndromes acc i 0 v)))))
+
+  ;; Syndromes of a word: its logarithm form, then four roots per pass.
+  (def- syndromes ((ex &u8-vec) (lg &u8-vec) (s str) (first i64) (step i64) (v !u8-vec)) -> !u8-vec
+    (syndromes-of ex (word-logs lg s 0 (u8-vec-make (len s) 0)) first step 0 v))
+
+  ;; True when every syndrome is zero, that is, the word evaluates to zero at every generator root.
+  (def- zero-syndromes? ((v &u8-vec) (i i64)) -> bool
+    (or (fx= i (len v)) (and (fx= (u v i) 0) (zero-syndromes? v (fx+ i 1)))))
+
+  ;; Mark erasures and reject repeated, wide, or out-of-range indices before indexing.
+  (def- erasure-mask ((xs i64-vec) (i i64) (mark !u8-vec)) -> (r/Result u8-vec str)
+    (if (fx= i (len xs)) (r/Ok mark)
+      (let ((x (i64-vec-ref xs i)))
+        (if (and (fixnump x) (fx>= x 0) (fx< x (len mark)) (fx= (u mark (fx+ x 0)) 0))
+          (erasure-mask xs (fx+ i 1) (u8-vec-set mark (fx+ x 0) 1)) (r/Err "ecc: invalid erasure index")))))
+
+  ;; Filter S by one erased location: S'[i] = S[i+1] + x S[i], reducing the sequence by one.
+  (def- filter-syndrome ((f Field) (x i64) (i i64) (n i64) (v !u8-vec)) -> !u8-vec
+    (if (fx= i n) v
+      (let ((xnext (u v (fx+ i 1))) (a (mul f x (u v i))))
+        (filter-syndrome f x (fx+ i 1) n (u8-vec-set v i (fxxor xnext a))))))
+
+  ;; Remove declared erasures from the BM sequence; the original syndrome is retained separately.
+  (def- filter-all ((f Field) (mark u8-vec) (step i64) (i i64) (n i64) (v !u8-vec)) -> u8-vec
+    (cond
+      ((fx< i 0) v)
+      ((fx= (u mark (fx- (fx- (len mark) 1) i)) 0) (filter-all f mark step (fx- i 1) n v))
+      (t (let ((next (fx- n 1))) (filter-all f mark step (fx- i 1) next (filter-syndrome f (alpha f (fx* step i)) 0 next v))))))
+
+  ;; Evaluate the BM recurrence discrepancy at the current syndrome index.
+  (def- discrepancy ((f Field) (c str) (s u8-vec) (n i64) (i i64) (acc i64)) -> i64
+    (if (fx= i (len c)) acc
+      (discrepancy f c s n (fx+ i 1) (fxxor acc (mul f (byte c i) (u s (fx- n i)))))))
+
+  ;; Add a shifted multiple of the previous BM polynomial.
+  (def- bm-add ((f Field) (b str) (q i64) (m i64) (i i64) (v !u8-vec)) -> !u8-vec
+    (if (fx= i (len b)) v
+      (let ((j (fx+ i m)))
+        (bm-add f b q m (fx+ i 1) (xor-at j (mul f q (byte b i)) v)))))
+
+  ;; Berlekamp-Massey finds the minimal error locator of the erasure-filtered sequence.
+  (def- bm ((f Field) (s u8-vec) (size i64) (n i64) (c str) (b str) (last i64) (shift i64)) -> str
+    (if (fx= n size) c
+      (let ((delta (discrepancy f c s n 0 0)))
+        (if (fx= delta 0) (bm f s size (fx+ n 1) c b last (fx+ shift 1))
+          (let* ((l (fx- (len c) 1)) (grow (fx<= (fx* 2 l) n))
+                 (count (if grow (fx+ (fx- n l) 2) (len c)))
+                 (buf (bm-add f b (div f delta last) shift 0 (u8-vec-copy-str (u8-vec-make count 0) 0 c)))
+                 (next (bytes-from-tvec buf 0 count)))
+            (if grow (bm f s size (fx+ n 1) next c delta 1)
+              (bm f s size (fx+ n 1) next b last (fx+ shift 1))))))))
+
+  ;; Add every erasure factor (1 + x z) to the unknown-error locator.
+  (def- locator ((f Field) (mark u8-vec) (step i64) (i i64) (degree i64) (v !u8-vec)) -> u8-vec
+    (cond
+      ((fx< i 0) v)
+      ((fx= (u mark (fx- (fx- (len mark) 1) i)) 0) (locator f mark step (fx- i 1) degree v))
+      (t (let ((next (fx+ degree 1))) (locator f mark step (fx- i 1) next (linear f 1 (alpha f (fx* step i)) next v))))))
+
+  ;; One coefficient of the product Lambda*S, reduced modulo z^degree.
+  (def- omega-coeff ((f Field) (s u8-vec) (loc u8-vec) (i i64) (j i64) (acc i64)) -> i64
+    (if (fx> j i) acc
+      (omega-coeff f s loc i (fx+ j 1) (fxxor acc (mul f (u loc j) (u s (fx- i j)))))))
+
+  ;; Construct the Forney evaluator using only terms below the locator degree.
+  (def- omega ((f Field) (s u8-vec) (loc u8-vec) (i i64) (v !u8-vec)) -> u8-vec
+    (if (fx= i (len v)) v (omega f s loc (fx+ i 1) (u8-vec-set v i (omega-coeff f s loc i 0 0)))))
+
+  ;; Horner evaluation of an ascending packed polynomial.
+  (def- at-root ((f Field) (v u8-vec) (x i64) (i i64) (acc i64)) -> i64
+    (if (fx< i 0) acc (at-root f v x (fx- i 1) (fxxor (mul f acc x) (u v i)))))
+
+  ;; The formal derivative in characteristic two keeps only odd coefficients.
+  (def- derivative ((f Field) (v u8-vec) (x2 i64) (j i64) (acc i64)) -> i64
+    (if (fx< j 1) acc (derivative f v x2 (fx- j 2) (fxxor (mul f acc x2) (u v j)))))
+
+  ;; Evaluate the locator at z = x^e from its coefficient logarithms (255 marks a zero coefficient): term d has the
+  ;; logarithm L_d + d e, accumulated incrementally modulo 255, so the search needs no Horner multiplication chain.
+  (def- chien-at ((ex &u8-vec) (logs &u8-vec) (e i64) (d i64) (w i64) (acc i64)) -> i64
+    (if (fx= d (len logs)) acc
+      (let* ((t0 (fx+ w e)) (wd (if (fx>= t0 255) (fx- t0 255) t0)) (l (u logs d)))
+        (chien-at ex logs e (fx+ d 1) wd (if (fx= l 255) acc (fxxor acc (u ex (fx+ l wd))))))))
+
+  ;; Chien search and Forney correction: only roots belonging to this shortened word are legal. Position j has power
+  ;; n-1-j and index = step * power mod 255, maintained incrementally; a root is tested at z = x^(255 - index).
+  (def- correct ((f Field) (loc u8-vec) (logs u8-vec) (ev u8-vec) (first i64) (step i64) (j i64) (index i64)
+                 (found i64) (v !u8-vec)) -> (r/Result str str)
+    (let ((degree (len ev)) (ex (field-exp f)))
+      (cond
+        ((fx= j (len v)) (if (fx= found degree) (r/Ok (bytes-from-tvec v 0 j)) (r/Err "ecc-rs: wrong root count")))
+        (t (let* ((power (fx- (fx- (len v) 1) j)) (e (if (fx= index 0) 0 (fx- 255 index)))
+                  (back (fx- index step)) (next (if (fx< back 0) (fx+ back 255) back)))
+             (if (not (fx= (chien-at ex logs e 1 0 (u loc 0)) 0)) (correct f loc logs ev first step (fx+ j 1) next found v)
+               (let* ((z (u ex e)) (slope (derivative f loc (mul f z z) (if (fx= (fxand degree 1) 1) degree (fx- degree 1)) 0)))
+                 (if (fx= slope 0) (r/Err "ecc-rs: repeated root")
+                   (let* ((w (at-root f ev z (fx- degree 1) 0))
+                          (scale (div f (alpha f index) (alpha f (fx* first power))))
+                          (delta (div f (mul f w scale) slope)))
+                     (correct f loc logs ev first step (fx+ j 1) next (fx+ found 1) (xor-at j delta v)))))))))))
+
+  ;; Solve the key equation within the declared radius, then verify the corrected word exactly.
+  (def- decode-word ((f Field) (word str) (mark u8-vec) (first i64) (step i64) (k i64) (nu i64)) -> (r/Result str str)
+    (let* ((p (fx- (len word) k)) (ex (field-exp f)) (lg (field-log f))
+           (s (syndromes ex lg word first step (u8-vec-make p 0))))
+      (if (zero-syndromes? s 0) (r/Ok (sub word 0 k))
+        (let* ((n (fx- (len word) 1))
+               (filtered (filter-all f mark step n p (u8-vec-copy-str (u8-vec-make p 0) 0 (bytes-from-tvec s 0 p))))
+               (one (bytes-from-tvec (u8-vec-make 1 1) 0 1))
+               (c (bm f filtered (fx- p nu) 0 one one 1 1)) (e (fx- (len c) 1)) (degree (fx+ e nu)))
+          (if (or (fx= degree 0) (fx> (fx+ nu (fx* 2 e)) p)) (r/Err "ecc-rs: outside decoding radius")
+            (let* ((loc (locator f mark step n e (u8-vec-copy-str (u8-vec-make (fx+ degree 1) 0) 0 c)))
+                   (ev (omega f s loc 0 (u8-vec-make degree 0))) (logs (coeff-logs lg loc 0 (u8-vec-make (len loc) 0))))
+              (match (correct f loc logs ev first step 0 (fxmod (fx* step n) 255) 0
+                       (u8-vec-copy-str (u8-vec-make (len word) 0) 0 word))
+                ((r/Err msg) (r/Err msg))
+                ((r/Ok fixed) (if (zero-syndromes? (syndromes ex lg fixed first step (u8-vec-make p 0)) 0) (r/Ok (sub fixed 0 k))
+                                (r/Err "ecc-rs: nonzero corrected syndrome"))))))))))
+
+  ;; Return the systematic message for a bounded-distance candidate, not an authenticity certificate.
+  (def (ecc-rs-decode a) ((poly int) (n int) (k int) (first int) (step int) (word str) (erasures i64-vec) (lim a)) -> (r/Result str str)
+    (if (not (and (rs-shape? n k first step lim) (= n (len word)) (fx<= (len erasures) (fx- (small n) (small k)))))
+      (r/Err "ecc-rs: invalid shape, erasure count or limits")
+      (match (field poly)
+        ((r/Err e) (r/Err e))
+        ((r/Ok f) (match (erasure-mask erasures 0 (u8-vec-make (len word) 0))
+                    ((r/Err e) (r/Err e))
+                    ((r/Ok mark) (decode-word f word mark (small first) (small step) (small k) (len erasures))))))))
+
+  ;; The work cap accounts for the parity MACs, coefficient construction, and missing-data elimination.
+  (def- (stripe-shape? a) ((k int) (m int) (width int) (lost i64) (layout sym) (lim a)) -> bool
+    (and (fixnump k) (fixnump m) (fixnump width) (fx>= k 1) (fx<= k 255) (fx>= m 1) (fx<= m 255)
+         (fx>= width 1) (fx<= width 33554432) (fx<= lost m)
+         (or (eq layout 'cauchy) (eq layout 'vandermonde))
+         (let* ((n (fx+ k m)) (km (fx* k m)) (d (if (fx< k lost) k lost)) (nbytes (fx* n width)))
+           (and (fx<= n (if (eq layout 'cauchy) 256 255))
+                (ecc-budget? lim (fx+ 1536 (fx+ (fx* 3 nbytes) (fx+ km (fx* 2 (fx* d d)))))
+                  (fx+ 255 (fx+ (if (eq layout 'cauchy) km (fx* km k))
+                    (fx+ (fx* width (fx+ km (fx* d (fx+ k d)))) (fx* 2 (fx* d (fx* d d)))))))))))
+
+  ;; Evaluate the j-th Lagrange basis polynomial at the parity node without materializing polynomials.
+  (def- lagrange ((f Field) (i i64) (j i64) (k i64) (h i64) (num i64) (den i64)) -> i64
+    (if (fx= h k) (div f num den)
+      (let ((x (alpha f h)))
+        (if (fx= x j) (lagrange f i j k (fx+ h 1) num den)
+          (lagrange f i j k (fx+ h 1) (mul f num (fxxor i x)) (mul f den (fxxor j x)))))))
+
+  ;; Build only the parity rows; the data rows are the implicit identity.
+  (def- weights ((f Field) (k i64) (layout sym) (i i64) (v !u8-vec)) -> u8-vec
+    (if (fx= i (len v)) v
+      (let* ((row (fx+ k (fx/ i k))) (col (fxmod i k))
+             (a (if (eq layout 'cauchy) (div f 1 (fxxor row col))
+                  (lagrange f (alpha f row) (alpha f col) k 0 1 1))))
+        (weights f k layout (fx+ i 1) (u8-vec-set v i a)))))
+
+  ;; XOR a scaled contiguous shard into a contiguous destination shard.
+  (def- scale-xor ((f Field) (a i64) (src str) (from i64) (dest i64) (w i64) (v !u8-vec)) -> !u8-vec
+    (if (fx= w 0) v
+      (scale-xor f a src (fx+ from 1) (fx+ dest 1) (fx- w 1)
+                 (xor-at dest (mul f a (byte src from)) v))))
+
+  ;; Use data shards only, skipping missing data when constructing a parity residual.
+  (def- stripe-row ((f Field) (matrix u8-vec) (row i64) (data str) (mark u8-vec) (j i64)
+                    (k i64) (w i64) (dest i64) (v !u8-vec)) -> !u8-vec
+    (cond
+      ((fx= j k) v)
+      ((fx= (u mark j) 1) (stripe-row f matrix row data mark (fx+ j 1) k w dest v))
+      (t (stripe-row f matrix row data mark (fx+ j 1) k w dest
+                     (scale-xor f (u matrix (fx+ (fx* row k) j)) data (fx* j w) dest w v)))))
+
+  ;; Emit each parity stripe after the systematic data prefix.
+  (def- parity ((f Field) (matrix u8-vec) (data str) (mark u8-vec) (k i64) (w i64) (i i64) (v !u8-vec)) -> str
+    (if (fx= (fx* i k) (len matrix)) (let ((size (len v))) (bytes-from-tvec v 0 size))
+      (parity f matrix data mark k w (fx+ i 1) (stripe-row f matrix i data mark 0 k w (fx* (fx+ k i) w) v))))
+
+  ;; Encode k contiguous data shards into k+m systematic shards, with no headers or padding.
+  (def (ecc-erasure-encode a) ((poly int) (k int) (m int) (width int) (layout sym) (data str) (lim a)) -> (r/Result str str)
+    (if (not (and (stripe-shape? k m width 0 layout lim) (fx= (len data) (fx* (small k) (small width)))))
+      (r/Err "ecc-erasure: invalid shape or limits")
+      (match (field poly)
+        ((r/Err e) (r/Err e))
+        ((r/Ok f) (let* ((kk (small k)) (w (small width)) (n (fx+ (small k) (small m)))
+                         (matrix (weights f kk layout 0 (u8-vec-make (fx* kk (small m)) 0)))
+                         ((out !u8-vec) (u8-vec-copy-str (u8-vec-make (fx* n w) 0) 0 data)))
+                    (r/Ok (parity f matrix data (u8-vec-make kk 0) kk w 0 out)))))))
+
+  ;; Count unavailable data shards before building the reduced missing-data system.
+  (def- count-missing ((mark u8-vec) (i i64) (k i64) (n i64)) -> i64
+    (if (fx= i k) n (count-missing mark (fx+ i 1) k (fx+ n (u mark i)))))
+
+  ;; Select the first d shards with the requested availability, starting in the data or parity range.
+  (def- select-shards ((mark u8-vec) (want i64) (i i64) (j i64) (v !u8-vec)) -> u8-vec
+    (cond
+      ((fx= j (len v)) v)
+      ((fx= (u mark i) want) (select-shards mark want (fx+ i 1) (fx+ j 1) (u8-vec-set v j i)))
+      (t (select-shards mark want (fx+ i 1) j v))))
+
+  ;; Lay out [A | I], where A uses only the selected parity rows and missing data columns.
+  (def- augmented ((matrix u8-vec) (missing u8-vec) (keep u8-vec) (k i64) (i i64) (v !u8-vec)) -> !u8-vec
+    (if (fx= i (len v)) v
+      (let* ((d (len missing)) (stride (fx* 2 d)) (row (fx/ i stride)) (col (fxmod i stride))
+             (a (cond ((fx< col d) (u matrix (fx+ (fx* (fx- (u keep row) k) k) (u missing col))))
+                      ((fx= (fx- col d) row) 1) (t 0))))
+        (augmented matrix missing keep k (fx+ i 1) (u8-vec-set v i a)))))
+
+  ;; Find an available nonzero pivot, or return d if the system is singular.
+  (def- pivot ((v &u8-vec) (d i64) (col i64) (row i64)) -> i64
+    (if (or (fx= row d) (not (fx= (u v (fx+ (fx* (fx* 2 d) row) col)) 0))) row
+      (pivot v d col (fx+ row 1))))
+
+  ;; Swap whole augmented rows without leaving an aliased mutable scratch matrix.
+  (def- swap-rows ((a i64) (b i64) (left i64) (v !u8-vec)) -> !u8-vec
+    (if (fx= left 0) v
+      (let* ((x (u v a)) (y (u v b)) ((next !u8-vec) (u8-vec-set v a y)))
+        (swap-rows (fx+ a 1) (fx+ b 1) (fx- left 1) (u8-vec-set next b x)))))
+
+  ;; Apply a pivot normalization or subtract a scaled pivot row in characteristic two.
+  (def- row-op ((f Field) (scale i64) (pivot-i i64) (dest i64) (left i64) (norm bool) (v !u8-vec)) -> !u8-vec
+    (if (fx= left 0) v
+      (let* ((x (mul f scale (u v pivot-i))) (y (if norm x (fxxor (u v dest) x))))
+        (row-op f scale (fx+ pivot-i 1) (fx+ dest 1) (fx- left 1) norm (u8-vec-set v dest y)))))
+
+  ;; Clear the pivot column in all other rows of the augmented matrix.
+  (def- eliminate ((f Field) (d i64) (col i64) (row i64) (v !u8-vec)) -> !u8-vec
+    (cond
+      ((fx= row d) v)
+      ((fx= row col) (eliminate f d col (fx+ row 1) v))
+      (t (let* ((w (fx* d 2)) (dest (fx* row w)) (scale (u v (fx+ dest col))))
+           (eliminate f d col (fx+ row 1) (if (fx= scale 0) v (row-op f scale (fx* col w) dest w nil v)))))))
+
+  ;; Gauss-Jordan reduction turns the right-hand identity into A inverse.
+  (def- invert ((f Field) (d i64) (col i64) (v !u8-vec)) -> (r/Result u8-vec str)
+    (if (fx= col d) (r/Ok v)
+      (let ((p (pivot v d col col)) (w (fx* 2 d)))
+        (if (fx= p d) (r/Err "ecc-erasure: singular recovery system")
+          (let* ((dest (fx* col w)) ((swapped !u8-vec) (if (fx= p col) v (swap-rows dest (fx* p w) w v)))
+                 (a (div f 1 (u swapped (fx+ dest col))))
+                 ((normalized !u8-vec) (row-op f a dest dest w t swapped)))
+            (invert f d (fx+ col 1) (eliminate f d col 0 normalized)))))))
+
+  ;; Subtract the known data contribution from each selected surviving parity stripe.
+  (def- residuals ((f Field) (matrix u8-vec) (all str) (mark u8-vec) (keep u8-vec) (i i64)
+                   (k i64) (w i64) (v !u8-vec)) -> str
+    (if (fx= i (len keep)) (let ((size (len v))) (bytes-from-tvec v 0 size))
+      (let* ((s (u keep i)) (dest (fx* i w)) (start (fx* s w))
+             ((copied !u8-vec) (u8-vec-copy-str v dest (sub all start (fx+ start w)))))
+        (residuals f matrix all mark keep (fx+ i 1) k w (stripe-row f matrix (fx- s k) all mark 0 k w dest copied)))))
+
+  ;; Apply the inverse row to the residual stripes for one missing shard.
+  (def- reconstruct-row ((f Field) (a u8-vec) (rhs str) (start i64) (j i64) (d i64) (w i64) (out !u8-vec)) -> str
+    (if (fx= j d) (bytes-from-tvec out 0 w)
+      (reconstruct-row f a rhs start (fx+ j 1) d w (scale-xor f (u a (fx+ start j)) rhs (fx* j w) 0 w out))))
+
+  ;; Replace only missing data shards and retain intact shards verbatim.
+  (def- restore-data ((f Field) (a u8-vec) (rhs str) (missing u8-vec) (i i64) (w i64) (v !u8-vec)) -> str
+    (let ((d (len missing)))
+      (if (fx= i d) (let ((size (len v))) (bytes-from-tvec v 0 size))
+        (let* ((start (fx+ (fx* (fx* 2 d) i) d))
+               (segment (reconstruct-row f a rhs start 0 d w (u8-vec-make w 0))))
+          (restore-data f a rhs missing (fx+ i 1) w (u8-vec-copy-str v (fx* (u missing i) w) segment))))))
+
+  ;; Solve for missing data (if any), returning a clean systematic prefix for parity regeneration.
+  (def- unstripe ((f Field) (matrix u8-vec) (all str) (mark u8-vec) (k i64) (w i64)) -> (r/Result str str)
+    (let ((d (count-missing mark 0 k 0)) (data (sub all 0 (fx* k w))))
+      (if (fx= d 0) (r/Ok data)
+        (let* ((missing (select-shards mark 1 0 0 (u8-vec-make d 0)))
+               (keep (select-shards mark 0 k 0 (u8-vec-make d 0)))
+               ((a !u8-vec) (augmented matrix missing keep k 0 (u8-vec-make (fx* 2 (fx* d d)) 0))))
+          (match (invert f d 0 a)
+            ((r/Err e) (r/Err e))
+            ((r/Ok inv) (let ((rhs (residuals f matrix all mark keep 0 k w (u8-vec-make (fx* d w) 0))))
+                          (r/Ok (restore-data f inv rhs missing 0 w (u8-vec-copy-str (u8-vec-make (len data) 0) 0 data))))))))))
+
+  ;; Rebuild all k+m shards from trusted survivors; lost slots are ignored regardless of their bytes.
+  (def (ecc-erasure-reconstruct a) ((poly int) (k int) (m int) (width int) (layout sym) (all str) (lost i64-vec) (lim a)) -> (r/Result str str)
+    (if (not (and (stripe-shape? k m width (len lost) layout lim) (fx= (len all) (fx* (fx+ (small k) (small m)) (small width)))))
+      (r/Err "ecc-erasure: invalid shape, loss count or limits")
+      (match (erasure-mask lost 0 (u8-vec-make (fx+ (small k) (small m)) 0))
+        ((r/Err e) (r/Err e))
+        ((r/Ok mark)
+         (match (field poly)
+           ((r/Err e) (r/Err e))
+           ((r/Ok f) (let* ((kk (small k)) (w (small width)) (matrix (weights f kk layout 0 (u8-vec-make (fx* kk (small m)) 0))))
+                       (match (unstripe f matrix all mark kk w)
+                         ((r/Err e) (r/Err e))
+                         ((r/Ok data) (r/Ok (parity f matrix data (u8-vec-make kk 0) kk w 0
+                                              (u8-vec-copy-str (u8-vec-make (len all) 0) 0 data))))))))))))
+)

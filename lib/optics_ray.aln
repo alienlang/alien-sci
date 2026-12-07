@@ -1,0 +1,342 @@
+;;; Centered sequential optics. Coordinates and OPL share the caller's length unit.
+(module optics_ray
+  (import result :as r)
+  (import stats_num :as num)
+  (export OpticsLimits optics-limits optics-default-limits optics-budget
+    OpticalSurface optics-surface OpticalRay optics-ray
+    opticalray-x opticalray-y opticalray-z opticalray-dx opticalray-dy opticalray-dz opticalray-index opticalray-opl
+    OpticalTrace opticaltrace-status opticaltrace-ray opticaltrace-count
+    optics-trace-ray optics-trace-bundle optics-to-plane optics-opd optics-spot-rms
+    optics-paraxial-focal optics-paraxial-focal-from)
+
+  ;; Caps packed lanes, Newton solves and ordered input sizes before a kernel allocates.
+  (struct OpticsLimits (lanes int) (surfaces int) (steps int))
+  ;; Coaxial sag graph with refractive indices on the negative and positive sides of the graph.
+  (struct OpticalSurface (z f64) (c f64) (k f64) (a4 f64) (a6 f64) (a8 f64)
+    (radius f64) (minus f64) (plus f64) (kind sym))
+  ;; Unit direction and accumulated positive geometric optical path.
+  (struct OpticalRay (x f64) (y f64) (z f64) (dx f64) (dy f64) (dz f64) (index f64) (opl f64))
+  ;; Counts completed intersections, including TIR but not missed or clipped surfaces.
+  (struct OpticalTrace (status sym) (ray OpticalRay) (count int))
+  ;; Newton residual, derivative, and normal slopes evaluated together at one ray parameter.
+  (struct Sag (f f64) (df f64) (sx f64) (sy f64) (scale f64))
+
+  ;; Keeps every size product far inside the fixnum range and every buffer inside the runtime cap.
+  (def- limits? ((n i64) (s i64) (k i64)) -> bool
+    (and (fx>= n 1) (fx<= n 33554432) (fx>= s 1) (fx<= s 4096) (fx>= k 1) (fx<= k 96)))
+
+  ;; Creates a bounded per-buffer policy, maximum surface count and Newton iteration budget.
+  (def optics-limits ((n int) (s int) (k int)) -> (r/Result OpticsLimits str)
+    (if (and (fixnump n) (fixnump s) (fixnump k) (limits? n s k))
+      (r/Ok (make-opticslimits n s k)) (r/Err "optics: invalid limits")))
+
+  ;; Allows ordinary pupil FFTs and long prescriptions without requesting any storage yet.
+  (def optics-default-limits () -> OpticsLimits (make-opticslimits 4194304 256 32))
+
+  ;; Revalidates the boxed tag, field count and integer fields even on an untyped boundary.
+  (def (optics-budget a) ((l a)) -> (r/Result (pair i64 (pair i64 i64)) str)
+    (if (and (vecp l) (opticslimits-p l) (fx= (len l) 4))
+      (let ((n (at l 1)) (s (at l 2)) (k (at l 3)))
+        (if (and (fixnump n) (fixnump s) (fixnump k) (limits? n s k))
+          (r/Ok (cons (fx+ n 0) (cons (fx+ s 0) (fx+ k 0)))) (r/Err "optics: invalid limits fields")))
+      (r/Err "optics: malformed limits")))
+
+  ;; Narrows dynamically checked values without exporting an unchecked converter.
+  (def- (cast a b) ((x a)) -> b (let ((i 1)) (at (vec 0 x) i)))
+
+  ;; Ordered comparisons reject NaNs, unlike negating a strict comparison.
+  (defmacro f64<= (x y) `(let ((x# ,x) (y# ,y)) (or (f64< x# y#) (f64= x# y#))))
+  ;; Ordered reverse comparison for physical range checks.
+  (defmacro f64>= (x y) `(f64<= ,y ,x))
+
+  ;; Keeps polynomial intermediates inside binary64 at the stated geometry scale.
+  (def- geom? ((x f64)) -> bool (f64<= (num/abs x) 1e30))
+
+  ;; Excludes nonphysical indices and ratios that cannot be used safely by the kernels.
+  (def- index? ((x f64)) -> bool (and (f64>= x 1e-30) (f64<= x 1e30)))
+
+  ;; Checks physical fields independently of the record representation.
+  (def- surface-fields? ((z f64) (c f64) (k f64) (a4 f64) (a6 f64) (a8 f64)
+                          (radius f64) (minus f64) (plus f64) (kind sym)) -> bool
+    (and (geom? z) (geom? c) (geom? k) (geom? a4) (geom? a6) (geom? a8) (geom? radius)
+      (f64> radius 0.0) (index? minus) (index? plus) (or (eq kind 'refract) (eq kind 'mirror))))
+
+  ;; A zero curvature gives a plane when all three even-asphere coefficients vanish.
+  (def optics-surface ((z f64) (c f64) (k f64) (a4 f64) (a6 f64) (a8 f64)
+                       (radius f64) (minus f64) (plus f64) (kind sym)) -> (r/Result OpticalSurface str)
+    (if (surface-fields? z c k a4 a6 a8 radius minus plus kind)
+      (r/Ok (make-opticalsurface z c k a4 a6 a8 radius minus plus kind))
+      (r/Err "optics: invalid surface")))
+
+  ;; Rejects forged field types before any typed accessor can raise.
+  (def- (surface? a) ((s a)) -> bool
+    (and (vecp s) (opticalsurface-p s) (fx= (len s) 11)
+      (let ((z (at s 1)) (c (at s 2)) (k (at s 3)) (a4 (at s 4)) (a6 (at s 5)) (a8 (at s 6))
+            (rad (at s 7)) (m (at s 8)) (p (at s 9)) (kind (at s 10)))
+        (and (f64p z) (f64p c) (f64p k) (f64p a4) (f64p a6) (f64p a8) (f64p rad) (f64p m) (f64p p)
+          (symbolp kind) (surface-fields? z c k a4 a6 a8 rad m p kind)))))
+
+  ;; Uses one operation order in the norm, dot product and Newton derivative.
+  (defmacro sq (x) `(let ((v# ,x)) (f64* v# v#)))
+  ;; Cartesian inner product without boxing a vector.
+  (defmacro dot (x y z u v w) `(f64+ (f64+ (f64* ,x ,u) (f64* ,y ,v)) (f64* ,z ,w)))
+
+  ;; Validates signed position, unit direction, current index and current accumulated path.
+  (def- ray-values? ((q OpticalRay)) -> bool
+    (let ((u (opticalray-dx q)) (v (opticalray-dy q)) (w (opticalray-dz q)))
+      (and (geom? (opticalray-x q)) (geom? (opticalray-y q)) (geom? (opticalray-z q))
+        (f64<= (num/abs (f64- 1.0 (dot u v w u v w))) 2e-14) (index? (opticalray-index q))
+        (num/finite? (opticalray-opl q)) (f64>= (opticalray-opl q) 0.0))))
+
+  ;; Checks the exact generated representation and verifies every slot even in boxed builds.
+  (def- (ray? a) ((q a)) -> bool
+    (and (vecp q) (opticalray-p q) (fx= (len q) 9)
+      (f64p (at q 1)) (f64p (at q 2)) (f64p (at q 3)) (f64p (at q 4))
+      (f64p (at q 5)) (f64p (at q 6)) (f64p (at q 7)) (f64p (at q 8))
+      (ray-values? (cast q))))
+
+  ;; Normalizes with scaled components so even a tiny nonzero input direction is usable.
+  (def optics-ray ((x f64) (y f64) (z f64) (dx f64) (dy f64) (dz f64) (n f64)) -> (r/Result OpticalRay str)
+    (if (and (geom? x) (geom? y) (geom? z) (index? n) (num/finite? dx) (num/finite? dy) (num/finite? dz))
+      (let ((m (num/max-f (num/abs dx) (num/max-f (num/abs dy) (num/abs dz)))))
+        (if (f64= m 0.0) (r/Err "optics: zero ray direction")
+          (let* ((u (f64/ dx m)) (v (f64/ dy m)) (w (f64/ dz m)) (h (f64sqrt (dot u v w u v w))))
+            (r/Ok (make-opticalray x y z (f64/ u h) (f64/ v h) (f64/ w h) n 0.0)))))
+      (r/Err "optics: invalid ray")))
+
+  ;; Evaluates z(t)-sag(r(t)) and its derivative, returning nil outside the open conic branch.
+  (def- residual ((s OpticalSurface) (q OpticalRay) (d f64)) -> (? Sag)
+    (let* ((x (f64+ (opticalray-x q) (f64* d (opticalray-dx q))))
+           (y (f64+ (opticalray-y q) (f64* d (opticalray-dy q))))
+           (z0 (f64- (opticalray-z q) (opticalsurface-z s)))
+           (z (f64+ z0 (f64* d (opticalray-dz q))))
+           (v (f64+ (sq x) (sq y))) (c (opticalsurface-c s))
+           (a4 (opticalsurface-a4 s)) (a6 (opticalsurface-a6 s)) (a8 (opticalsurface-a8 s))
+           (disc (f64- 1.0 (f64* (f64* (f64+ 1.0 (opticalsurface-k s)) (sq c)) v))))
+      (if (and (geom? x) (geom? y) (geom? z) (f64> disc 0.0))
+        (let* ((h (f64sqrt disc))
+               (conic (f64/ (f64* c v) (f64+ 1.0 h)))
+               (asph (f64* (sq v) (f64+ a4 (f64* v (f64+ a6 (f64* v a8))))))
+               (sag (f64+ conic asph))
+               (g (f64+ (f64/ c h) (f64* v (f64+ (f64* 4.0 a4) (f64* v (f64+ (f64* 6.0 a6) (f64* v (f64* 8.0 a8))))))))
+               (sx (f64* x g)) (sy (f64* y g))
+               (df (f64- (opticalray-dz q) (f64+ (f64* sx (opticalray-dx q)) (f64* sy (opticalray-dy q))))))
+          (if (and (num/finite? sag) (num/finite? sx) (num/finite? sy) (num/finite? df) (not (f64= df 0.0)))
+            (make-sag (f64- z sag) df sx sy
+              (num/max-f (num/max-f (num/abs conic) (num/abs asph)) (num/max-f (num/abs z0) (num/abs z))))
+            nil))
+        nil)))
+
+  ;; Shares the accepted residual with the next Newton step instead of evaluating the sag twice.
+  (def- damp ((s OpticalSurface) (q OpticalRay) (d f64) (step f64) (prev f64) (n i64)) -> (r/Option (pair f64 Sag))
+    (let* ((next (f64- d step)) (v (residual s q next)))
+      (cond ((and v (f64< (num/abs (sag-f v)) prev)) (r/Some (cons next v)))
+            ((fx= n 0) (r/None))
+            (t (damp s q d (f64* step 0.5) prev (fx- n 1))))))
+
+  ;; Solves the exact sag equation locally without silent convergence on a large residual.
+  (def- solve-next ((s OpticalSurface) (q OpticalRay) (d f64) (v Sag) (n i64)) -> (r/Option (pair f64 Sag))
+    (let* ((f (num/abs (sag-f v))) (eps (f64* 8.881784197001252e-16 (sag-scale v))))
+      (cond ((f64<= f eps) (if (f64>= d 0.0) (r/Some (cons d v)) (r/None)))
+            ((fx= n 0) (r/None))
+            (t (match (damp s q d (f64/ (sag-f v) (sag-df v)) f 12)
+                 ((r/None) (r/None))
+                 ((r/Some hit) (solve-next s q (car hit) (cdr hit) (fx- n 1))))))))
+
+  ;; Discards a seed outside the open conic sheet before starting a bounded local solve.
+  (def- solve ((s OpticalSurface) (q OpticalRay) (d f64) (n i64)) -> (r/Option (pair f64 Sag))
+    (let ((v (residual s q d)))
+      (if v (solve-next s q d v n) (r/None))))
+
+  ;; Picks the nearest forward root of the bare conic on its vertex sheet as the primary Newton seed.
+  (def- conic-seed ((s OpticalSurface) (q OpticalRay)) -> f64
+    (let* ((x (opticalray-x q)) (y (opticalray-y q)) (z (f64- (opticalray-z q) (opticalsurface-z s)))
+           (u (opticalray-dx q)) (v (opticalray-dy q)) (w (opticalray-dz q))
+           (c (opticalsurface-c s)) (e (f64* c (f64+ 1.0 (opticalsurface-k s))))
+           (a (f64+ (f64* c (f64+ (sq u) (sq v))) (f64* e (sq w))))
+           (b (f64- (f64+ (f64* c (f64+ (f64* x u) (f64* y v))) (f64* e (f64* z w))) w))
+           (g (f64- (f64+ (f64* c (f64+ (sq x) (sq y))) (f64* e (sq z))) (f64* 2.0 z)))
+           (disc (f64- (sq b) (f64* a g))))
+      (if (f64< disc 0.0) (f64/ 0.0 0.0)
+        (let* ((h (f64sqrt disc)) (j (if (f64< b 0.0) (f64- h b) (f64- 0.0 (f64+ b h))))
+               (p (f64/ g j)) (q2 (f64/ j a))
+               (p-ok (seed? p z w e)) (q-ok (seed? q2 z w e)))
+          (cond ((and p-ok q-ok) (if (f64< p q2) p q2)) (p-ok p) (q-ok q2) (t (f64/ 0.0 0.0)))))))
+
+  ;; The opposite implicit root can lie on the back of the sphere rather than on the sag graph.
+  (def- seed? ((d f64) (z f64) (w f64) (e f64)) -> bool
+    (and (num/finite? d) (f64>= d 0.0) (f64< (f64* e (f64+ z (f64* d w))) 1.0)))
+
+  ;; Try the nearest forward conic root before the vertex plane for an oblique ray.
+  ;; Zero curvature has no quadratic seed, and an axial ray crosses the graph at most once.
+  (def- intersect ((s OpticalSurface) (q OpticalRay) (n i64)) -> (r/Option (pair f64 Sag))
+    (let ((d (f64/ (f64- (opticalsurface-z s) (opticalray-z q)) (opticalray-dz q))))
+      (if (or (f64= (opticalsurface-c s) 0.0) (and (f64= (opticalray-dx q) 0.0) (f64= (opticalray-dy q) 0.0)))
+        (solve s q d n)
+        (match (solve s q (conic-seed s q) n)
+          ((r/Some hit) (r/Some hit))
+          ((r/None) (solve s q d n))))))
+
+  ;; Adds n*distance to OPL and only publishes a finite, physically valid state.
+  (def- advance ((q OpticalRay) (d f64) (u f64) (v f64) (w f64) (n f64)) -> (r/Result OpticalRay str)
+    (let ((p (make-opticalray (f64+ (opticalray-x q) (f64* d (opticalray-dx q)))
+               (f64+ (opticalray-y q) (f64* d (opticalray-dy q))) (f64+ (opticalray-z q) (f64* d (opticalray-dz q)))
+               u v w n (f64+ (opticalray-opl q) (f64* (opticalray-index q) d)))))
+      (if (ray-values? p) (r/Ok p) (r/Err "optics: ray propagation outside numeric range"))))
+
+  ;; Constructs the outgoing unit direction from a scaled tangential vector and signed normal cosine.
+  (def- refract ((q OpticalRay) (d f64) (n f64) (nx f64) (ny f64) (nz f64) (c f64) (mirror bool)) -> (r/Result (pair sym OpticalRay) str)
+    (let* ((u (opticalray-dx q))
+           (v (opticalray-dy q))
+           (w (opticalray-dz q))
+           (eta (f64/ (opticalray-index q) n))
+           (tx (f64* eta (f64- u (f64* c nx))))
+           (ty (f64* eta (f64- v (f64* c ny))))
+           (tz (f64* eta (f64- w (f64* c nz))))
+           (t2 (dot tx ty tz tx ty tz))
+           (tir (and (f64> eta 1.0) (not mirror) (f64> t2 1.0)))
+           (refl (or mirror tir))
+           ;; At grazing incidence, a few rounding bits can put t2 above one even when eta <= 1.
+           (a (if refl (f64* -2.0 c) (f64* (if (f64< c 0.0) -1.0 1.0) (f64sqrt (num/max-f 0.0 (f64- 1.0 t2))))))
+           (p
+             (cond
+               (refl
+                (advance q d (f64+ u (f64* a nx)) (f64+ v (f64* a ny)) (f64+ w (f64* a nz)) (opticalray-index q)))
+               ((f64= eta 1.0) (advance q d u v w n))
+               (t
+                (advance q d (f64+ tx (f64* a nx)) (f64+ ty (f64* a ny)) (f64+ tz (f64* a nz)) n)))))
+      (match p ((r/Err msg) (r/Err msg)) ((r/Ok next) (r/Ok (cons (if tir 'tir 'ok) next))))))
+
+  ;; Compare in units of the aperture radius when absolute squared coordinates can underflow.
+  (def- clipped? ((x f64) (y f64) (radius f64)) -> bool
+    (if (f64< radius 1e-100)
+      (or (f64> (num/abs x) radius) (f64> (num/abs y) radius)
+        (f64> (f64+ (sq (f64/ x radius)) (sq (f64/ y radius))) 1.0))
+      (f64> (f64+ (sq x) (sq y)) (sq radius))))
+
+  ;; Checks the aperture and incident medium before applying the local interface law.
+  (def- at-hit ((s OpticalSurface) (q OpticalRay) (d f64) (g Sag)) -> (r/Result (pair sym OpticalRay) str)
+    (let* ((x (f64+ (opticalray-x q) (f64* d (opticalray-dx q)))) (y (f64+ (opticalray-y q) (f64* d (opticalray-dy q))))
+           (a (sag-sx g)) (b (sag-sy g)) (h (num/max-f 1.0 (num/max-f (num/abs a) (num/abs b))))
+           (p (f64/ (f64- 0.0 a) h)) (v (f64/ (f64- 0.0 b) h)) (w (f64/ 1.0 h))
+           (l (f64sqrt (dot p v w p v w))) (nx (f64/ p l)) (ny (f64/ v l)) (nz (f64/ w l))
+           (cosine (dot nx ny nz (opticalray-dx q) (opticalray-dy q) (opticalray-dz q)))
+           (plus (f64> cosine 0.0)) (n0 (if plus (opticalsurface-minus s) (opticalsurface-plus s)))
+           (n1 (if plus (opticalsurface-plus s) (opticalsurface-minus s))))
+      (cond ((clipped? x y (opticalsurface-radius s)) (r/Ok (cons 'vignetted q)))
+            ((not (f64= (opticalray-index q) n0)) (r/Err "optics: incident medium mismatch"))
+            (t (refract q d n1 nx ny nz cosine (eq (opticalsurface-kind s) 'mirror))))))
+
+  ;; Rejects malformed tails, including dotted syntax, before tracing even the first surface.
+  (def- (surfaces? a) ((xs a) (n i64)) -> bool
+    (or (null xs) (and (fx> n 0) (pairp xs) (surface? (car xs)) (surfaces? (cdr xs) (fx- n 1)))))
+
+  ;; Traces a validated prescription, stopping on either aperture loss or a flagged TIR reflection.
+  (def- walk ((q OpticalRay) (ss (list OpticalSurface)) (k i64) (i i64)) -> (r/Result OpticalTrace str)
+    (if (null ss) (r/Ok (make-opticaltrace 'ok q i))
+      (let ((s (car ss)))
+        (match (intersect s q k)
+          ((r/None) (r/Ok (make-opticaltrace 'miss q i)))
+          ((r/Some hit)
+           (match (at-hit s q (car hit) (cdr hit))
+             ((r/Err msg) (r/Err msg))
+             ((r/Ok step)
+              (cond ((eq (car step) 'ok) (walk (cdr step) (cdr ss) k (fx+ i 1)))
+                    ((eq (car step) 'tir) (r/Ok (make-opticaltrace 'tir (cdr step) (fx+ i 1))))
+                    (t (r/Ok (make-opticaltrace 'vignetted q i)))))))))))
+
+  ;; Returns one exit ray or a terminal physical status with the last available ray.
+  (def (optics-trace-ray a b l) ((q a) (ss b) (lim l)) -> (r/Result OpticalTrace str)
+    (match (optics-budget lim)
+      ((r/Err msg) (r/Err msg))
+      ((r/Ok cap)
+       (if (and (ray? q) (surfaces? ss (car (cdr cap))))
+         (walk (cast q) (cast ss) (cdr (cdr cap)) 0) (r/Err "optics: invalid ray or prescription")))))
+
+  ;; Validates the proper ray list before constructing a bundle result.
+  (def- (rays? a) ((xs a) (n i64)) -> bool
+    (or (null xs) (and (fx> n 0) (pairp xs) (ray? (car xs)) (rays? (cdr xs) (fx- n 1)))))
+
+  ;; Shares one prescription validation and preserves the input ray order.
+  (def- bundle ((xs (list OpticalRay)) (ss (list OpticalSurface)) (k i64) (out (list OpticalTrace)))
+    -> (r/Result (list OpticalTrace) str)
+    (if (null xs) (r/Ok (reverse out))
+      (match (walk (car xs) ss k 0)
+        ((r/Err msg) (r/Err msg))
+        ((r/Ok hit) (bundle (cdr xs) ss k (cons hit out))))))
+
+  ;; Rejects oversized lists and invalid shapes before emitting any trace outputs.
+  (def (optics-trace-bundle a b l) ((rr a) (ss b) (lim l)) -> (r/Result (list OpticalTrace) str)
+    (match (optics-budget lim)
+      ((r/Err msg) (r/Err msg))
+      ((r/Ok cap)
+       (if (and (surfaces? ss (car (cdr cap))) (rays? rr (car cap)))
+         (bundle (cast rr) (cast ss) (cdr (cdr cap)) nil) (r/Err "optics: invalid bundle or prescription")))))
+
+  ;; Projects onto a forward detector/reference plane without imposing an artificial aperture.
+  (def (optics-to-plane a) ((q a) (z f64)) -> (r/Result OpticalRay str)
+    (if (and (ray? q) (geom? z))
+      (let* (((p OpticalRay) (cast q)) (w (opticalray-dz p))
+             (d (f64/ (f64- z (opticalray-z p)) w)))
+        (if (and (num/finite? d) (f64>= d 0.0))
+          (let ((out (make-opticalray (f64+ (opticalray-x p) (f64* d (opticalray-dx p)))
+                       (f64+ (opticalray-y p) (f64* d (opticalray-dy p))) z
+                       (opticalray-dx p) (opticalray-dy p) w (opticalray-index p)
+                       (f64+ (opticalray-opl p) (f64* (opticalray-index p) d)))))
+            (if (ray-values? out) (r/Ok out) (r/Err "optics: detector outside numeric range")))
+          (r/Err "optics: detector behind or parallel to ray")))
+      (r/Err "optics: invalid detector or ray")))
+
+  ;; Computes signed test-minus-reference OPL; both paths must start and end on comparable wavefronts.
+  (def (optics-opd a b) ((test a) (reference b)) -> (r/Result f64 str)
+    (if (and (ray? test) (ray? reference))
+      (r/Ok (f64- (opticalray-opl (cast test)) (opticalray-opl (cast reference))))
+      (r/Err "optics: invalid OPD ray")))
+
+  ;; Online centered second moment avoids subtracting large raw quadratic moments.
+  (def- (spot a) ((xs a) (z f64) (left i64) (i i64) (mx f64) (my f64) (ss f64)) -> (r/Result f64 str)
+    (cond
+      ((null xs) (if (fx= i 0) (r/Err "optics: empty spot") (r/Ok (f64sqrt (f64/ (num/max-f ss 0.0) (f64 i))))))
+      ((not (and (fx> left 0) (pairp xs))) (r/Err "optics: invalid spot list or size"))
+      (t (match (optics-to-plane (car xs) z)
+           ((r/Err msg) (r/Err msg))
+           ((r/Ok q)
+            (let* ((x (opticalray-x q)) (y (opticalray-y q)) (dx (f64- x mx)) (dy (f64- y my))
+                   (j (fx+ i 1)) (ax (f64+ mx (f64/ dx (f64 j)))) (ay (f64+ my (f64/ dy (f64 j))))
+                   (s (f64+ ss (f64+ (f64* dx (f64- x ax)) (f64* dy (f64- y ay))))))
+              (spot (cdr xs) z (fx- left 1) j ax ay s)))))))
+
+  ;; Computes radial RMS around the centroid of caller-selected surviving rays on the detector plane.
+  (def (optics-spot-rms a l) ((rr a) (z f64) (lim l)) -> (r/Result f64 str)
+    (match (optics-budget lim)
+      ((r/Err msg) (r/Err msg))
+      ((r/Ok cap) (spot rr z (car cap) 0 0.0 0.0 0.0))))
+
+  ;; Walks the first ABCD column in a folded ray coordinate; reduced angle is n*theta.
+  (def- paraxial ((ss (list OpticalSurface)) (z f64) (n f64) (a f64) (c f64) (sign f64)) -> (r/Result f64 str)
+    (if (null ss)
+      (let ((f (f64/ (f64- 0.0 n) c)))
+        (if (num/finite? f) (r/Ok f) (r/Err "optics: afocal or non-finite prescription")))
+      (let* ((s (car ss)) (z1 (opticalsurface-z s)) (dz (f64* sign (f64- z1 z)))
+             (forward (f64> sign 0.0)) (m (opticalsurface-minus s)) (p (opticalsurface-plus s))
+             (h (f64+ a (f64* (f64/ dz n) c))) (cs (f64* sign (opticalsurface-c s)))
+             (n0 (if forward m p)) (n1 (if forward p m)))
+        (cond ((not (and (f64>= dz 0.0) (f64= n n0))) (r/Err "optics: incompatible paraxial prescription"))
+              ((eq (opticalsurface-kind s) 'mirror)
+               (paraxial (cdr ss) z1 n h (f64+ c (f64* (f64* 2.0 n) (f64* cs h))) (f64* -1.0 sign)))
+              (t (paraxial (cdr ss) z1 n1 h (f64- c (f64* (f64* (f64- n1 n) cs) h)) sign))))))
+
+  ;; Gives image-side effective focal length with the initial propagation axis specified.
+  (def (optics-paraxial-focal-from a l) ((surfaces a) (direction sym) (lim l)) -> (r/Result f64 str)
+    (match (optics-budget lim)
+      ((r/Err msg) (r/Err msg))
+      ((r/Ok cap)
+       (if (and (or (eq direction 'forward) (eq direction 'reverse)) (pairp surfaces) (surfaces? surfaces (car (cdr cap))))
+         (let* (((ss (list OpticalSurface)) (cast surfaces)) (s (car ss)) (forward (eq direction 'forward)))
+           (paraxial ss (opticalsurface-z s) (if forward (opticalsurface-minus s) (opticalsurface-plus s))
+             1.0 0.0 (if forward 1.0 -1.0)))
+         (r/Err "optics: invalid focal prescription")))))
+
+  ;; Uses a positive global z entrance direction and folds the axis at each mirror.
+  (def (optics-paraxial-focal a l) ((surfaces a) (lim l)) -> (r/Result f64 str)
+    (optics-paraxial-focal-from surfaces 'forward lim)))

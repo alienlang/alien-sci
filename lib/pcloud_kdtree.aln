@@ -1,0 +1,630 @@
+;;; Pure, packed XYZ search and preprocessing. No external runtime dependencies.
+(module pcloud_kdtree
+  (import result :as r)
+  (export PcloudLimits PcloudTree pcloud-limits pcloud-default-limits pcloud-lane-limit pcloud-step-limit
+    pcloud-int? pcloud-cloud? pcloud-coordinate? pcloud-finite? pcloud-kdtree-build pcloud-kdtree-knn
+    pcloud-kdtree-knn-batch pcloud-kdtree-radius pcloud-voxel-downsample pcloud-sor-filter)
+
+  ;; One policy caps every variable-length buffer and the iteration counts of solvers.
+  (struct PcloudLimits (lanes int) (steps int))
+
+  ;; Preorder nodes pack index (24 bits), left-subtree size (24 bits), and split axis (2 bits).
+  ;; The inverse permutation certifies there is exactly one node per input point.
+  (struct PcloudTree (points f64-vec) (nodes i64-vec) (inverse i32-vec))
+
+  ;; Bridges static types only after checking the physical tag, arity and fields.
+  (def- (cast-checked a b) ((x a)) -> b (let ((k 1)) (at (vec 0 x) k)))
+
+  ;; Excludes wide ints before using machine integer operations.
+  (def pcloud-int? ((x int) (lo int) (hi int)) -> bool
+    (and (fixnump x) (fixnump lo) (fixnump hi) (fx>= x lo) (fx<= x hi)))
+
+  ;; Narrows only after testing the machine representation.
+  (def- narrow ((x int)) -> i64 (if (fixnump x) x 0))
+
+  ;; Rejects forged policy fields before even invoking typed accessors.
+  (def- (limits? a) ((raw a)) -> bool
+    (and (pcloudlimits-p raw)
+         (let (((v (vec a)) (cast-checked raw)))
+           (and (fx= (len v) 3) (fixnump (at v 1)) (fixnump (at v 2))
+                (let (((l PcloudLimits) (cast-checked raw)))
+                  (and (pcloud-int? (pcloudlimits-lanes l) 3 33554432)
+                       (pcloud-int? (pcloudlimits-steps l) 1 33554432)))))))
+
+  ;; Reads a checked policy or returns a sentinel that allows no allocation.
+  (def (pcloud-lane-limit a) ((raw a)) -> int
+    (if (limits? raw) (let (((l PcloudLimits) (cast-checked raw))) (pcloudlimits-lanes l)) 0))
+
+  ;; Reads a checked solver budget or returns zero for an invalid policy.
+  (def (pcloud-step-limit a) ((raw a)) -> int
+    (if (limits? raw) (let (((l PcloudLimits) (cast-checked raw))) (pcloudlimits-steps l)) 0))
+
+  ;; Accepts documented budgets without narrowing wide integers at the boundary.
+  (def pcloud-limits ((lanes int) (steps int)) -> (r/Result PcloudLimits str)
+    (let ((l (make-pcloudlimits lanes steps)))
+      (if (limits? l) (r/Ok l) (r/Err "pcloud: invalid limits"))))
+
+  ;; Gives typical callers a bounded policy without choosing workload-specific knobs.
+  (def pcloud-default-limits () -> PcloudLimits (make-pcloudlimits 6291456 10000))
+
+  ;; Ordered binary64 comparisons also reject NaN (unlike negating the opposite predicate).
+  (def- f64<= ((x f64) (y f64)) -> bool (or (f64< x y) (f64= x y)))
+
+  ;; Reverse ordered comparison used by validators and split bounds.
+  (def- f64>= ((x f64) (y f64)) -> bool (f64<= y x))
+
+  ;; Excludes NaN and infinity (including NaNs with noncanonical payloads).
+  (def pcloud-finite? ((x f64)) -> bool (f64= (f64- x x) 0.0))
+
+  ;; Leaves exponent headroom for squared distances, weighted moments and counts.
+  (def pcloud-coordinate? ((x f64)) -> bool
+    (and (f64>= x -1.0e100) (f64<= x 1.0e100)))
+
+  ;; Checks every packed coordinate after the lane count is known to fit.
+  (def- cloud-lanes? ((p f64-vec) (i i64) (n i64)) -> bool
+    (or (fx= i n) (and (pcloud-coordinate? (f64-vec-ref p i)) (cloud-lanes? p (fx+ i 1) n))))
+
+  ;; Validates nonempty packed XYZ input and the budget before derived allocations.
+  (def (pcloud-cloud? a) ((p f64-vec) (l a)) -> bool
+    (let ((n (len p)) (cap (pcloud-lane-limit l)))
+      (and (fixnump cap) (fx> n 0) (fx<= n cap) (fx= (fxmod n 3) 0) (cloud-lanes? p 0 n))))
+
+  ;; Indexes a coordinate in already validated XYZ input.
+  (def- coord ((p f64-vec) (id i64) (axis i64)) -> f64 (f64-vec-ref p (fx+ (fx* id 3) axis)))
+
+  ;; Reads an untrusted packed lane without assuming all i64 values are fixnums.
+  (def- lane ((v &i64-vec) (i i64)) -> i64
+    (let ((x (i64-vec-ref v i))) (if (fixnump x) x -1)))
+
+  ;; Packs validated tree metadata, leaving the upper fixnum bits unused.
+  (def- node ((id i64) (left i64) (axis i64)) -> i64 (fx+ (fx+ id (fxshl left 24)) (fxshl axis 48)))
+
+  ;; Extracts the original point id from a packed node.
+  (def- point-id ((n i64)) -> i64 (fxand n 16777215))
+
+  ;; Extracts the implicit preorder offset of the right subtree.
+  (def- left-size ((n i64)) -> i64 (fxand (fxshr n 24) 16777215))
+
+  ;; Extracts the axis and rejects reserved high bits when checked against three.
+  (def- node-axis ((n i64)) -> i64 (fxshr n 48))
+
+  ;; Initializes an identity permutation in the single in-place build slab.
+  (def- initialize ((v !i64-vec) (i i64) (n i64)) -> !i64-vec
+    (if (fx= i n) v (initialize (i64-vec-set v i i) (fx+ i 1) n)))
+
+  ;; Inline coord: a coordinate of already validated XYZ input (id and axis must be cheap pure expressions).
+  (defmacro coord-m (p id axis) `(f64-vec-ref ,p (fx+ (fx* ,id 3) ,axis)))
+
+  ;; Inline lane: an untrusted packed lane read as a fixnum, or -1 for a wide value.
+  (defmacro lane-m (v i) `(let ((x# (i64-vec-ref ,v ,i))) (if (fixnump x#) x# -1)))
+
+  ;; Builds the tight bounds of span [i, hi); choosing its longest axis avoids flat-cell splits. The running box
+  ;; stays in registers and the chosen axis and bounds go straight to split-span (no per-node tuple).
+  (def- extent ((p f64-vec) (v !i64-vec) (lo i64) (hi i64) (i i64) (ax f64) (ay f64) (az f64)
+                (bx f64) (by f64) (bz f64)) -> !i64-vec
+    (if (fx= i hi)
+      (let ((x (f64- bx ax)) (y (f64- by ay)) (z (f64- bz az)))
+        (cond ((and (f64>= x y) (f64>= x z)) (split-span p v lo hi 0 ax bx))
+              ((f64>= y z) (split-span p v lo hi 1 ay by))
+              (t (split-span p v lo hi 2 az bz))))
+      (let* ((o (fx* (lane-m v i) 3))
+             (x (f64-vec-ref p o)) (y (f64-vec-ref p (fx+ o 1))) (z (f64-vec-ref p (fx+ o 2))))
+        (extent p v lo hi (fx+ i 1) (if (f64< x ax) x ax) (if (f64< y ay) y ay) (if (f64< z az) z az)
+          (if (f64> x bx) x bx) (if (f64> y by) y by) (if (f64> z bz) z bz)))))
+
+  ;; Compares ids in the total split order, even when all coordinates coincide.
+  (def- before? ((p f64-vec) (axis i64) (a i64) (b i64)) -> bool
+    (let ((x (coord-m p a axis)) (y (coord-m p b axis)))
+      (or (f64< x y) (and (f64= x y) (fx< a b)))))
+
+  ;; Inline before? for the selection loops (a must be a symbol; the macro is a branch condition only).
+  (defmacro before-m (p axis a b)
+    `(let ((x# (coord-m ,p ,a ,axis)) (y# (coord-m ,p ,b ,axis))) (or (f64< x# y#) (and (f64= x# y#) (fx< ,a ,b)))))
+
+  ;; Inline swap of two positions of the active build span (i and j must be symbols).
+  (defmacro swap-m (v i j)
+    `(if (fx= ,i ,j) ,v (let ((a# (lane-m ,v ,i)) (b# (lane-m ,v ,j))) (i64-vec-set (i64-vec-set ,v ,i b#) ,j a#))))
+
+  ;; Swaps two positions of the active build span without aliasing the slab.
+  (def- swap ((v !i64-vec) (i i64) (j i64)) -> !i64-vec (swap-m v i j))
+
+  ;; Counts the members below the sliding midpoint split and identifies the nearest right point (in before? order).
+  (def- count-split ((p f64-vec) (axis i64) (v &i64-vec) (i i64) (end i64) (count i64) (near i64) (split f64))
+      -> (values i64 i64)
+    (if (fx= i end) (values count near)
+      (let* ((id (lane-m v i)) (c (coord-m p id axis)))
+        (if (f64< c split)
+          (count-split p axis v (fx+ i 1) end (fx+ count 1) near split)
+          (count-split p axis v (fx+ i 1) end count
+            (if (or (fx< near 0) (let ((y (coord-m p near axis))) (or (f64< c y) (and (f64= c y) (fx< id near))))) id near)
+            split)))))
+
+  ;; Counts the members that precede the pivot id in before? order.
+  (def- count-pivot ((p f64-vec) (axis i64) (v &i64-vec) (i i64) (end i64) (count i64) (pivot i64)) -> i64
+    (if (fx= i end) count
+      (let ((id (lane-m v i)))
+        (count-pivot p axis v (fx+ i 1) end (if (before-m p axis id pivot) (fx+ count 1) count) pivot))))
+
+  ;; Moves members below the midpoint split across the already counted boundary.
+  (def- partition-split ((p f64-vec) (axis i64) (v !i64-vec) (i i64) (cut i64) (j i64) (end i64) (split f64)) -> !i64-vec
+    (cond ((or (fx= i cut) (fx= j end)) v)
+          ((f64< (coord-m p (lane-m v i) axis) split) (partition-split p axis v (fx+ i 1) cut j end split))
+          ((f64< (coord-m p (lane-m v j) axis) split)
+           (partition-split p axis (swap-m v i j) (fx+ i 1) cut (fx+ j 1) end split))
+          (t (partition-split p axis v i cut (fx+ j 1) end split))))
+
+  ;; Moves members preceding the pivot id across the already counted boundary.
+  (def- partition-pivot ((p f64-vec) (axis i64) (v !i64-vec) (i i64) (cut i64) (j i64) (end i64) (pivot i64)) -> !i64-vec
+    (cond ((or (fx= i cut) (fx= j end)) v)
+          ((let ((a (lane-m v i))) (before-m p axis a pivot)) (partition-pivot p axis v (fx+ i 1) cut j end pivot))
+          ((let ((b (lane-m v j))) (before-m p axis b pivot))
+           (partition-pivot p axis (swap-m v i j) (fx+ i 1) cut (fx+ j 1) end pivot))
+          (t (partition-pivot p axis v i cut (fx+ j 1) end pivot))))
+
+  ;; Finds the position of an id selected by the midpoint pass.
+  (def- locate ((v &i64-vec) (i i64) (end i64) (id i64)) -> i64
+    (if (or (fx= i end) (fx= (lane-m v i) id)) i (locate v (fx+ i 1) end id)))
+
+  ;; Sifts a max-heap during the bounded-time fallback for adversarial quickselect order.
+  (def- sift ((p f64-vec) (axis i64) (v !i64-vec) (lo i64) (n i64) (i i64)) -> !i64-vec
+    (let* ((l (fx+ (fx* i 2) 1)) (rr (fx+ l 1)))
+      (if (fx>= l n) v
+        (let* ((child (if (and (fx< rr n) (before? p axis (lane-m v (fx+ lo l)) (lane-m v (fx+ lo rr)))) rr l))
+               (a (fx+ lo i)) (b (fx+ lo child)))
+          (if (before? p axis (lane-m v a) (lane-m v b)) (sift p axis (swap v a b) lo n child) v)))))
+
+  ;; Heapsorts only the unresolved subspan if quickselect exhausts its pass budget.
+  (def- heap-sort ((p f64-vec) (axis i64) (v !i64-vec) (lo i64) (n i64) (i i64)) -> !i64-vec
+    (cond ((fx>= i 0) (heap-sort p axis (sift p axis v lo n i) lo n (fx- i 1)))
+          ((fx<= n 1) v)
+          (t (let ((last (fx- n 1))) (heap-sort p axis (sift p axis (swap v lo (fx+ lo last)) lo last 0) lo last -1)))))
+
+  ;; Selects a median without sorting the cloud, with a worst-case O(n log n) fallback.
+  (def- select ((p f64-vec) (axis i64) (v !i64-vec) (lo i64) (hi i64) (mid i64) (fuel i64)) -> !i64-vec
+    (cond ((fx<= (fx- hi lo) 1) v)
+          ((fx= fuel 0) (heap-sort p axis v lo (fx- hi lo) (fx- (fx/ (fx- hi lo) 2) 1)))
+          (t (let* ((last (fx- hi 1)) (center (fx+ lo (fx/ (fx- hi lo) 2))) (pivot (lane-m v center))
+                    ((s !i64-vec) (swap v center last))
+                    (j (fx+ lo (count-pivot p axis s lo last 0 pivot)))
+                    ((part !i64-vec) (partition-pivot p axis s lo j j last pivot))
+                    ((w !i64-vec) (swap part j last)) (more (fx- fuel 1)))
+               (cond ((fx< mid j) (select p axis w lo j mid more))
+                     ((fx> mid j) (select p axis w (fx+ j 1) hi mid more))
+                     (t w))))))
+
+  ;; Seals the root and consumes only the two disjoint child spans.
+  (def- seal ((p f64-vec) (v !i64-vec) (lo i64) (hi i64) (axis i64) (pos i64) (left i64)) -> !i64-vec
+    (let* ((id (lane-m v pos)) (cut (fx+ (fx+ lo 1) left))
+           ((partitioned !i64-vec) (swap v pos (fx- cut 1)))
+           ((w !i64-vec) (i64-vec-set (swap partitioned lo (fx- cut 1)) lo (node id left axis)))
+           ((a !i64-vec) (build-span p w (fx+ lo 1) cut)))
+      (build-span p a cut hi)))
+
+  ;; Tries a tight-cell sliding midpoint first (span [lo, hi) with bounds [low, high] on axis); the median fallback
+  ;; keeps traversal depth logarithmic.
+  (def- split-span ((p f64-vec) (v !i64-vec) (lo i64) (hi i64) (axis i64) (low f64) (high f64)) -> !i64-vec
+    (let* ((n (fx- hi lo)) (half (fx/ n 2)))
+      (if (f64= low high) (seal p v lo hi axis (fx+ lo half) half)
+        (let ((split (f64+ low (f64* 0.5 (f64- high low)))))
+          (bind ((left i64) (near i64)) (count-split p axis v lo hi 0 -1 split)
+            (let* ((j (fx+ lo left)) (bound (fx/ (fx- n 1) 8)))
+              (if (and (fx>= left bound) (fx< j hi) (fx>= (fx- (fx- hi j) 1) bound))
+                (let* (((part !i64-vec) (partition-split p axis v lo j j hi split)) (pos (locate part j hi near)))
+                  (seal p part lo hi axis pos left))
+                (let* ((mid (fx+ lo half)) ((w !i64-vec) (select p axis v lo hi mid 24)))
+                  (seal p w lo hi axis mid half)))))))))
+
+  ;; Builds span [lo, hi) of the preorder tree in place.
+  (def- build-span ((p f64-vec) (v !i64-vec) (lo i64) (hi i64)) -> !i64-vec
+    (if (fx<= (fx- hi lo) 1) v (extent p v lo hi lo 1.0e100 1.0e100 1.0e100 -1.0e100 -1.0e100 -1.0e100)))
+
+  ;; Certifies uniqueness and coverage with one point-id to node-index back-reference.
+  (def- inverse ((v &i64-vec) (dst !i32-vec) (i i64) (n i64)) -> !i32-vec
+    (if (fx= i n) dst (inverse v (i32-vec-set dst (point-id (lane v i)) i) (fx+ i 1) n)))
+
+  ;; Makes a flat 3D tree from a nonempty cloud, preserving the original point indices.
+  (def (pcloud-kdtree-build a) ((p f64-vec) (l a)) -> (r/Result PcloudTree str)
+    (if (not (pcloud-cloud? p l)) (r/Err "pcloud: invalid packed cloud or limits")
+      (let* ((n (fx/ (len p) 3)) (v (build-span p (initialize (i64-vec-make n 0) 0 n) 0 n)))
+        (r/Ok (make-pcloudtree p v (inverse v (i32-vec-make n 0) 0 n))))))
+
+  ;; Validates the entire preorder partition, including inherited split inequalities.
+  (def- partition? ((p f64-vec) (v &i64-vec) (inv i32-vec) (lo i64) (hi i64)
+                    (ax f64) (ay f64) (az f64) (bx f64) (by f64) (bz f64)) -> bool
+    (or (fx= lo hi)
+      (let* ((m (lane v lo)) (id (point-id m)) (axis (node-axis m)) (left (left-size m))
+             (rest (fx- (fx- hi lo) 1)) (cut (fx+ (fx+ lo 1) left)) (bound (fx/ rest 8)))
+        (and (fx>= m 0) (fx< axis 3) (fx< id (len inv)) (fx>= left bound) (fx<= left (fx- rest bound))
+          (let ((rev (i32-vec-ref inv id))) (and (fixnump rev) (fx= rev lo)))
+          (let ((x (coord p id 0)) (y (coord p id 1)) (z (coord p id 2)))
+            (and (f64>= x ax) (f64<= x bx) (f64>= y ay) (f64<= y by) (f64>= z az) (f64<= z bz)
+                 (partition? p v inv (fx+ lo 1) cut ax ay az (if (fx= axis 0) x bx) (if (fx= axis 1) y by) (if (fx= axis 2) z bz))
+                 (partition? p v inv cut hi (if (fx= axis 0) x ax) (if (fx= axis 1) y ay) (if (fx= axis 2) z az) bx by bz)))))))
+
+  ;; Checks physical fields before accessing a possibly forged nominal tree.
+  (def- (tree? a b) ((raw a) (lim b)) -> bool
+    (and (pcloudtree-p raw)
+      (let (((v (vec a)) (cast-checked raw)))
+        (and (fx= (len v) 4) (f64-vecp (at v 1)) (i64-vecp (at v 2)) (i32-vecp (at v 3))
+          (let* (((tree PcloudTree) (cast-checked raw)) (p (pcloudtree-points tree))
+                 (nodes (pcloudtree-nodes tree)) (inv (pcloudtree-inverse tree)) (n (len nodes)))
+            (and (pcloud-cloud? p lim) (fx= n (fx/ (len p) 3)) (fx= n (len inv))
+                 (partition? p nodes inv 0 n -1.0e100 -1.0e100 -1.0e100 1.0e100 1.0e100 1.0e100)))))))
+
+  ;; Squared Euclidean distance in fixed scalar evaluation order.
+  (def- distance2 ((p f64-vec) (id i64) (x f64) (y f64) (z f64)) -> f64
+    (let ((dx (f64- x (coord p id 0))) (dy (f64- y (coord p id 1))) (dz (f64- z (coord p id 2))))
+      (f64+ (f64+ (f64* dx dx) (f64* dy dy)) (f64* dz dz))))
+
+  ;; Exact binary scaling lifts even minimum-subnormal differences before squaring.
+  (def- tiny-scale () -> f64 4.149515568880993e180)
+
+  ;; Retains ordering below the useful range of raw squared distances.
+  (def- tiny-distance2 ((p f64-vec) (id i64) (x f64) (y f64) (z f64)) -> f64
+    (let* ((s (tiny-scale)) (dx (f64* s (f64- x (coord p id 0))))
+           (dy (f64* s (f64- y (coord p id 1)))) (dz (f64* s (f64- z (coord p id 2)))))
+      (f64+ (f64+ (f64* dx dx) (f64* dy dy)) (f64* dz dz))))
+
+  ;; Orders tiny distances using the original coordinates; ordinary outputs retain their exact bits.
+  (def- precedes? ((p f64-vec) (x f64) (y f64) (z f64) (d f64) (id i64) (old f64) (oi f64)) -> bool
+    (if (and (f64< d 1.0e-300) (f64< old 1.0e-300))
+      (let* ((j (narrow (f64->int oi))) (a (tiny-distance2 p id x y z)) (b (tiny-distance2 p j x y z)))
+        (or (f64< a b) (and (f64= a b) (fx< id j))))
+      (or (f64< d old) (and (f64= d old) (f64< (f64 id) oi)))))
+
+  ;; Evaluates then when (d, id) precedes the hit (old, oi) in precedes? order, else else-form: the ordinary
+  ;; comparison runs inline and only two tiny distances call precedes?, so no boolean is materialized. A macro: d,
+  ;; id and old must be symbols and oi a cheap pure expression (read only on a tie); then and else-form expand twice.
+  (defmacro if-precedes (p x y z d id old oi then else-form)
+    `(if (and (f64< ,d 1.0e-300) (f64< ,old 1.0e-300))
+       (if (precedes? ,p ,x ,y ,z ,d ,id ,old ,oi) ,then ,else-form)
+       (if (or (f64< ,d ,old) (and (f64= ,d ,old) (f64< (f64 ,id) ,oi))) ,then ,else-form)))
+
+  ;; First lane of the run of empty (sentinel) hit slots ending at lane i (i itself when the slot before is filled
+  ;; or i = base). A shift-in step across empty slots only copies the sentinel pair onto itself and a finite
+  ;; distance always precedes the sentinel, so starting the insertion there gives the same row.
+  (def- skip-empty ((hits &f64-vec) (base i64) (i i64)) -> i64
+    (if (and (fx> i base) (f64= (f64-vec-ref hits (fx- i 2)) 1.0e202)) (skip-empty hits base (fx- i 2)) i))
+
+  ;; Maintains a sorted hit row, comparing original input indices at exact distance ties: places (d, id), already
+  ;; known to precede the hit at lane i, after shifting every later hit it also precedes one pair toward the end.
+  ;; The loop makes no call (two tiny distances leave through shift-tiny), so its values stay in registers.
+  (def- shift-in ((p f64-vec) (x f64) (y f64) (z f64) (hits !f64-vec) (base i64) (i i64) (d f64) (id i64)) -> !f64-vec
+    (if (fx= i base) (f64-vec-set (f64-vec-set hits i d) (fx+ i 1) (f64 id))
+      (let* ((prev (fx- i 2)) (pd (f64-vec-ref hits prev)) (pi (f64-vec-ref hits (fx- i 1))))
+        (cond
+          ((and (f64< d 1.0e-300) (f64< pd 1.0e-300)) (shift-tiny p x y z hits base i d id pd pi))
+          ((or (f64< d pd) (and (f64= d pd) (f64< (f64 id) pi)))
+           (shift-in p x y z (f64-vec-set (f64-vec-set hits i pd) (fx+ i 1) pi) base prev d id))
+          (t (f64-vec-set (f64-vec-set hits i d) (fx+ i 1) (f64 id)))))))
+
+  ;; One shift-in step where both distances are tiny: precedes? orders them by their rescaled distances.
+  (def- shift-tiny ((p f64-vec) (x f64) (y f64) (z f64) (hits !f64-vec) (base i64) (i i64) (d f64) (id i64)
+                    (pd f64) (pi f64)) -> !f64-vec
+    (if (precedes? p x y z d id pd pi)
+      (shift-in p x y z (f64-vec-set (f64-vec-set hits i pd) (fx+ i 1) pi) base (fx- i 2) d id)
+      (f64-vec-set (f64-vec-set hits i d) (fx+ i 1) (f64 id))))
+
+  ;; A tiny bound is too coarsely rounded to prune a nearby split plane safely (a macro, so the hot search makes
+  ;; no call; operands must be cheap pure expressions).
+  (defmacro prunable-m (plane2 best)
+    `(let ((p2# ,plane2) (b# ,best))
+       (and (f64> p2# b#) (or (f64< 1.0e-300 b#) (f64= 1.0e-300 b#) (f64< 2.0e-300 p2#) (f64= 2.0e-300 p2#)))))
+
+  ;; Reads the packed node at lo for the query (x, y, z): binds start, cut (first right-subtree slot), delta (the
+  ;; signed split-axis difference, the same subtraction as the distance term), d (squared distance) and id (the
+  ;; original point index), then evaluates body. The point is read once.
+  (defmacro node-fields (args names body)
+    (let ((p (nth 0 args)) (v (nth 1 args)) (lo (nth 2 args)) (x (nth 3 args)) (y (nth 4 args)) (z (nth 5 args)))
+      `(let* ((entry# (let ((e# (i64-vec-ref ,v ,lo))) (if (fixnump e#) e# -1)))
+              (,(nth 4 names) (fxand entry# 16777215))
+              (o# (fx* ,(nth 4 names) 3))
+              (dx# (f64- ,x (f64-vec-ref ,p o#)))
+              (dy# (f64- ,y (f64-vec-ref ,p (fx+ o# 1))))
+              (dz# (f64- ,z (f64-vec-ref ,p (fx+ o# 2))))
+              (,(nth 3 names) (f64+ (f64+ (f64* dx# dx#) (f64* dy# dy#)) (f64* dz# dz#)))
+              (axis# (fxshr entry# 48))
+              (,(nth 0 names) (fx+ ,lo 1))
+              (,(nth 1 names) (fx+ ,(nth 0 names) (fxand (fxshr entry# 24) 16777215)))
+              (,(nth 2 names) (cond ((fx= axis# 0) dx#) ((fx= axis# 1) dy#) (t dz#))))
+         ,body)))
+
+  ;; Traverses the near child first and also visits the far child when a distance tie is possible: the recursive
+  ;; reference order, which walk follows without a call per node and falls back to only when its stack is full.
+  ;; The ordinary precedes? test runs inline, so a node makes no helper call unless it inserts.
+  (def- search ((p f64-vec) (v &i64-vec) (lo i64) (hi i64) (x f64) (y f64) (z f64)
+                (hits !f64-vec) (base i64) (last i64)) -> !f64-vec
+    (if (fx= lo hi)
+      hits
+      (node-fields (p v lo x y z) (start cut delta d id)
+        (let* ((old (f64-vec-ref hits last))
+               ((h !f64-vec) (if-precedes p x y z d id old (f64-vec-ref hits (fx+ last 1))
+                               (let ((i0 (skip-empty hits base last))) (shift-in p x y z hits base i0 d id)) hits)))
+          (if (f64< delta 0.0)
+            (let (((near !f64-vec) (search p v start cut x y z h base last)))
+              (if (prunable-m (f64* delta delta) (f64-vec-ref near last)) near (search p v cut hi x y z near base last)))
+            (let (((near !f64-vec) (search p v cut hi x y z h base last)))
+              (if (prunable-m (f64* delta delta) (f64-vec-ref near last)) near (search p v start cut x y z near base last))))))))
+
+  ;; One walk step after visiting a node: continues into the near span [nlo, nhi) after pushing the nonempty far
+  ;; span [flo, fhi) with its plane distance² (packed as lo + hi * 2^24, exact in binary64), or hands both spans to
+  ;; walk-spill when the workspace has no free pair. Only tail calls, so the walk loop keeps its registers.
+  (defmacro walk-descend (h nlo nhi flo fhi delta)
+    `(cond
+       ((fx= ,flo ,fhi) (walk p v ,h sp last ,nlo ,nhi x y z))
+       ((fx< (fx+ sp 1) (len ,h))
+        (walk p v (f64-vec-set (f64-vec-set ,h sp (f64 (fx+ ,flo (fxshl ,fhi 24)))) (fx+ sp 1) (f64* ,delta ,delta))
+              (fx+ sp 2) last ,nlo ,nhi x y z))
+       (t (walk-spill p v ,h sp last ,nlo ,nhi ,flo ,fhi x y z (f64* ,delta ,delta)))))
+
+  ;; walk-descend for a node whose point may enter the hit row: the far span is pushed first (the stack lanes are
+  ;; disjoint from the row), then walk-insert inserts the point and continues into the near span; a full stack
+  ;; takes walk-insert-spill, which inserts before the recursive fallback exactly as the visit order requires.
+  (defmacro cand-descend (nlo nhi flo fhi delta)
+    `(cond
+       ((fx= ,flo ,fhi) (walk-insert p v ws sp last ,nlo ,nhi x y z d id))
+       ((fx< (fx+ sp 1) (len ws))
+        (walk-insert p v (f64-vec-set (f64-vec-set ws sp (f64 (fx+ ,flo (fxshl ,fhi 24)))) (fx+ sp 1) (f64* ,delta ,delta))
+                     (fx+ sp 2) last ,nlo ,nhi x y z d id))
+       (t (walk-insert-spill p v ws sp last lo hi x y z d id))))
+
+  ;; Stack-driven search over the query workspace ws: the hit row fills lanes [0, last + 2), the query coordinates
+  ;; lanes last + 2 .. last + 4, and pending far spans occupy pairs from lane last + 5 up to sp. Nodes are visited in
+  ;; exactly the recursive order (a popped span is pruned against the hit row as it stands then). The loop makes no
+  ;; call and no axis branch (the split difference reads the query lane of the split axis, the same subtraction as
+  ;; the distance term): a node whose point may enter the row (d not above the k-th hit, or tiny) leaves through
+  ;; cand-descend and walk-insert, which runs the full precedes? test.
+  (def- walk ((p f64-vec) (v &i64-vec) (ws !f64-vec) (sp i64) (last i64) (lo i64) (hi i64) (x f64) (y f64) (z f64)) -> !f64-vec
+    (cond
+      ((not (fx= lo hi))
+       (let* ((entry (lane-m v lo))
+              (id (fxand entry 16777215))
+              (o (fx* id 3))
+              (dx (f64- x (f64-vec-ref p o)))
+              (dy (f64- y (f64-vec-ref p (fx+ o 1))))
+              (dz (f64- z (f64-vec-ref p (fx+ o 2))))
+              (d (f64+ (f64+ (f64* dx dx) (f64* dy dy)) (f64* dz dz)))
+              (axis (fxshr entry 48))
+              (start (fx+ lo 1))
+              (cut (fx+ start (fxand (fxshr entry 24) 16777215)))
+              (delta (f64- (f64-vec-ref ws (fx+ (fx+ last 2) axis)) (f64-vec-ref p (fx+ o axis)))))
+         (cond
+           ((or (not (f64< (f64-vec-ref ws last) d)) (f64< d 1.0e-300))
+            (if (f64< delta 0.0) (cand-descend start cut cut hi delta) (cand-descend cut hi start cut delta)))
+           ((f64< delta 0.0) (walk-descend ws start cut cut hi delta))
+           (t (walk-descend ws cut hi start cut delta)))))
+      ((fx= sp (fx+ last 5)) ws)
+      (t (let* ((top (fx- sp 2)) (e (f64->int (f64-vec-ref ws top))) (pk (if (fixnump e) e 0)))
+           (if (prunable-m (f64-vec-ref ws (fx+ top 1)) (f64-vec-ref ws last))
+             (walk p v ws top last 0 0 x y z)
+             (walk p v ws top last (fxand pk 16777215) (fxshr pk 24) x y z))))))
+
+  ;; Inserts the point (d, id) of a just-visited node when it precedes the k-th hit (the full precedes? test, tiny
+  ;; distances included), then continues the walk with span [lo, hi).
+  (def- walk-insert ((p f64-vec) (v &i64-vec) (ws !f64-vec) (sp i64) (last i64) (lo i64) (hi i64) (x f64) (y f64) (z f64)
+                     (d f64) (id i64)) -> !f64-vec
+    (let (((h !f64-vec) (if-precedes p x y z d id (f64-vec-ref ws last) (f64-vec-ref ws (fx+ last 1))
+                          (let ((i0 (skip-empty ws 0 last))) (shift-in p x y z ws 0 i0 d id)) ws)))
+      (walk p v h sp last lo hi x y z)))
+
+  ;; Full-stack form of walk-insert: inserts the point of the just-visited node lo, then resumes below lo.
+  (def- walk-insert-spill ((p f64-vec) (v &i64-vec) (ws !f64-vec) (sp i64) (last i64) (lo i64) (hi i64)
+                           (x f64) (y f64) (z f64) (d f64) (id i64)) -> !f64-vec
+    (let (((h !f64-vec) (if-precedes p x y z d id (f64-vec-ref ws last) (f64-vec-ref ws (fx+ last 1))
+                          (let ((i0 (skip-empty ws 0 last))) (shift-in p x y z ws 0 i0 d id)) ws)))
+      (walk-from p v h sp last lo hi x y z)))
+
+  ;; Continues the walk below the already visited node lo (re-reading its split, bit-identical to the visit).
+  (def- walk-from ((p f64-vec) (v &i64-vec) (ws !f64-vec) (sp i64) (last i64) (lo i64) (hi i64) (x f64) (y f64) (z f64))
+      -> !f64-vec
+    (node-fields (p v lo x y z) (start cut delta d id)
+      (if (f64< delta 0.0) (walk-descend ws start cut cut hi delta) (walk-descend ws cut hi start cut delta))))
+
+  ;; Full-stack fallback: searches the near span recursively, then resumes the walk with the far span unless its
+  ;; plane distance² pl2 is prunable against the updated row.
+  (def- walk-spill ((p f64-vec) (v &i64-vec) (ws !f64-vec) (sp i64) (last i64) (nlo i64) (nhi i64) (flo i64) (fhi i64)
+                    (x f64) (y f64) (z f64) (pl2 f64)) -> !f64-vec
+    (let (((near !f64-vec) (search p v nlo nhi x y z ws 0 last)))
+      (if (prunable-m pl2 (f64-vec-ref near last)) (walk p v near sp last 0 0 x y z) (walk p v near sp last flo fhi x y z))))
+
+  ;; Height bound of a validated tree of n nodes: a span of size s has children of at most rest - floor(rest / 8)
+  ;; nodes (rest = s - 1, the bound partition? enforces), so this counts that recurrence down to an empty span.
+  (def- depth-bound ((n i64) (d i64)) -> i64
+    (if (fx<= n 0) d (let ((rest (fx- n 1))) (depth-bound (fx- rest (fx/ rest 8)) (fx+ d 1)))))
+
+  ;; Resets hit-row lanes [i, n) of the workspace to the empty-slot sentinel.
+  (def- fill-sentinel ((ws !f64-vec) (i i64) (n i64)) -> !f64-vec
+    (if (fx= i n) ws (fill-sentinel (f64-vec-set ws i 1.0e202) (fx+ i 1) n)))
+
+  ;; Copies the finished hit row (workspace lanes [i, n)) to lanes base + i of the output slab.
+  (def- copy-row ((ws &f64-vec) (hits !f64-vec) (base i64) (i i64) (n i64)) -> !f64-vec
+    (if (fx= i n) hits (copy-row ws (f64-vec-set hits (fx+ base i) (f64-vec-ref ws i)) base (fx+ i 1) n)))
+
+  ;; Runs one query: the stack walk when the workspace holds the hit row and the query lanes (always, unless the
+  ;; lane limit is tiny), else the recursive search; both visit the same nodes in the same order.
+  (def- query ((p f64-vec) (v &i64-vec) (ws !f64-vec) (stride i64) (x f64) (y f64) (z f64)) -> !f64-vec
+    (let (((w !f64-vec) (fill-sentinel ws 0 stride)) (last (fx- stride 2)))
+      (if (fx< (len w) (fx+ stride 3)) (search p v 0 (len v) x y z w 0 last)
+        (walk p v (f64-vec-set (f64-vec-set (f64-vec-set w stride x) (fx+ stride 1) y) (fx+ stride 2) z)
+              (fx+ stride 3) last 0 (len v) x y z))))
+
+  ;; Queries all rows through one workspace and copies each finished row into the output slab; no per-query
+  ;; allocation or tree revalidation.
+  (def- batch ((p f64-vec) (v &i64-vec) (q f64-vec) (off i64) (base i64) (stride i64) (ws !f64-vec) (hits !f64-vec))
+      -> !f64-vec
+    (if (fx= off (len q)) hits
+      (let* (((w !f64-vec) (query p v ws stride (f64-vec-ref q off) (f64-vec-ref q (fx+ off 1)) (f64-vec-ref q (fx+ off 2))))
+             ((h !f64-vec) (copy-row w hits base 0 stride)))
+        (batch p v q (fx+ off 3) (fx+ base stride) stride w h))))
+
+  ;; Returns packed [distance², index] pairs, ordered by distance then index even if reported squares underflow.
+  ;; k is clipped to the population. Check the total packed output before multiplying. The query workspace (one
+  ;; hit row, the query lanes and a far-span stack sized by the tree height) is clipped to the lane limit; a short
+  ;; workspace falls back to recursion, so the limit never changes a result.
+  (def (pcloud-kdtree-knn-batch a b) ((raw a) (q f64-vec) (k int) (l b)) -> (r/Result f64-vec str)
+    (if (not (and (pcloud-int? k 1 33554432) (pcloud-cloud? q l) (tree? raw l)))
+      (r/Err "pcloud: invalid k, query or tree")
+      (let* (((tr PcloudTree) (cast-checked raw)) (p (pcloudtree-points tr)) (v (pcloudtree-nodes tr))
+             (kk (narrow k)) (stride (fx* 2 (if (fx< kk (len v)) kk (len v)))) (nq (fx/ (len q) 3))
+             (cap (pcloud-lane-limit l)))
+        (if (and (fixnump cap) (fx<= nq (fx/ cap stride)))
+          (let ((want (fx+ (fx+ stride 3) (fx* 2 (depth-bound (len v) 0)))))
+            (r/Ok (batch p v q 0 0 stride (f64-vec-make (if (fx< want cap) want cap) 1.0e202)
+                         (f64-vec-make (fx* stride nq) 1.0e202))))
+          (r/Err "pcloud: packed hit budget exceeded")))))
+
+  ;; Single query convenience entry point; callers with multiple queries should use the batch form.
+  (def (pcloud-kdtree-knn a b) ((raw a) (x f64) (y f64) (z f64) (k int) (l b)) -> (r/Result f64-vec str)
+    (let ((cap (pcloud-lane-limit l)))
+      (if (and (fixnump cap) (fx>= cap 3))
+        (pcloud-kdtree-knn-batch raw (f64-vec-from-list (list x y z)) k l)
+        (r/Err "pcloud: invalid limits"))))
+
+  ;; Appends an in-radius hit to a scratch slab with a leading count lane.
+  (def- radius-write ((o !f64-vec) (d f64) (id i64)) -> !f64-vec
+    (let ((k (f64->int (f64-vec-ref o 0))))
+      (if (fixnump k)
+        (let ((off (fx+ 1 (fx* k 2))))
+          (f64-vec-set (f64-vec-set (f64-vec-set o off d) (fx+ off 1) (f64 id)) 0 (f64 (fx+ k 1)))) o)))
+
+  ;; Tiny radii use a common binary scale, so zero radius includes only coincident points.
+  (def- radius-walk ((p f64-vec) (v &i64-vec) (lo i64) (hi i64) (x f64) (y f64) (z f64)
+                     (radius f64) (r2 f64) (out !f64-vec)) -> !f64-vec
+    (if (fx= lo hi) out
+      (let* ((entry (lane v lo)) (id (point-id entry)) (axis (node-axis entry)) (d (distance2 p id x y z))
+             (start (fx+ lo 1)) (cut (fx+ start (left-size entry)))
+             (delta (f64- (cond ((fx= axis 0) x) ((fx= axis 1) y) (t z)) (coord p id axis)))
+             (tiny (f64< r2 1.0e-300))
+             (cross? (if tiny (and (f64<= delta radius) (f64>= delta (f64- 0.0 radius))) (f64<= (f64* delta delta) r2)))
+             (inside (if tiny
+                       (and (f64< d 2.0e-300) (let ((r (f64* radius (tiny-scale))))
+                         (f64<= (tiny-distance2 p id x y z) (f64* r r)))) (f64<= d r2)))
+             ((o !f64-vec) (if inside (radius-write out d id) out))
+             ((a !f64-vec) (if (or cross? (f64< delta 0.0)) (radius-walk p v start cut x y z radius r2 o) o)))
+        (if (or cross? (f64>= delta 0.0)) (radius-walk p v cut hi x y z radius r2 a) a))))
+
+  ;; Copies a contiguous prefix or span without going through a boxed list.
+  (def- copy ((v f64-vec) (off i64) (o !f64-vec) (i i64) (n i64)) -> !f64-vec
+    (if (fx= i n) o (copy v off (f64-vec-set o i (f64-vec-ref v (fx+ i off))) (fx+ i 1) n)))
+
+  ;; Includes boundary points; results are pairs in preorder, not sorted by distance.
+  (def (pcloud-kdtree-radius a b) ((raw a) (x f64) (y f64) (z f64) (radius f64) (l b)) -> (r/Result f64-vec str)
+    (if (not (and (f64>= radius 0.0) (pcloud-finite? radius) (pcloud-coordinate? x) (pcloud-coordinate? y)
+                  (pcloud-coordinate? z) (tree? raw l)))
+      (r/Err "pcloud: invalid radius, query or tree")
+      (let* (((tr PcloudTree) (cast-checked raw)) (v (pcloudtree-nodes tr)) (n (len v))
+             (out (radius-walk (pcloudtree-points tr) v 0 n x y z radius (f64* radius radius) (f64-vec-make (fx+ 1 (fx* 2 n)) 0.0)))
+             (k (f64->int (f64-vec-ref out 0))))
+        (if (fixnump k) (let ((cnt (fx* k 2))) (r/Ok (copy out 1 (f64-vec-make cnt 0.0) 0 cnt)))
+          (r/Err "pcloud: invalid radius count")))))
+
+  ;; Floors signed voxel coordinates after bounding conversion to exact integral binary64.
+  (def- voxel-lane ((p f64) (size f64)) -> int
+    (let ((q (f64/ p size)))
+      (if (and (f64>= q -4503599627370496.0) (f64<= q 4503599627370496.0))
+        (if (and (f64= q 0.0) (f64< p 0.0)) -1
+          (let ((i (f64->int q))) (if (and (fixnump i) (f64< q (f64 i))) (fx- i 1) i)))
+        9007199254740992)))
+
+  ;; Mixes signed grid coordinates and indexes a checked open-addressing table.
+  (def- voxel-hash ((a i64) (b i64) (c i64) (n i64)) -> i64
+    (let ((h (fxxor (fxxor (fx* a 1839767929471981) (fx* b 234721201743843)) (fx* c 987984759544597))))
+      (fxmod (fxand (fxxor h (fxshr h 25)) 1152921504606846975) n)))
+
+  ;; Finds a matching key or an empty slot. At most half of the slots are ever occupied.
+  (def- voxel-find ((slots &i32-vec) (keys &i64-vec) (slot i64) (n i64) (left i64) (a i64) (b i64) (c i64))
+    -> (values i64 i64)
+    (if (fx= left 0) (values -1 -1)
+      (let ((id (i32-vec-ref slots slot)))
+        (cond ((not (fixnump id)) (values -1 -1))
+              ((fx= id 0) (values slot -1))
+              (t (let ((j (fx* 3 (fx- id 1))))
+                   (if (and (fx= a (lane keys j)) (fx= b (lane keys (fx+ j 1))) (fx= c (lane keys (fx+ j 2))))
+                     (values slot (fx- id 1))
+                     (voxel-find slots keys (if (fx= (fx+ slot 1) n) 0 (fx+ slot 1)) n (fx- left 1) a b c))))))))
+
+  ;; Accumulates centroid sums and counts in first-occurrence order.
+  (def- voxels ((p f64-vec) (s f64) (i i64) (used i64) (slots !i32-vec) (keys !i64-vec)
+                (sums !f64-vec) (counts !i32-vec)) -> (r/Result f64-vec str)
+    (if (fx= i (len p)) (r/Ok (centroids sums counts 0 used (f64-vec-make (fx* used 3) 0.0)))
+      (let* ((x (f64-vec-ref p i)) (y (f64-vec-ref p (fx+ i 1))) (z (f64-vec-ref p (fx+ i 2)))
+             (a (voxel-lane x s)) (b (voxel-lane y s)) (c (voxel-lane z s)) (n (len slots)))
+        (if (not (and (pcloud-int? a -4503599627370496 4503599627370496)
+                      (pcloud-int? b -4503599627370496 4503599627370496)
+                      (pcloud-int? c -4503599627370496 4503599627370496)))
+          (r/Err "pcloud: voxel coordinate outside exact grid range")
+          (let ((aa (narrow a)) (bb (narrow b)) (cc (narrow c)))
+            (bind ((slot i64) (old i64)) (voxel-find slots keys (voxel-hash aa bb cc n) n n aa bb cc)
+              (if (fx< slot 0) (r/Err "pcloud: voxel table exhausted")
+                (let* ((new (fx< old 0)) (g (if new used old)) (off (fx* g 3)) (one (fx+ off 1)) (two (fx+ off 2))
+                       (count (i32-vec-ref counts g)) (sx (f64+ x (f64-vec-ref sums off)))
+                       (sy (f64+ y (f64-vec-ref sums one))) (sz (f64+ z (f64-vec-ref sums two))))
+                  (if (not (fixnump count)) (r/Err "pcloud: invalid voxel count")
+                    (voxels p s (fx+ i 3) (if new (fx+ used 1) used) (if new (i32-vec-set slots slot (fx+ g 1)) slots)
+                      (if new (i64-vec-set (i64-vec-set (i64-vec-set keys off aa) one bb) two cc) keys)
+                      (f64-vec-set (f64-vec-set (f64-vec-set sums off sx) one sy) two sz)
+                      (i32-vec-set counts g (fx+ count 1))))))))))))
+
+  ;; Materializes one centroid per nonempty voxel.
+  (def- centroids ((sums f64-vec) (counts i32-vec) (i i64) (n i64) (out !f64-vec)) -> !f64-vec
+    (if (fx= i n) out
+      (let* ((k (i32-vec-ref counts i)) (d (if (fixnump k) (f64 k) 1.0))
+             (j (fx* 3 i)) (a (fx+ j 1)) (b (fx+ j 2)))
+        (centroids sums counts (fx+ i 1) n (f64-vec-set
+          (f64-vec-set (f64-vec-set out j (f64/ (f64-vec-ref sums j) d)) a (f64/ (f64-vec-ref sums a) d))
+          b (f64/ (f64-vec-ref sums b) d))))))
+
+  ;; Downsamples by floor(x / size) cells anchored at the origin; preserves first voxel order.
+  (def (pcloud-voxel-downsample a) ((p f64-vec) (size f64) (l a)) -> (r/Result f64-vec str)
+    (if (and (f64> size 0.0) (pcloud-finite? size) (pcloud-cloud? p l))
+      (let ((n (fx/ (len p) 3)))
+        ;; 2*n+1 <= 3*n for nonempty clouds, so every slab fits the checked input lane budget.
+        (voxels p size 0 0 (i32-vec-make (fx+ (fx* n 2) 1) 0) (i64-vec-make (len p) 0)
+          (f64-vec-make (len p) 0.0) (i32-vec-make n 0)))
+      (r/Err "pcloud: invalid voxel size, cloud or limits")))
+
+  ;; Computes the mean of k distances to other points, never excluding duplicate points by value.
+  (def- row-mean ((hits f64-vec) (i i64) (end i64) (id f64) (left i64) (sum f64)) -> f64
+    (cond
+      ((or (fx= left 0) (fx= i end)) sum)
+      ((f64= id (f64-vec-ref hits (fx+ i 1)))
+       (row-mean hits (fx+ i 2) end id left sum))
+      (t
+       (row-mean hits (fx+ i 2) end id (fx- left 1) (f64+ sum (f64sqrt (f64-vec-ref hits i)))))))
+
+  ;; Computes all mean neighbor distances from the self-query rows.
+  (def- neighbor-means ((hits f64-vec) (j i64) (k i64) (i i64) (out !f64-vec)) -> !f64-vec
+    (if (fx= i (len out)) out
+      (let* ((end (fx+ j (fx* 2 (fx+ k 1)))) (m (f64/ (row-mean hits j end (f64 i) k 0.0) (f64 k))))
+        (neighbor-means hits end k (fx+ i 1) (f64-vec-set out i m)))))
+
+  ;; Accumulates a stable population mean and centered sum of squares.
+  (def- moments ((v f64-vec) (i i64) (mean f64) (m2 f64)) -> (pair f64 f64)
+    (if (fx= i (len v)) (cons mean m2)
+      (let* ((x (f64-vec-ref v i)) (delta (f64- x mean)) (m (f64+ mean (f64/ delta (f64 (fx+ i 1))))))
+        (moments v (fx+ i 1) m (f64+ m2 (f64* delta (f64- x m)))))))
+
+  ;; Writes surviving points in original order and trims the unused suffix.
+  (def- filter-points ((p f64-vec) (m f64-vec) (hi f64) (i i64) (used i64) (out !f64-vec)) -> f64-vec
+    (cond
+      ((fx= i (len m)) (copy out 0 (f64-vec-make used 0.0) 0 used))
+      ((f64> (f64-vec-ref m i) hi) (filter-points p m hi (fx+ i 1) used out))
+      (t
+       (let ((j (fx* i 3)))
+         (filter-points p m hi (fx+ i 1) (fx+ used 3) (f64-vec-set
+           (f64-vec-set (f64-vec-set out used (f64-vec-ref p j)) (fx+ used 1) (f64-vec-ref p (fx+ j 1)))
+           (fx+ used 2) (f64-vec-ref p (fx+ j 2))))))))
+
+  ;; Keeps points at most mean + sigma * population standard deviation from their k neighbors.
+  (def (pcloud-sor-filter a) ((p f64-vec) (k int) (sigma f64) (l a)) -> (r/Result f64-vec str)
+    (let ((n (fx/ (len p) 3)) (kk (narrow k)))
+      (if (not (and (pcloud-int? k 1 (fx- n 1)) (pcloud-finite? sigma) (f64>= sigma 0.0)))
+        (r/Err "pcloud: invalid outlier filter parameters")
+        (match (pcloud-kdtree-build p l)
+          ((r/Err e) (r/Err e))
+          ((r/Ok tr) (match (pcloud-kdtree-knn-batch tr p (fx+ kk 1) l)
+            ((r/Err e) (r/Err e))
+            ((r/Ok h) (let* ((m (neighbor-means h 0 kk 0 (f64-vec-make n 0.0))) (mv (moments m 0 0.0 0.0))
+                             (sd (f64sqrt (f64/ (if (f64< (cdr mv) 0.0) 0.0 (cdr mv)) (f64 n))))
+                             (hi (f64+ (car mv) (f64* sigma sd))))
+                        (r/Ok (filter-points p m hi 0 0 (f64-vec-make (len p) 0.0))))))))))))

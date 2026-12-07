@@ -1,0 +1,455 @@
+;;; Minimum integrated squared jerk or snap for fixed positions and endpoint derivatives.
+;;; Exact Hermite elimination of the equality-constrained polynomial QP leaves a banded SPD system.
+(module mplan_traj
+  (import result :as r)
+  (import mplan_curves :as limits)
+  (export MplanTrajectory mplan-min-jerk mplan-min-snap mplan-traj-eval mplan-traj-eval-segment
+    mplan-traj-cost mplan-traj-durations mplan-traj-refine mplan-traj-eval-batch)
+
+  ;; Store physical waypoint jets, not ill-scaled global-clock monomial coefficients.
+  (struct MplanTrajectory (dim int) (order int) (dt f64-vec) (clock f64-vec) (jets f64-vec))
+  ;; Internal inputs after the dimension, lane budgets, and scalars have been checked.
+  (struct Problem (dim i64) (m i64) (points f64-vec) (first f64-vec) (last f64-vec) (gram str))
+  ;; Narrow raw structs only after checking their representation.
+  (def- (narrow a b) ((x a)) -> b (let ((i 1)) (at (vec 0 x) i)))
+  ;; Only finite values enter a numerical solve or leave evaluation (inline: x - x is zero exactly when finite).
+  (defmacro finite? (x) `(let ((v# ,x)) (f64= (f64- v# v#) 0.0)))
+  ;; Non-strict comparisons in validated numeric domains.
+  (defmacro le (a b) `(not (f64> ,a ,b)))
+  ;; Larger index for a lower-triangular band boundary.
+  (def- imax ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
+  ;; Smaller index at a capped band endpoint.
+  (def- imin ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
+  ;; Reuse small integer powers without a general libm dependency.
+  (def- powi ((x f64) (k i64) (prod f64)) -> f64
+    (if (fx= k 0) prod (powi x (fx- k 1) (f64* prod x))))
+  ;; Admit representable, bounded lane values independently of vector shape.
+  (def- finite-lanes? ((x f64-vec) (i i64) (bound f64)) -> bool
+    (or (fx= i (len x)) (let ((v (f64-vec-ref x i)))
+      (and (finite? v) (le (f64- 0.0 bound) v) (le v bound) (finite-lanes? x (fx+ i 1) bound)))))
+  ;; Exclude zero or numerically unrepresentable segment scales before assembly.
+  (def- durations? ((dt f64-vec) (i i64)) -> bool
+    (or (fx= i (len dt)) (let ((v (f64-vec-ref dt i)))
+      (and (finite? v) (le 1.0e-12 v) (le v 1.0e12) (durations? dt (fx+ i 1))))))
+  ;; Packs f64 literals into one little-endian byte-string literal at expansion time.
+  (defmacro pack-f64 (&rest xs)
+    (let ((pack (lambda (self xs acc)
+                  (if (null xs) (bytes-concat (reverse acc)) (self self (cdr xs) (cons (bytes-u64 (f64->bits (car xs))) acc))))))
+      (pack pack xs nil)))
+  ;; Minimum-jerk (m = 3) H[i,j], the integral of H_i^(m) H_j^(m) on [0,1] for endpoint Hermite basis polynomials, as
+  ;; row-major packed exact f64 constants. Left basis j is x^j/j! (1-x)^m sum_{k=0}^{m-1-j} binom(m+k-1,k)x^k; right is (-1)^j H_j(1-x).
+  (defmacro gram3 ()
+    `(pack-f64 720.0 360.0 60.0 -720.0 360.0 -60.0
+           360.0 192.0 36.0 -360.0 168.0 -24.0
+           60.0 36.0 9.0 -60.0 24.0 -3.0
+           -720.0 -360.0 -60.0 720.0 -360.0 60.0
+           360.0 168.0 24.0 -360.0 192.0 -36.0
+           -60.0 -24.0 -3.0 60.0 -36.0 9.0))
+  ;; The minimum-snap (m = 4) Gram matrix, likewise.
+  (defmacro gram4 ()
+    `(pack-f64 100800.0 50400.0 10080.0 840.0 -100800.0 50400.0 -10080.0 840.0
+           50400.0 25920.0 5400.0 480.0 -50400.0 24480.0 -4680.0 360.0
+           10080.0 5400.0 1200.0 120.0 -10080.0 4680.0 -840.0 60.0
+           840.0 480.0 120.0 16.0 -840.0 360.0 -60.0 4.0
+           -100800.0 -50400.0 -10080.0 -840.0 100800.0 -50400.0 10080.0 -840.0
+           50400.0 24480.0 4680.0 360.0 -50400.0 25920.0 -5400.0 480.0
+           -10080.0 -4680.0 -840.0 -60.0 10080.0 -5400.0 1200.0 -120.0
+           840.0 360.0 60.0 4.0 -840.0 480.0 -120.0 16.0))
+  ;; Gram table of the requested continuity order.
+  (def- gram ((m i64)) -> str (if (fx= m 3) (gram3) (gram4)))
+  ;; Element of the local physical-time quadratic form diag(dt^j) H diag(dt^j) / dt^(2m-1).
+  (def- hentry ((p Problem) (dt f64) (i i64) (j i64)) -> f64
+    (let* ((m (problem-m p)) (deg (fx- (fx* 2 m) 1)) (exp (fx- deg (fx+ (fxmod i m) (fxmod j m)))))
+      (f64/ (bytes-f64-at (problem-gram p) (fx* 8 (fx+ (fx* i (fx* 2 m)) j))) (powi dt exp 1.0))))
+  ;; Map a free variable to its internal knot (all interior derivatives except position).
+  (def- knot ((b i64) (i i64)) -> i64 (fx+ 1 (fx/ i b)))
+  ;; Free variable's physical derivative order within its knot.
+  (def- deriv ((b i64) (i i64)) -> i64 (fx+ 1 (fxmod i b)))
+  ;; Only same-knot derivatives and direct neighbors couple in the reduced QP.
+  (def- system-entry ((p Problem) (dt f64-vec) (b i64) (i i64) (j i64)) -> f64
+    (let* ((ki (knot b i)) (kj (knot b j)) (di (deriv b i)) (dj (deriv b j))
+           (m (problem-m p)) (ti (f64-vec-ref dt (fx- ki 1))))
+      (cond ((fx= ki kj) (f64+ (hentry p ti (fx+ m di) (fx+ m dj)) (hentry p (f64-vec-ref dt ki) di dj)))
+            ((fx= ki (fx+ kj 1)) (f64* 1.0 (hentry p ti (fx+ m di) dj)))
+            (t 0.0))))
+  ;; Read lower-triangular storage with the diagonal in slot zero of each row (inline).
+  (defmacro band-ref (l bw i j) `(f64-vec-ref ,l (fx+ (fx* ,bw ,i) (fx- ,i ,j))))
+  ;; Dot part of two Cholesky rows, overlapping only at the current band intersection.
+  (def- row-dot ((l &f64-vec) (bw i64) (i i64) (j i64) (k i64) (sum f64)) -> f64
+    (if (fx= k j) sum
+      (row-dot l bw i j (fx+ k 1) (f64+ sum (f64* (band-ref l bw i k) (band-ref l bw j k))))))
+  ;; A positive Schur-complement pivot is insufficient if it is just cancellation noise.
+  ;; The comparison with its unfactored diagonal is invariant under diagonal equilibration.
+  (def- factor ((p Problem) (dt f64-vec) (b i64) (bw i64) (n i64) (i i64) (j i64) (l !f64-vec)) -> f64-vec
+    (if (fx= i n) l
+      (let* ((lo (imax 0 (fx- (fx+ i 1) bw))) (a (system-entry p dt b i j))
+             (s (f64- a (row-dot l bw i j lo 0.0))) (k (fx+ (fx* bw i) (fx- i j))))
+        (if (fx= i j)
+          (if (and (finite? s) (f64> s (f64* 1.0e-11 a)))
+            (factor p dt b bw n (fx+ i 1) (imax 0 (fx- (fx+ i 2) bw)) (f64-vec-set l k (f64sqrt s)))
+            (f64-vec-make 0 0.0))
+          (factor p dt b bw n i (fx+ j 1) (f64-vec-set l k (f64/ s (band-ref l bw j j))))))))
+  ;; The fixed contribution is a displacement plus the first and last prescribed jets.
+  (def- fixed-local ((p Problem) (segment i64) (n i64) (j i64) (axis i64)) -> f64
+    (let* ((m (problem-m p)) (d (problem-dim p)) (k (fxmod j m)) (end (fx>= j m)))
+      (cond ((fx= j 0) 0.0)
+            ((fx= j m)
+             (let ((v (problem-points p)))
+               (f64- (f64-vec-ref v (fx+ (fx* (fx+ segment 1) d) axis)) (f64-vec-ref v (fx+ (fx* segment d) axis)))))
+            ((and (not end) (fx= segment 0)) (f64-vec-ref (problem-first p) (fx+ (fx* (fx- k 1) d) axis)))
+            ((and end (fx= (fx+ segment 1) n)) (f64-vec-ref (problem-last p) (fx+ (fx* (fx- k 1) d) axis)))
+            (t 0.0))))
+  ;; Accumulate the negative gradient from known data of one segment over local orders [j, stop), skipping zero data.
+  (def- rhs-part ((p Problem) (dt f64-vec) (s i64) (i i64) (axis i64) (j i64) (stop i64) (val f64)) -> f64
+    (if (fx= j stop) val
+      (let ((x (fixed-local p s (len dt) j axis)))
+        (rhs-part p dt s i axis (fx+ j 1) stop
+          (if (f64= x 0.0) val (f64- val (f64* (hentry p (f64-vec-ref dt s) i j) x)))))))
+  ;; Negative gradient of segment s: fixed-local is zero except at the displacement (order m), the first segment's
+  ;; start jets (orders below m) and the last segment's end jets (above m), so only those orders are visited, in the
+  ;; same increasing order.
+  (def- rhs ((p Problem) (dt f64-vec) (s i64) (i i64) (axis i64)) -> f64
+    (let ((m (problem-m p)))
+      (rhs-part p dt s i axis (if (fx= s 0) 1 m) (if (fx= (fx+ s 1) (len dt)) (fx* 2 m) (fx+ m 1)) 0.0)))
+  ;; Forward substitution uses the already-computed part of the same unique solution vector.
+  (def- forward-dot ((l f64-vec) (x &f64-vec) (bw i64) (i i64) (j i64) (val f64)) -> f64
+    (if (fx= j i) val
+      (forward-dot l x bw i (fx+ j 1) (f64- val (f64* (band-ref l bw i j) (f64-vec-ref x j))))))
+  ;; Back substitution traverses the transpose without materializing it.
+  (def- back-dot ((l f64-vec) (x &f64-vec) (bw i64) (i i64) (j i64) (stop i64) (val f64)) -> f64
+    (if (fx= j stop) val
+      (back-dot l x bw i (fx+ j 1) stop (f64- val (f64* (band-ref l bw j i) (f64-vec-ref x j))))))
+  ;; Finish the triangular solve in place.
+  (def- back ((l f64-vec) (bw i64) (n i64) (i i64) (x !f64-vec)) -> f64-vec
+    (if (fx< i 0) x
+      (let ((v (back-dot l x bw i (fx+ i 1) (imin n (fx+ i bw)) (f64-vec-ref x i))))
+        (back l bw n (fx- i 1) (f64-vec-set x i (f64/ v (band-ref l bw i i)))))))
+  ;; Fuse forward substitution with right-hand side assembly for one Cartesian axis.
+  (def- forward ((p Problem) (dt f64-vec) (l f64-vec) (bw i64) (n i64) (axis i64) (i i64) (x !f64-vec)) -> f64-vec
+    (if (fx= i n) (back l bw n (fx- n 1) x)
+      (let* ((m (problem-m p)) (b (fx- m 1)) (k (knot b i)) (d (deriv b i))
+             (z (f64+ (rhs p dt (fx- k 1) (fx+ m d) axis) (rhs p dt k d axis)))
+             (lo (imax 0 (fx- (fx+ i 1) bw))) (v (forward-dot l x bw i lo z)))
+        (forward p dt l bw n axis (fx+ i 1) (f64-vec-set x i (f64/ v (band-ref l bw i i)))))))
+  ;; Serialize one solved axis by knot, placing positions and fixed boundary jets exactly.
+  (def- store-axis ((p Problem) (x f64-vec) (axis i64) (n i64) (i i64) (out !f64-vec)) -> !f64-vec
+    (let* ((m (problem-m p)) (d (problem-dim p)) (k (fx/ i m)) (j (fxmod i m)))
+      (if (fx> k n) out
+        (let* ((src (cond ((fx= j 0) (f64-vec-ref (problem-points p) (fx+ (fx* k d) axis)))
+                          ((fx= k 0) (f64-vec-ref (problem-first p) (fx+ (fx* (fx- j 1) d) axis)))
+                          ((fx= k n) (f64-vec-ref (problem-last p) (fx+ (fx* (fx- j 1) d) axis)))
+                          (t (f64-vec-ref x (fx+ (fx* (fx- k 1) (fx- m 1)) (fx- j 1)))))))
+          (store-axis p x axis n (fx+ i 1) (f64-vec-set out (fx+ (fx* i d) axis) src))))))
+  ;; Reuse the exact same factor across axes.
+  (def- solve-axes ((p Problem) (dt f64-vec) (l f64-vec) (bw i64) (n i64) (axis i64) (out !f64-vec)) -> f64-vec
+    (if (fx= axis (problem-dim p)) out
+      (let ((x (forward p dt l bw n axis 0 (f64-vec-make n 0.0))))
+        (solve-axes p dt l bw n (fx+ axis 1) (store-axis p x axis (len dt) 0 out)))))
+  ;; Non-increasing rounded knots make physical-time queries ambiguous, so reject them.
+  (def- clock ((dt f64-vec) (i i64) (start f64) (out !f64-vec)) -> f64-vec
+    (if (fx= i (len dt)) out
+      (let ((end (f64+ start (f64-vec-ref dt i))))
+        (if (and (finite? end) (f64> end start))
+          (clock dt (fx+ i 1) end (f64-vec-set out (fx+ i 1) end)) (f64-vec-make 0 0.0)))))
+  ;; Bound the jump relative to the represented derivative scale, with a unit floor near zero.
+  (def- derivative-close? ((a f64) (b f64)) -> bool
+    (let* ((u (if (f64< a 0.0) (f64- 0.0 a) a)) (v (if (f64< b 0.0) (f64- 0.0 b) b))
+           (m (if (f64> u v) u v)) (scale (if (f64> m 1.0) m 1.0))
+           (delta (f64- a b)) (err (if (f64< delta 0.0) (f64- 0.0 delta) delta)))
+      (and (finite? a) (finite? b) (f64< err (f64* 1.0e-10 scale)))))
+  ;; Free interior jets imply continuous derivatives m through 2m-2 by integration by parts.
+  ;; Verify these KKT residuals directly on each side of each knot, not on the eliminated system.
+  (def- stationary? ((q MplanTrajectory) (m i64) (s i64) (axis i64) (j i64)) -> bool
+    (cond ((fx= s (len (mplantrajectory-dt q))) t)
+          ((fx= axis (dimension q)) (stationary? q m (fx+ s 1) 0 m))
+          ((fx>= j (fx- (fx* 2 m) 1)) (stationary? q m s (fx+ axis 1) m))
+          (t (and (derivative-close? (value q (fx- s 1) axis 1.0 j) (value q s axis 0.0 j))
+                  (stationary? q m s axis (fx+ j 1))))))
+  ;; Solve the equality-constrained optimum or fail closed on numerical range loss.
+  (def- solve ((p Problem) (dt f64-vec)) -> (r/Result MplanTrajectory str)
+    (let* ((b (fx- (problem-m p) 1)) (bw (fx* 2 b)) (s (len dt)) (n (fx* b (fx- s 1)))
+           (t0 (clock dt 0 0.0 (f64-vec-make (fx+ s 1) 0.0))))
+      (if (fx= (len t0) 0) (r/Err "mplan: non-increasing or nonfinite trajectory time")
+        (let ((l (factor p dt b bw n 0 0 (f64-vec-make (fx* n bw) 0.0))))
+          (if (not (fx= n (fx/ (len l) bw))) (r/Err "mplan: reduced trajectory system is numerically singular")
+            (let* ((d (problem-dim p)) (m (problem-m p)) (total (fx* (fx* (fx+ s 1) m) d))
+                   (x (solve-axes p dt l bw n 0 (f64-vec-make total 0.0))))
+              (if (not (finite-lanes? x 0 1.0e100)) (r/Err "mplan: nonfinite or oversized trajectory jets")
+                (let ((q (make-mplantrajectory d (fx- (fx* 2 m) 1) dt t0 x)))
+                  (if (stationary? q m 1 0 m)
+                    (r/Ok q) (r/Err "mplan: trajectory stationarity residual is too large"))))))))))
+  ;; Dimension, constraint lengths, and each allocation product are checked before factorization.
+  (def- (prepare a) ((points f64-vec) (dt f64-vec) (first f64-vec) (last f64-vec) (dim int) (m i64) (lim a))
+    -> (r/Result Problem str)
+    (match (limits/mplan-limits-data lim)
+      ((r/Err e) (r/Err e))
+      ((r/Ok cap)
+       (let ((s (len dt)) (b (fx- m 1)) (lanes (at cap 1)))
+         (if (and (fixnump dim) (fx>= dim 1) (fx<= dim 6) (fx>= s 1) (fx< s (at cap 0))
+                  (fx<= (fx* (fx* (fx+ s 1) m) dim) lanes) (fx<= (fx* (fx* (fx- s 1) b) (fx* 2 b)) lanes)
+                  (fx= (len points) (fx* (fx+ s 1) dim)) (fx= (len first) (fx* dim b)) (fx= (len last) (len first))
+                  (durations? dt 0) (finite-lanes? points 0 1.0e60) (finite-lanes? first 0 1.0e60) (finite-lanes? last 0 1.0e60))
+           (r/Ok (make-problem dim m points first last (gram m))) (r/Err "mplan: invalid trajectory constraints or workspace limit"))))))
+  ;; Minimum-jerk quintics fix velocity and acceleration at the two endpoints.
+  (def (mplan-min-jerk a) ((points f64-vec) (dt f64-vec) (begin f64-vec) (end f64-vec) (dim int) (lim a)) -> (r/Result MplanTrajectory str)
+    (match (prepare points dt begin end dim 3 lim) ((r/Err e) (r/Err e)) ((r/Ok p) (solve p dt))))
+  ;; Minimum-snap septics fix velocity, acceleration and jerk at the two endpoints.
+  ;; The free shared derivatives impose natural continuity of snap at stationary points.
+  (def (mplan-min-snap a) ((points f64-vec) (dt f64-vec) (begin f64-vec) (end f64-vec) (dim int) (lim a)) -> (r/Result MplanTrajectory str)
+    (match (prepare points dt begin end dim 4 lim) ((r/Err e) (r/Err e)) ((r/Ok p) (solve p dt))))
+
+  ;; Validate struct fields without using typed accessors on unchecked parse-lisp values.
+  (def- (trajectory-shape? a) ((v (vec a))) -> bool
+    (and (fx= (len v) 6) (fixnump (at v 1)) (fixnump (at v 2)) (f64-vecp (at v 3))
+         (f64-vecp (at v 4)) (f64-vecp (at v 5))))
+  ;; Check each clock lane against its source and require strictly increasing represented knots.
+  (def- same-clock? ((dt f64-vec) (v f64-vec) (i i64) (prev f64)) -> bool
+    (or (fx= i (len dt))
+      (let ((end (f64-vec-ref v (fx+ i 1))))
+        (and (finite? end) (f64= end (f64+ prev (f64-vec-ref dt i))) (f64> end prev) (same-clock? dt v (fx+ i 1) end)))))
+  ;; Accept only well-shaped finite trajectories consistent with their segment durations.
+  (def- (checked? a) ((raw a)) -> bool
+    (and (vecp raw) (mplantrajectory-p raw) (trajectory-shape? (narrow raw))
+      (let* (((p MplanTrajectory) (narrow raw)) (dim (mplantrajectory-dim p)) (order (mplantrajectory-order p))
+             (dt (mplantrajectory-dt p)) (time (mplantrajectory-clock p)) (jets (mplantrajectory-jets p)) (s (len dt)))
+        (and (fixnump dim) (fixnump order) (fx>= dim 1) (fx<= dim 6) (or (fx= order 5) (fx= order 7)) (fx>= s 1)
+             (fx= (len time) (fx+ s 1)) (fx= (len jets) (fx* (fx* (fx+ s 1) (fx/ (fx+ order 1) 2)) dim))
+             (f64= 0.0 (f64-vec-ref time 0)) (durations? dt 0) (same-clock? dt time 0 0.0) (finite-lanes? jets 0 1.0e100)))))
+  ;; Private users only see paths returned by solve or admitted by checked?.
+  (def- dimension ((p MplanTrajectory)) -> i64 (narrow (mplantrajectory-dim p)))
+  ;; The validated polynomial degree is either five or seven.
+  (def- degree ((p MplanTrajectory)) -> i64 (narrow (mplantrajectory-order p)))
+  ;; Exact factorial ratios for the differentiated monomials (k and j are at most seven).
+  (def- fall ((k i64) (j i64) (v i64)) -> i64
+    (if (fx= j 0) v (fall (fx- k 1) (fx- j 1) (fx* v k))))
+  ;; The falling factorials k!/(k-j)! of fall as exact f64 constants, row k and column j below eight.
+  (defmacro fall-table ()
+    `(pack-f64 1.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0  1.0 1.0 0.0 0.0 0.0 0.0 0.0 0.0  1.0 2.0 2.0 0.0 0.0 0.0 0.0 0.0
+               1.0 3.0 6.0 6.0 0.0 0.0 0.0 0.0  1.0 4.0 12.0 24.0 24.0 0.0 0.0 0.0  1.0 5.0 20.0 60.0 120.0 120.0 0.0 0.0
+               1.0 6.0 30.0 120.0 360.0 720.0 720.0 0.0  1.0 7.0 42.0 210.0 840.0 2520.0 5040.0 5040.0))
+  ;; Write the 2m normalized Taylor coefficients of one segment in an endpoint frame at offset o: the near jet at i0
+  ;; lifted to time scale h (odd derivatives reversed on the right) gives the low orders, and matching the far jet at
+  ;; i1 gives the high orders in closed form.
+  (def- put-row ((out !f64-vec) (o i64) (x f64-vec) (i0 i64) (i1 i64) (d i64) (m i64) (h f64)) -> !f64-vec
+    (let* ((h2 (f64* h h)) (h3 (f64* h h2))
+           (a0 (f64-vec-ref x i0)) (a1 (f64* h (f64-vec-ref x (fx+ i0 d)))) (a2 (f64* h2 (f64-vec-ref x (fx+ i0 (fx* d 2)))))
+           (a3 (if (fx= m 3) 0.0 (f64* h3 (f64-vec-ref x (fx+ i0 (fx* d 3))))))
+           (b0 (f64-vec-ref x i1)) (b1 (f64* h (f64-vec-ref x (fx+ i1 d)))) (b2 (f64* h2 (f64-vec-ref x (fx+ i1 (fx* d 2)))))
+           (b3 (if (fx= m 3) 0.0 (f64* h3 (f64-vec-ref x (fx+ i1 (fx* d 3))))))
+           (e0 (f64- (f64- (f64- (f64- b0 a0) a1) (f64* 0.5 a2)) (f64/ a3 6.0)))
+           (e1 (f64- (f64- (f64- b1 a1) a2) (f64* a3 0.5))) (e2 (f64- (f64- b2 a2) a3)) (e3 (f64- b3 a3))
+           ((r !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set out o (f64/ a0 1.0)) (fx+ o 1) (f64/ a1 1.0)) (fx+ o 2) (f64/ a2 2.0))))
+      (if (fx= m 3)
+        (f64-vec-set (f64-vec-set (f64-vec-set r (fx+ o 3) (f64+ (f64- (f64* 10.0 e0) (f64* 4.0 e1)) (f64* 0.5 e2)))
+                       (fx+ o 4) (f64- (f64+ (f64* -15.0 e0) (f64* 7.0 e1)) e2))
+          (fx+ o 5) (f64+ (f64- (f64* 6.0 e0) (f64* 3.0 e1)) (f64* 0.5 e2)))
+        (let (((w !f64-vec) (f64-vec-set (f64-vec-set r (fx+ o 3) (f64/ a3 6.0))
+                              (fx+ o 4) (f64- (f64+ (f64- (f64* 35.0 e0) (f64* 15.0 e1)) (f64* 2.5 e2)) (f64/ e3 6.0)))))
+          (f64-vec-set (f64-vec-set (f64-vec-set w (fx+ o 5) (f64+ (f64- (f64+ (f64* -84.0 e0) (f64* 39.0 e1)) (f64* 7.0 e2)) (f64* 0.5 e3)))
+                         (fx+ o 6) (f64- (f64+ (f64- (f64* 70.0 e0) (f64* 34.0 e1)) (f64* 6.5 e2)) (f64* 0.5 e3)))
+            (fx+ o 7) (f64+ (f64- (f64+ (f64* -20.0 e0) (f64* 10.0 e1)) (f64* 2.0 e2)) (f64/ e3 6.0)))))))
+  ;; Physical-time derivative with the exact stored jets returned at knots.
+  (def- value ((p MplanTrajectory) (s i64) (axis i64) (u f64) (j i64)) -> f64
+    (let* (((order i64) (narrow (mplantrajectory-order p))) (m (fx/ (fx+ order 1) 2))
+           ((d i64) (narrow (mplantrajectory-dim p)))
+           (x (mplantrajectory-jets p)) (dt (f64-vec-ref (mplantrajectory-dt p) s)) (rev (f64> u 0.5))
+           (i0 (fx+ (fx* (fx* (if rev (fx+ s 1) s) m) d) axis))
+           (i1 (fx+ (fx* (fx* (if rev s (fx+ s 1)) m) d) axis))
+           (h (if rev (f64- 0.0 dt) dt)) (v (if rev (f64- 1.0 u) u)))
+      (cond ((fx> j order) 0.0)
+            ((and (f64= v 0.0) (fx< j m)) (f64-vec-ref x (fx+ i0 (fx* d j))))
+            (t (f64/ (packed-horner (put-row (f64-vec-make (fx* 2 m) 0.0) 0 x i0 i1 d m h) 0 v j order 0.0) (powi h j 1.0))))))
+  ;; Evaluate each axis without constructing a boxed value array.
+  (def- eval-axes ((p MplanTrajectory) (s i64) (u f64) (j i64) (i i64) (out !f64-vec)) -> (r/Result f64-vec str)
+    (if (fx= i (len out)) (r/Ok out)
+      (let ((v (value p s i u j)))
+        (if (finite? v) (eval-axes p s u j (fx+ i 1) (f64-vec-set out i v)) (r/Err "mplan: nonfinite trajectory evaluation")))))
+  ;; Evaluate a requested one-sided segment at normalized time, useful at discontinuities.
+  (def (mplan-traj-eval-segment a) ((raw a) (segment int) (u f64) (derivative int)) -> (r/Result f64-vec str)
+    (if (and (fixnump segment) (fx>= segment 0) (fixnump derivative) (fx>= derivative 0)
+             (finite? u) (le 0.0 u) (le u 1.0) (checked? raw))
+      (let (((p MplanTrajectory) (narrow raw)))
+        (if (fx< segment (len (mplantrajectory-dt p)))
+          (eval-axes p segment u derivative 0 (f64-vec-make (dimension p) 0.0))
+          (r/Err "mplan: segment out of range"))) (r/Err "mplan: invalid trajectory sample")))
+  ;; At an interior knot choose the segment starting there.
+  (def- locate ((ts f64-vec) (time f64) (lo i64) (hi i64)) -> i64
+    (if (fx= (fx+ lo 1) hi) lo
+      (let ((m (fx/ (fx+ lo hi) 2)))
+        (if (f64< time (f64-vec-ref ts m)) (locate ts time lo m) (locate ts time m hi)))))
+  ;; Evaluate a derivative at physical time in the closed trajectory interval.
+  (def (mplan-traj-eval a) ((raw a) (time f64) (derivative int)) -> (r/Result f64-vec str)
+    (if (and (fixnump derivative) (fx>= derivative 0) (finite? time) (le 0.0 time) (checked? raw))
+      (let* (((p MplanTrajectory) (narrow raw)) (ts (mplantrajectory-clock p)) (dt (mplantrajectory-dt p))
+             (n (len dt)) (end (f64-vec-ref ts n)))
+        (if (f64> time end) (r/Err "mplan: time out of range")
+          (let* ((s (locate ts time 0 n)) (u (if (f64= time end) 1.0
+                  (f64/ (f64- time (f64-vec-ref ts s)) (f64-vec-ref dt s)))))
+            (eval-axes p s (if (f64> u 1.0) 1.0 u) derivative 0 (f64-vec-make (dimension p) 0.0)))))
+      (r/Err "mplan: invalid trajectory sample")))
+  ;; Process segments, axes and endpoint frames into contiguous small polynomial rows.
+  (def- coefficient-table ((p MplanTrajectory) (i i64) (n i64) (width i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i n) out
+      (let* ((d (dimension p)) (m (fx/ width 2)) (s (fx/ i (fx* d 2))) (axis (fxmod (fx/ i 2) d))
+             (rev (fx= (fxand i 1) 1)) (k0 (if rev (fx+ s 1) s)) (k1 (if rev s (fx+ s 1)))
+             (dt (f64-vec-ref (mplantrajectory-dt p) s)) (h (if rev (f64- 0.0 dt) dt)) (x (mplantrajectory-jets p)))
+        (coefficient-table p (fx+ i 1) n width
+          (put-row out (fx* i width) x (fx+ (fx* (fx* k0 m) d) axis) (fx+ (fx* (fx* k1 m) d) axis) d m h)))))
+  ;; Differentiate the cached polynomial in the same order as single-sample Horner evaluation; the falling factorials
+  ;; come from the exact table (k and j are below eight, the degree bound).
+  (def- packed-horner ((q f64-vec) (base i64) (u f64) (j i64) (k i64) (v f64)) -> f64
+    (if (fx< k j) v
+      (packed-horner q base u j (fx- k 1)
+        (f64+ (f64* v u) (f64* (f64-vec-ref q (fx+ base k)) (bytes-f64-at (fall-table) (fx* 8 (fx+ (fx* k 8) j))))))))
+  ;; Reject invalid sample times or derivative orders before allocating the coefficient and output buffers.
+  (def- batch-times? ((ts f64-vec) (orders i32-vec) (end f64) (i i64)) -> bool
+    (or (fx= i (len ts))
+      (let ((x (f64-vec-ref ts i)))
+        (and (finite? x) (le 0.0 x) (le x end) (fx>= (i32-vec-ref orders i) 0)
+          (batch-times? ts orders end (fx+ i 1))))))
+  ;; Store one sample's stored knot jets (exact at knots) for every axis, checking each lane like a computed one; the
+  ;; empty vector reports a nonfinite lane.
+  (def- copy-lanes ((out !f64-vec) (o i64) (src f64-vec) (b i64) (a i64) (d i64)) -> !f64-vec
+    (if (fx= a d) out
+      (let ((x (f64-vec-ref src (fx+ b a))))
+        (if (finite? x) (copy-lanes (f64-vec-set out (fx+ o a) x) o src b (fx+ a 1) d) (f64-vec-make 0 0.0)))))
+  ;; Evaluate derivative j of one sample on every axis (cached rows w lanes apart from b) and scale by h^j (hp), which
+  ;; j = 0 leaves exact; the empty vector reports a nonfinite lane.
+  (def- axes-run ((out !f64-vec) (o i64) (q f64-vec) (b i64) (w i64) (u f64) (j i64) (k i64) (hp f64) (a i64) (d i64))
+    -> !f64-vec
+    (if (fx= a d) out
+      (let* ((v (packed-horner q (fx+ b (fx* a w)) u j k 0.0)) (x (if (fx= j 0) (f64* v 1.0) (f64/ v hp))))
+        (if (finite? x) (axes-run (f64-vec-set out (fx+ o a) x) o q b w u j k hp (fx+ a 1) d) (f64-vec-make 0 0.0)))))
+  ;; Store three finite lanes from o, or report a nonfinite one with the empty vector.
+  (defmacro store3 (out o x0 x1 x2)
+    `(let ((a# ,x0) (b# ,x1) (c# ,x2))
+       (if (and (finite? a#) (finite? b#) (finite? c#))
+         (f64-vec-set (f64-vec-set (f64-vec-set ,out ,o a#) (fx+ ,o 1) b#) (fx+ ,o 2) c#)
+         (f64-vec-make 0 0.0))))
+  ;; The three-axis case of axes-run with the three Horner chains interleaved, so they overlap instead of waiting on
+  ;; each other; each chain performs exactly the single-axis operations.
+  (def- horner3 ((out !f64-vec) (o i64) (q f64-vec) (b i64) (w i64) (u f64) (j i64) (k i64) (v0 f64) (v1 f64) (v2 f64)
+                 (hp f64)) -> !f64-vec
+    (if (fx< k j)
+      (if (fx= j 0) (store3 out o v0 v1 v2) (store3 out o (f64/ v0 hp) (f64/ v1 hp) (f64/ v2 hp)))
+      (let ((f (bytes-f64-at (fall-table) (fx* 8 (fx+ (fx* k 8) j)))) (c (fx+ b k)))
+        (horner3 out o q b w u j (fx- k 1) (f64+ (f64* v0 u) (f64* (f64-vec-ref q c) f))
+          (f64+ (f64* v1 u) (f64* (f64-vec-ref q (fx+ c w)) f)) (f64+ (f64* v2 u) (f64* (f64-vec-ref q (fx+ c (fx* 2 w))) f))
+          hp))))
+  ;; Evaluate every sample straight into sample-major output with one clock lookup per sample: unsorted times take
+  ;; the same binary search as individual calls, and the segment, endpoint frame and h^j are shared by the sample's
+  ;; axes. Orders above the degree keep the zero lanes. An empty vector reports a nonfinite lane.
+  (def- batch-run ((q f64-vec) (jets f64-vec) (dt f64-vec) (time f64-vec) (ts f64-vec) (orders i32-vec) (d i64) (k i64)
+                   (i i64) (out !f64-vec)) -> f64-vec
+    (if (or (fx= i (len ts)) (fx= (len out) 0)) out
+      (let* ((tm (f64-vec-ref ts i)) (n (len dt)) (s (locate time tm 0 n))
+             (u0 (if (f64= tm (f64-vec-ref time n)) 1.0 (f64/ (f64- tm (f64-vec-ref time s)) (f64-vec-ref dt s))))
+             (u (if (f64> u0 1.0) 1.0 u0)) (j (i32-vec-ref orders i)) (m (fx/ (fx+ k 1) 2)) (rev (f64> u 0.5))
+             (side (if rev 1 0)) (v (if rev (f64- 1.0 u) u)) (dts (f64-vec-ref dt s)) (h (if rev (f64- 0.0 dts) dts))
+             (o (fx* i d)) (w (fx* 2 (fx+ k 1))) (b (fx* (fx+ (fx* (fx* s d) 2) side) (fx+ k 1))))
+        (batch-run q jets dt time ts orders d k (fx+ i 1)
+          (cond ((fx> j k) out)
+                ((and (f64= v 0.0) (fx< j m)) (copy-lanes out o jets (fx* (fx+ (fx* (fx+ s side) m) j) d) 0 d))
+                ((fx= d 3) (horner3 out o q b w v j k 0.0 0.0 0.0 (powi h j 1.0)))
+                (t (axes-run out o q b w v j k (powi h j 1.0) 0 d)))))))
+  ;; Evaluate a checked trajectory and request vectors once; reuse the coefficient table across samples.
+  (def (mplan-traj-eval-batch a b) ((raw a) (ts f64-vec) (orders i32-vec) (limits b)) -> (r/Result f64-vec str)
+    (match (limits/mplan-limits-data limits)
+      ((r/Err e) (r/Err e))
+      ((r/Ok cap)
+       (if (not (and (fx= (len ts) (len orders)) (fx<= (len ts) (at cap 0)) (checked? raw)))
+         (r/Err "mplan: invalid trajectory batch")
+         (let* (((p MplanTrajectory) (narrow raw)) (d (dimension p)) (w (fx+ (degree p) 1))
+                (s (len (mplantrajectory-dt p))) (rows (fx* (fx* s d) 2)) (time (mplantrajectory-clock p))
+                (n (fx* (len ts) d)))
+           (if (not (and (fx<= n (at cap 1)) (fx<= (fx* rows w) (at cap 1))
+                         (batch-times? ts orders (f64-vec-ref time s) 0)))
+             (r/Err "mplan: invalid batch time, derivative order or lane limit")
+             (let* ((q (coefficient-table p 0 rows w (f64-vec-make (fx* rows w) 0.0)))
+                    (z (batch-run q (mplantrajectory-jets p) (mplantrajectory-dt p) time ts orders d (degree p) 0
+                         (f64-vec-make n 0.0))))
+               (if (and (fx= (len z) 0) (fx> n 0)) (r/Err "mplan: nonfinite trajectory evaluation") (r/Ok z)))))))))
+  ;; Four-point Gauss-Legendre integrates the squared normalized derivative exactly (degree <= 6).
+  ;; Summing positive terms avoids cancellation in the monomial Gram form near its nullspace.
+  (def- axis-cost ((p MplanTrajectory) (s i64) (j i64) (axis i64)) -> f64
+    (let* ((a (value p s axis 0.06943184420297371 j)) (b (value p s axis 0.33000947820757187 j))
+           (c (value p s axis 0.6699905217924281 j)) (d (value p s axis 0.9305681557970262 j))
+           (h (f64-vec-ref (mplantrajectory-dt p) s)))
+      (f64* h (f64+ (f64* 0.17392742256872692 (f64+ (f64* a a) (f64* d d)))
+                    (f64* 0.32607257743127307 (f64+ (f64* b b) (f64* c c)))))))
+  ;; Integrated cost across every segment and dimension, in a deterministic order.
+  (def- energy ((p MplanTrajectory) (s i64) (axis i64) (acc f64)) -> f64
+    (cond ((fx= s (len (mplantrajectory-dt p))) acc)
+          ((fx= axis (dimension p)) (energy p (fx+ s 1) 0 acc))
+          (t (let ((j (fx/ (fx+ (degree p) 1) 2)))
+               (energy p s (fx+ axis 1) (f64+ acc (axis-cost p s j axis)))))))
+  ;; Exact integral of the squared optimized physical-time derivative up to f64 rounding.
+  (def (mplan-traj-cost a) ((raw a)) -> (r/Result f64 str)
+    (if (checked? raw)
+      (let ((v (energy (narrow raw) 0 0 0.0)))
+        (if (finite? v) (r/Ok v) (r/Err "mplan: nonfinite trajectory cost")))
+      (r/Err "mplan: malformed trajectory")))
+  ;; Durations are immutable and can be reused to solve another boundary-value problem.
+  (def (mplan-traj-durations a) ((raw a)) -> (r/Result f64-vec str)
+    (if (checked? raw) (let (((p MplanTrajectory) (narrow raw))) (r/Ok (mplantrajectory-dt p)))
+      (r/Err "mplan: malformed trajectory")))
+
+  ;; Endpoint datum relative to the segment start: eliminating the constant improves conditioning.
+  (def- local-jet ((p Problem) (t0 MplanTrajectory) (s i64) (axis i64) (j i64)) -> f64
+    (let* ((m (problem-m p)) (d (problem-dim p)) (x (mplantrajectory-jets t0)) (i0 (fx+ (fx* (fx* s m) d) axis))
+           (v (f64-vec-ref x (fx+ i0 (fx* j d)))))
+      (cond ((fx= j 0) 0.0) ((fx= j m) (f64- v (f64-vec-ref x i0))) (t v))))
+  ;; Envelope theorem: optimum free jets need not be differentiated in dE/d(dt).
+  (def- time-gradient ((p Problem) (t0 MplanTrajectory) (s i64) (axis i64) (i i64) (j i64) (sum f64)) -> f64
+    (let* ((m (problem-m p)) (n (fx* 2 m)) (dt (f64-vec-ref (mplantrajectory-dt t0) s)))
+      (cond ((fx= axis (problem-dim p)) (f64/ sum dt))
+            ((fx= i n) (time-gradient p t0 s (fx+ axis 1) 0 0 sum))
+            ((fx= j n) (time-gradient p t0 s axis (fx+ i 1) 0 sum))
+            (t (let* ((x (local-jet p t0 s axis i)) (y (local-jet p t0 s axis j))
+                      (power (f64 (fx- (fx+ (fxmod i m) (fxmod j m)) (fx- n 1))))
+                      (term (f64* power (f64* (hentry p dt i j) (f64* x y)))))
+                 (time-gradient p t0 s axis i (fx+ j 1) (f64+ sum term)))))))
+  ;; Assemble the gradient, then project onto the fixed-total-duration tangent space.
+  (def- gradient ((p Problem) (q MplanTrajectory) (i i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i (len out)) out (gradient p q (fx+ i 1) (f64-vec-set out i (time-gradient p q i 0 0 0 0.0)))))
+  ;; Fixed-order sum for the arithmetic-mean projection.
+  (def- total ((v f64-vec) (i i64) (x f64)) -> f64
+    (if (fx= i (len v)) x (total v (fx+ i 1) (f64+ x (f64-vec-ref v i)))))
+  ;; Find a relative scaling so the initial gradient step changes no lane by more than 25%.
+  (def- relative ((g f64-vec) (dt f64-vec) (mean f64) (i i64) (scale f64)) -> f64
+    (if (fx= i (len g)) scale
+      (let* ((a (f64/ (f64- (f64-vec-ref g i) mean) (f64-vec-ref dt i))) (b (if (f64< a 0.0) (f64- 0.0 a) a)))
+        (relative g dt mean (fx+ i 1) (if (f64> b scale) b scale)))))
+  ;; Recompute the last lane from the total to prevent incremental drift over many refinements.
+  (def- propose ((dt f64-vec) (g f64-vec) (mean f64) (step f64) (sum f64) (i i64) (out !f64-vec)) -> f64-vec
+    (if (fx= (fx+ i 1) (len dt)) (f64-vec-set out i sum)
+      (let ((v (f64- (f64-vec-ref dt i) (f64* step (f64- (f64-vec-ref g i) mean)))))
+        (propose dt g mean step (f64- sum v) (fx+ i 1) (f64-vec-set out i v)))))
+  ;; Backtracking accepts only a finite strictly lower objective and valid time scales.
+  (def- line-search ((p Problem) (q MplanTrajectory) (g f64-vec) (mean f64) (sum f64) (cost f64) (step f64) (left i64)) -> MplanTrajectory
+    (if (fx= left 0) q
+      (let* ((dt (mplantrajectory-dt q)) (trial (propose dt g mean step sum 0 (f64-vec-make (len dt) 0.0))))
+        (if (durations? trial 0)
+          (match (solve p trial)
+            ((r/Ok z) (let ((v (energy z 0 0 0.0)))
+                        (if (and (finite? v) (f64< v cost)) z (line-search p q g mean sum cost (f64* 0.5 step) (fx- left 1)))))
+            ((r/Err _) (line-search p q g mean sum cost (f64* 0.5 step) (fx- left 1))))
+          (line-search p q g mean sum cost (f64* 0.5 step) (fx- left 1))))))
+  ;; Refine allocation while keeping total duration and endpoint derivatives fixed.
+  (def- refine ((p Problem) (q MplanTrajectory) (sum f64) (left i64)) -> (r/Result MplanTrajectory str)
+    (let* ((dt (mplantrajectory-dt q)) (n (len dt)) (cost (energy q 0 0 0.0)))
+      (cond ((not (finite? cost)) (r/Err "mplan: nonfinite initial trajectory cost"))
+            ((or (fx= left 0) (fx= n 1)) (r/Ok q))
+            (t (let* ((g (gradient p q 0 (f64-vec-make n 0.0))) (mean (f64/ (total g 0 0.0) (f64 n)))
+                      (scale (relative g dt mean 0 0.0)))
+                 (if (or (not (finite? scale)) (f64= scale 0.0) (not (finite? mean))) (r/Ok q)
+                   (let ((z (line-search p q g mean sum cost (f64/ 0.25 scale) 12)))
+                     (if (equal (mplantrajectory-dt z) dt) (r/Ok q) (refine p z sum (fx- left 1))))))))))
+  ;; Solve, then take a bounded number of projected gradient steps (order 5 or 7).
+  (def (mplan-traj-refine a) ((points f64-vec) (dt f64-vec) (begin f64-vec) (end f64-vec) (dim int) (order int) (steps int) (lim a))
+    -> (r/Result MplanTrajectory str)
+    (if (and (fixnump order) (or (fx= order 5) (fx= order 7)) (fixnump steps) (fx> steps 0) (fx<= steps 128))
+      (match (prepare points dt begin end dim (fx/ (fx+ order 1) 2) lim)
+        ((r/Err e) (r/Err e))
+        ((r/Ok p) (match (solve p dt) ((r/Err e) (r/Err e)) ((r/Ok q) (refine p q (total dt 0 0.0) steps)))))
+      (r/Err "mplan: invalid time-refinement options"))))

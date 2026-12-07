@@ -1,0 +1,403 @@
+;;; Composable signed distance fields and welded, ambiguity-resolving Marching Cubes.
+(module geom3d_sdf
+  (import result :as r)
+  (import geom3d_core :as g)
+  (import geom3d_cube :as mcube)
+  (import mesh_core :as mc)
+  (import ml.math_pure :as math)
+  (export Sdf SdfSphere SdfBox SdfCylinder SdfTorus SdfCapsule SdfTranslate SdfRotate SdfScale
+          SdfUnion SdfIntersect SdfSubtract SdfSmoothUnion geom3d-sdf-distance geom3d-marching-cubes geom3d-mc-case)
+  (type P g/Point3)
+
+  ;; Origin-centered primitives. Cylinder and capsule run along y; the torus ring lies in xz.
+  (data Sdf
+    (SdfSphere (radius f64))
+    (SdfBox (half-extents P))
+    (SdfCylinder (radius f64) (half-height f64))
+    (SdfTorus (major f64) (minor f64))
+    (SdfCapsule (radius f64) (half-segment f64))
+    (SdfTranslate (offset P) (child Sdf))
+    (SdfRotate (axis sym) (radians f64) (child Sdf))
+    (SdfScale (factor f64) (child Sdf))
+    (SdfUnion (left Sdf) (right Sdf))
+    (SdfIntersect (left Sdf) (right Sdf))
+    (SdfSubtract (left Sdf) (right Sdf))
+    (SdfSmoothUnion (radius f64) (left Sdf) (right Sdf)))
+
+  ;; Prepared nodes store flat integer tags and unboxed scalars to keep hot evaluation allocation-free.
+  ;; Prim tags: 0=sphere, 1=box, 2=cylinder, 3=torus, 4=capsule.
+  ;; Xform tags: 0=translate, 1=scale (a=s, b=1/s), 2=rot-x, 3=rot-y, 4=rot-z (a=cos, b=sin).
+  ;; Comp tags: 0=union, 1=intersect, 2=subtract, 3=smooth.
+  (data Node
+    (Prim (tag i64) (a f64) (b f64) (c f64))
+    (Xform (tag i64) (a f64) (b f64) (c f64) (child Node))
+    (Comp (tag i64) (k f64) (left Node) (right Node)))
+  ;; Budget counts expanded nodes even for a repeatedly shared AST subexpression.
+  (struct Program (root Node) (size i64))
+
+  ;; Body-only inline scalar macros to eliminate call overhead inside the 274k-node sampling loop.
+  (defmacro fabs-m (x) `(let ((sf-x ,x)) (if (f64< sf-x 0.0) (f64- 0.0 sf-x) sf-x)))
+  ;; Inline branchless minimum of two f64 values without cross-module boxing.
+  (defmacro fmin-m (x y) `(let ((sf-a ,x) (sf-b ,y)) (if (f64< sf-a sf-b) sf-a sf-b)))
+  ;; Inline branchless maximum of two f64 values without cross-module boxing.
+  (defmacro fmax-m (x y) `(let ((sf-a ,x) (sf-b ,y)) (if (f64> sf-a sf-b) sf-a sf-b)))
+  ;; Inline IEEE-754 finiteness test without cross-module boxing.
+  (defmacro fin-m (x) `(let ((sf-f ,x)) (f64= (f64- sf-f sf-f) 0.0)))
+  ;; Inline Euclidean norm sqrt(x^2 + y^2 + z^2) in raw XMM registers.
+  (defmacro norm3-m (x y z)
+    `(let* ((sn-x ,x) (sn-y ,y) (sn-z ,z)
+            (sn-s (f64+ (f64+ (f64* sn-x sn-x) (f64* sn-y sn-y)) (f64* sn-z sn-z))))
+       (if (and (f64> sn-s 1.0e-200) (f64< sn-s 1.0e200)) (f64sqrt sn-s) (norm3-scaled sn-x sn-y sn-z))))
+
+  ;; Private unboxed ordered <= rejecting NaN.
+  (def- fle-raw ((a f64) (b f64)) -> bool (or (f64< a b) (f64= a b)))
+  ;; Private unboxed ordered >= rejecting NaN.
+  (def- fge-raw ((a f64) (b f64)) -> bool (or (f64> a b) (f64= a b)))
+
+  ;; Positive sizes in the safe coordinate range, including rejection of non-finite inputs.
+  (def- size? ((x f64)) -> bool (and (f64> x 0.0) (fle-raw x 1.0e50)))
+  ;; Form a checked primitive and account for its single evaluation node.
+  (def- compile-primitive ((tag i64) (x f64) (y f64) (z f64) (ok bool)) -> (r/Result Program str)
+    (if ok (r/Ok (make-program (Prim tag x y z) 1)) (r/Err "geom3d: invalid SDF primitive dimensions")))
+  ;; Add a validated transform, passing a decremented work and depth budget to the child.
+  (def- compile-transform ((tag i64) (a f64) (b f64) (c f64) (child Sdf) (depth i64) (left i64)) -> (r/Result Program str)
+    (match (prepare child (fx- depth 1) (fx- left 1))
+      ((r/Err e) (r/Err e))
+      ((r/Ok p0) (r/Ok (make-program (Xform tag a b c (program-root p0)) (fx+ 1 (program-size p0)))))))
+  ;; Validate both sides without letting shared subtrees evade the expanded work bound.
+  (def- compile-compose ((tag i64) (k f64) (a Sdf) (b Sdf) (depth i64) (left i64)) -> (r/Result Program str)
+    (match (prepare a (fx- depth 1) (fx- left 1))
+      ((r/Err e) (r/Err e))
+      ((r/Ok pa)
+       (match (prepare b (fx- depth 1) (fx- (fx- left 1) (program-size pa)))
+         ((r/Err e) (r/Err e))
+         ((r/Ok pb) (r/Ok (make-program (Comp tag k (program-root pa) (program-root pb))
+                                        (fx+ 1 (fx+ (program-size pa) (program-size pb))))))))))
+  ;; Finite rotation around a named axis; precompute its inverse sine and cosine.
+  (def- prepare-rotation ((axis sym) (angle f64) (child Sdf) (depth i64) (left i64)) -> (r/Result Program str)
+    (let ((tag (cond ((eq axis 'x) 2) ((eq axis 'y) 3) ((eq axis 'z) 4) (t -1))))
+      (if (and (fx>= tag 0) (fle-raw (fabs-m angle) 1.0e6))
+        (compile-transform tag (math/cos angle) (math/sin angle) 0.0 child depth left)
+        (r/Err "geom3d: invalid SDF rotation"))))
+  ;; Validate finite parameters and cap both the depth and expanded size before sampling.
+  (def- prepare ((s Sdf) (depth i64) (left i64)) -> (r/Result Program str)
+    (if (or (fx<= depth 0) (fx<= left 0)) (r/Err "geom3d: SDF depth or expansion limit")
+      (match s
+        ((SdfSphere radius) (compile-primitive 0 radius 0.0 0.0 (size? radius)))
+        ((SdfBox p) (let ((x (g/point3-x p)) (y (g/point3-y p)) (z (g/point3-z p)))
+                      (compile-primitive 1 x y z (and (size? x) (size? y) (size? z)))))
+        ((SdfCylinder radius half) (compile-primitive 2 radius half 0.0 (and (size? radius) (size? half))))
+        ((SdfTorus major minor) (compile-primitive 3 major minor 0.0 (and (size? major) (size? minor) (f64> major minor))))
+        ((SdfCapsule radius half) (compile-primitive 4 radius half 0.0 (and (size? radius) (fge-raw half 0.0) (fle-raw half 1.0e50))))
+        ((SdfTranslate p child)
+         (if (g/coord? p) (compile-transform 0 (g/point3-x p) (g/point3-y p) (g/point3-z p) child depth left)
+           (r/Err "geom3d: invalid SDF offset")))
+        ((SdfRotate axis angle child) (prepare-rotation axis angle child depth left))
+        ((SdfScale factor child)
+         (if (and (fge-raw factor 1.0e-20) (fle-raw factor 1.0e20))
+           (compile-transform 1 factor (f64/ 1.0 factor) 0.0 child depth left) (r/Err "geom3d: invalid SDF scale")))
+        ((SdfUnion a b) (compile-compose 0 0.0 a b depth left))
+        ((SdfIntersect a b) (compile-compose 1 0.0 a b depth left))
+        ((SdfSubtract a b) (compile-compose 2 0.0 a b depth left))
+        ((SdfSmoothUnion k a b) (if (size? k) (compile-compose 3 k a b depth left) (r/Err "geom3d: invalid smooth-union radius"))))))
+
+  ;; Cold scaled 3D norm fallback for zero, subnormal, or extreme-magnitude coordinates.
+  (def- norm3-scaled ((x f64) (y f64) (z f64)) -> f64
+    (let ((m (fmax-m (fabs-m x) (fmax-m (fabs-m y) (fabs-m z)))))
+      (if (f64= m 0.0) 0.0
+        (let ((u (f64/ x m)) (v (f64/ y m)) (w (f64/ z m)))
+          (f64* m (f64sqrt (f64+ (f64+ (f64* u u) (f64* v v)) (f64* w w))))))))
+  ;; Scale-aware length of a two-axis displacement.
+  (def- norm2d ((a f64) (b f64)) -> f64
+    (let ((s (f64+ (f64* a a) (f64* b b))))
+      (if (and (f64> s 1.0e-200) (f64< s 1.0e200)) (f64sqrt s) (norm3-scaled a b 0.0))))
+
+  ;; Evaluate a prepared transform unboxed, checking transformed coordinates for finiteness.
+  (def- eval-xform ((tag i64) (a f64) (b f64) (c f64) (child Node) (x f64) (y f64) (z f64)) -> f64
+    (let* ((nx (case tag ((0) (f64- x a)) ((1) (f64* x b)) ((2) x) ((3) (f64- (f64* a x) (f64* b z))) (else (f64+ (f64* a x) (f64* b y)))))
+           (ny (case tag ((0) (f64- y b)) ((1) (f64* y b)) ((2) (f64+ (f64* a y) (f64* b z))) ((3) y) (else (f64- (f64* a y) (f64* b x)))))
+           (nz (case tag ((0) (f64- z c)) ((1) (f64* z b)) ((2) (f64- (f64* a z) (f64* b y))) ((3) (f64+ (f64* a z) (f64* b x))) (else z))))
+      (if (not (and (fin-m nx) (fin-m ny) (fin-m nz))) (bits->f64 9221120237041090560)
+        (let ((v (eval-xyz child nx ny nz)))
+          (if (fx= tag 1) (f64* a v) v)))))
+
+  ;; Evaluate prepared nodes completely unboxed with inlined primitive math and zero Point3 allocations.
+  (def- eval-xyz ((node Node) (x f64) (y f64) (z f64)) -> f64
+    (match node
+      ((Prim tag a b c)
+       (case tag
+         ((0) (f64- (norm3-m x y z) a))
+         ((1) (let ((ox (f64- (fabs-m x) a)) (oy (f64- (fabs-m y) b)) (oz (f64- (fabs-m z) c)))
+                (f64+ (norm3-m (fmax-m 0.0 ox) (fmax-m 0.0 oy) (fmax-m 0.0 oz))
+                      (fmin-m 0.0 (fmax-m ox (fmax-m oy oz))))))
+         ((2) (let ((ox (f64- (norm2d x z) a)) (oy (f64- (fabs-m y) b)))
+                (f64+ (norm3-m (fmax-m 0.0 ox) (fmax-m 0.0 oy) 0.0) (fmin-m 0.0 (fmax-m ox oy)))))
+         ((3) (f64- (norm2d (f64- (norm2d x z) a) y) b))
+         (else (f64- (norm3-m x (fmax-m 0.0 (f64- (fabs-m y) b)) z) a))))
+      ((Xform tag a b c child) (eval-xform tag a b c child x y z))
+      ((Comp tag k left right)
+       (let ((lx (eval-xyz left x y z)) (ly (eval-xyz right x y z)))
+         (if (not (and (fin-m lx) (fin-m ly))) (bits->f64 9221120237041090560)
+           (case tag
+             ((0) (fmin-m lx ly))
+             ((1) (fmax-m lx ly))
+             ((2) (fmax-m lx (f64- 0.0 ly)))
+             (else (let* ((gap (fabs-m (f64- lx ly))) (h (if (f64< gap k) (f64/ (f64- k gap) k) 0.0)))
+                     (f64- (fmin-m lx ly) (f64* (f64* (f64* 0.25 k) h) h))))))))))
+
+  ;; Query a validated SDF at one finite point. Never return a non-finite sample.
+  (def geom3d-sdf-distance ((s Sdf) (p P)) -> (r/Result f64 str)
+    (if (not (g/coord? p)) (r/Err "geom3d: invalid SDF query point")
+      (match (prepare s 32 4096)
+        ((r/Err e) (r/Err e))
+        ((r/Ok a) (let ((v (eval-xyz (program-root a) (g/point3-x p) (g/point3-y p) (g/point3-z p))))
+                    (if (fin-m v) (r/Ok v) (r/Err "geom3d: unrepresentable SDF value")))))))
+
+  ;; Inline primitive evaluator with row-hoisted y/z squares and absolute values (bit-identical norm order).
+  (defmacro eval-prim-row-m (tag a b c x py pz py2 pz2 aby abz)
+    `(case ,tag
+       ((0) (let ((ep-s (f64+ (f64+ (f64* ,x ,x) ,py2) ,pz2)))
+              (f64- (if (and (f64> ep-s 1.0e-200) (f64< ep-s 1.0e200)) (f64sqrt ep-s) (norm3-scaled ,x ,py ,pz)) ,a)))
+       ((1) (let* ((ep-ox (f64- (fabs-m ,x) ,a)) (ep-oy (f64- ,aby ,b)) (ep-oz (f64- ,abz ,c))
+                   (ep-px (fmax-m 0.0 ep-ox)) (ep-py (fmax-m 0.0 ep-oy)) (ep-pz (fmax-m 0.0 ep-oz)))
+              (f64+ (norm3-m ep-px ep-py ep-pz) (fmin-m 0.0 (fmax-m ep-ox (fmax-m ep-oy ep-oz))))))
+       ((2) (let ((ep-ox (f64- (norm2d ,x ,pz) ,a)) (ep-oy (f64- ,aby ,b)))
+              (f64+ (norm3-m (fmax-m 0.0 ep-ox) (fmax-m 0.0 ep-oy) 0.0) (fmin-m 0.0 (fmax-m ep-ox ep-oy)))))
+       ((3) (f64- (norm2d (f64- (norm2d ,x ,pz) ,a) ,py) ,b))
+       (else (f64- (norm3-m ,x (fmax-m 0.0 (f64- ,aby ,b)) ,pz) ,a))))
+
+  ;; Row-specialized context for binary CSG of two primitives (avoids per-voxel AST match and recursion).
+  (struct Comp2 (ctag i64) (ck f64) (ltag i64) (la f64) (lb f64) (lc f64)
+                (rtag i64) (ra f64) (rb f64) (rc f64))
+
+  ;; Non-recursive leaf X-row sampler for a single primitive node.
+  (def- sample-prim-x ((tag i64) (a f64) (b f64) (c f64) (g0 mcube/Grid) (ix i64) (iy i64) (iz i64)
+                       (nx i64) (nx1 i64) (i i64) (ox f64) (dx f64) (py f64) (pz f64)
+                       (on-zy bool) (out !f64-vec)) -> (r/Result f64-vec str)
+    (if (fx= ix nx)
+      (sample-prim-grid tag a b c g0 (fx+ iy 1) iz i out)
+      (let* ((px (f64+ ox (f64* dx (f64 ix))))
+             (v (eval-prim-row-m tag a b c px py pz (f64* py py) (f64* pz pz) (fabs-m py) (fabs-m pz))))
+        (cond
+          ((not (fin-m v)) (r/Err "geom3d: non-finite SDF sample"))
+          ((and (f64< v 0.0) (or on-zy (fx= ix 0) (fx= ix nx1)))
+           (r/Err "geom3d: SDF crosses the grid boundary"))
+          (t (sample-prim-x tag a b c g0 (fx+ ix 1) iy iz nx nx1 (fx+ i 1) ox dx py pz on-zy (f64-vec-set out i v)))))))
+
+  ;; Grid driver for a single primitive node.
+  (def- sample-prim-grid ((tag i64) (a f64) (b f64) (c f64) (g0 mcube/Grid) (iy i64) (iz i64) (i i64)
+                          (out !f64-vec)) -> (r/Result f64-vec str)
+    (let ((nx (mcube/grid-nx g0)) (ny (mcube/grid-ny g0)) (nz (mcube/grid-nz g0)))
+      (cond
+        ((fx= iz nz) (r/Ok out))
+        ((fx= iy ny) (sample-prim-grid tag a b c g0 0 (fx+ iz 1) i out))
+        (t
+         (let ((py (f64+ (mcube/grid-oy g0) (f64* (mcube/grid-dy g0) (f64 iy))))
+               (pz (f64+ (mcube/grid-oz g0) (f64* (mcube/grid-dz g0) (f64 iz))))
+               (on-zy (or (fx= iz 0) (fx= iz (fx- nz 1)) (fx= iy 0) (fx= iy (fx- ny 1)))))
+           (sample-prim-x tag a b c g0 0 iy iz nx (fx- nx 1) i (mcube/grid-ox g0) (mcube/grid-dx g0) py pz on-zy out))))))
+
+  ;; Bundle Comp2 and Grid so the hot X-row sampler stays strictly within 6 GPRs + 8 XMMs.
+  (struct BSRun (c2 Comp2) (g0 mcube/Grid))
+
+  ;; Specialized branchless #505 BCE inner X-row leaf sampler for SdfSubtract(Box, Sphere) (bit-exact with row-hoisted byz2/syz2).
+  (def- sample-bs-sub-leaf ((out !f64-vec) (row i64) (ix i64) (nx i64)
+                            (ox f64) (dx f64) (ba f64) (byz2 f64) (bmyz f64) (syz2 f64) (sr f64)) -> !f64-vec
+    (if (fx>= ix nx) out
+      (let* ((px (f64+ ox (f64* dx (f64 ix))))
+             (ox0 (f64- (fabs-m px) ba)) (oxp (fmax-m 0.0 ox0))
+             (lx (f64+ (f64sqrt (f64+ (f64* oxp oxp) byz2)) (fmin-m 0.0 (fmax-m ox0 bmyz))))
+             (ly (f64- 0.0 (f64- (f64sqrt (f64+ (f64* px px) syz2)) sr))))
+        (sample-bs-sub-leaf (f64-vec-set out (fx+ row ix) (fmax-m lx ly)) row (fx+ ix 1) nx ox dx ba byz2 bmyz syz2 sr))))
+
+  ;; Branchless #505 BCE inner X-row leaf sampler for Box-Sphere union/intersect CSG (bit-exact with row-hoisted byz2/syz2).
+  (def- sample-bs-leaf ((out !f64-vec) (row i64) (ix i64) (nx i64) (ct i64)
+                        (ox f64) (dx f64) (ba f64) (byz2 f64) (bmyz f64) (syz2 f64) (sr f64)) -> !f64-vec
+    (if (fx>= ix nx) out
+      (let* ((px (f64+ ox (f64* dx (f64 ix))))
+             (ox0 (f64- (fabs-m px) ba)) (oxp (fmax-m 0.0 ox0))
+             (lx (f64+ (f64sqrt (f64+ (f64* oxp oxp) byz2)) (fmin-m 0.0 (fmax-m ox0 bmyz))))
+             (ly (f64- (f64sqrt (f64+ (f64* px px) syz2)) sr))
+             (v (if (fx= ct 0) (fmin-m lx ly) (fmax-m lx ly))))
+        (sample-bs-leaf (f64-vec-set out (fx+ row ix) v) row (fx+ ix 1) nx ct ox dx ba byz2 bmyz syz2 sr))))
+
+  ;; Branchless #505 BCE inner X-row leaf sampler for SdfSmoothUnion(Box, Sphere) (bit-exact with row-hoisted byz2/syz2).
+  (def- sample-bs-smooth-leaf ((out !f64-vec) (row i64) (ix i64) (nx i64) (ox f64) (dx f64) (ba f64)
+                               (byz2 f64) (bmyz f64) (syz2 f64) (sr f64) (ck f64)) -> !f64-vec
+    (if (fx>= ix nx) out
+      (let* ((px (f64+ ox (f64* dx (f64 ix))))
+             (ox0 (f64- (fabs-m px) ba)) (oxp (fmax-m 0.0 ox0))
+             (lx (f64+ (f64sqrt (f64+ (f64* oxp oxp) byz2)) (fmin-m 0.0 (fmax-m ox0 bmyz))))
+             (ly (f64- (f64sqrt (f64+ (f64* px px) syz2)) sr))
+             (gap (fabs-m (f64- lx ly)))
+             (h (if (f64< gap ck) (f64/ (f64- ck gap) ck) 0.0))
+             (v (f64- (fmin-m lx ly) (f64* (f64* (f64* 0.25 ck) h) h))))
+        (sample-bs-smooth-leaf (f64-vec-set out (fx+ row ix) v) row (fx+ ix 1) nx ox dx ba byz2 bmyz syz2 sr ck))))
+
+  ;; Verify non-negativity across a boundary row [k..end) while threading unique out back to sample-bs-grid (#505 BCE).
+  (def- check-bs-bdry ((run BSRun) (out !f64-vec) (iy i64) (iz i64) (k i64) (end i64)) -> (r/Result f64-vec str)
+    (if (fx>= k end) (sample-bs-grid run out (fx+ iy 1) iz end)
+      (let ((v (f64-vec-ref out k)))
+        (if (and (fin-m v) (not (f64< v 0.0)))
+          (check-bs-bdry run out iy iz (fx+ k 1) end)
+          (r/Err "geom3d: SDF crosses the grid boundary")))))
+
+  ;; Single-row fallback for Box-Sphere rows outside the fast scale guard; returns to sample-bs-grid on the next row!
+  (def- sample-bs-fallback-x ((run BSRun) (ix i64) (iy i64) (iz i64) (nx i64) (nx1 i64) (i i64)
+                              (ox f64) (dx f64) (py f64) (pz f64) (py2 f64) (pz2 f64) (aby f64) (abz f64)
+                              (on-zy bool) (out !f64-vec)) -> (r/Result f64-vec str)
+    (if (fx= ix nx)
+      (sample-bs-grid run out (fx+ iy 1) iz i)
+      (let* ((c2 (bsrun-c2 run)) (px (f64+ ox (f64* dx (f64 ix))))
+             (lx (eval-prim-row-m 1 (comp2-la c2) (comp2-lb c2) (comp2-lc c2) px py pz py2 pz2 aby abz))
+             (ly (eval-prim-row-m 0 (comp2-ra c2) (comp2-rb c2) (comp2-rc c2) px py pz py2 pz2 aby abz)))
+        (if (not (and (fin-m lx) (fin-m ly))) (r/Err "geom3d: non-finite SDF sample")
+          (let* ((ct (comp2-ctag c2))
+                 (v (case ct
+                      ((0) (fmin-m lx ly))
+                      ((1) (fmax-m lx ly))
+                      ((2) (fmax-m lx (f64- 0.0 ly)))
+                      (else (let* ((k (comp2-ck c2)) (gap (fabs-m (f64- lx ly)))
+                                   (h (if (f64< gap k) (f64/ (f64- k gap) k) 0.0)))
+                              (f64- (fmin-m lx ly) (f64* (f64* (f64* 0.25 k) h) h)))))))
+            (cond
+              ((not (fin-m v)) (r/Err "geom3d: non-finite SDF sample"))
+              ((and (f64< v 0.0) (or on-zy (fx= ix 0) (fx= ix nx1)))
+               (r/Err "geom3d: SDF crosses the grid boundary"))
+              (t (sample-bs-fallback-x run (fx+ ix 1) iy iz nx nx1 (fx+ i 1) ox dx py pz py2 pz2 aby abz on-zy
+                                       (f64-vec-set out i v)))))))))
+
+  ;; Grid driver for binary CSG of Box and Sphere, using branchless #505 BCE leaf rows (incl. exact 0.0 & SmoothUnion).
+  (def- sample-bs-grid ((run BSRun) (out !f64-vec) (iy i64) (iz i64) (i i64)) -> (r/Result f64-vec str)
+    (let* ((g0 (bsrun-g0 run)) (c2 (bsrun-c2 run))
+           (nx (mcube/grid-nx g0)) (ny (mcube/grid-ny g0)) (nz (mcube/grid-nz g0)))
+      (cond
+        ((fx= iz nz) (r/Ok out))
+        ((fx= iy ny) (sample-bs-grid run out 0 (fx+ iz 1) i))
+        (t
+         (let* ((ox (mcube/grid-ox g0)) (dx (mcube/grid-dx g0)) (ba (comp2-la c2)) (sr (comp2-ra c2))
+                (py (f64+ (mcube/grid-oy g0) (f64* (mcube/grid-dy g0) (f64 iy))))
+                (pz (f64+ (mcube/grid-oz g0) (f64* (mcube/grid-dz g0) (f64 iz))))
+                (aby (fabs-m py)) (abz (fabs-m pz))
+                (oy (f64- aby (comp2-lb c2))) (oz (f64- abz (comp2-lc c2)))
+                (oyp (fmax-m 0.0 oy)) (ozp (fmax-m 0.0 oz))
+                (oyp2 (f64* oyp oyp)) (ozp2 (f64* ozp ozp)) (byz2 (f64+ oyp2 ozp2))
+                (bmyz (fmax-m oy oz))
+                (py2 (f64* py py)) (pz2 (f64* pz pz)) (syz2 (f64+ py2 pz2))
+                (ct (comp2-ctag c2))
+                (on-zy (or (fx= iz 0) (fx= iz (fx- nz 1)) (fx= iy 0) (fx= iy (fx- ny 1))))
+                (xend (f64+ ox (f64* dx (f64 (fx- nx 1)))))
+                (safe-row (and (or (f64= syz2 0.0) (f64> syz2 1.0e-180)) (f64< syz2 1.0e150)
+                               (or (f64= byz2 0.0) (f64> byz2 1.0e-180)) (f64< byz2 1.0e150)
+                               (or (f64= ox 0.0) (f64> (fabs-m ox) 1.0e-80)) (f64< (fabs-m ox) 1.0e40)
+                               (f64< (fabs-m xend) 1.0e40)
+                               (or (f64= ba 0.0) (f64> ba 1.0e-80)) (f64< ba 1.0e40)
+                               (f64< sr 1.0e40) (f64> dx 1.0e-70)
+                               (or (fx< ct 3) (and (f64> (comp2-ck c2) 1.0e-150) (f64< (comp2-ck c2) 1.0e150))))))
+           (if (not safe-row)
+             (sample-bs-fallback-x run 0 iy iz nx (fx- nx 1) i ox dx py pz py2 pz2 aby abz on-zy out)
+             (let (((o1 !f64-vec)
+                    (cond
+                      ((fx= ct 2) (sample-bs-sub-leaf out i 0 nx ox dx ba byz2 bmyz syz2 sr))
+                      ((fx= ct 3) (sample-bs-smooth-leaf out i 0 nx ox dx ba byz2 bmyz syz2 sr (comp2-ck c2)))
+                      (t (sample-bs-leaf out i 0 nx ct ox dx ba byz2 bmyz syz2 sr)))))
+               (if on-zy (check-bs-bdry run o1 iy iz i (fx+ i nx))
+                 (let ((v0 (f64-vec-ref o1 i)) (v1 (f64-vec-ref o1 (fx+ i (fx- nx 1)))))
+                   (if (and (fin-m v0) (fin-m v1) (not (f64< v0 0.0)) (not (f64< v1 0.0)))
+                     (sample-bs-grid run o1 (fx+ iy 1) iz (fx+ i nx))
+                     (r/Err "geom3d: SDF crosses the grid boundary")))))))))))
+
+  ;; Non-recursive leaf X-row sampler for general binary CSG of two primitives with hoisted y/z terms.
+  (def- sample-comp2-x ((c2 Comp2) (g0 mcube/Grid) (ix i64) (iy i64) (iz i64) (nx i64) (nx1 i64) (i i64)
+                        (ox f64) (dx f64) (py f64) (pz f64) (py2 f64) (pz2 f64) (aby f64) (abz f64)
+                        (on-zy bool) (out !f64-vec)) -> (r/Result f64-vec str)
+    (if (fx= ix nx)
+      (sample-comp2-grid c2 g0 (fx+ iy 1) iz i out)
+      (let* ((px (f64+ ox (f64* dx (f64 ix))))
+             (lx (eval-prim-row-m (comp2-ltag c2) (comp2-la c2) (comp2-lb c2) (comp2-lc c2) px py pz py2 pz2 aby abz))
+             (ly (eval-prim-row-m (comp2-rtag c2) (comp2-ra c2) (comp2-rb c2) (comp2-rc c2) px py pz py2 pz2 aby abz)))
+        (if (not (and (fin-m lx) (fin-m ly))) (r/Err "geom3d: non-finite SDF sample")
+          (let* ((ct (comp2-ctag c2))
+                 (v (case ct
+                      ((0) (fmin-m lx ly))
+                      ((1) (fmax-m lx ly))
+                      ((2) (fmax-m lx (f64- 0.0 ly)))
+                      (else (let* ((k (comp2-ck c2)) (gap (fabs-m (f64- lx ly)))
+                                   (h (if (f64< gap k) (f64/ (f64- k gap) k) 0.0)))
+                              (f64- (fmin-m lx ly) (f64* (f64* (f64* 0.25 k) h) h)))))))
+            (cond
+              ((not (fin-m v)) (r/Err "geom3d: non-finite SDF sample"))
+              ((and (f64< v 0.0) (or on-zy (fx= ix 0) (fx= ix nx1)))
+               (r/Err "geom3d: SDF crosses the grid boundary"))
+              (t (sample-comp2-x c2 g0 (fx+ ix 1) iy iz nx nx1 (fx+ i 1) ox dx py pz py2 pz2 aby abz on-zy
+                                 (f64-vec-set out i v)))))))))
+
+  ;; Grid driver for binary CSG of two primitives.
+  (def- sample-comp2-grid ((c2 Comp2) (g0 mcube/Grid) (iy i64) (iz i64) (i i64) (out !f64-vec)) -> (r/Result f64-vec str)
+    (let ((nx (mcube/grid-nx g0)) (ny (mcube/grid-ny g0)) (nz (mcube/grid-nz g0)))
+      (cond
+        ((fx= iz nz) (r/Ok out))
+        ((fx= iy ny) (sample-comp2-grid c2 g0 0 (fx+ iz 1) i out))
+        (t
+         (let* ((py (f64+ (mcube/grid-oy g0) (f64* (mcube/grid-dy g0) (f64 iy))))
+                (pz (f64+ (mcube/grid-oz g0) (f64* (mcube/grid-dz g0) (f64 iz))))
+                (on-zy (or (fx= iz 0) (fx= iz (fx- nz 1)) (fx= iy 0) (fx= iy (fx- ny 1)))))
+           (sample-comp2-x c2 g0 0 iy iz nx (fx- nx 1) i (mcube/grid-ox g0) (mcube/grid-dx g0)
+                           py pz (f64* py py) (f64* pz pz) (fabs-m py) (fabs-m pz) on-zy out))))))
+
+  ;; Dispatch to non-recursive leaf samplers for single primitives and binary CSG of primitives, else general eval-xyz.
+  (def- sample-root ((root Node) (g0 mcube/Grid) (out !f64-vec)) -> (r/Result f64-vec str)
+    (match root
+      ((Prim tag a b c) (sample-prim-grid tag a b c g0 0 0 0 out))
+      ((Comp ct ck left right)
+       (match left
+         ((Prim lt la lb lc)
+          (match right
+            ((Prim rt ra rb rc)
+             (let ((c2 (make-comp2 ct ck lt la lb lc rt ra rb rc)))
+               (if (and (fx= lt 1) (fx= rt 0) (fx<= (mcube/grid-ny g0) 16777215) (fx<= (mcube/grid-nz g0) 16777215))
+                 (sample-bs-grid (make-bsrun c2 g0) out 0 0 0)
+                 (sample-comp2-grid c2 g0 0 0 0 out))))
+            (_ (sample-grid root g0 0 0 0 out))))
+         (_ (sample-grid root g0 0 0 0 out))))
+      (_ (sample-grid root g0 0 0 0 out))))
+
+  ;; Inner X-row sampling loop with hoisted y, z and boundary flag; tail-calls sample-grid with unique out.
+  (def- sample-x ((root Node) (g0 mcube/Grid) (ix i64) (iy i64) (iz i64) (nx i64) (nx1 i64) (i i64)
+                  (ox f64) (dx f64) (py f64) (pz f64) (on-zy bool) (out !f64-vec)) -> (r/Result f64-vec str)
+    (if (fx= ix nx)
+      (sample-grid root g0 (fx+ iy 1) iz i out)
+      (let ((v (eval-xyz root (f64+ ox (f64* dx (f64 ix))) py pz)))
+        (cond
+          ((not (fin-m v)) (r/Err "geom3d: non-finite SDF sample"))
+          ((and (f64< v 0.0) (or on-zy (fx= ix 0) (fx= ix nx1)))
+           (r/Err "geom3d: SDF crosses the grid boundary"))
+          (t (sample-x root g0 (fx+ ix 1) iy iz nx nx1 (fx+ i 1) ox dx py pz on-zy (f64-vec-set out i v)))))))
+
+  ;; Sample all grid nodes directly into an affine buffer without closures or Point3 boxing.
+  (def- sample-grid ((root Node) (g0 mcube/Grid) (iy i64) (iz i64) (i i64) (out !f64-vec)) -> (r/Result f64-vec str)
+    (let ((nx (mcube/grid-nx g0)) (ny (mcube/grid-ny g0)) (nz (mcube/grid-nz g0)))
+      (cond
+        ((fx= iz nz) (r/Ok out))
+        ((fx= iy ny) (sample-grid root g0 0 (fx+ iz 1) i out))
+        (t
+         (let ((py (f64+ (mcube/grid-oy g0) (f64* (mcube/grid-dy g0) (f64 iy))))
+               (pz (f64+ (mcube/grid-oz g0) (f64* (mcube/grid-dz g0) (f64 iz))))
+               (on-zy (or (fx= iz 0) (fx= iz (fx- nz 1)) (fx= iy 0) (fx= iy (fx- ny 1)))))
+           (sample-x root g0 0 iy iz nx (fx- nx 1) i (mcube/grid-ox g0) (mcube/grid-dx g0) py pz on-zy out))))))
+
+  ;; Extract a closed indexed zero set from a grid with dimensions measured in sample points.
+  (def geom3d-marching-cubes ((s Sdf) (lo P) (hi P) (nx int) (ny int) (nz int) (lim g/Geom3dLimits)) -> (r/Result mc/Mesh str)
+    (if (not (mcube/grid-request? lo hi nx ny nz lim)) (r/Err "geom3d: invalid grid, bounds or limits")
+      (match (prepare s 32 4096)
+        ((r/Err e) (r/Err e))
+        ((r/Ok a)
+         (let ((grid (mcube/grid-prepare lo hi nx ny nz (program-size a) lim)))
+           (if (null grid) (r/Err "geom3d: grid not representable or exceeds voxel/work budget")
+             (match (sample-root (program-root a) grid (f64-vec-make (mcube/grid-n grid) 0.0))
+               ((r/Err e) (r/Err e))
+               ((r/Ok samples) (mcube/extract-samples samples grid lim)))))))))
+
+  ;; Unit-cell diagnostic for any of the 256 binary corner-sign masks (open patches allowed).
+  (def geom3d-mc-case ((mask int)) -> (r/Result mc/Mesh str) (mcube/unit-case mask))
+)

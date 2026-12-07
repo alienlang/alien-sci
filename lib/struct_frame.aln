@@ -1,0 +1,973 @@
+;;; Pure dense finite elements for 3D trusses and space frames.
+;;; All local quantities use (ux, uy, uz, rx, ry, rz) at each end.
+
+(module struct_frame
+  (export StructLimits struct-limits struct-default-limits struct-limit-check
+          StructMember struct-beam struct-truss StructModel struct-model
+          StructAssembly structassembly-stiffness structassembly-load structassembly-free
+          structassembly-full-k structassembly-full-load struct-assemble struct-operator
+          struct-local-matrix struct-local-axes struct-recover
+          StructStatic structstatic-displacement structstatic-reaction structstatic-end-forces
+          structstatic-balance struct-static-solve
+          struct-cholesky struct-factor-solve struct-matvec struct-norm-inf)
+  (import result :as r)
+  (import linalg_core :as lc)
+  (import linalg_decomp :as ld)
+  (import ml.math_pure :as math)
+  (import sdp_core :as sdp)
+
+  ;; Independent limits for dense dimension, members, packed lanes and integration steps.
+  (struct StructLimits (dofs int) (members int) (lanes int) (steps int))
+
+  ;; Validated beam or truss definition. Shear areas of zero select Euler-Bernoulli.
+  (struct StructMember (a int) (b int) (kind sym) (section f64-vec) (load f64-vec))
+
+  ;; Node XYZ triples, six restraints/loads per node, and connectivity in member order.
+  (struct StructModel (xyz f64-vec) (fixed i64-vec) (loads f64-vec) (members (vec StructMember)))
+
+  ;; The reduced and full elastic systems, with a map from free to global DOFs.
+  (struct StructAssembly (stiffness f64-vec) (load f64-vec) (free i64-vec)
+    (full-k f64-vec) (full-load f64-vec))
+
+  ;; Full global displacement/reaction and local elastic member forces after subtracting fixed-end loads.
+  (struct StructStatic (displacement f64-vec) (reaction f64-vec) (end-forces f64-vec) (balance f64-vec))
+
+  ;; Private prepared element, used only after the complete model passes validation.
+  (struct Element (member StructMember) (length f64) (axes f64-vec))
+
+  ;; Reinstates a static type after a corresponding runtime representation check.
+  (def- (narrow a b) ((v a)) -> b (let ((i 1)) (at (vec 0 v) i)))
+
+  ;; Keeps finiteness separate from sign checking so IEEE NaNs cannot pass.
+  (def- finite? ((x f64)) -> bool (f64= (f64- x x) 0.0))
+
+  ;; Rejects both the non-fixnum representation and mathematical overflow before fx operations.
+  (def- bounded? ((x int) (lo i64) (hi i64)) -> bool
+    (and (fixnump x) (>= x lo) (<= x hi)))
+
+  ;; A conservative dimension bound limits cubic work; each vector has its own checked ceiling.
+  (def struct-limits ((dofs int) (members int) (lanes int) (steps int)) -> (r/Result StructLimits str)
+    (if (and (bounded? dofs 1 1024) (bounded? members 1 2796202)
+             (bounded? lanes 1 33554432) (bounded? steps 1 33554431))
+      (r/Ok (make-structlimits dofs members lanes steps))
+      (r/Err "struct: invalid allocation limits")))
+
+  ;; A bounded policy for small and medium dense structural models.
+  (def struct-default-limits () -> StructLimits (make-structlimits 1024 16384 4194304 100000))
+
+  ;; Validates the complete tagged representation before reading any typed field.
+  (def- (limits a) ((x a)) -> (r/Result StructLimits str)
+    (if (and (vecp x) (structlimits-p x))
+      (let (((v (vec a)) (narrow x)))
+        (if (fx= (len v) 5)
+          (let ((d (at v 1)) (m (at v 2)) (l (at v 3)) (s (at v 4)))
+            (if (and (fixnump d) (fixnump m) (fixnump l) (fixnump s))
+              (struct-limits (narrow d) (narrow m) (narrow l) (narrow s))
+              (r/Err "struct: non-fixnum limit")))
+          (r/Err "struct: malformed limits")))
+      (r/Err "struct: expected limits")))
+
+  ;; Shared preflight for square operators and optional sampled histories, before any allocation.
+  (def (struct-limit-check a) ((lim a) (n int) (samples int)) -> (r/Result bool str)
+    (match (limits lim)
+      ((r/Err msg) (r/Err msg))
+      ((r/Ok p)
+       (let ((cap (structlimits-lanes p)))
+         (if (and (bounded? n 0 (narrow (structlimits-dofs p)))
+                  (bounded? samples 0 (fx+ (narrow (structlimits-steps p)) 1)))
+           (let (((dim i64) (narrow n)) ((count i64) (narrow samples)) ((size i64) (narrow cap)))
+             (if (and (fx>= (lc/checked-mul-max dim dim size) 0)
+                      (fx>= (lc/checked-mul-max dim count size) 0))
+               (r/Ok t)
+               (r/Err "struct: matrix or history violates lane budget")))
+           (r/Err "struct: dimension or history exceeds allocation limits"))))))
+
+  ;; Validates a local uniform force and twisting moment per unit length.
+  (def- line-load? ((q f64-vec)) -> bool
+    (and (fx= (f64-vec-len q) 4) (lc/f64-vec-all-finite-p q)))
+
+  ;; Checks the section convention E G A Iy Iz J rho Asy Asz Ip roll.
+  (def- section? ((s f64-vec) (kind sym)) -> bool
+    (and (fx= (f64-vec-len s) 11) (lc/f64-vec-all-finite-p s)
+         (f64> (f64-vec-ref s 0) 0.0) (f64> (f64-vec-ref s 2) 0.0)
+         (f64> (f64-vec-ref s 6) 0.0)
+         (or (eq kind 'truss)
+             (and (eq kind 'beam) (f64> (f64-vec-ref s 1) 0.0)
+                  (f64> (f64-vec-ref s 3) 0.0) (f64> (f64-vec-ref s 4) 0.0)
+                  (f64> (f64-vec-ref s 5) 0.0) (not (f64< (f64-vec-ref s 7) 0.0))
+                  (not (f64< (f64-vec-ref s 8) 0.0)) (f64> (f64-vec-ref s 9) 0.0)))))
+
+  ;; Constructs an elastic beam with optional shear compliance and local uniform loads.
+  (def struct-beam ((a int) (b int) (section f64-vec) (q f64-vec)) -> (r/Result StructMember str)
+    (if (and (bounded? a 0 33554431) (bounded? b 0 33554431) (not (= a b))
+             (section? section 'beam) (line-load? q))
+      (r/Ok (make-structmember a b 'beam section q))
+      (r/Err "struct: invalid beam connectivity, section or load")))
+
+  ;; Constructs an axial truss with no rotational stiffness, inertia, or distributed torque.
+  (def struct-truss ((a int) (b int) (e f64) (area f64) (rho f64) (q f64-vec)) -> (r/Result StructMember str)
+    (if (and (bounded? a 0 33554431) (bounded? b 0 33554431) (not (= a b))
+             (finite? e) (finite? area) (finite? rho) (f64> e 0.0) (f64> area 0.0) (f64> rho 0.0)
+             (line-load? q) (f64= (f64-vec-ref q 3) 0.0))
+      (r/Ok (make-structmember a b 'truss (f64-vec-from-list (list e 0.0 area 0.0 0.0 0.0 rho 0.0 0.0 0.0 0.0)) q))
+      (r/Err "struct: invalid truss connectivity, section or load")))
+
+  ;; Validates a member tag, payload arity, and representation before using typed accessors.
+  (def- (member? a) ((x a) (nodes i64)) -> bool
+    (if (and (vecp x) (structmember-p x))
+      (let (((v (vec a)) (narrow x)))
+        (if (not (fx= (len v) 6)) nil
+          (let ((a0 (at v 1)) (b0 (at v 2)) (k (at v 3)) (s (at v 4)) (q (at v 5)))
+            (and (fixnump a0) (fixnump b0) (symbolp k) (f64-vecp s) (f64-vecp q)
+                 (let (((a1 i64) (narrow a0)) ((b1 i64) (narrow b0)) ((kind sym) (narrow k))
+                       ((sec f64-vec) (narrow s)) ((load f64-vec) (narrow q)))
+                   (and (fx>= a1 0) (fx< a1 nodes) (fx>= b1 0) (fx< b1 nodes) (not (fx= a1 b1))
+                        (section? sec kind) (line-load? load)
+                        (or (eq kind 'beam) (f64= (f64-vec-ref load 3) 0.0))))))))
+      nil))
+
+  ;; Checks each member and each geometric length before assembly allocations.
+  (def- (members? a) ((ms (vec a)) (xyz f64-vec) (i i64) (nodes i64)) -> bool
+    (if (fx>= i (len ms)) t
+      (let ((x (at ms i)))
+        (if (not (member? x nodes)) nil
+          (let* (((m StructMember) (narrow x)) (len0 (member-length xyz m)))
+            (and (finite? len0) (f64> len0 0.0) (members? ms xyz (fx+ i 1) nodes)))))))
+
+  ;; Ensures only binary restraints occur in the dense DOF map.
+  (def- restraints? ((fixed i64-vec) (i i64)) -> bool
+    (or (fx>= i (i64-vec-len fixed))
+        (let ((f (i64-vec-ref fixed i)))
+          (and (or (= f 0) (= f 1)) (restraints? fixed (fx+ i 1))))))
+
+  ;; Tests shapes, budgets, restraints, connectivity, coordinates and applied loads together.
+  (def- (model-data? a) ((xyz f64-vec) (fixed i64-vec) (loads f64-vec) (ms (vec a)) (p StructLimits)) -> bool
+    (let* ((nx (f64-vec-len xyz)) (nodes (fx/ nx 3)) (n (fx* 6 nodes)) (m (len ms))
+           ((cap i64) (narrow (structlimits-lanes p))))
+      (and (fx= nx (fx* 3 nodes)) (fx> nodes 0) (fx<= n (narrow (structlimits-dofs p)))
+           (fx>= (lc/checked-mul-max n n cap) 0) (fx>= (lc/checked-mul-max m 12 cap) 0)
+           (fx>= m 1) (fx<= m (narrow (structlimits-members p))) (fx>= cap 144)
+           (fx= (i64-vec-len fixed) n) (fx= (f64-vec-len loads) n)
+           (lc/f64-vec-all-finite-p xyz) (lc/f64-vec-all-finite-p loads) (restraints? fixed 0)
+           (members? ms xyz 0 nodes))))
+
+  ;; Constructs a model only after validating its public inputs and their budget.
+  (def (struct-model a b) ((xyz f64-vec) (fixed i64-vec) (loads f64-vec) (ms (vec a)) (lim b)) -> (r/Result StructModel str)
+    (match (limits lim)
+      ((r/Err msg) (r/Err msg))
+      ((r/Ok p)
+       (if (model-data? xyz fixed loads ms p)
+         (r/Ok (make-structmodel xyz fixed loads (narrow ms)))
+         (r/Err "struct: invalid or oversized model")))))
+
+  ;; Revalidates dimensions and every member even when the input has the right model tag.
+  (def- (model a b) ((x a) (lim b)) -> (r/Result StructModel str)
+    (if (and (vecp x) (structmodel-p x))
+      (let (((v (vec a)) (narrow x)))
+        (if (not (fx= (len v) 5)) (r/Err "struct: malformed model")
+          (let ((xyz (at v 1)) (f (at v 2)) (q (at v 3)) (ms (at v 4)))
+            (if (and (f64-vecp xyz) (i64-vecp f) (f64-vecp q) (vecp ms))
+              (let (((members (vec a)) (narrow ms)))
+                (struct-model (narrow xyz) (narrow f) (narrow q) members lim))
+              (r/Err "struct: invalid model fields")))))
+      (r/Err "struct: expected model")))
+
+  ;; Reads a component of the reference element chord.
+  (def- delta ((xyz f64-vec) (m StructMember) (i i64)) -> f64
+    (f64- (f64-vec-ref xyz (fx+ (fx* 3 (narrow (structmember-b m))) i))
+          (f64-vec-ref xyz (fx+ (fx* 3 (narrow (structmember-a m))) i))))
+
+  ;; Returns the largest component magnitude, keeping all direction normalization in the normal band.
+  (def- chord-scale ((x f64) (y f64) (z f64)) -> f64
+    (let* ((a (lc/f64-abs x)) (b (lc/f64-abs y)) (c (lc/f64-abs z)) (d (if (f64> a b) a b)))
+      (if (f64> d c) d c)))
+
+  ;; Computes the norm of already scaled components; at least one has unit magnitude.
+  (def- scaled-norm ((x f64) (y f64) (z f64)) -> f64
+    (f64sqrt (f64+ (f64+ (f64* x x) (f64* y y)) (f64* z z))))
+
+  ;; Rounds the chord length only after computing its normal-scale norm.
+  (def- member-length ((xyz f64-vec) (m StructMember)) -> f64
+    (let ((x (delta xyz m 0)) (y (delta xyz m 1)) (z (delta xyz m 2)))
+      (if (and (finite? x) (finite? y) (finite? z))
+        (let ((s (chord-scale x y z)))
+          (if (f64= s 0.0) 0.0 (f64* s (scaled-norm (f64/ x s) (f64/ y s) (f64/ z s)))))
+        (f64/ 0.0 0.0))))
+
+  ;; Rotates the transverse orthonormal pair about the reference chord.
+  (def- rolled-basis ((roll f64) (x f64) (y f64) (z f64) (yx f64) (yy f64) (yz f64)
+                       (zx f64) (zy f64) (zz f64)) -> f64-vec
+    (let ((c (math/cos roll)) (s (math/sin roll)))
+      (f64-vec-from-list (list x y z
+        (f64+ (f64* c yx) (f64* s zx)) (f64+ (f64* c yy) (f64* s zy)) (f64+ (f64* c yz) (f64* s zz))
+        (f64- (f64* c zx) (f64* s yx)) (f64- (f64* c zy) (f64* s yy)) (f64- (f64* c zz) (f64* s yz))))))
+
+  ;; Uses projected global +Y near vertical without dropping the actual chord direction.
+  (def- chord-basis ((x f64) (y f64) (z f64) (roll f64)) -> f64-vec
+    (let ((h (lc/f64-hypot x y)))
+      (if (not (f64> h 1.0e-15))
+        (let* ((d (lc/f64-hypot x z)) (a (f64/ x d)) (b (f64/ z d)))
+          (rolled-basis roll x y z (f64* (f64- 0.0 y) a) d (f64* (f64- 0.0 y) b) (f64- 0.0 b) 0.0 a))
+        (let* ((yx (f64- 0.0 (f64/ y h))) (yy (f64/ x h)))
+          (rolled-basis roll x y z yx yy 0.0 (f64- 0.0 (f64* z yy)) (f64* z yx)
+            (f64- (f64* x yy) (f64* y yx)))))))
+
+  ;; Divides by the normal-scale norm rather than the rounded physical length (possibly subnormal).
+  (def- prepare ((xyz f64-vec) (m StructMember)) -> Element
+    (let* ((dx (delta xyz m 0)) (dy (delta xyz m 1)) (dz (delta xyz m 2))
+           (a (chord-scale dx dy dz)) (x (f64/ dx a)) (y (f64/ dy a)) (z (f64/ dz a)) (l (scaled-norm x y z))
+           (roll (f64-vec-ref (structmember-section m) 10)))
+      (make-element m (f64* a l) (chord-basis (f64/ x l) (f64/ y l) (f64/ z l) roll))))
+
+  ;; Returns the global-to-local rotation for a checked model and member index.
+  (def (struct-local-axes a b) ((x a) (lim b) (i int)) -> (r/Result f64-vec str)
+    (match (model x lim)
+      ((r/Err msg) (r/Err msg))
+      ((r/Ok m)
+       (let ((ms (structmodel-members m)))
+         (if (bounded? i 0 (fx- (len ms) 1))
+           (checked-vector (element-axes (prepare (structmodel-xyz m) (at ms (narrow i)))))
+           (r/Err "struct: invalid member index"))))))
+
+  ;; Fails closed before a result containing NaN or infinity crosses the package boundary.
+  (def- checked-vector ((v f64-vec)) -> (r/Result f64-vec str)
+    (if (lc/f64-vec-all-finite-p v) (r/Ok v) (r/Err "struct: non-finite numerical result")))
+
+  ;; Resolves shear flexibility for either bending plane (zero area is the EB selector).
+  (def- shear-phi ((e f64) (inertia f64) (g f64) (as0 f64) (l f64)) -> f64
+    (if (f64= as0 0.0) 0.0
+      (f64/ (f64* 12.0 (f64* e inertia)) (f64* (f64* g as0) (f64* l l)))))
+
+  ;; Index order for bending in local y (rotation z) or z (negative rotation y).
+  (def- bend-dofs ((plane i64)) -> i64-vec
+    (if (fx= plane 1) (i64-vec-from-list (list 1 5 7 11)) (i64-vec-from-list (list 2 4 8 10))))
+
+  ;; Applies the right-hand sign convention to the slope DOFs for local z bending.
+  (def- bend-sign ((plane i64) (i i64)) -> f64
+    (if (and (fx= plane 2) (fx= (fxand i 1) 1)) -1.0 1.0))
+
+  ;; Inserts a symmetric two-node axial, torsional, or truss inertia block.
+  (def- pair-block ((a !f64-vec) (i i64) (diag f64) (off f64)) -> !f64-vec
+    (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set a (fx* i 13) diag)
+      (fx+ (fx* i 13) 6) off) (fx+ (fx* i 13) 72) off) (fx* (fx+ i 6) 13) diag))
+
+  ;; Copies a symmetric signed bending block into its four local DOF slots.
+  (def- put-bend ((dst !f64-vec) (v &f64-vec) (ix &i64-vec) (plane i64) (ij i64)) -> !f64-vec
+    (if (fx>= ij 16) dst
+      (let* ((i (fx/ ij 4)) (j (fxand ij 3)) (a (i64-vec-ref ix i)) (b (i64-vec-ref ix j))
+             (x (f64* (f64* (bend-sign plane i) (bend-sign plane j)) (f64-vec-ref v ij))))
+        (put-bend (f64-vec-set dst (fx+ (fx* a 12) b) x) v ix plane (fx+ ij 1)))))
+
+  ;; Exact four-DOF Timoshenko block, with identical formulas at zero shear flexibility.
+  (def- elastic-bend ((a !f64-vec) (l f64) (ei f64) (phi f64) (plane i64)) -> !f64-vec
+    (let* ((d (f64/ (f64/ ei l) (f64+ 1.0 phi))) (k (f64/ (f64/ (f64* 12.0 d) l) l))
+           (b (f64/ (f64* 6.0 d) l)) (c (f64* (f64+ 4.0 phi) d)) (e (f64* (f64- 2.0 phi) d))
+           (nk (f64- 0.0 k)) (nb (f64- 0.0 b))
+           (v (f64-vec-from-list (list k b nk b b c nb e nk nb k nb b e nb c))))
+      (put-bend a v (bend-dofs plane) plane 0)))
+
+  ;; Produces the elastic matrix in the local frame (truss rotations are zero rows).
+  (def- elastic ((el Element)) -> f64-vec
+    (let* ((m (element-member el)) (s (structmember-section m)) (l (element-length el))
+           (e (f64-vec-ref s 0)) (g (f64-vec-ref s 1)) (k (f64/ (f64* e (f64-vec-ref s 2)) l))
+           ((a !f64-vec) (pair-block (f64-vec-make 144 0.0) 0 k (f64- 0.0 k))))
+      (if (eq (structmember-kind m) 'truss) a
+        (let* ((iy (f64-vec-ref s 3)) (iz (f64-vec-ref s 4)) (kt (f64/ (f64* g (f64-vec-ref s 5)) l))
+               ((b !f64-vec) (pair-block a 3 kt (f64- 0.0 kt)))
+               ((c !f64-vec) (elastic-bend b l (f64* e iz) (shear-phi e iz g (f64-vec-ref s 7) l) 1)))
+          (elastic-bend c l (f64* e iy) (shear-phi e iy g (f64-vec-ref s 8) l) 2)))))
+
+  ;; Exact uniform equivalent nodal loads in the member frame: [qx,qy,qz,mx] per length.
+  (def- local-load ((el Element)) -> f64-vec
+    (let* ((m (element-member el)) (q (structmember-load m)) (l (element-length el)) (h (f64* 0.5 l))
+           (x (f64* h (f64-vec-ref q 0))) (y (f64* h (f64-vec-ref q 1))) (z (f64* h (f64-vec-ref q 2)))
+           (tr (eq (structmember-kind m) 'truss)) (tx (f64* h (f64-vec-ref q 3)))
+           (ty (if tr 0.0 (f64* (f64/ l -6.0) z))) (tz (if tr 0.0 (f64* (f64/ l 6.0) y))))
+      (f64-vec-from-list (list x y z tx ty tz x y z tx (f64- 0.0 ty) (f64- 0.0 tz)))))
+
+  ;; Gauss-Legendre abscissae on [0,1], exact for the cubic interpolation products.
+  (def- gauss-x ((i i64)) -> f64
+    (case i ((0) 0.06943184420297371) ((1) 0.33000947820757187) ((2) 0.6699905217924281) (else 0.9305681557970262)))
+
+  ;; Quadrature weights on [0,1].
+  (def- gauss-w ((i i64)) -> f64
+    (if (or (fx= i 0) (fx= i 3)) 0.17392742256872693 0.32607257743127307))
+
+  ;; Exact static interpolation basis: translation, section rotation, and transverse derivative.
+  (def- shape ((x f64) (l f64) (phi f64) (kind sym)) -> f64-vec
+    (let* ((c (f64/ 1.0 (f64+ 1.0 phi))) (s (f64* x (f64- 1.0 x))) (x2 (f64* x x))
+           (g (f64* (f64* 6.0 s) c)) (half (f64* 0.5 g)))
+      (cond
+        ((eq kind 'rotation)
+         (f64-vec-from-list (list (f64/ g (f64- 0.0 l)) (f64- (f64- 1.0 x) half)
+           (f64/ g l) (f64- x half))))
+        ((eq kind 'slope)
+         (let* ((b (f64+ g (f64* phi c))) (h (f64* 0.5 b)))
+           (f64-vec-from-list (list (f64/ b (f64- 0.0 l)) (f64- (f64- 1.0 x) h)
+             (f64/ b l) (f64- x h)))))
+        (t
+         (let* ((b (f64* c (f64+ (f64* x2 (f64- 3.0 (f64* 2.0 x))) (f64* phi x))))
+                (h (f64* 0.5 (f64- x2 b))))
+           (f64-vec-from-list (list (f64- 1.0 b) (f64* l (f64+ s h)) b (f64* l h))))))))
+
+  ;; Adds one weighted outer product, optionally with a second inertia contribution.
+  (def- outer4 ((v !f64-vec) (a &f64-vec) (b &f64-vec) (wa f64) (wb f64) (ij i64)) -> !f64-vec
+    (if (fx>= ij 16) v
+      (let* ((i (fx/ ij 4)) (j (fxand ij 3))
+             (av (f64* (f64-vec-ref a i) (f64-vec-ref a j)))
+             (bv (f64* (f64-vec-ref b i) (f64-vec-ref b j)))
+             (x (f64+ (f64-vec-ref v ij) (f64+ (f64* wa av) (f64* wb bv)))))
+        (outer4 (f64-vec-set v ij x) a b wa wb (fx+ ij 1)))))
+
+  ;; Integrates the consistent bending mass or the initial-stress matrix exactly in polynomial order.
+  (def- quadrature ((v !f64-vec) (l f64) (phi f64) (wa f64) (wb f64) (geom bool) (i i64)) -> f64-vec
+    (if (fx>= i 4) v
+      (let* ((x (gauss-x i)) (w (gauss-w i))
+             (a (shape x l phi (if geom 'slope 'translation)))
+             (b (if geom a (shape x l phi 'rotation))))
+        (quadrature (outer4 v a b (f64* w wa) (f64* w wb) 0) l phi wa wb geom (fx+ i 1)))))
+
+  ;; Fills the closed EB mass/stress polynomial, converting unit-length slope columns back to rotations.
+  (def- eb-fill ((v !f64-vec) (mt &f64-vec) (mr &f64-vec) (l f64) (wt f64) (wr f64) (ij i64)) -> f64-vec
+    (if (fx>= ij 16) v
+      (let* ((i (fx/ ij 4)) (j (fxand ij 3))
+             (a (if (fx= (fxand i 1) 0) 1.0 l)) (b (if (fx= (fxand j 1) 0) 1.0 l))
+             (x (f64+ (f64* wt (f64-vec-ref mt ij)) (f64* wr (f64-vec-ref mr ij)))))
+        (eb-fill (f64-vec-set v ij (f64* (f64* x a) b)) mt mr l wt wr (fx+ ij 1)))))
+
+  ;; Integrates the Hermite translation and slope Gram matrices in closed form at zero shear.
+  (def- eb-integral ((l f64) (translation f64) (derivative f64)) -> f64-vec
+    (let ((mt (f64-vec-from-list (list 156.0 22.0 54.0 -13.0 22.0 4.0 13.0 -3.0
+                                     54.0 13.0 156.0 -22.0 -13.0 -3.0 -22.0 4.0)))
+          (mr (f64-vec-from-list (list 36.0 3.0 -36.0 3.0 3.0 4.0 -3.0 -1.0
+                                     -36.0 -3.0 36.0 -3.0 3.0 -1.0 -3.0 4.0))))
+      (eb-fill (f64-vec-make 16 0.0) mt mr l (f64/ translation 420.0)
+        (f64/ (f64/ (f64/ derivative l) l) 30.0) 0)))
+
+  ;; Forms one consistent mass or geometric bending block from a prepared section.
+  (def- integrated-bend ((out !f64-vec) (el Element) (weight f64) (geom bool) (plane i64)) -> !f64-vec
+    (let* ((s (structmember-section (element-member el))) (l (element-length el))
+           (inertia (f64-vec-ref s (fx- 5 plane)))
+           (phi (shear-phi (f64-vec-ref s 0) inertia (f64-vec-ref s 1) (f64-vec-ref s (fx+ 6 plane)) l))
+           (rot (if geom 0.0 (f64* (f64* (f64-vec-ref s 6) inertia) l)))
+           (v (if (f64= phi 0.0)
+                (eb-integral l (if geom 0.0 weight) (if geom weight rot))
+                (quadrature (f64-vec-make 16 0.0) l phi weight rot geom 0))))
+      (put-bend out v (bend-dofs plane) plane 0)))
+
+  ;; Nodal translational and rotary inertia; diagonal lumping preserves uniform translation and spin.
+  (def- lumped-rot ((a !f64-vec) (s f64-vec) (base f64)) -> f64-vec
+    (let* (((b !f64-vec) (pair-block a 3 (f64* base (f64-vec-ref s 9)) 0.0))
+           ((c !f64-vec) (pair-block b 4 (f64* base (f64-vec-ref s 3)) 0.0)))
+      (pair-block c 5 (f64* base (f64-vec-ref s 4)) 0.0)))
+
+  ;; Builds the beam consistent or lumped inertia; trusses interpolate all translations linearly.
+  (def- mass ((el Element) (lump bool)) -> f64-vec
+    (let* ((m (element-member el)) (s (structmember-section m)) (l (element-length el))
+           (base (f64* (f64-vec-ref s 6) l)) (tot (f64* base (f64-vec-ref s 2)))
+           (d (f64* tot (if lump 0.5 0.3333333333333333))) (o (if lump 0.0 (f64/ tot 6.0)))
+           ((a !f64-vec) (pair-block (f64-vec-make 144 0.0) 0 d o)))
+      (cond
+        ((eq (structmember-kind m) 'truss) (pair-block (pair-block a 1 d o) 2 d o))
+        (lump (lumped-rot (pair-block (pair-block a 1 d o) 2 d o) s (f64* base 0.5)))
+        (t (let* ((spin (f64* base (f64-vec-ref s 9)))
+                  ((b !f64-vec) (pair-block a 3 (f64/ spin 3.0) (f64/ spin 6.0)))
+                  ((c !f64-vec) (integrated-bend b el tot nil 1)))
+             (integrated-bend c el tot nil 2))))))
+
+  ;; Positive axial tension adds stiffness; compression subtracts stiffness.
+  (def- geometric ((el Element) (axial f64)) -> f64-vec
+    (cond
+      ((f64= axial 0.0) (f64-vec-make 144 0.0))
+      ((eq (structmember-kind (element-member el)) 'truss)
+       (let* ((q (f64/ axial (element-length el))) (off (f64- 0.0 q)))
+         (pair-block (pair-block (f64-vec-make 144 0.0) 1 q off) 2 q off)))
+      (t (let* ((q (f64* axial (element-length el)))
+                 ((a !f64-vec) (integrated-bend (f64-vec-make 144 0.0) el q t 1)))
+           (integrated-bend a el q t 2)))))
+
+  ;; Selects the desired element operator after the public selector has been checked.
+  (def- local-matrix ((el Element) (kind sym) (axial f64)) -> f64-vec
+    (case kind ((elastic) (elastic el)) ((consistent) (mass el nil)) ((lumped) (mass el t))
+      (else (geometric el axial))))
+
+  ;; Allows inspection of a single checked 12-by-12 operator in row-major order.
+  (def (struct-local-matrix a b) ((x a) (lim b) (i int) (kind sym) (axial f64)) -> (r/Result f64-vec str)
+    (match (model x lim)
+      ((r/Err msg) (r/Err msg))
+      ((r/Ok m)
+       (let ((ms (structmodel-members m)))
+         (if (and (bounded? i 0 (fx- (len ms) 1)) (finite? axial)
+                  (or (eq kind 'elastic) (eq kind 'consistent) (eq kind 'lumped) (eq kind 'geometric)))
+           (checked-vector (local-matrix (prepare (structmodel-xyz m) (at ms (narrow i))) kind axial))
+           (r/Err "struct: invalid local operator request"))))))
+
+  ;; Map an element-local DOF slot to its global node and component.
+  (def- gdof ((m StructMember) (i i64)) -> i64
+    (if (fx< i 6) (fx+ (fx* 6 (narrow (structmember-a m))) i)
+      (fx+ (fx* 6 (narrow (structmember-b m))) (fx- i 6))))
+
+  ;; Multiplies a row by the corresponding three-entry column of the block-diagonal T.
+  (def- right-entry ((k &f64-vec) (a &f64-vec) (i i64) (j i64)) -> f64
+    (let* ((c (fxmod j 3)) (p (fx+ (fx* 12 i) (fx- j c))))
+      (f64+ (f64+ (f64* (f64-vec-ref k p) (f64-vec-ref a c))
+                  (f64* (f64-vec-ref k (fx+ p 1)) (f64-vec-ref a (fx+ c 3))))
+            (f64* (f64-vec-ref k (fx+ p 2)) (f64-vec-ref a (fx+ c 6))))))
+
+  ;; Forms k*T once for each member (four diagonal rotation blocks).
+  (def- right-rotate ((k &f64-vec) (axes &f64-vec) (z !f64-vec) (ij i64)) -> f64-vec
+    (if (fx>= ij 144) z
+      (right-rotate k axes (f64-vec-set z ij (right-entry k axes (fx/ ij 12) (fxmod ij 12))) (fx+ ij 1))))
+
+  ;; Multiplies the matching rotation column against three rows of k*T.
+  (def- left-entry ((kt &f64-vec) (a &f64-vec) (i i64) (j i64)) -> f64
+    (let* ((c (fxmod i 3)) (p (fx+ (fx* 12 (fx- i c)) j)))
+      (f64+ (f64+ (f64* (f64-vec-ref kt p) (f64-vec-ref a c))
+                  (f64* (f64-vec-ref kt (fx+ p 12)) (f64-vec-ref a (fx+ c 3))))
+            (f64* (f64-vec-ref kt (fx+ p 24)) (f64-vec-ref a (fx+ c 6))))))
+
+  ;; Scatters one symmetric element row, mirroring the same computed value bit for bit.
+  (def- scatter-row ((k !f64-vec) (kt &f64-vec) (axes &f64-vec) (m StructMember) (n i64)
+                     (i i64) (j i64) (ri i64)) -> !f64-vec
+    (if (fx>= j 12) k
+      (let* ((cj (gdof m j)) (ij (fx+ (fx* n ri) cj)) (ji (fx+ (fx* n cj) ri))
+             (v (f64+ (f64-vec-ref k ij) (left-entry kt axes i j)))
+             ((z !f64-vec) (f64-vec-set k ij v)))
+        (scatter-row (if (fx= ij ji) z (f64-vec-set z ji v)) kt axes m n i (fx+ j 1) ri))))
+
+  ;; Assembles the transformed element without ever materializing a 12-by-12 T.
+  (def- scatter-matrix ((k !f64-vec) (kt &f64-vec) (axes &f64-vec) (m StructMember) (n i64) (i i64)) -> !f64-vec
+    (if (fx>= i 12) k
+      (scatter-matrix (scatter-row k kt axes m n i i (gdof m i)) kt axes m n (fx+ i 1))))
+
+  ;; A signed permutation option for axis-aligned elements with an exact orthogonal basis.
+  (struct Permutation (order i64-vec) (sign f64-vec))
+
+  ;; Finds the sole nonzero unit entry in one rotation row; returns -1 for other rows.
+  (def- axis-at ((a &f64-vec) (i i64)) -> i64
+    (let* ((x (f64-vec-ref a i)) (y (f64-vec-ref a (fx+ i 1))) (z (f64-vec-ref a (fx+ i 2))))
+      (cond
+        ((and (f64= (f64* x x) 1.0) (f64= y 0.0) (f64= z 0.0)) 0)
+        ((and (f64= x 0.0) (f64= (f64* y y) 1.0) (f64= z 0.0)) 1)
+        ((and (f64= x 0.0) (f64= y 0.0) (f64= (f64* z z) 1.0)) 2)
+        (t -1))))
+
+  ;; Checks the complete permutation before allowing indexed scatter without dense arithmetic.
+  (def- axis-permutation ((a f64-vec)) -> (? Permutation)
+    (let ((x (axis-at a 0)) (y (axis-at a 3)) (z (axis-at a 6)))
+      (if (or (fx< x 0) (fx< y 0) (fx< z 0) (fx= x y) (fx= y z) (fx= x z)) nil
+        (make-permutation (i64-vec-from-list (list x y z))
+          (f64-vec-from-list (list (f64-vec-ref a x) (f64-vec-ref a (fx+ y 3)) (f64-vec-ref a (fx+ z 6))))))))
+
+  ;; Maps a local component to its corresponding global slot for a signed permutation.
+  (def- perm-dof ((m StructMember) (p Permutation) (i i64)) -> i64
+    (let ((c (fxmod i 3))) (fx+ (fx- (gdof m i) c) (i64-vec-ref (permutation-order p) c))))
+
+  ;; Gets a component sign shared by translations and rotations of both ends.
+  (def- perm-sign ((p Permutation) (i i64)) -> f64 (f64-vec-ref (permutation-sign p) (fxmod i 3)))
+
+  ;; Applies the same congruence by reindexing exactly axis-aligned rows and columns.
+  (def- scatter-perm-row ((z !f64-vec) (loc &f64-vec) (p Permutation) (m StructMember)
+                           (n i64) (i i64) (j i64) (ri i64) (si f64)) -> !f64-vec
+    (if (fx>= j 12) z
+      (let* ((cj (perm-dof m p j)) (ij (fx+ (fx* n ri) cj)) (ji (fx+ (fx* n cj) ri))
+             (v (f64+ (f64-vec-ref z ij) (f64* (f64* si (perm-sign p j)) (f64-vec-ref loc (fx+ (fx* 12 i) j)))))
+             ((out !f64-vec) (f64-vec-set z ij v)))
+        (scatter-perm-row (if (fx= ij ji) out (f64-vec-set out ji v)) loc p m n i (fx+ j 1) ri si))))
+
+  ;; Scatters both triangles of an axis-aligned element without forming a dense transform product.
+  (def- scatter-permutation ((z !f64-vec) (loc &f64-vec) (p Permutation) (m StructMember) (n i64) (i i64)) -> !f64-vec
+    (if (fx>= i 12) z
+      (scatter-permutation (scatter-perm-row z loc p m n i i (perm-dof m p i) (perm-sign p i)) loc p m n (fx+ i 1))))
+
+  ;; Uses the same symmetric congruence for general and signed-permutation rotations.
+  (def- scatter-element ((z !f64-vec) (loc f64-vec) (a f64-vec) (m StructMember) (n i64)) -> !f64-vec
+    (let ((p (axis-permutation a)))
+      (if (permutation-p p) (scatter-permutation z loc p m n 0)
+        (scatter-matrix z (right-rotate loc a (f64-vec-make 144 0.0) 0) a m n 0))))
+
+  ;; Bulk-assembles a symmetric operator in the same order for every target.
+  (def- assemble-k ((m StructModel) (kind sym) (axial &f64-vec) (z !f64-vec) (n i64) (i i64)) -> f64-vec
+    (let ((ms (structmodel-members m)))
+      (if (fx>= i (len ms)) z
+        (let* ((member (at ms i)) (el (prepare (structmodel-xyz m) member))
+               (p (if (eq kind 'geometric) (f64-vec-ref axial i) 0.0)))
+          (assemble-k m kind axial (scatter-element z (local-matrix el kind p) (element-axes el) member n) n (fx+ i 1))))))
+
+  ;; Converts a local force or moment component back to global coordinates.
+  (def- global-component ((q &f64-vec) (a &f64-vec) (j i64)) -> f64
+    (let* ((c (fxmod j 3)) (p (fx- j c)))
+      (f64+ (f64+ (f64* (f64-vec-ref q p) (f64-vec-ref a c))
+                  (f64* (f64-vec-ref q (fx+ p 1)) (f64-vec-ref a (fx+ c 3))))
+            (f64* (f64-vec-ref q (fx+ p 2)) (f64-vec-ref a (fx+ c 6))))))
+
+  ;; Adds the consistent member load to the global nodal force and moment vector.
+  (def- scatter-load ((z !f64-vec) (q &f64-vec) (a &f64-vec) (m StructMember) (j i64)) -> !f64-vec
+    (if (fx>= j 12) z
+      (let ((k (gdof m j)))
+        (scatter-load (f64-vec-set z k (f64+ (f64-vec-ref z k) (global-component q a j))) q a m (fx+ j 1)))))
+
+  ;; Superposes member loads with the user-supplied nodal forces.
+  (def- assemble-f ((m StructModel) (z !f64-vec) (i i64)) -> f64-vec
+    (let ((ms (structmodel-members m)))
+      (if (fx>= i (len ms)) z
+        (let* ((member (at ms i)) (el (prepare (structmodel-xyz m) member)))
+          (assemble-f m (scatter-load z (local-load el) (element-axes el) member 0) (fx+ i 1))))))
+
+  ;; Counts the unknowns before allocating the reduced system.
+  (def- free-count ((f &i64-vec) (i i64) (n i64) (c i64)) -> i64
+    (if (fx>= i n) c (free-count f (fx+ i 1) n (if (= (i64-vec-ref f i) 0) (fx+ c 1) c))))
+
+  ;; Packs unrestrained global slots in ascending order.
+  (def- free-map ((f &i64-vec) (z !i64-vec) (i i64) (n i64) (j i64)) -> i64-vec
+    (cond ((fx>= i n) z)
+          ((= (i64-vec-ref f i) 0) (free-map f (i64-vec-set z j i) (fx+ i 1) n (fx+ j 1)))
+          (t (free-map f z (fx+ i 1) n j))))
+
+  ;; Length of the run of consecutive free slots starting at column j.
+  (def- run-length ((map &i64-vec) (j i64) (t0 i64) (nf i64)) -> i64
+    (if (and (fx< (fx+ j t0) nf) (fx= (i64-vec-ref map (fx+ j t0)) (fx+ (i64-vec-ref map j) t0))) (run-length map j (fx+ t0 1) nf) t0))
+
+  ;; Maximal runs of consecutive free slots as (column, slot, length) triples, most recent first.
+  (def- free-runs ((map &i64-vec) (j i64) (nf i64) (acc (list i64))) -> (list i64)
+    (if (fx>= j nf) acc
+      (let ((r (run-length map j 1 nf))) (free-runs map (fx+ j r) nf (cons r (cons (i64-vec-ref map j) (cons j acc)))))))
+
+  ;; Copies one row of the free submatrix run by run.
+  (def- reduce-row ((k f64-vec) (runs (list i64)) (z !f64-vec) (p i64) (q i64)) -> !f64-vec
+    (if (null runs) z
+      (let ((len (car runs)) (slot (car (cdr runs))) (j (car (cdr (cdr runs)))))
+        (reduce-row k (cdr (cdr (cdr runs))) (lc/copy-f64-into k (fx+ p slot) z (fx+ q j) 0 len) p q))))
+
+  ;; Performs homogeneous Dirichlet elimination by restricting to free rows and columns.
+  (def- reduce-k ((k f64-vec) (map &i64-vec) (runs (list i64)) (z !f64-vec) (n i64) (nf i64) (i i64)) -> f64-vec
+    (if (fx>= i nf) z
+      (reduce-k k map runs (reduce-row k runs z (fx* n (i64-vec-ref map i)) (fx* i nf)) n nf (fx+ i 1))))
+
+  ;; Restricts a nodal vector to the free slots.
+  (def- reduce-f ((f &f64-vec) (map &i64-vec) (z !f64-vec) (i i64) (n i64)) -> f64-vec
+    (if (fx>= i n) z
+      (reduce-f f map (f64-vec-set z i (f64-vec-ref f (i64-vec-ref map i))) (fx+ i 1) n)))
+
+  ;; Generates the elastic stiffness and load systems for a checked model.
+  (def (struct-assemble a b) ((x a) (lim b)) -> (r/Result StructAssembly str)
+    (match (model x lim)
+      ((r/Err msg) (r/Err msg))
+      ((r/Ok m)
+       (let* ((fix (structmodel-fixed m)) (n (i64-vec-len fix)) (nf (free-count fix 0 n 0))
+              (map (free-map fix (i64-vec-make nf 0) 0 n 0))
+              (k (assemble-k m 'elastic (f64-vec-make 0 0.0) (f64-vec-make (fx* n n) 0.0) n 0))
+              (f (assemble-f m (f64-vec-scale (structmodel-loads m) 1.0) 0)))
+         (if (and (lc/f64-vec-all-finite-p k) (lc/f64-vec-all-finite-p f))
+           (r/Ok (make-structassembly (reduce-k k map (free-runs map 0 nf nil) (f64-vec-make (fx* nf nf) 0.0) n nf 0)
+                   (reduce-f f map (f64-vec-make nf 0.0) 0 nf) map k f))
+           (r/Err "struct: non-finite assembled stiffness or load"))))))
+
+  ;; Assembles a mass or signed initial-stress matrix, optionally eliminating restrained slots.
+  (def (struct-operator a b) ((x a) (lim b) (kind sym) (axial f64-vec) (reduced bool)) -> (r/Result f64-vec str)
+    (match (model x lim)
+      ((r/Err msg) (r/Err msg))
+      ((r/Ok m)
+        (if (not (or (eq kind 'consistent) (eq kind 'lumped)
+                     (and (eq kind 'geometric) (fx= (f64-vec-len axial) (len (structmodel-members m)))
+                          (lc/f64-vec-all-finite-p axial))))
+          (r/Err "struct: invalid assembly operator or prestress")
+          (let* ((fix (structmodel-fixed m))
+                 (n (i64-vec-len fix))
+                 (k (assemble-k m kind axial (f64-vec-make (fx* n n) 0.0) n 0)))
+            (cond
+              ((not (lc/f64-vec-all-finite-p k))
+               (r/Err "struct: non-finite assembled operator"))
+              ((not reduced) (r/Ok k))
+              (t
+               (let* ((nf (free-count fix 0 n 0)) (map (free-map fix (i64-vec-make nf 0) 0 n 0)))
+                 (r/Ok (reduce-k k map (free-runs map 0 nf nil) (f64-vec-make (fx* nf nf) 0.0) n nf 0))))))))))
+
+  ;; Transforms the global displacement block to one local component.
+  (def- local-component ((u &f64-vec) (a &f64-vec) (m StructMember) (j i64)) -> f64
+    (let* ((c (fxmod j 3)) (p (fx* c 3)) (q (gdof m (fx- j c))))
+      (f64+ (f64+ (f64* (f64-vec-ref a p) (f64-vec-ref u q))
+                  (f64* (f64-vec-ref a (fx+ p 1)) (f64-vec-ref u (fx+ q 1))))
+            (f64* (f64-vec-ref a (fx+ p 2)) (f64-vec-ref u (fx+ q 2))))))
+
+  ;; Gathers all local displacement and rotation components into a small dense vector.
+  (def- to-local ((u &f64-vec) (a &f64-vec) (m StructMember) (z !f64-vec) (j i64)) -> f64-vec
+    (if (fx>= j 12) z
+      (to-local u a m (f64-vec-set z j (local-component u a m j)) (fx+ j 1))))
+
+  ;; Stable reduction order, shared by reaction evaluation and the dynamic recurrences.
+  (def- dot-row ((a &f64-vec) (x &f64-vec) (row i64) (j i64) (n i64) (s f64)) -> f64
+    (if (fx>= j n) s
+      (dot-row a x row (fx+ j 1) n (f64+ s (f64* (f64-vec-ref a (fx+ row j)) (f64-vec-ref x j))))))
+
+  ;; Multiplies a checked row-major square operator by a vector.
+  (def- matvec ((a &f64-vec) (x &f64-vec) (z !f64-vec) (i i64) (n i64)) -> f64-vec
+    (if (fx>= i n) z
+      (matvec a x (f64-vec-set z i (dot-row a x (fx* i n) 0 n 0.0)) (fx+ i 1) n)))
+
+  ;; Multiplies a bounded finite square operator by a finite vector.
+  (def (struct-matvec a) ((k f64-vec) (x f64-vec) (lim a)) -> (r/Result f64-vec str)
+    (let ((n (f64-vec-len x)))
+      (match (struct-limit-check lim n 0)
+        ((r/Err msg) (r/Err msg))
+        ((r/Ok _)
+         (if (and (fx= (f64-vec-len k) (fx* n n)) (lc/f64-vec-all-finite-p k) (lc/f64-vec-all-finite-p x))
+           (checked-vector (matvec k x (f64-vec-make n 0.0) 0 n))
+           (r/Err "struct: invalid matrix-vector product"))))))
+
+  ;; Copies the nodal elastic forces minus consistent loads into the member output block.
+  (def- end-force-row ((k &f64-vec) (u &f64-vec) (f &f64-vec) (z !f64-vec) (p i64) (j i64)) -> !f64-vec
+    (if (fx>= j 12) z
+      (end-force-row k u f
+        (f64-vec-set z (fx+ p j) (f64- (dot-row k u (fx* j 12) 0 12 0.0) (f64-vec-ref f j))) p (fx+ j 1))))
+
+  ;; Recovers local end-force vectors in the exact input member order.
+  (def- recover ((m StructModel) (u &f64-vec) (z !f64-vec) (i i64)) -> f64-vec
+    (let ((ms (structmodel-members m)))
+      (if (fx>= i (len ms)) z
+        (let* ((member (at ms i)) (el (prepare (structmodel-xyz m) member))
+               (ul (to-local u (element-axes el) member (f64-vec-make 12 0.0) 0)))
+          (recover m u (end-force-row (elastic el) ul (local-load el) z (fx* i 12) 0) (fx+ i 1))))))
+
+  ;; Validates a full displacement vector and computes the corresponding member resultants.
+  (def (struct-recover a b) ((x a) (lim b) (u f64-vec)) -> (r/Result f64-vec str)
+    (match (model x lim)
+      ((r/Err msg) (r/Err msg))
+      ((r/Ok m)
+       (if (and (fx= (f64-vec-len u) (f64-vec-len (structmodel-loads m))) (lc/f64-vec-all-finite-p u))
+         (checked-vector (recover m u (f64-vec-make (fx* 12 (len (structmodel-members m))) 0.0) 0))
+         (r/Err "struct: invalid displacement vector")))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Left-looking row Cholesky, bit-identical to linalg_decomp chol on an n-by-n operator: the same
+  ;; validation order and messages, the same 32-lane panel width for every f64-vec-dot and the same
+  ;; zero-scaled packing. While a row's computed lanes are all signed zeros its panel dot is exactly +0.0,
+  ;; so that dot is not formed.
+  ;; ---------------------------------------------------------------------------
+
+  ;; Width of the 32-aligned panel holding column j, capped at n: the reduction width linalg_decomp uses.
+  (def- panel ((j i64) (n i64)) -> i64 (let ((w (fxand (fx+ j 32) -32))) (if (fx< w n) w n)))
+
+  ;; linalg_decomp's relative symmetry test (exact zeros and bitwise mirrors match through f64=).
+  (def- mirror? ((x f64) (y f64)) -> bool
+    (or (f64= x y)
+        (let* ((d0 (f64- x y)) (d (if (f64< d0 0.0) (f64- 0.0 d0) d0))
+               (ax (if (f64< x 0.0) (f64- 0.0 x) x)) (ay (if (f64< y 0.0) (f64- 0.0 y) y)))
+          (not (f64> d (f64* 1.0e-12 (if (f64> ax ay) ax ay)))))))
+
+  ;; Mirror test over rows [i, i1) and columns [j, j1) of the strict upper triangle; equal mirrors (every pair
+  ;; of an assembled operator) pass inline before the relative test.
+  (def- mirror-tile? ((a &f64-vec) (n i64) (i i64) (i1 i64) (j i64) (j0 i64) (j1 i64)) -> bool
+    (cond ((fx>= i i1) t)
+          ((fx>= j j1) (mirror-tile? a n (fx+ i 1) i1 (if (fx> (fx+ i 2) j0) (fx+ i 2) j0) j0 j1))
+          (t (let ((x (f64-vec-ref a (fx+ (fx* i n) j))) (y (f64-vec-ref a (fx+ (fx* j n) i))))
+               (and (or (f64= x y) (mirror? x y)) (mirror-tile? a n i i1 (fx+ j 1) j0 j1))))))
+
+  ;; Visits the upper triangle in 16-by-16 tiles so the mirrored column reads stay in cache.
+  (def- symmetric? ((a &f64-vec) (n i64) (i0 i64) (j0 i64)) -> bool
+    (cond ((fx>= i0 n) t)
+          ((fx>= j0 n) (symmetric? a n (fx+ i0 16) (fx+ i0 16)))
+          (t (let ((i1 (if (fx< (fx+ i0 16) n) (fx+ i0 16) n)) (j1 (if (fx< (fx+ j0 16) n) (fx+ j0 16) n)))
+               (and (mirror-tile? a n i0 i1 (if (fx= i0 j0) (fx+ i0 1) j0) j0 j1) (symmetric? a n i0 (fx+ j0 16)))))))
+
+  ;; Columns [j, end) of a working row, grown panel by panel with its exact prefix as linalg_decomp grows it.
+  (def- chol-row ((a &f64-vec) (aoff i64) (rows (vec f64-vec)) (li !f64-vec) (j i64) (end i64) (n i64) (seen bool))
+    -> !f64-vec
+    (if (fx>= j end) li
+      (let* ((w (panel j n)) (m (f64-vec-len li))
+             ((lw !f64-vec) (if (fx= m w) li (lc/copy-f64-into li 0 (f64-vec-make w 0.0) 0 0 m)))
+             (lj (at rows j))
+             (v (f64/ (f64- (f64-vec-ref a (fx+ aoff j)) (if seen (f64-vec-dot lw lj) 0.0)) (f64-vec-ref lj j))))
+        (chol-row a aoff rows (f64-vec-set lw j v) (fx+ j 1) end n (or seen (not (f64= v 0.0)))))))
+
+  ;; Grows a working row to width w with its exact prefix (fresh lanes are +0.0), as linalg_decomp grows it.
+  (defmacro grown (li w)
+    `(let ((m# (f64-vec-len ,li))) (if (fx= m# ,w) ,li (lc/copy-f64-into ,li 0 (f64-vec-make ,w 0.0) 0 0 m#))))
+
+  ;; One column quotient of a working row: the panel dot is skipped while the row is all signed zeros.
+  (defmacro quotient (a aoff j li lj d seen)
+    `(f64/ (f64- (f64-vec-ref ,a (fx+ ,aoff ,j)) (if ,seen (f64-vec-dot ,li ,lj) 0.0)) ,d))
+
+  ;; Finishes one row with its pivot; an empty vector marks a non-finite or non-positive pivot.
+  (def- pivot ((a &f64-vec) (aoff i64) (i i64) (n i64) (l0 !f64-vec)) -> !f64-vec
+    (let* (((li !f64-vec) (grown l0 (panel i n))) (d (f64- (f64-vec-ref a (fx+ aoff i)) (f64-vec-dot li li))))
+      (if (or (not (finite? d)) (not (f64> d 0.0))) (f64-vec-make 0 0.0) (f64-vec-set li i (f64sqrt d)))))
+
+  ;; Columns [j, end) of four consecutive working rows at once; their divide and dot chains are independent.
+  (def- chol-quad ((a &f64-vec) (o i64) (n i64) (rows (vec f64-vec)) (j i64) (end i64)
+                   (w0 !f64-vec) (w1 !f64-vec) (w2 !f64-vec) (w3 !f64-vec) (s0 bool) (s1 bool) (s2 bool) (s3 bool))
+    -> (r/Result (vec f64-vec) str)
+    (if (fx>= j end) (chol-tri a o n rows w0 w1 w2 w3 s0 s1 s2 s3)
+      (let* ((w (panel j n)) ((g0 !f64-vec) (grown w0 w)) ((g1 !f64-vec) (grown w1 w)) ((g2 !f64-vec) (grown w2 w))
+             ((g3 !f64-vec) (grown w3 w)) (lj (at rows j)) (d (f64-vec-ref lj j))
+             (v0 (quotient a o j g0 lj d s0)) (v1 (quotient a (fx+ o n) j g1 lj d s1))
+             (v2 (quotient a (fx+ o (fx* 2 n)) j g2 lj d s2)) (v3 (quotient a (fx+ o (fx* 3 n)) j g3 lj d s3)))
+        (chol-quad a o n rows (fx+ j 1) end (f64-vec-set g0 j v0) (f64-vec-set g1 j v1) (f64-vec-set g2 j v2)
+          (f64-vec-set g3 j v3) (or s0 (not (f64= v0 0.0))) (or s1 (not (f64= v1 0.0))) (or s2 (not (f64= v2 0.0)))
+          (or s3 (not (f64= v3 0.0)))))))
+
+  ;; The triangle among four rows i..i+3 (one panel): each row takes the finished rows above it in order.
+  (def- chol-tri ((a &f64-vec) (o i64) (n i64) (rows (vec f64-vec))
+                  (w0 !f64-vec) (w1 !f64-vec) (w2 !f64-vec) (w3 !f64-vec) (s0 bool) (s1 bool) (s2 bool) (s3 bool))
+    -> (r/Result (vec f64-vec) str)
+    (let* ((i (fx/ o n))
+           (bad "linalg: matrix is not symmetric positive definite")
+           (p0 (pivot a o i n w0)))
+      (if (fx= (f64-vec-len p0) 0) (r/Err bad)
+        (let* ((d0 (f64-vec-ref p0 i)) (o1 (fx+ o n)) ((g1 !f64-vec) (grown w1 (panel i n)))
+               (x1 (quotient a o1 i g1 p0 d0 s1)) (p1 (pivot a o1 (fx+ i 1) n (f64-vec-set g1 i x1))))
+          (if (fx= (f64-vec-len p1) 0) (r/Err bad)
+            (chol-tri2 a o n (put (put rows i p0) (fx+ i 1) p1) w2 w3 s2 s3))))))
+
+  ;; Rows i+2 and i+3 of a four-row triangle, after rows i and i+1 are stored.
+  (def- chol-tri2 ((a &f64-vec) (o i64) (n i64) (rows (vec f64-vec)) (w2 !f64-vec) (w3 !f64-vec) (s2 bool) (s3 bool))
+    -> (r/Result (vec f64-vec) str)
+    (let* ((i (fx/ o n))
+           (p0 (at rows i))
+           (p1 (at rows (fx+ i 1)))
+           (d0 (f64-vec-ref p0 i))
+           (d1 (f64-vec-ref p1 (fx+ i 1)))
+           (o2 (fx+ o (fx* 2 n)))
+           ((g2 !f64-vec) (grown w2 (panel i n)))
+           (x2 (quotient a o2 i g2 p0 d0 s2))
+           ((h2 !f64-vec) (f64-vec-set g2 i x2))
+           (t2 (or s2 (not (f64= x2 0.0))))
+           (y2 (quotient a o2 (fx+ i 1) h2 p1 d1 t2))
+           (p2 (pivot a o2 (fx+ i 2) n (f64-vec-set h2 (fx+ i 1) y2))))
+      (if (fx= (f64-vec-len p2) 0) (r/Err "linalg: matrix is not symmetric positive definite")
+        (let* ((d2 (f64-vec-ref p2 (fx+ i 2))) (o3 (fx+ o (fx* 3 n))) ((g3 !f64-vec) (grown w3 (panel i n)))
+               (x3 (quotient a o3 i g3 p0 d0 s3)) ((h3 !f64-vec) (f64-vec-set g3 i x3)) (t3 (or s3 (not (f64= x3 0.0))))
+               (y3 (quotient a o3 (fx+ i 1) h3 p1 d1 t3)) ((k3 !f64-vec) (f64-vec-set h3 (fx+ i 1) y3))
+               (u3 (or t3 (not (f64= y3 0.0)))) (z3 (quotient a o3 (fx+ i 2) k3 p2 d2 u3))
+               (p3 (pivot a o3 (fx+ i 3) n (f64-vec-set k3 (fx+ i 2) z3))))
+          (if (fx= (f64-vec-len p3) 0) (r/Err "linalg: matrix is not symmetric positive definite")
+            (chol-rows a (put (put rows (fx+ i 2) p2) (fx+ i 3) p3) (fx+ i 4) n))))))
+
+  ;; Factors rows [i, n) four at a time (one at a time for a short tail), rejecting the first non-finite or
+  ;; non-positive pivot with linalg_decomp's message; the per-row lanes match its sequential order exactly.
+  (def- chol-rows ((a &f64-vec) (rows (vec f64-vec)) (i i64) (n i64)) -> (r/Result (vec f64-vec) str)
+    (cond
+      ((fx>= i n) (r/Ok rows))
+      ((fx<= (fx+ i 4) n)
+       (let ((w (panel 0 n)))
+         (chol-quad a (fx* i n) n rows 0 i (f64-vec-make w 0.0) (f64-vec-make w 0.0) (f64-vec-make w 0.0)
+           (f64-vec-make w 0.0) nil nil nil nil)))
+      (t (let ((li (pivot a (fx* i n) i n (chol-row a (fx* i n) rows (f64-vec-make (panel 0 n) 0.0) 0 i n nil))))
+           (if (fx= (f64-vec-len li) 0) (r/Err "linalg: matrix is not symmetric positive definite")
+             (chol-rows a (put rows i li) (fx+ i 1) n))))))
+
+  ;; Copies the lower triangle of every factored row over the zero-scaled operator, as linalg_decomp packs it.
+  (def- chol-pack ((rows (vec f64-vec)) (dst !f64-vec) (r i64) (n i64)) -> f64-vec
+    (if (fx>= r n) dst (chol-pack rows (lc/copy-f64-into (at rows r) 0 dst (fx* r n) 0 (fx+ r 1)) (fx+ r 1) n)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Two-pass normalized inverse iteration, the well-posedness bound every accepted factor must meet. Rows of the
+  ;; first 32-lane panel run blocked scalar sweeps over the packed factor; each later row takes one panel-wide SIMD
+  ;; dot or saxpy over its factored row, which is panel(i, n) lanes wide and zero past lane i.
+  ;; ---------------------------------------------------------------------------
+
+  ;; One LINPACK greedy step: e_i = +-1 opposes the sign of s, so |w_i| = (sqrt(K_ii) + |s|) / L_ii. A pivot of at
+  ;; most 1e-7 * sqrt(K_ii), a roundoff-sized energy, yields NaN instead.
+  (def- greedy ((s f64) (b f64) (d f64)) -> f64
+    (if (f64> d (f64* 1.0e-7 b)) (f64/ (if (f64< s 0.0) (f64- b s) (f64- 0.0 (f64+ b s))) d) (f64/ 0.0 0.0)))
+
+  ;; Greedy-sign forward substitution L*w = D^(1/2)*e over rows [i, end), three rows per sweep so each w_j load
+  ;; feeds three dot products; the result is bit-identical to one dot-row per row.
+  (def- forward ((a &f64-vec) (l &f64-vec) (w !f64-vec) (i i64) (end i64) (n i64)) -> !f64-vec
+    (cond
+      ((fx<= (fx+ i 3) end) (let* ((p (fx* i n)) (q (fx+ p n))) (forward3 a l w i end n p q (fx+ q n) 0 0.0 0.0 0.0)))
+      ((fx< i end)
+       (let ((p (fx* i n)))
+         (forward a l (f64-vec-set w i (greedy (dot-row l w p 0 i 0.0) (f64sqrt (f64-vec-ref a (fx+ p i)))
+                                         (f64-vec-ref l (fx+ p i))))
+           (fx+ i 1) end n)))
+      (t w)))
+
+  ;; Dots rows i..i+2 (offsets p0..p2) with w[0..i), then takes their three greedy steps in row order.
+  (def- forward3 ((a &f64-vec) (l &f64-vec) (w !f64-vec) (i i64) (end i64) (n i64) (p0 i64) (p1 i64) (p2 i64)
+                  (j i64) (s0 f64) (s1 f64) (s2 f64)) -> !f64-vec
+    (if (fx>= j i)
+      (let* ((i1 (fx+ i 1)) (i2 (fx+ i 2))
+             (x0 (greedy s0 (f64sqrt (f64-vec-ref a (fx+ p0 i))) (f64-vec-ref l (fx+ p0 i))))
+             (x1 (greedy (f64+ s1 (f64* (f64-vec-ref l (fx+ p1 i)) x0)) (f64sqrt (f64-vec-ref a (fx+ p1 i1)))
+                   (f64-vec-ref l (fx+ p1 i1))))
+             (x2 (greedy (f64+ (f64+ s2 (f64* (f64-vec-ref l (fx+ p2 i)) x0)) (f64* (f64-vec-ref l (fx+ p2 i1)) x1))
+                   (f64sqrt (f64-vec-ref a (fx+ p2 i2))) (f64-vec-ref l (fx+ p2 i2)))))
+        (forward a l (f64-vec-set (f64-vec-set (f64-vec-set w i x0) i1 x1) i2 x2) (fx+ i 3) end n))
+      (let ((v (f64-vec-ref w j)))
+        (forward3 a l w i end n p0 p1 p2 (fx+ j 1) (f64+ s0 (f64* (f64-vec-ref l (fx+ p0 j)) v))
+          (f64+ s1 (f64* (f64-vec-ref l (fx+ p1 j)) v)) (f64+ s2 (f64* (f64-vec-ref l (fx+ p2 j)) v))))))
+
+  ;; Row-major saxpy z[j..m) -= L[row p, j] * t, reading the factor row contiguously.
+  (def- back-axpy ((l &f64-vec) (z !f64-vec) (p i64) (j i64) (m i64) (t f64)) -> !f64-vec
+    (if (fx>= j m) z
+      (back-axpy l (f64-vec-set z j (f64- (f64-vec-ref z j) (f64* (f64-vec-ref l (fx+ p j)) t))) p (fx+ j 1) m t)))
+
+  ;; Four row-major saxpys in one sweep over z[j..m), subtracting rows p0..p3 in solve order.
+  (def- back-axpy4 ((l &f64-vec) (z !f64-vec) (p0 i64) (p1 i64) (p2 i64) (p3 i64) (j i64) (m i64)
+                    (t0 f64) (t1 f64) (t2 f64) (t3 f64)) -> !f64-vec
+    (if (fx>= j m) z
+      (back-axpy4 l (f64-vec-set z j (f64- (f64- (f64- (f64- (f64-vec-ref z j) (f64* (f64-vec-ref l (fx+ p0 j)) t0))
+                                                     (f64* (f64-vec-ref l (fx+ p1 j)) t1))
+                                               (f64* (f64-vec-ref l (fx+ p2 j)) t2))
+                                         (f64* (f64-vec-ref l (fx+ p3 j)) t3)))
+        p0 p1 p2 p3 (fx+ j 1) m t0 t1 t2 t3)))
+
+  ;; Back-solves L^T*z = v in place from the last row up, four rows per sweep, and returns ||y||^2 for
+  ;; y_i = sqrt(K_ii)*z_i; the result is bit-identical to one back-axpy per row.
+  (def- back-energy ((a &f64-vec) (l &f64-vec) (z !f64-vec) (i i64) (n i64) (acc f64)) -> f64
+    (cond
+      ((fx>= i 3)
+       (let* ((p0 (fx* i n)) (p1 (fx- p0 n)) (p2 (fx- p1 n)) (p3 (fx- p2 n))
+              (i1 (fx- i 1)) (i2 (fx- i 2)) (i3 (fx- i 3))
+              (z0 (f64/ (f64-vec-ref z i) (f64-vec-ref l (fx+ p0 i))))
+              (z1 (f64/ (f64- (f64-vec-ref z i1) (f64* (f64-vec-ref l (fx+ p0 i1)) z0)) (f64-vec-ref l (fx+ p1 i1))))
+              (z2 (f64/ (f64- (f64- (f64-vec-ref z i2) (f64* (f64-vec-ref l (fx+ p0 i2)) z0))
+                              (f64* (f64-vec-ref l (fx+ p1 i2)) z1))
+                    (f64-vec-ref l (fx+ p2 i2))))
+              (z3 (f64/ (f64- (f64- (f64- (f64-vec-ref z i3) (f64* (f64-vec-ref l (fx+ p0 i3)) z0))
+                                    (f64* (f64-vec-ref l (fx+ p1 i3)) z1))
+                              (f64* (f64-vec-ref l (fx+ p2 i3)) z2))
+                    (f64-vec-ref l (fx+ p3 i3))))
+              (y0 (f64* (f64sqrt (f64-vec-ref a (fx+ p0 i))) z0)) (y1 (f64* (f64sqrt (f64-vec-ref a (fx+ p1 i1))) z1))
+              (y2 (f64* (f64sqrt (f64-vec-ref a (fx+ p2 i2))) z2)) (y3 (f64* (f64sqrt (f64-vec-ref a (fx+ p3 i3))) z3)))
+         (back-energy a l (back-axpy4 l z p0 p1 p2 p3 0 i3 z0 z1 z2 z3) (fx- i 4) n
+           (f64+ (f64+ (f64+ (f64+ acc (f64* y0 y0)) (f64* y1 y1)) (f64* y2 y2)) (f64* y3 y3)))))
+      ((fx>= i 0)
+       (let* ((p (fx* i n)) (zi (f64/ (f64-vec-ref z i) (f64-vec-ref l (fx+ p i))))
+              (yi (f64* (f64sqrt (f64-vec-ref a (fx+ p i))) zi)))
+         (back-energy a l (back-axpy l z p 0 i zi) (fx- i 1) n (f64+ acc (f64* yi yi)))))
+      (t acc)))
+
+  ;; Rows from the second panel on take one SIMD dot each instead: lanes i.. of w are still zero when row i is
+  ;; dotted, so the panel dot sums only the terms L[i, j] * w[j] with j < i.
+  (def- forward-rows ((a &f64-vec) (rows (vec f64-vec)) (w !f64-vec) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) w
+      (let* ((li (at rows i)) ((g !f64-vec) (grown w (f64-vec-len li)))
+             (x (greedy (f64-vec-dot li g) (f64sqrt (f64-vec-ref a (fx* i (fx+ n 1)))) (f64-vec-ref li i))))
+        (forward-rows a rows (f64-vec-set g i x) (fx+ i 1) n))))
+
+  ;; The matching back-solve from row i down: one SIMD saxpy z -= z_i * L[i, :] per row over its panel, cutting z to
+  ;; that width (lanes i.. are spent), then back-energy for the first panel; accumulates ||y||^2 as back-energy does.
+  (def- back-rows ((a &f64-vec) (l &f64-vec) (rows (vec f64-vec)) (z !f64-vec) (i i64) (n i64) (acc f64)) -> f64
+    (if (fx< i 32) (back-energy a l z i n acc)
+      (let* ((li (at rows i)) (m (f64-vec-len li))
+             ((g !f64-vec) (if (fx= (f64-vec-len z) m) z (lc/copy-f64-into z 0 (f64-vec-make m 0.0) 0 0 m)))
+             (zi (f64/ (f64-vec-ref g i) (f64-vec-ref li i)))
+             (yi (f64* (f64sqrt (f64-vec-ref a (fx* i (fx+ n 1)))) zi)))
+        (back-rows a l rows (f64-vec-axpy (f64- 0.0 zi) li g) (fx- i 1) n (f64+ acc (f64* yi yi))))))
+
+  ;; Divides w by m = ||w||_inf in place, accumulating q = ||w_hat||^2, then accepts only when the back-solve
+  ;; energy ||y||^2 stays below 2^45 * q.
+  (def- normalized ((a &f64-vec) (l &f64-vec) (rows (vec f64-vec)) (w !f64-vec) (m f64) (i i64) (n i64) (q f64))
+    -> bool
+    (if (fx>= i n)
+      (f64< (back-rows a l rows w (fx- n 1) n 0.0) (f64* 35184372088832.0 q))
+      (let ((x (f64/ (f64-vec-ref w i) m)))
+        (normalized a l rows (f64-vec-set w i x) m (fx+ i 1) n (f64+ q (f64* x x))))))
+
+  ;; Two-pass normalized inverse iteration for S = D^(-1/2)*K*D^(-1/2): w = L^-1*D^(1/2)*e, then y = S^-1*e/m.
+  ;; Since L_s^T*y = w_hat, (y^T*S*y)/(y^T*y) = q/||y||^2 >= lambda_min(S), so rejection needs lambda_min(S) <= 2^-45
+  ;; at any n, and a null-vector share c of e still yields about c^2/lambda^2. Overflow fails closed as NaN or inf.
+  (def- well-posed? ((a &f64-vec) (l &f64-vec) (rows (vec f64-vec)) (n i64)) -> bool
+    (let* ((end (panel 0 n)) ((w !f64-vec) (forward-rows a rows (forward a l (f64-vec-make end 0.0) 0 end n) end n))
+           (m (inf-loop w 0 n 0.0)))
+      (and (finite? m) (f64> m 0.0) (normalized a l rows w m 0 n 0.0))))
+
+  ;; Validates and factors a row-major n-by-n operator exactly as (ld/chol (lc/make-matrix n n k)) does, then returns
+  ;; the packed factor only if it meets the two-pass bound. pivot already rejects a non-finite row.
+  (def- factor ((k f64-vec) (n i64)) -> (r/Result f64-vec str)
+    (let ((tot (lc/checked-mul-max n n 16777216)))
+      (cond
+        ((fx< n 0) (r/Err "linalg: matrix dimensions must be non-negative"))
+        ((or (fx> n 16777216) (fx< tot 0)) (r/Err "linalg: matrix dimensions exceed maximum limit"))
+        ((not (fx= (f64-vec-len k) tot)) (r/Err "linalg: matrix data length does not match rows * cols"))
+        ((not (lc/f64-vec-all-finite-p k)) (r/Err "linalg: matrix contains non-finite values"))
+        ((fx= n 0) (r/Ok (f64-vec-make 0 0.0)))
+        ((not (symmetric? k n 0 0)) (r/Err "linalg: matrix is not symmetric positive definite"))
+        (t (match (chol-rows k (vec-make n (f64-vec-make 0 0.0)) 0 n)
+             ((r/Err msg) (r/Err msg))
+             ((r/Ok rows)
+              (let ((l (chol-pack rows (f64-vec-scale k 0.0) 0 n)))
+                (if (well-posed? k l rows n) (r/Ok l) (r/Err "struct: singular or ill-conditioned operator")))))))))
+
+  ;; Factors a finite symmetric operator, failing closed on an elastic mechanism. A mechanism's roundoff pivot
+  ;; can exceed any fixed share of its diagonal (1.6e-8 for a stiff/soft two-bar hanger), and one forward pass
+  ;; can cancel against its null vector (a 4-node hinge), so factor also enforces the two-pass bound.
+  (def (struct-cholesky a) ((k f64-vec) (n int) (lim a)) -> (r/Result f64-vec str)
+    (match (struct-limit-check lim n 0)
+      ((r/Err msg) (r/Err msg))
+      ((r/Ok _) (let (((dim i64) (narrow n))) (factor k dim)))))
+
+  ;; Solves a bounded, pre-factored positive-definite system without refactorizing it.
+  (def (struct-factor-solve a) ((l f64-vec) (f f64-vec) (lim a)) -> (r/Result f64-vec str)
+    (let ((n (f64-vec-len f)))
+      (match (struct-limit-check lim n 0)
+        ((r/Err msg) (r/Err msg))
+        ((r/Ok _)
+         (if (and (fx= n 0) (fx= (f64-vec-len l) 0)) (r/Ok f)
+           (sdp/sdp-chol-solve l f n (sdp/sdp-default-limits)))))))
+
+  ;; Max absolute lane; returns NaN for non-finite input to avoid hiding a failed iteration.
+  (def- inf-loop ((v &f64-vec) (i i64) (n i64) (a f64)) -> f64
+    (if (fx>= i n) a
+      (let* ((x (f64-vec-ref v i)) (m (if (f64< x 0.0) (f64- 0.0 x) x)))
+        (if (finite? x) (inf-loop v (fx+ i 1) n (if (f64> m a) m a)) (f64/ 0.0 0.0)))))
+
+  ;; Measures displacement or residual scales for relative convergence tests.
+  (def struct-norm-inf ((v f64-vec)) -> f64 (inf-loop v 0 (f64-vec-len v) 0.0))
+
+  ;; Expands free displacements into the full space with prescribed zeros.
+  (def- expand-u ((u &f64-vec) (map &i64-vec) (z !f64-vec) (i i64) (n i64)) -> f64-vec
+    (if (fx>= i n) z
+      (expand-u u map (f64-vec-set z (i64-vec-ref map i) (f64-vec-ref u i)) (fx+ i 1) n)))
+
+  ;; Computes support reactions only, leaving free entries exactly zero.
+  (def- reactions ((k &f64-vec) (u &f64-vec) (f &f64-vec) (fix &i64-vec) (z !f64-vec) (i i64) (n i64)) -> f64-vec
+    (if (fx>= i n) z
+      (reactions k u f fix
+        (if (= (i64-vec-ref fix i) 0) z
+          (f64-vec-set z i (f64- (dot-row k u (fx* i n) 0 n 0.0) (f64-vec-ref f i)))) (fx+ i 1) n)))
+
+  ;; Sums forces and r cross F plus applied nodal couples about the global origin.
+  (def- balance ((xyz &f64-vec) (f &f64-vec) (r0 &f64-vec) (p i64) (n i64)
+                 (x f64) (y f64) (z f64) (rx f64) (ry f64) (rz f64)) -> f64-vec
+    (if (fx>= p n) (f64-vec-from-list (list x y z rx ry rz))
+      (let* ((a (fx/ p 2)) (px (f64-vec-ref xyz a)) (py (f64-vec-ref xyz (fx+ a 1))) (pz (f64-vec-ref xyz (fx+ a 2)))
+             (fx0 (f64+ (f64-vec-ref f p) (f64-vec-ref r0 p)))
+             (fy0 (f64+ (f64-vec-ref f (fx+ p 1)) (f64-vec-ref r0 (fx+ p 1))))
+             (fz0 (f64+ (f64-vec-ref f (fx+ p 2)) (f64-vec-ref r0 (fx+ p 2))))
+             (mx (f64+ (f64-vec-ref f (fx+ p 3)) (f64-vec-ref r0 (fx+ p 3))))
+             (my (f64+ (f64-vec-ref f (fx+ p 4)) (f64-vec-ref r0 (fx+ p 4))))
+             (mz (f64+ (f64-vec-ref f (fx+ p 5)) (f64-vec-ref r0 (fx+ p 5)))))
+        (balance xyz f r0 (fx+ p 6) n (f64+ x fx0) (f64+ y fy0) (f64+ z fz0)
+          (f64+ (f64+ rx mx) (f64- (f64* py fz0) (f64* pz fy0)))
+          (f64+ (f64+ ry my) (f64- (f64* pz fx0) (f64* px fz0)))
+          (f64+ (f64+ rz mz) (f64- (f64* px fy0) (f64* py fx0)))))))
+
+  ;; Checks finite solutions after computing displacement, reactions and section resultants.
+  (def- static-result ((m StructModel) (a StructAssembly) (free-u f64-vec)) -> (r/Result StructStatic str)
+    (let* ((fix (structmodel-fixed m)) (f (structassembly-full-load a)) (n (f64-vec-len f))
+           (u (expand-u free-u (structassembly-free a) (f64-vec-make n 0.0) 0 (f64-vec-len free-u)))
+           (p (reactions (structassembly-full-k a) u f fix (f64-vec-make n 0.0) 0 n))
+           (end (recover m u (f64-vec-make (fx* 12 (len (structmodel-members m))) 0.0) 0))
+           (b (balance (structmodel-xyz m) f p 0 n 0.0 0.0 0.0 0.0 0.0 0.0)))
+      (if (and (lc/f64-vec-all-finite-p p) (lc/f64-vec-all-finite-p end) (lc/f64-vec-all-finite-p b))
+        (r/Ok (make-structstatic u p end b))
+        (r/Err "struct: overflow in force recovery"))))
+
+  ;; Solves the restrained elastic model and returns a force and moment equilibrium certificate.
+  (def (struct-static-solve a b) ((x a) (lim b)) -> (r/Result StructStatic str)
+    (match (model x lim)
+      ((r/Err msg) (r/Err msg))
+      ((r/Ok m)
+       (match (struct-assemble m lim)
+         ((r/Err msg) (r/Err msg))
+         ((r/Ok a)
+          (let ((f (structassembly-load a)))
+            (match (struct-cholesky (structassembly-stiffness a) (f64-vec-len f) lim)
+              ((r/Err msg) (r/Err msg))
+              ((r/Ok l)
+               (match (struct-factor-solve l f lim)
+                 ((r/Err msg) (r/Err msg))
+                 ((r/Ok u) (static-result m a u))))))))))))

@@ -1,0 +1,718 @@
+;;; Dense mixed-integer branch-and-bound and exact discrete optimization.
+(module milp
+  (import result :as res)
+  (import combopt_limits :as lim)
+  (import milp_lp :as lp)
+  (import milp_discrete :as d)
+  (import stats_num :as n)
+  (import milp_simplex :as sx)
+  (import milp_cut :as cut)
+  (import milp_exact :as ex)
+  (import milp_dict :as tab)
+  (export MilpResult MilpOptimal MilpInfeasible MilpUnbounded MilpNodeLimit MilpInvalid
+    Candidate candidate-value candidate-x milp-solve
+    Knapsack knapsack-value knapsack-weight knapsack-items knapsack-01
+    Tour tour-value tour-cities tsp-solve
+    MilpModel MilpLimits milp-model milp-limits default-milp-limits milp-solve-model
+    SearchResult Optimal Infeasible Unbounded NodeLimit Incumbent inc-objective inc-point
+    bounded-knapsack-model binary-knapsack-model set-cover-model facility-location-model generalized-assignment-model)
+
+  ;; Binary64 |x| exactly as stats_num/abs, expanded inline: --caps builds keep small calls out of line, which would
+  ;; box the operand and the result of every call.
+  (defmacro abs-f (x) `(let ((v# ,x)) (if (f64< v# 0.0) (f64- 0.0 v#) v#)))
+
+  ;; The larger operand exactly as stats_num/max-f (the second one on a tie or NaN), expanded inline.
+  (defmacro max-f (x y) `(let ((a# ,x) (b# ,y)) (if (f64> a# b#) a# b#)))
+
+  ;; The smaller operand exactly as stats_num/min-f (the second one on a tie or NaN), expanded inline.
+  (defmacro min-f (x y) `(let ((a# ,x) (b# ,y)) (if (f64< a# b#) a# b#)))
+
+  ;; Finiteness exactly as stats_num/finite? (x - x is zero only for a finite x), expanded inline.
+  (defmacro finite-f? (x) `(let ((v# ,x)) (f64= (f64- v# v#) 0.0)))
+
+  (type Candidate lp/Candidate)
+  (type Knapsack d/Knapsack)
+  (type Tour d/Tour)
+
+  ;; A budget stop preserves the best certified incumbent, if the search found one.
+  (data MilpResult
+    (MilpOptimal (obj f64) (x f64-vec))
+    (MilpInfeasible)
+    (MilpUnbounded)
+    (MilpNodeLimit (best (res/Option Candidate)))
+    (MilpInvalid (reason str)))
+
+  ;; Exposes the certified incumbent objective on a node-limit return.
+  (def candidate-value ((x Candidate)) -> f64 (lp/candidate-value x))
+
+  ;; Exposes the incumbent coordinates on a node-limit return.
+  (def candidate-x ((x Candidate)) -> f64-vec (lp/candidate-x x))
+
+  ;; Stores an inherited lower bound. Unbounded ancestors have no finite bound.
+  (struct Job (box lp/Bounds) (open bool) (bound f64) (ticket i64))
+
+  ;; Leftist priority queue keeps heap merges logarithmic without mutable task objects.
+  (data Queue (Empty) (Node (rank i64) (job Job) (left Queue) (right Queue)))
+
+  ;; Unbounded ancestors sort first; increasing job tickets provide stable FIFO ties.
+  (def- earlier? ((a Job) (b Job)) -> bool
+    (cond
+      ((and (job-open a) (not (job-open b))) t)
+      ((and (job-open b) (not (job-open a))) nil)
+      ((f64< (job-bound a) (job-bound b)) t)
+      ((f64> (job-bound a) (job-bound b)) nil)
+      (t (fx< (job-ticket a) (job-ticket b)))))
+
+  ;; Rank is the length of the shortest path to an empty subtree.
+  (def- rank ((q Queue)) -> i64
+    (match q ((Empty) 0) ((Node r _ _ _) r)))
+
+  ;; Restores the leftist rank invariant after merging on the right spine.
+  (def- leftist-node ((j Job) (a Queue) (b Queue)) -> Queue
+    (let ((ar (rank a)) (br (rank b)))
+      (if (fx< ar br) (Node (fx+ ar 1) j b a) (Node (fx+ br 1) j a b))))
+
+  ;; Combines two queues, preserving both best-bound order and the rank invariant.
+  (def- merge-queue ((a Queue) (b Queue)) -> Queue
+    (match a
+      ((Empty) b)
+      ((Node _ j l r)
+       (match b
+         ((Empty) a)
+         ((Node _ k m s)
+          (if (earlier? j k) (leftist-node j l (merge-queue r b)) (leftist-node k m (merge-queue a s))))))))
+
+  ;; Grants earlier insertion to the floor branch on ties, tightening rather than replacing bounds.
+  (def- branches ((q Queue) (box lp/Bounds) (j i64) (v f64) (value f64) (ray bool) (id i64)) -> Queue
+    (let* ((lo (lp/bounds-lo box)) (hi (lp/bounds-hi box)) (old-lo (at lo j)) (old-hi (at hi j))
+           (f (lp/floor-f v)) (c (lp/ceil-f v))
+           (le (lp/make-bounds lo (put hi j (if (null old-hi) f (min-f old-hi f)))))
+           (ge (lp/make-bounds (put lo j (if (null old-lo) c (max-f old-lo c))) hi)))
+      (merge-queue q (leftist-node (make-job le ray value id) (Node 1 (make-job ge ray value (fx+ id 1)) (Empty) (Empty)) (Empty)))))
+
+  ;; Leave room for LP objective roundoff even when an integer objective has exact unit spacing.
+  (def- prunable? ((model lp/Model) (open bool) (bound f64) (best (res/Option Candidate))) -> bool
+    (match best
+      ((res/None) nil)
+      ((res/Some b)
+       (and (not open)
+         (let* ((value (lp/candidate-value b)) (scale (abs-f value))
+                (delta (if (lp/model-lattice model)
+                         (f64- (min-f 0.49 (max-f 1e-6 (f64* 1e-9 (f64+ 1.0 scale)))) 1.0)
+                         (f64* 1e-9 (max-f 1.0 scale)))))
+           (f64> (f64- bound value) delta))))))
+
+  ;; Stable ties retain the earlier certified incumbent.
+  (def- improve ((best (res/Option Candidate)) (x Candidate)) -> (res/Option Candidate)
+    (match best
+      ((res/None) (res/Some x))
+      ((res/Some b) (if (f64< (lp/candidate-value x) (lp/candidate-value b)) (res/Some x) best))))
+
+  ;; With no frontier left, the incumbent is optimal, or the model is infeasible.
+  (def- finished ((best (res/Option Candidate))) -> MilpResult
+    (match best
+      ((res/None) (MilpInfeasible))
+      ((res/Some b) (MilpOptimal (lp/candidate-value b) (lp/candidate-x b)))))
+
+  ;; Splits box around an infeasible exact integer coordinate v when it is the sole unfixed integer variable.
+  (def- exclude-branches ((q Queue) (box lp/Bounds) (j i64) (v f64) (value f64) (ray bool) (id i64)) -> Queue
+    (let* ((lo (lp/bounds-lo box)) (hi (lp/bounds-hi box)) (old-lo (at lo j)) (old-hi (at hi j))
+           (f (f64- v 1.0)) (c (f64+ v 1.0))
+           (le (lp/make-bounds lo (put hi j (if (null old-hi) f (min-f old-hi f)))))
+           (ge (lp/make-bounds (put lo j (if (null old-lo) c (max-f old-lo c))) hi)))
+      (merge-queue q (leftist-node (make-job le ray value id) (Node 1 (make-job ge ray value (fx+ id 1)) (Empty) (Empty)) (Empty)))))
+
+  ;; Re-solves the continuous slice with all integer coordinates fixed when an integral point misses exact row signs.
+  (def- accept-mixed ((model lp/Model) (box lp/Bounds) (exact f64-vec) (value f64) (rest Queue)
+                      (left i64) (ticket i64) (pivots i64) (best (res/Option Candidate))) -> MilpResult
+    (if (lp/all-ints-fixed? model box 0)
+      (match (lp/certify model box exact nil nil)
+        ((res/None) (MilpInvalid "milp: rounded point failed its primal certificate"))
+        ((res/Some b) (search model rest left ticket pivots (improve best b))))
+      (let ((fbox (lp/fix-integers model box exact)))
+        (match (lp/probe model fbox pivots)
+          ((lp/Bad e) (MilpInvalid e))
+          ((lp/Dead)
+           (let ((k (lp/single-unfixed-int model box 0 -1)))
+             (if (fx< k 0) (MilpInvalid "milp: rounded point failed its primal certificate")
+               (search model (exclude-branches rest box k (f64-vec-ref exact k) value nil ticket)
+                 left (fx+ ticket 2) pivots best))))
+          ((lp/Pending x2 _v2 ray2)
+           (if ray2 (MilpInvalid "milp: inconsistent fixed-integer relaxation")
+             (match (lp/certify model fbox x2 nil nil)
+               ((res/None) (MilpInvalid "milp: rounded point failed its primal certificate"))
+               ((res/Some b)
+                (if (f64> (f64- (lp/candidate-value b) value) (f64* 1e-9 (max-f 1.0 (abs-f value))))
+                  (MilpInvalid "milp: fixed-integer objective gap")
+                  (search model rest left ticket pivots (improve best b)))))))))))
+
+  ;; An unbounded LP or snapped integer coordinate requires exact certification; mixed integral points re-verify fixed integers.
+  (def- accept ((model lp/Model) (job Job) (x f64-vec) (value f64) (ray bool) (rest Queue)
+                (left i64) (ticket i64) (pivots i64) (best (res/Option Candidate))) -> MilpResult
+    (let* ((box (job-box job)) (exact (lp/snap model x (f64-vec-make (len x) 0.0) 0))
+           (moved (lp/snapped? x exact 0)) (j (lp/branch-index model box x 0 -1 0.0)))
+      (cond
+        ((or ray moved)
+         (match (lp/certify model box exact ray t)
+           ((res/None)
+            (cond
+              ((fx>= j 0)
+               (search model (branches rest box j (f64-vec-ref x j) value ray ticket) left (fx+ ticket 2) pivots best))
+              ((not ray) (accept-mixed model box exact value rest left ticket pivots best))
+              (t (MilpInvalid "milp: rounded point failed its primal certificate"))))
+           ((res/Some b) (if ray (MilpUnbounded) (search model rest left ticket pivots (improve best b))))))
+        ((lp/has-integer? model 0)
+         (match (lp/certify model box exact nil t)
+           ((res/Some b) (search model rest left ticket pivots (improve best b)))
+           ((res/None) (accept-mixed model box exact value rest left ticket pivots best))))
+        (t (match (lp/certify model box exact nil nil)
+             ((res/None) (MilpInvalid "milp: rounded point failed its primal certificate"))
+             ((res/Some b) (search model rest left ticket pivots (improve best b))))))))
+
+  ;; Pops the smallest certified lower bound before spending one node of the relaxation budget.
+  (def- search ((model lp/Model) (queue Queue) (left i64) (ticket i64) (pivots i64)
+                (best (res/Option Candidate))) -> MilpResult
+    (match queue
+      ((Empty) (finished best))
+      ((Node _ job l r)
+       (let* ((box (job-box job)) (rest (merge-queue l r)))
+         (cond
+           ((or (prunable? model (job-open job) (job-bound job) best) (lp/empty-box? box 0))
+            (search model rest left ticket pivots best))
+           ((fx= left 0) (MilpNodeLimit best))
+           (t (let ((remaining (fx- left 1)))
+                (match (lp/probe model box pivots)
+                  ((lp/Dead) (search model rest remaining ticket pivots best))
+                  ((lp/Bad e) (MilpInvalid e))
+                  ((lp/Pending x value ray)
+                   (if (prunable? model ray value best) (search model rest remaining ticket pivots best)
+                     (let ((j (lp/branch-index model box x 0 -1 1e-9)))
+                       (if (fx< j 0) (accept model job x value ray rest remaining ticket pivots best)
+                         (search model (branches rest box j (f64-vec-ref x j) value ray ticket) remaining
+                           (fx+ ticket 2) pivots best)))))))))))))
+
+  ;; A model without variables is feasible precisely when every row contains zero.
+  (def- zero-feasible? ((b f64-vec) (i i64)) -> bool
+    (or (fx= i (len b))
+      (and (not (f64< (f64-vec-ref b i) 0.0)) (zero-feasible? b (fx+ i 1)))))
+
+  ;; Solves min c'x over Ax <= b, optional box bounds, and an explicit binary integer mask.
+  (def milp-solve ((a f64-vec) (b f64-vec) (c f64-vec) (lo (vec (? f64))) (hi (vec (? f64)))
+                   (integer u8-vec) (limits lim/OptLimits)) -> MilpResult
+    (let* ((w (len c)) (h (len b)) (budget (lim/optlimits-max-nodes limits))
+           (cap (lim/optlimits-max-cells limits))
+           (tableau (* (+ h (+ (* 2 w) 3)) (+ (* 2 w) 2)))
+           (live (* (* 2 w) (+ budget 2))))
+      (cond
+        ((not (and (lim/opt-limits-valid? limits) (= (* w h) (len a)) (fx= (len lo) w) (fx= (len hi) w)
+                   (fx= (len integer) w) (<= tableau cap) (<= tableau 16000000) (<= live cap)))
+         (MilpInvalid "milp: invalid shape or workspace limit"))
+        ((not (and (n/finite-vector? a) (n/finite-vector? b) (n/finite-vector? c))) (MilpInvalid "milp: non-finite data"))
+        ((fx= w 0) (if (zero-feasible? b 0) (MilpOptimal 0.0 c) (MilpInfeasible)))
+        (t (let* ((m (lp/build-model a b c integer w lo hi)) (box (lp/make-bounds lo hi)))
+             (if (lp/bounds-valid? m box 0)
+               (search m (Node 1 (make-job (lp/round-bounds m box) t 0.0 0) (Empty) (Empty)) budget 1
+                 (lim/optlimits-max-pivots limits) (res/None))
+               (MilpInvalid "milp: invalid bound or integer mask")))))))
+
+  ;; Returns the exact total value of the selected knapsack items.
+  (def knapsack-value ((k Knapsack)) -> int (d/knapsack-value k))
+
+  ;; Returns the selected items' total weight without scanning them again.
+  (def knapsack-weight ((k Knapsack)) -> int (d/knapsack-weight k))
+
+  ;; Lists the selected original item indices in ascending order.
+  (def knapsack-items ((k Knapsack)) -> (list i64) (d/knapsack-items k))
+
+  ;; Finds an exact 0/1 optimum with item recovery or reports an invalid/oversized instance.
+  (def knapsack-01 ((weights i64-vec) (values i64-vec) (capacity int) (limits lim/OptLimits)) -> (res/Result Knapsack str)
+    (d/knapsack-01 weights values capacity limits))
+
+  ;; Returns the exact distance of the selected closed symmetric tour.
+  (def tour-value ((tour Tour)) -> int (d/tour-value tour))
+
+  ;; Starts and ends at city zero; the zero-city instance has the empty tour.
+  (def tour-cities ((tour Tour)) -> (list i64) (d/tour-cities tour))
+
+  ;; Solves a complete symmetric integer-cost TSP up to twenty cities.
+  (def tsp-solve ((costs i64-vec) (cities int) (limits lim/OptLimits)) -> (res/Result Tour str)
+    (d/tsp-solve costs cities limits))
+
+  (type MilpModel sx/MilpModel)
+  (type MilpLimits sx/MilpLimits)
+
+  ;; The node-limit outcome retains its incumbent and finite lower bound, when available.
+  (data SearchResult
+    (Optimal (objective f64) (x f64-vec) (lower-bound f64) (nodes int) (cuts int))
+    (Infeasible (nodes int)) (Unbounded (nodes int))
+    (NodeLimit (best (res/Option Incumbent)) (bound (res/Option f64)) (nodes int) (cuts int)))
+
+  ;; A certified original-space primal point for a partially searched problem.
+  (struct Incumbent (objective f64) (point f64-vec))
+
+  ;; Reads raw slots only after checking the nominal marker and arity.
+  (def- (inc-slot a b) ((x a) (i i64)) -> b
+    (let* ((k 1) ((v (vec b)) (vec-ref (vec 0 x) k))) (at v i)))
+
+  ;; A parsed result may have the right tag yet contain malformed or non-finite fields.
+  (def- (inc-valid? a) ((x a)) -> bool
+    (and (incumbent-p x) (fx= (len x) 3) (f64p (inc-slot x 1)) (f64-vecp (inc-slot x 2))
+      (finite-f? (inc-slot x 1)) (n/finite-vector? (inc-slot x 2))))
+
+  ;; Validates the incoming handle and returns its certified objective for inspection.
+  (def (inc-objective a) ((x a)) -> (res/Result f64 str)
+    (if (inc-valid? x) (res/Ok (inc-slot x 1)) (res/Err "milp: invalid incumbent")))
+
+  ;; Preserves the immutable incumbent coordinates in original model order.
+  (def (inc-point a) ((x a)) -> (res/Result f64-vec str)
+    (if (inc-valid? x) (res/Ok (inc-slot x 2)) (res/Err "milp: invalid incumbent")))
+
+  ;; Accepts both objective senses via minimization, and all three constraint senses.
+  (def milp-model ((a f64-vec) (b f64-vec) (c f64-vec) (s i32-vec) (lo (vec (? f64))) (hi (vec (? f64)))
+                   (f u8-vec)) -> (res/Result MilpModel str)
+    (sx/milp-model a b c s lo hi f))
+
+  ;; Validates exact integer budgets before converting any field to a machine index.
+  (def milp-limits ((cells int) (nodes int) (pivots int) (cuts int)) -> (res/Result MilpLimits str)
+    (sx/milp-limits cells nodes pivots cuts))
+
+  ;; A dense solver for moderate models, with bounded root cut rounds and frontier storage.
+  (def default-milp-limits () -> MilpLimits (sx/default-milp-limits))
+
+  ;; A node holds its parent snapshot and one pending bound inequality, not a copied child tableau.
+  (struct Work (a f64-vec) (b f64-vec) (hint (? tab/Hint)) (row f64-vec) (rhs f64)
+    (id i64) (lower (? f64)) (cells i64))
+
+  ;; Leftist best-bound heap. Null bounds sort first because the branch still has an unresolved ray.
+  (data Frontier (Vacant) (Queued (rank i64) (cells i64) (job Work) (left Frontier) (right Frontier)))
+
+  ;; Constants and coordinate metadata shared by every node of the search.
+  (struct Search (model MilpModel) (limits MilpLimits) (c f64-vec) (flags u8-vec) (offset f64-vec)
+    (sign f64-vec) (mirror i32-vec) (shift f64) (max-nodes i64) (max-cuts i64) (max-cells i64))
+
+  ;; Includes closed subtrees when calculating the final global dual bound.
+  (struct Progress (best (res/Option Incumbent)) (closed (? f64)) (nodes i64) (cuts i64) (ticket i64))
+
+  ;; Holds the LP after the root cut loop; an infeasible cut relaxation is still a useful result.
+  (struct Relaxed (a f64-vec) (b f64-vec) (result sx/LpResult) (cuts i64))
+
+  ;; Bounds including equality are compared stably by insertion ticket.
+  (def- work-before? ((a Work) (b Work)) -> bool
+    (let ((x (work-lower a)) (y (work-lower b)))
+      (cond ((null x) (or (not (null y)) (fx< (work-id a) (work-id b))))
+        ((null y) nil) ((f64= x y) (fx< (work-id a) (work-id b))) (t (f64< x y)))))
+
+  ;; Null right subtrees have rank zero.
+  (def- frontier-rank ((q Frontier)) -> i64
+    (match q ((Vacant) 0) ((Queued r _ _ _ _) r)))
+
+  ;; Worst-case live storage charges shared parent cells twice rather than undercounting them.
+  (def- frontier-cells ((q Frontier)) -> i64
+    (match q ((Vacant) 0) ((Queued _ c _ _ _) c)))
+
+  ;; Restores the leftist invariant while preserving accumulated live-cell charges.
+  (def- queue-work ((j Work) (a Frontier) (b Frontier)) -> Frontier
+    (let* ((x (frontier-rank a)) (y (frontier-rank b))
+           (c (fx+ (work-cells j) (fx+ (frontier-cells a) (frontier-cells b)))))
+      (if (fx< x y) (Queued (fx+ x 1) c j b a) (Queued (fx+ y 1) c j a b))))
+
+  ;; Heap merges only recurse down the short right spine.
+  (def- combine ((a Frontier) (b Frontier)) -> Frontier
+    (match a
+      ((Vacant) b)
+      ((Queued _ _ j l r)
+       (match b
+         ((Vacant) a)
+         ((Queued _ _ k m s)
+          (if (work-before? j k) (queue-work j l (combine r b)) (queue-work k m (combine a s))))))))
+
+  ;; The fixed tolerance is in original objective units, relative to the certified incumbent.
+  (def- gap-ok? ((bound (? f64)) (best (res/Option Incumbent))) -> bool
+    (and (not (null bound))
+      (match best
+        ((res/None) nil)
+        ((res/Some b)
+         (let ((v (incumbent-objective b))) (not (f64> (f64- v bound) (f64* 1e-9 (max-f 1.0 (abs-f v))))))))))
+
+  ;; Nil means there are no closed lower bounds yet, not negative infinity.
+  (def- finite-min ((x (? f64)) (y f64)) -> f64
+    (if (null x) y (min-f x y)))
+
+  ;; Keeps the bound of each feasible fathomed subtree in the final certificate.
+  (def- retire ((p Progress) (d f64)) -> Progress
+    (make-progress (progress-best p) (finite-min (progress-closed p) d) (progress-nodes p) (progress-cuts p) (progress-ticket p)))
+
+  ;; Reports the best available bound on early exit without treating an unresolved ray as finite.
+  (def- stopped ((p Progress) (bound (? f64))) -> SearchResult
+    (NodeLimit (progress-best p) (if (null bound) (res/None) (res/Some (finite-min (progress-closed p) bound)))
+      (progress-nodes p) (progress-cuts p)))
+
+  ;; A completed search must retain a close primal/dual certificate, not just an empty queue.
+  (def- completed ((p Progress)) -> (res/Result SearchResult str)
+    (match (progress-best p)
+      ((res/None) (res/Ok (Infeasible (progress-nodes p))))
+      ((res/Some b)
+       (let* ((v (incumbent-objective b)) (d (finite-min (progress-closed p) v)))
+         (if (gap-ok? d (progress-best p))
+           (res/Ok (Optimal v (incumbent-point b) d (progress-nodes p) (progress-cuts p)))
+           (res/Err "milp: final gap exceeds tolerance"))))))
+
+  ;; All heuristic points check objective improvement first, then certify feasibility against the source model.
+  (def- accept-point ((s Search) (v f64-vec) (p Progress)) -> Progress
+    (let ((obj (ex/dot-upper (at (search-model s) 3) v)))
+      (if (and (finite-f? obj)
+            (match (progress-best p) ((res/None) t) ((res/Some best) (f64< obj (incumbent-objective best))))
+            (sx/primal-feasible? (search-model s) v t))
+        (make-progress (res/Some (make-incumbent obj v)) (progress-closed p) (progress-nodes p)
+          (progress-cuts p) (progress-ticket p)) p)))
+
+  ;; Tries simple rounding everywhere and one fix-and-optimize dive at the root.
+  (def- try-incumbent ((s Search) (x f64-vec) (p Progress)) -> Progress
+    (let ((rounded (match (cut/round-point x (at (search-model s) 7))
+                    ((res/Err _) p) ((res/Ok v) (accept-point s v p)))))
+      (if (and (fx= (progress-nodes p) 1) (fx> (search-max-cuts s) 0) (res/none-p (progress-best rounded)))
+        (match (cut/milp-dive (search-model s) x (search-limits s))
+          ((res/Err _) rounded)
+          ((res/Ok d) (match d ((res/None) rounded) ((res/Some v) (accept-point s v rounded)))))
+        rounded)))
+
+  ;; Branch on the largest distance to an integer, with deterministic lowest-index ties.
+  (def- fractional ((x f64-vec) (f u8-vec) (j i64) (best i64) (score f64)) -> i64
+    (if (fx= j (len x)) best
+      (let* ((v (f64-vec-ref x j)) (d (if (fx= (at f j) 0) 0.0
+                 (min-f (f64- v (sx/floor-int v)) (f64- (sx/ceil-int v) v)))))
+        (fractional x f (fx+ j 1) (if (f64> d score) j best) (max-f score d)))))
+
+  ;; Guard the branch grid before converting any integer coordinate or rounding it.
+  (def- point-range? ((x f64-vec) (f u8-vec) (j i64)) -> bool
+    (or (fx= j (len x))
+      (and (or (fx= (at f j) 0) (not (f64> (abs-f (f64-vec-ref x j)) 4503599627370496.0)))
+        (point-range? x f (fx+ j 1)))))
+
+  ;; Encodes a tightened source face in the same standard coordinates as the parent basis.
+  (def- child ((s Search) (a f64-vec) (b f64-vec) (hint (? tab/Hint)) (j i64) (v f64) (upper bool)
+               (bound (? f64)) (ticket i64) (cells i64)) -> Work
+    (let* ((dir (if upper 1.0 -1.0)) (k (at (search-mirror s) j))
+           ((row !f64-vec) (put (f64-vec-make (len (search-c s)) 0.0) j (f64* dir (f64-vec-ref (search-sign s) j))))
+           (rhs (f64* dir (f64- v (f64-vec-ref (search-offset s) j)))))
+      (make-work a b hint (if (fx< k 0) row (put row k (f64- 0.0 dir))) rhs ticket bound cells)))
+
+  ;; The nearest-child tie break provides a shallow dive without losing best-bound order.
+  (def- split-node ((s Search) (q Frontier) (p Progress) (a f64-vec) (b f64-vec) (hint (? tab/Hint))
+                    (x f64-vec) (j i64) (bound (? f64))) -> (res/Result SearchResult str)
+    (let* ((w (len (search-c s))) (h (len b)) (size (fx* (fx+ h 3) (fx+ w 2)))
+           (charge (fx+ (fx+ size (len a)) (fx+ (len b) w))) (v (f64-vec-ref x j)) (f (sx/floor-int v)) (c (sx/ceil-int v))
+           (ticket (progress-ticket p)) (down (not (f64> (f64- v f) 0.5))))
+      (if (or (> size (search-max-cells s)) (> size 16000000)
+              (> (+ (frontier-cells q) (* 2 charge)) (search-max-cells s)))
+        (match q
+          ((Vacant) (res/Ok (stopped p bound)))
+          ((Queued _ _ work _ _)
+           (let ((other (work-lower work)))
+             (res/Ok (stopped p (if (or (null bound) (null other)) nil (min-f bound other)))))))
+        (let* ((l (child s a b hint j f t bound (if down ticket (fx+ ticket 1)) charge))
+               (r (child s a b hint j c nil bound (if down (fx+ ticket 1) ticket) charge))
+               (next (combine q (combine (queue-work l (Vacant) (Vacant)) (queue-work r (Vacant) (Vacant))))))
+          (run-search s next (make-progress (progress-best p) (progress-closed p) (progress-nodes p) (progress-cuts p)
+            (fx+ ticket 2)))))))
+
+  ;; Box faces must not be crossed by the projected recession direction.
+  (def- ray-faces? ((m MilpModel) (x f64-vec) (d f64-vec) (j i64)) -> bool
+    (let (((lo (vec (? f64))) (at m 5)) ((hi (vec (? f64))) (at m 6)))
+      (or (fx= j (len d))
+        (let ((l (at lo j)) (u (at hi j)) (v (f64-vec-ref x j)) (r (f64-vec-ref d j)))
+          (and (or (null l) (and (not (f64< v l)) (not (f64< r 0.0)))) (or (null u) (and (not (f64> v u)) (not (f64> r 0.0))))
+            (ray-faces? m x d (fx+ j 1)))))))
+
+  ;; An integer point anchors the ray only if it satisfies the source rows exactly and stays inside every face.
+  (def- anchored? ((m MilpModel) (x f64-vec) (d f64-vec)) -> bool
+    (and (sx/primal-feasible? m x t) (ray-faces? m x d 0) (ex/anchor? (at m 1) (at m 2) (at m 4) (at m 5) (at m 6) x)))
+
+  ;; Integer lanes of a walk direction must be exact integers so every step keeps the integer lattice.
+  (def- integral-steps? ((d f64-vec) (f u8-vec) (j i64)) -> bool
+    (or (fx= j (len d))
+      (and (or (fx= (at f j) 0) (let ((v (f64-vec-ref d j))) (and (finite-f? v) (f64= v (sx/floor-int v)))))
+        (integral-steps? d f (fx+ j 1)))))
+
+  ;; Steps a near-feasible anchor along a proved ray, where strict ray slack absorbs roundoff on tight rows.
+  (def- walked? ((m MilpModel) (x f64-vec) (d f64-vec) (steps (list f64))) -> bool
+    (and (not (null steps))
+      (or (let ((y (f64-vec-add x (f64-vec-scale d (car steps))))) (and (n/finite-vector? y) (anchored? m y d)))
+        (walked? m x d (cdr steps)))))
+
+  ;; Sign of the exact violation of source row i at x: 1 above what its sense allows, -1 below, 0 satisfied.
+  (def- violation ((m MilpModel) (x f64-vec) (i i64)) -> i64
+    (let* (((a f64-vec) (at m 1)) ((b f64-vec) (at m 2)) ((sense i32-vec) (at m 4))
+           (k (ex/residual-sign a x (fx* i (len x)) (f64-vec-ref b i))) (g (at sense i)))
+      (cond ((and (fx> k 0) (fx< g 1)) 1) ((and (fx< k 0) (fx> g -1)) -1) (t 0))))
+
+  ;; Adds sign times the continuous lanes of row i; integer lanes stay on the lattice.
+  (def- add-row ((m MilpModel) (i i64) (sign f64) (j i64) (out !f64-vec)) -> !f64-vec
+    (let (((a f64-vec) (at m 1)) ((f u8-vec) (at m 7)) (w (len out)))
+      (if (fx= j w) out
+        (add-row m i sign (fx+ j 1)
+          (if (fx= (at f j) 1) out (put out j (f64+ (f64-vec-ref out j) (f64* sign (f64-vec-ref a (fx+ (fx* i w) j))))))))))
+
+  ;; Points the continuous coordinates back across every row that x violates exactly.
+  (def- nudge-direction ((m MilpModel) (x f64-vec) (i i64) (out !f64-vec)) -> !f64-vec
+    (if (fx= i (len (at m 2))) out
+      (let ((v (violation m x i)))
+        (nudge-direction m x (fx+ i 1) (if (fx= v 0) out (add-row m i (f64 (fx- 0 v)) 0 out))))))
+
+  ;; Moves a roundoff-violating anchor a small relative step into the rows it violates, then rechecks exactly.
+  (def- nudged? ((m MilpModel) (x f64-vec) (dir f64-vec) (d f64-vec) (steps (list f64))) -> bool
+    (let ((size (n/max-abs dir)))
+      (and (not (null steps)) (finite-f? size) (f64> size 0.0)
+        (or (let ((y (f64-vec-add x (f64-vec-scale dir (f64/ (f64* (car steps) (max-f 1.0 (n/max-abs x))) size)))))
+              (and (n/finite-vector? y) (anchored? m y d)))
+          (nudged? m x dir d (cdr steps))))))
+
+  ;; A continuous recession direction alone says nothing about integer feasibility; a rounded relaxation
+  ;; point, that point walked along the proved ray or nudged off a decimal face, or a certified incumbent
+  ;; supplies the anchor.
+  (def- handle-ray ((s Search) (q Frontier) (p Progress) (a f64-vec) (b f64-vec) (x f64-vec) (ray f64-vec))
+                   -> (res/Result SearchResult str)
+    (let* ((m (search-model s)) (f (at m 7)) (j (fractional x f 0 -1 0.0)))
+      (match (sx/to-original ray (search-offset s) (search-sign s) (search-mirror s) t)
+        ((res/Err e) (res/Err e))
+        ((res/Ok d)
+         (match (cut/round-point x f)
+           ((res/Err e) (res/Err e))
+           ((res/Ok rounded)
+            (let ((proved (ex/recession-ray (at m 1) (at m 2) (at m 3) (at m 4) d)))
+              (cond
+                ((and (not (null proved))
+                      (or (anchored? m rounded proved)
+                          (and (integral-steps? proved f 0) (walked? m rounded proved (list 16.0 1024.0 1048576.0)))
+                          (nudged? m rounded (nudge-direction m rounded 0 (f64-vec-make (len rounded) 0.0)) proved
+                            (list 1e-12 1e-9 1e-6))
+                          (match (progress-best p) ((res/None) nil) ((res/Some inc) (anchored? m (incumbent-point inc) proved)))))
+                 (res/Ok (Unbounded (progress-nodes p))))
+                ((fx< j 0) (res/Err "milp: unbounded relaxation lacks a certified integer anchor"))
+                (t (split-node s q p a b nil x j nil))))))))))
+
+  ;; Solves root cutting planes by dual reoptimization, stopping when no certified GMI row qualifies.
+  (def- strengthen ((s Search) (a f64-vec) (b f64-vec) (v sx/LpResult) (cuts i64)) -> (res/Result Relaxed str)
+    (if (fx>= cuts (search-max-cuts s)) (res/Ok (make-relaxed a b v cuts))
+      (match v
+        ((sx/LpOptimal x _ _ _ _ hint)
+         (match (cut/milp-gmi-cut a b (search-flags s) x hint (search-limits s))
+           ((res/Err _) (res/Ok (make-relaxed a b v cuts)))
+           ((res/Ok opt)
+            (match opt
+              ((res/None) (res/Ok (make-relaxed a b v cuts)))
+              ((res/Some cut0)
+               (match cut0
+                 ((cut/Gmi row rhs)
+                  (match (sx/append-inequality a b row rhs (search-limits s))
+                    ((res/Err _) (res/Ok (make-relaxed a b v cuts)))
+                    ((res/Ok data)
+                     (match (sx/lp-solve-standard (car data) (cdr data) (search-c s) (search-limits s) hint)
+                       ((res/Err _) (res/Ok (make-relaxed a b v cuts)))
+                       ((res/Ok next) (strengthen s (car data) (cdr data) next (fx+ cuts 1)))))))))))))
+        (_ (res/Ok (make-relaxed a b v cuts))))))
+
+  ;; Process one LP optimum: update the incumbent, fathom by its gap, or enqueue both disjuncts.
+  (def- handle-optimal ((s Search) (q Frontier) (p Progress) (a f64-vec) (b f64-vec) (x f64-vec)
+                       (d f64) (hint (? tab/Hint)) (inherited (? f64))) -> (res/Result SearchResult str)
+    (let* ((f (at (search-model s) 7)) (d0 (ex/add-lower d (search-shift s)))
+           (lb (if (null inherited) d0 (max-f inherited d0))) (j (fractional x f 0 -1 0.0))
+           (best (try-incumbent s x p)))
+      (cond
+        ((not (finite-f? lb)) (res/Err "milp: original bound overflow"))
+        ((gap-ok? lb (progress-best best)) (run-search s q (retire best lb)))
+        ((fx< j 0) (res/Err "milp: integral relaxation did not certify its objective or feasibility"))
+        (t (split-node s q best a b hint x j lb)))))
+
+  ;; Projection always uses the root transform, even after cuts and repeated bound tightenings.
+  (def- handle-relaxed ((s Search) (q Frontier) (p Progress) (r Relaxed) (inherited (? f64))) -> (res/Result SearchResult str)
+    (let ((a (relaxed-a r)) (b (relaxed-b r)))
+      (match (relaxed-result r)
+        ((sx/LpInfeasible) (run-search s q p))
+        ((sx/LpOptimal z _ _ _ d hint)
+         (match (sx/to-original z (search-offset s) (search-sign s) (search-mirror s) nil)
+           ((res/Err e) (res/Err e))
+           ((res/Ok x)
+            (if (point-range? x (at (search-model s) 7) 0) (handle-optimal s q p a b x d hint inherited)
+              (res/Err "milp: integer point exceeds the branch grid")))))
+        ((sx/LpUnbounded z ray)
+         (match (sx/to-original z (search-offset s) (search-sign s) (search-mirror s) nil)
+           ((res/Err e) (res/Err e))
+           ((res/Ok x)
+            (if (point-range? x (at (search-model s) 7) 0) (handle-ray s q p a b x ray)
+              (res/Err "milp: recession base exceeds the branch grid"))))))))
+
+  ;; Probes the root cold or appends a bound to the parent's solved dual-feasible dictionary.
+  (def- probe-node ((s Search) (j Work)) -> (res/Result Relaxed str)
+    (let ((ab (if (fx= (work-id j) 0) (res/Ok (cons (work-a j) (work-b j)))
+                (sx/append-inequality (work-a j) (work-b j) (work-row j) (work-rhs j) (search-limits s)))))
+      (match ab
+        ((res/Err e) (res/Err e))
+        ((res/Ok v)
+         (let ((a (car v)) (b (cdr v)))
+           (match (sx/lp-solve-standard a b (search-c s) (search-limits s) (work-hint j))
+             ((res/Err e) (res/Err (cat e " at search node " (str (work-id j)))))
+             ((res/Ok x) (if (fx= (work-id j) 0) (strengthen s a b x 0) (res/Ok (make-relaxed a b x 0))))))))))
+
+  ;; Retires certified inherited bounds before spending another LP node from the budget.
+  (def- run-search ((s Search) (q Frontier) (p Progress)) -> (res/Result SearchResult str)
+    (match q
+      ((Vacant) (completed p))
+      ((Queued _ _ job l r)
+       (let ((bound (work-lower job)) (rest (combine l r)))
+         (cond
+           ((and (not (null bound)) (gap-ok? bound (progress-best p)))
+            (run-search s rest (retire p (f64 bound))))
+           ((fx>= (progress-nodes p) (search-max-nodes s)) (res/Ok (stopped p bound)))
+           (t (match (probe-node s job)
+                ((res/Err e) (res/Err e))
+                ((res/Ok v)
+                 (handle-relaxed s rest (make-progress (progress-best p) (progress-closed p) (fx+ (progress-nodes p) 1)
+                    (fx+ (progress-cuts p) (relaxed-cuts v)) (progress-ticket p)) v bound)))))))))
+
+  ;; Starts with one cold root and no finite bound; presolve contributes no LP nodes.
+  (def- begin-search ((m MilpModel) (limits MilpLimits) (caps (vec i64)) (form sx/StandardForm)) -> (res/Result SearchResult str)
+    (match form
+      ((sx/Form a b c flags o signs mirror _ _)
+       (let ((shift (ex/dot-lower (at m 3) o)))
+         (if (not (finite-f? shift)) (res/Err "milp: objective offset overflow")
+           (let* ((s (make-search m limits c flags o signs mirror shift (fx+ (at caps 1) 0)
+                       (fx+ (at caps 3) 0) (fx+ (at caps 0) 0)))
+                  (j (make-work a b nil (f64-vec-make 0 0.0) 0.0 0 nil (len a))))
+             (run-search s (queue-work j (Vacant) (Vacant)) (make-progress (res/None) nil 0 0 1))))))))
+
+  ;; Only called after the generic model or limits handle has passed its runtime validation.
+  (def- (checked-cast a b) ((v a)) -> b (let ((k 1)) (vec-ref (vec 0 v) k)))
+
+  ;; Solves a validated MILP using presolve, exact GMI root cuts, and best-bound dual-simplex search.
+  (def (milp-solve-model a l) ((m a) (limits l)) -> (res/Result SearchResult str)
+    (match (sx/limits-values limits)
+      ((res/Err e) (res/Err e))
+      ((res/Ok caps)
+       (match (cut/milp-presolve m limits)
+         ((res/Err e) (res/Err e))
+         ((res/Ok presolved)
+          (match presolved
+            ((cut/Inconsistent) (res/Ok (Infeasible 0)))
+            ((cut/Presolved model)
+             (match (sx/standard-form model limits)
+               ((res/Err e) (res/Err e))
+               ((res/Ok form)
+                (match form
+                  ((res/None) (res/Ok (Infeasible 0)))
+                  ((res/Some sf) (begin-search (checked-cast m) (checked-cast limits) caps sf))))))))))))
+
+  ;; Allocates a dense matrix only after the builder has checked the full expanded workspace.
+  (def- dense ((out !f64-vec) (w i64) (k i64) (entry (fn (i64 i64) f64))) -> !f64-vec
+    (if (fx= k (len out)) out
+      (dense (put out k (funcall entry (fx/ k w) (fxmod k w))) w (fx+ k 1) entry)))
+
+  ;; Builds ordered vectors of row or variable metadata.
+  (def- build-f64 ((out !f64-vec) (i i64) (value (fn (i64) f64))) -> !f64-vec
+    (if (fx= i (len out)) out (build-f64 (put out i (funcall value i)) (fx+ i 1) value)))
+
+  ;; Nonnegative resource vectors and finite shipping prices are necessary for the builder contracts.
+  (def- nonnegative-data? ((a f64-vec) (i i64)) -> bool
+    (or (fx= i (len a))
+      (let ((v (f64-vec-ref a i))) (and (finite-f? v) (not (f64< v 0.0)) (nonnegative-data? a (fx+ i 1))))))
+
+  ;; Reserves space for the initial tableau including both equality copies and all upper faces.
+  (def- builder-space? ((p int) (rows int) (caps (vec i64))) -> bool
+    (and (fixnump p) (fixnump rows) (>= p 0) (>= rows 0) (<= (* (+ rows p 2) (+ p 2)) 16000000) (<= (* (+ rows p 2) (+ p 2)) (at caps 0))))
+
+  ;; Multi-resource bounded knapsack maximizes profits through a negated minimization cost.
+  (def (bounded-knapsack-model l) ((a f64-vec) (capacity f64-vec) (profit f64-vec) (upper (vec (? f64)))
+                                (limits l)) -> (res/Result MilpModel str)
+    (match (sx/limits-values limits)
+      ((res/Err e) (res/Err e))
+      ((res/Ok caps)
+       (let ((p (len profit)) (r (len capacity)))
+         (if (and (builder-space? p r caps) (= (* p r) (len a)) (fx= (len upper) p)
+                  (nonnegative-data? a 0) (nonnegative-data? capacity 0))
+           (milp-model a capacity (f64-vec-scale profit -1.0) (i32-vec-make r -1) (vec-make p 0.0) upper (u8-vec-make p 1))
+           (res/Err "milp: invalid knapsack data or workspace"))))))
+
+  ;; Restricts the common bounded knapsack model to binary item choices.
+  (def (binary-knapsack-model l) ((a f64-vec) (capacity f64-vec) (profit f64-vec) (limits l))
+                              -> (res/Result MilpModel str)
+    (match (sx/limits-values limits)
+      ((res/Err e) (res/Err e))
+      ((res/Ok caps)
+       (if (builder-space? (len profit) (len capacity) caps)
+         (bounded-knapsack-model a capacity profit (vec-make (len profit) 1.0) limits)
+         (res/Err "milp: binary knapsack exceeds workspace")))))
+
+  ;; Validates literal 0/1 membership entries, including rejection of NaN.
+  (def- incidence? ((a f64-vec) (i i64)) -> bool
+    (or (fx= i (len a))
+      (let ((v (f64-vec-ref a i))) (and (or (f64= v 0.0) (f64= v 1.0)) (incidence? a (fx+ i 1))))))
+
+  ;; Builds minimum-cost set cover with element-major incidence and one binary per set.
+  (def (set-cover-model l) ((a f64-vec) (cost f64-vec) (elements int) (limits l)) -> (res/Result MilpModel str)
+    (match (sx/limits-values limits)
+      ((res/Err e) (res/Err e))
+      ((res/Ok caps)
+       (let ((p (len cost)))
+         (if (and (fixnump elements) (builder-space? p elements caps) (= (* p elements) (len a)) (incidence? a 0))
+           (milp-model a (f64-vec-make elements 1.0) cost (i32-vec-make elements 1)
+             (vec-make p 0.0) (vec-make p 1.0) (u8-vec-make p 1))
+           (res/Err "milp: invalid set-cover data or workspace"))))))
+
+  ;; Marks the first block of rows equalities and leaves the capacity/link rows as <=.
+  (def- equal-prefix ((v !i32-vec) (end i64) (k i64)) -> !i32-vec
+    (if (fx= end k) v (equal-prefix (put v k 0) end (fx+ k 1))))
+
+  ;; Marks the facility-opening prefix as integer while shipments remain continuous.
+  (def- integer-prefix ((v !u8-vec) (end i64) (k i64)) -> !u8-vec
+    (if (fx= end k) v (integer-prefix (put v k 1) end (fx+ k 1))))
+
+  ;; Encodes demand fractions, facility capacity, and opening/flow coupling.
+  (def- facility-coef ((d f64-vec) (capacity f64-vec) (i i64) (j i64)) -> f64
+    (let* ((f (len capacity)) (m (len d)) (job (fx- j f)))
+      (cond
+        ((fx< i m) (if (and (fx>= job 0) (fx= (fxmod job m) i)) 1.0 0.0))
+        ((fx< i (fx+ m f))
+         (let ((fac (fx- i m)))
+           (cond ((fx= j fac) (f64- 0.0 (f64-vec-ref capacity fac)))
+             ((and (fx>= job 0) (fx= (fx/ job m) fac)) (f64-vec-ref d (fxmod job m))) (t 0.0))))
+        (t (let ((lane (fx- i (fx+ m f))))
+             (cond ((fx= job lane) 1.0) ((fx= j (fx/ lane m)) -1.0) (t 0.0)))))))
+
+  ;; Facility-major shipping entries price the full demand of a customer, allocated fractionally.
+  (def (facility-location-model l) ((opening f64-vec) (capacity f64-vec) (demand f64-vec) (shipping f64-vec)
+                                 (limits l)) -> (res/Result MilpModel str)
+    (match (sx/limits-values limits)
+      ((res/Err e) (res/Err e))
+      ((res/Ok caps)
+       (let* ((f (len opening)) (m (len demand)) (lanes (* f m)) (p (+ lanes f)) (h (+ m f lanes)))
+         (if (not (and (fx= f (len capacity)) (= lanes (len shipping)) (builder-space? p (+ h m) caps)
+                       (nonnegative-data? demand 0) (nonnegative-data? capacity 0)))
+           (res/Err "milp: invalid facility data or workspace")
+           (milp-model (dense (f64-vec-make (* p h) 0.0) p 0 (lambda ((i i64) (j i64)) (facility-coef demand capacity i j)))
+             (build-f64 (f64-vec-make h 0.0) 0 (lambda ((i i64)) (if (fx< i m) 1.0 0.0)))
+             (build-f64 (f64-vec-make p 0.0) 0
+               (lambda ((i i64)) (if (fx< i f) (f64-vec-ref opening i) (f64-vec-ref shipping (fx- i f)))))
+             (equal-prefix (i32-vec-make h -1) m 0)
+             (vec-make p 0.0) (vec-make p 1.0) (integer-prefix (u8-vec-make p 0) f 0)))))))
+
+  ;; Each job is assigned once; each agent sees only the resource use of its own assignments.
+  (def- assignment-coef ((resources f64-vec) (jobs i64) (i i64) (j i64)) -> f64
+    (cond ((fx< i jobs) (if (fx= (fxmod j jobs) i) 1.0 0.0))
+      ((fx= (fx/ j jobs) (fx- i jobs)) (f64-vec-ref resources j)) (t 0.0)))
+
+  ;; Both price and resource matrices are agent-major. All assignment variables are binary.
+  (def (generalized-assignment-model l) ((price f64-vec) (resources f64-vec) (capacity f64-vec) (jobs int)
+                                      (limits l)) -> (res/Result MilpModel str)
+    (match (sx/limits-values limits)
+      ((res/Err e) (res/Err e))
+      ((res/Ok caps)
+       (let* ((agents (len capacity)) (p (len price)) (h (+ jobs agents)))
+         (if (not (and (fixnump jobs) (fx>= jobs 0) (= p (* agents jobs)) (fx= p (len resources))
+                       (builder-space? p (+ h jobs) caps) (nonnegative-data? resources 0) (nonnegative-data? capacity 0)))
+           (res/Err "milp: invalid assignment data or workspace")
+           (let ((h0 (fx+ jobs agents)))
+             (milp-model (dense (f64-vec-make (fx* p h0) 0.0) p 0 (lambda ((i i64) (j i64)) (assignment-coef resources jobs i j)))
+               (build-f64 (f64-vec-make h0 0.0) 0
+                 (lambda ((i i64)) (if (fx< i jobs) 1.0 (f64-vec-ref capacity (fx- i jobs)))))
+               price (equal-prefix (i32-vec-make h0 -1) jobs 0)
+               (vec-make p 0.0) (vec-make p 1.0) (u8-vec-make p 1)))))))))

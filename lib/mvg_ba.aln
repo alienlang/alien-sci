@@ -1,0 +1,930 @@
+;;; Sparse point elimination for calibrated bundle adjustment. All poses use left SE(3) updates.
+;;; Observations are pairs of signed packed integer indices (camera, point) with parallel pixel pairs.
+(module mvg_ba
+  (import result :as r)
+  (import mvg_epipolar :as ep)
+  (import mvg_pnp :as pn)
+  (import linalg_core :as lc)
+  (import ml.math_pure :as math)
+  (export MvgBaOptions MvgBaResult mvg-ba-options mvg-ba-default-options mvg-ba-data mvg-bundle-adjust)
+
+  ;; A negative anchor leaves scale free; otherwise pin one packed landmark coordinate.
+  (struct MvgBaOptions (steps int) (damping f64) (loss sym) (scale f64) (fix-first bool) (anchor int))
+
+  ;; Holds accepted final estimates and raw pixel RMS before and after refinement.
+  (struct MvgBaResult (poses (vec pn/MvgPose)) (points f64-vec) (before f64) (after f64) (attempts int) (accepted int))
+
+  ;; Narrows only following explicit structural validation.
+  (def- (narrow a b) ((x a)) -> b (let ((i 1)) (vec-ref (vec 0 x) i)))
+
+  ;; Shortens hot packed-f64 lane reads.
+  (defmacro v (a i) `(f64-vec-ref ,a ,i))
+
+  ;; Evaluates x^2 in the unboxed arithmetic path.
+  (defmacro sq (x) `(let ((_s ,x)) (f64* _s _s)))
+
+  ;; Inline IEEE-754 finiteness test without cross-module call overhead.
+  (defmacro finite-m (x) `(let ((_fx ,x)) (f64= (f64- _fx _fx) 0.0)))
+
+  ;; Computes the ordered weak comparison; a NaN meets neither branch.
+  (defmacro f64<= (a b)
+    `(let ((_la ,a) (_lb ,b)) (or (f64< _la _lb) (f64= _la _lb))))
+
+  ;; Inline 3-lane dot product preserving exact left-to-right addition order.
+  (defmacro dot3-m (a i b j)
+    `(let ((_di ,i) (_dj ,j))
+       (f64+ (f64+ (f64* (f64-vec-ref ,a _di) (f64-vec-ref ,b _dj))
+                   (f64* (f64-vec-ref ,a (fx+ _di 1)) (f64-vec-ref ,b (fx+ _dj 1))))
+             (f64* (f64-vec-ref ,a (fx+ _di 2)) (f64-vec-ref ,b (fx+ _dj 2))))))
+
+  ;; Adds delta to vec[idx] in place, reading before consuming uniqueness.
+  (defmacro inc-f64! (vec idx delta)
+    `(let* ((_ii ,idx) (_nv (f64+ (f64-vec-ref ,vec _ii) ,delta)))
+       (f64-vec-set ,vec _ii _nv)))
+
+  ;; Subtracts delta from vec[idx] in place, reading before consuming uniqueness.
+  (defmacro dec-f64! (vec idx delta)
+    `(let* ((_di ,idx) (_nv (f64- (f64-vec-ref ,vec _di) ,delta)))
+       (f64-vec-set ,vec _di _nv)))
+
+  ;; Levenberg diagonal: relative to available information, with a positive floor for null coordinates.
+  (defmacro damp-m (x mu)
+    `(let ((_dx ,x)) (f64+ _dx (f64* ,mu (if (f64> _dx 1.0) _dx 1.0)))))
+
+  ;; Checks proper SO(3) orthogonality, determinant +1, and finiteness on one 12-lane pose slice without consuming a.
+  (defmacro rigid-slice-m (a b)
+    `(let* ((_rb ,b)
+            (_r00 (f64-vec-ref ,a _rb)) (_r01 (f64-vec-ref ,a (fx+ _rb 1))) (_r02 (f64-vec-ref ,a (fx+ _rb 2)))
+            (_r10 (f64-vec-ref ,a (fx+ _rb 3))) (_r11 (f64-vec-ref ,a (fx+ _rb 4))) (_r12 (f64-vec-ref ,a (fx+ _rb 5)))
+            (_r20 (f64-vec-ref ,a (fx+ _rb 6))) (_r21 (f64-vec-ref ,a (fx+ _rb 7))) (_r22 (f64-vec-ref ,a (fx+ _rb 8)))
+            (_t0 (f64-vec-ref ,a (fx+ _rb 9))) (_t1 (f64-vec-ref ,a (fx+ _rb 10))) (_t2 (f64-vec-ref ,a (fx+ _rb 11)))
+            (_det (f64+ (f64- (f64* _r00 (f64- (f64* _r11 _r22) (f64* _r12 _r21)))
+                              (f64* _r01 (f64- (f64* _r10 _r22) (f64* _r12 _r20))))
+                        (f64* _r02 (f64- (f64* _r10 _r21) (f64* _r11 _r20)))))
+            (_n0 (f64+ (f64+ (f64* _r00 _r00) (f64* _r01 _r01)) (f64* _r02 _r02)))
+            (_n1 (f64+ (f64+ (f64* _r10 _r10) (f64* _r11 _r11)) (f64* _r12 _r12)))
+            (_n2 (f64+ (f64+ (f64* _r20 _r20) (f64* _r21 _r21)) (f64* _r22 _r22)))
+            (_d01 (f64+ (f64+ (f64* _r00 _r10) (f64* _r01 _r11)) (f64* _r02 _r12)))
+            (_d02 (f64+ (f64+ (f64* _r00 _r20) (f64* _r01 _r21)) (f64* _r02 _r22)))
+            (_d12 (f64+ (f64+ (f64* _r10 _r20) (f64* _r11 _r21)) (f64* _r12 _r22)))
+            (_chk (f64+ (f64+ (f64* 0.0 _t0) (f64* 0.0 _t1)) (f64+ (f64* 0.0 _t2) (f64* 0.0 _det)))))
+       (and (f64= _chk 0.0) (f64< (sq (f64- _det 1.0)) 1.0e-18)
+            (f64< (sq (f64- _n0 1.0)) 1.0e-18) (f64< (sq (f64- _n1 1.0)) 1.0e-18) (f64< (sq (f64- _n2 1.0)) 1.0e-18)
+            (f64< (sq _d01) 1.0e-18) (f64< (sq _d02) 1.0e-18) (f64< (sq _d12) 1.0e-18))))
+
+  ;; Recognizes exactly the losses implemented by the objective and IRLS weight.
+  (def- loss? ((loss sym)) -> bool (or (eq loss 'l2) (eq loss 'huber) (eq loss 'cauchy)))
+
+  ;; Guards scalar budgets against wide integers and unsafe loss/damping scales.
+  (def- domain? ((steps int) (damping f64) (loss sym) (scale f64) (anchor int)) -> bool
+    (and (fixnump steps) (fixnump anchor) (fx> steps 0) (fx<= steps 100000) (fx>= anchor -1) (fx< anchor 33554432)
+      (f64> damping 0.0) (f64<= damping 1.0e12) (loss? loss) (f64> scale 1.0e-150) (f64< scale 1.0e150)))
+
+  ;; Constructs a bounded optimizer policy with a caller-controlled gauge.
+  (def mvg-ba-options ((steps int) (damping f64) (loss sym) (scale f64) (fix-first bool) (anchor int)) -> (r/Result MvgBaOptions str)
+    (if (domain? steps damping loss scale anchor)
+      (r/Ok (make-mvgbaoptions steps damping loss scale fix-first anchor))
+      (r/Err "mvg: invalid bundle adjustment options")))
+
+  ;; Uses squared loss, fixes camera zero, and lets LM regularize the remaining scale nullspace.
+  (def mvg-ba-default-options () -> MvgBaOptions (make-mvgbaoptions 50 1.0e-4 'l2 1.0 t -1))
+
+  ;; Certifies the policy tag, arity, slot representations and domains before use.
+  (def- (options? a) ((raw a)) -> bool
+    (and (mvgbaoptions-p raw)
+      (let (((o (vec a)) (narrow raw)))
+        (and (fx= (len o) 7) (fixnump (at o 1)) (f64p (at o 2)) (symbolp (at o 3)) (f64p (at o 4))
+          (or (eq (at o 5) t) (null (at o 5))) (fixnump (at o 6))
+          (let (((p MvgBaOptions) (narrow raw)))
+            (domain? (mvgbaoptions-steps p) (mvgbaoptions-damping p) (mvgbaoptions-loss p) (mvgbaoptions-scale p) (mvgbaoptions-anchor p)))))))
+
+  ;; Validates every supplied pose before narrowing an external vector.
+  (def- (poses? a) ((ps (vec a)) (i i64)) -> bool
+    (or (fx= i (len ps)) (and (pn/mvg-pose-valid? (at ps i)) (poses? ps (fx+ i 1)))))
+
+  ;; Validates the actual raw-f64 calibration records, not just the enclosing vector.
+  (def- (cameras? a) ((ks (vec a)) (i i64)) -> bool
+    (or (fx= i (len ks)) (and (pn/mvg-camera-valid? (at ks i)) (cameras? ks (fx+ i 1)))))
+
+  ;; Reads the result without trusting constructor provenance or returning nonfinite numeric data.
+  (def (mvg-ba-data a) ((raw a)) -> (r/Result (tuple (vec pn/MvgPose) f64-vec f64 f64 int int) str)
+    (if (not (mvgbaresult-p raw)) (r/Err "mvg: malformed bundle result")
+      (let (((v0 (vec a)) (narrow raw)))
+        (if (not (and (fx= (len v0) 7) (vecp (at v0 1)) (f64-vecp (at v0 2)) (f64p (at v0 3)) (f64p (at v0 4))
+                      (fixnump (at v0 5)) (fixnump (at v0 6)))) (r/Err "mvg: malformed bundle result fields")
+          (let* (((q MvgBaResult) (narrow raw)) (ps (mvgbaresult-poses q)) (x (mvgbaresult-points q))
+                 (b (mvgbaresult-before q)) (a0 (mvgbaresult-after q)) (n (mvgbaresult-attempts q)) (na (mvgbaresult-accepted q)))
+            (if (and (fx> (len ps) 0) (poses? ps 0) (fx> (len x) 0) (fx= (fxmod (len x) 3) 0) (lc/f64-vec-all-finite-p x)
+                     (lc/f64-finite-p b) (lc/f64-finite-p a0) (f64<= 0.0 b) (f64<= 0.0 a0)
+                     (fixnump n) (fixnump na) (fx<= n 100000) (fx>= na 0) (fx<= na n))
+              (r/Ok (vec ps x b a0 n na)) (r/Err "mvg: invalid bundle result fields")))))))
+
+  ;; Internal invariant: all cameras, indices, adjacency lists, and optional grouped Schur pairs were preflighted.
+  (struct Problem (cams f64-vec) (obs-cam i32-vec) (obs-act i32-vec) (obs-pt i32-vec) (head i32-vec) (next i32-vec)
+    (bptr i32-vec) (pbe i32-vec) (pwf i32-vec) (use-pairs bool)
+    (pixels f64-vec) (offset i64) (ncam-all i64) (ncam i64) (npt i64) (nobs i64)
+    (loss-mode i64) (scale f64) (scale2 f64) (anchor-pt i64) (anchor-ax i64))
+
+  ;; Stacked normal blocks at an accepted iterate; sparsity adjacency lives in Problem.
+  (struct Normal (u f64-vec) (vv f64-vec) (gc f64-vec) (gp f64-vec) (w f64-vec))
+
+  ;; Checks all camera/point index pairs without narrowing a reader-supplied packed wide integer.
+  (def- indices? ((ix i64-vec) (i i64) (n i64) (c i64) (p i64)) -> bool
+    (if (fx>= i n) t
+      (let ((a (i64-vec-ref ix i)) (b (i64-vec-ref ix (fx+ i 1))))
+        (and (fixnump a) (fixnump b) (fx>= a 0) (fx< a c) (fx>= b 0) (fx< b p) (indices? ix (fx+ i 2) n c p)))))
+
+  ;; Confirms every per-buffer length, including the squared reduced-camera system, before allocation.
+  (def- (preflight? l) ((k i64) (c i64) (x f64-vec) (ix i64-vec) (xy f64-vec) (op MvgBaOptions) (lim l)) -> bool
+    (let* ((cap (ep/mvg-lane-cap lim)) (steps (ep/mvg-step-cap lim)) (nr (fx* 6 (fx- c (if (mvgbaoptions-fix-first op) 1 0))))
+           (p (fx/ (len x) 3)) (m (fx/ (len xy) 2)))
+      (and (fixnump cap) (fixnump steps) (fx>= cap 36) (<= (mvgbaoptions-steps op) steps)
+        (fx> c 0) (fx= c k) (fx<= c cap) (fx<= nr 5792) (fx<= (fx* nr nr) cap) (fx<= c (fx/ cap 36))
+        (fx> p 0) (fx<= p (fx/ cap 9)) (fx= (fxmod (len x) 3) 0) (< (mvgbaoptions-anchor op) (len x))
+        (fx> m 0) (fx<= m (fx/ cap 18)) (fx= (fxmod (len xy) 2) 0) (fx= (len xy) (len ix))
+        (indices? ix 0 (len ix) c p) (lc/f64-vec-all-finite-p x) (lc/f64-vec-all-finite-p xy))))
+
+  ;; Unpacks already-certified MvgCamera structs into a flat 9-lane-per-camera f64-vec.
+  (def- (unpack-cams a) ((ks (vec a)) (i i64) (n i64) (out !f64-vec)) -> f64-vec
+    (if (fx>= i n) out
+      (let* (((slots (vec a)) (narrow (at ks i))) (b (fx* i 9))
+             ((o1 !f64-vec) (f64-vec-set out b (narrow (at slots 1))))
+             ((o2 !f64-vec) (f64-vec-set o1 (fx+ b 1) (narrow (at slots 2))))
+             ((o3 !f64-vec) (f64-vec-set o2 (fx+ b 2) (narrow (at slots 3))))
+             ((o4 !f64-vec) (f64-vec-set o3 (fx+ b 3) (narrow (at slots 4))))
+             ((o5 !f64-vec) (f64-vec-set o4 (fx+ b 4) (narrow (at slots 5))))
+             ((o6 !f64-vec) (f64-vec-set o5 (fx+ b 5) (narrow (at slots 6))))
+             ((o7 !f64-vec) (f64-vec-set o6 (fx+ b 6) (narrow (at slots 7))))
+             ((o8 !f64-vec) (f64-vec-set o7 (fx+ b 7) (narrow (at slots 8)))))
+        (unpack-cams ks (fx+ i 1) n (f64-vec-set o8 (fx+ b 8) (narrow (at slots 9)))))))
+
+  ;; Unpacks already-certified MvgPose structs into a flat 12-lane-per-camera f64-vec.
+  (def- unpack-poses ((ps (vec pn/MvgPose)) (i i64) (n i64) (out !f64-vec)) -> f64-vec
+    (if (fx>= i n) out
+      (match (pn/mvg-pose-data (at ps i))
+        ((r/Err _) out)
+        ((r/Ok rt)
+         (let* ((rot (car rt)) (tr (cdr rt)) (b (fx* i 12))
+                ((o1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set out b (v rot 0)) (fx+ b 1) (v rot 1)) (fx+ b 2) (v rot 2)))
+                ((o2 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set o1 (fx+ b 3) (v rot 3)) (fx+ b 4) (v rot 4)) (fx+ b 5) (v rot 5)))
+                ((o3 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set o2 (fx+ b 6) (v rot 6)) (fx+ b 7) (v rot 7)) (fx+ b 8) (v rot 8)))
+                ((o4 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set o3 (fx+ b 9) (v tr 0)) (fx+ b 10) (v tr 1)) (fx+ b 11) (v tr 2))))
+           (unpack-poses ps (fx+ i 1) n o4))))))
+
+  ;; Builds packed i32 observation arrays (raw and active camera ids) and static landmark adjacency once.
+  (def- build-adj ((ix i64-vec) (off i64) (e i64) (m i64) (oc !i32-vec) (oa !i32-vec) (op !i32-vec)
+                   (head !i32-vec) (next !i32-vec)) -> (tuple i32-vec i32-vec i32-vec i32-vec i32-vec)
+    (if (fx>= e m) (vec oc oa op head next)
+      (let* ((j (fx* e 2)) (c0 (i64-vec-ref ix j)) (q0 (i64-vec-ref ix (fx+ j 1)))
+             (c (if (fixnump c0) (fx+ c0 0) 0)) (q (if (fixnump q0) (fx+ q0 0) 0))
+             (old (i32-vec-ref head q)))
+        (build-adj ix off (fx+ e 1) m (i32-vec-set oc e c) (i32-vec-set oa e (fx- c off))
+          (i32-vec-set op e q) (i32-vec-set head q e) (i32-vec-set next e old)))))
+
+  ;; Counts observation pairs per lower-triangle camera block (c, d) with d <= c, aborting if pair budget is exceeded.
+  (def- count-pairs ((oa i32-vec) (op i32-vec) (head i32-vec) (next i32-vec) (m i64) (budget i64)
+                     (e i64) (c i64) (cbase i64) (f i64) (tot i64) (cnt !i32-vec)) -> (pair i64 i32-vec)
+    (cond
+      ((fx> tot budget) (cons -1 cnt))
+      ((fx< f 0)
+       (if (fx>= e m) (cons tot cnt)
+         (let ((ca (i32-vec-ref oa e)))
+           (if (fx< ca 0) (count-pairs oa op head next m budget (fx+ e 1) 0 0 -1 tot cnt)
+             (count-pairs oa op head next m budget (fx+ e 1) ca (fx/ (fx* ca (fx+ ca 1)) 2)
+               (i32-vec-ref head (i32-vec-ref op e)) tot cnt)))))
+      (t
+       (let ((d (i32-vec-ref oa f)) (nf (i32-vec-ref next f)))
+         (if (or (fx< d 0) (fx> d c))
+           (count-pairs oa op head next m budget e c cbase nf tot cnt)
+           (let* ((bid (fx+ cbase d)) (nv (fx+ (i32-vec-ref cnt bid) 1)))
+             (count-pairs oa op head next m budget e c cbase nf (fx+ tot 1) (i32-vec-set cnt bid nv))))))))
+
+  ;; Prefix-sums bucket counts into CSR-style bptr[0..nb].
+  (def- prefix-buckets ((cnt i32-vec) (i i64) (nb i64) (acc i64) (bptr !i32-vec)) -> i32-vec
+    (if (fx>= i nb) (i32-vec-set bptr nb acc)
+      (let ((k (i32-vec-ref cnt i)))
+        (prefix-buckets cnt (fx+ i 1) nb (fx+ acc k) (i32-vec-set bptr i acc)))))
+
+  ;; Copies the first nb lanes of bptr into a fresh unique scatter-cursor array.
+  (def- copy-i32-prefix ((src i32-vec) (i i64) (n i64) (dst !i32-vec)) -> !i32-vec
+    (if (fx>= i n) dst (copy-i32-prefix src (fx+ i 1) n (i32-vec-set dst i (i32-vec-ref src i)))))
+
+  ;; Scatters pre-scaled offsets (18*e, 18*f) into contiguous per-block pair arrays for BCE Schur elimination.
+  (def- scatter-pairs ((oa i32-vec) (op i32-vec) (head i32-vec) (next i32-vec) (m i64)
+                       (e i64) (c i64) (cbase i64) (be i64) (f i64)
+                       (cur !i32-vec) (pbe !i32-vec) (pwf !i32-vec)) -> (pair i32-vec i32-vec)
+    (if (fx< f 0)
+      (if (fx>= e m) (cons pbe pwf)
+        (let ((ca (i32-vec-ref oa e)))
+          (if (fx< ca 0) (scatter-pairs oa op head next m (fx+ e 1) 0 0 0 -1 cur pbe pwf)
+            (scatter-pairs oa op head next m (fx+ e 1) ca (fx/ (fx* ca (fx+ ca 1)) 2)
+              (fx* e 18) (i32-vec-ref head (i32-vec-ref op e)) cur pbe pwf))))
+      (let ((d (i32-vec-ref oa f)) (nf (i32-vec-ref next f)))
+        (if (or (fx< d 0) (fx> d c))
+          (scatter-pairs oa op head next m e c cbase be nf cur pbe pwf)
+          (let* ((bid (fx+ cbase d)) (pos (i32-vec-ref cur bid)))
+            (scatter-pairs oa op head next m e c cbase be nf
+              (i32-vec-set cur bid (fx+ pos 1)) (i32-vec-set pbe pos be) (i32-vec-set pwf pos (fx* f 18))))))))
+
+  ;; Builds block-grouped Schur pair tables when total pairs fit within the caller's workspace budget.
+  (def- build-pairs ((oa i32-vec) (op i32-vec) (head i32-vec) (next i32-vec) (nc i64) (m i64) (cap i64))
+    -> (tuple bool i32-vec i32-vec i32-vec)
+    (let ((nb (fx/ (fx* nc (fx+ nc 1)) 2)) (budget (let ((q (fx/ cap 4))) (if (fx< q 262144) q 262144)))
+          (emp (i32-vec-make 0 0)))
+      (if (or (fx<= nc 0) (fx> nb budget)) (vec nil emp emp emp)
+        (let* ((cr (count-pairs oa op head next m budget 0 0 0 -1 0 (i32-vec-make nb 0)))
+               (tot (car cr)))
+          (if (fx< tot 0) (vec nil emp emp emp)
+            (let* ((bptr (prefix-buckets (cdr cr) 0 nb 0 (i32-vec-make (fx+ nb 1) 0)))
+                   ((cur !i32-vec) (copy-i32-prefix bptr 0 nb (i32-vec-make nb 0)))
+                   (sc (scatter-pairs oa op head next m 0 0 0 0 -1 cur (i32-vec-make tot 0) (i32-vec-make tot 0))))
+              (vec t bptr (car sc) (cdr sc))))))))
+
+  ;; Evaluates scalar robust loss rho(s) for Huber (mode 1) and Cauchy (mode 2) with zero values boxing.
+  (def- robust-rho ((s f64) (mode i64) (d f64) (d2 f64)) -> f64
+    (cond
+      ((fx= mode 0) s)
+      ((fx= mode 1) (if (f64<= s d2) s (f64* d (f64- (f64* 2.0 (f64sqrt s)) d))))
+      (t (let ((q (f64/ s d2)))
+           (cond
+             ((f64< q 1.0e-8) (f64* s (f64+ 1.0 (f64* q (f64+ -0.5 (f64* q 0.3333333333333333))))))
+             ((finite-m q) (f64* d2 (math/log (f64+ 1.0 q))))
+             (t (f64* d2 (f64- (math/log s) (math/log d2)))))))))
+
+  ;; Evaluates scalar IRLS weight w(s) for Huber (mode 1) and Cauchy (mode 2) with zero values boxing.
+  (def- robust-wt ((s f64) (mode i64) (d f64) (d2 f64)) -> f64
+    (cond
+      ((fx= mode 0) 1.0)
+      ((fx= mode 1) (if (f64<= s d2) 1.0 (f64/ d (f64sqrt s))))
+      (t (f64/ 1.0 (f64+ 1.0 (f64/ s d2))))))
+
+  ;; Evaluates exact robust objective and raw squared residual sum with zero heap allocations.
+  (def- evaluate ((cams f64-vec) (oc i32-vec) (op i32-vec) (xy f64-vec) (ps f64-vec) (x f64-vec)
+                  (mode i64) (sc f64) (sc2 f64) (e i64) (m i64) (raw f64) (cost f64)) -> (values f64 f64)
+    (if (fx>= e m) (values raw cost)
+      (let* ((c (i32-vec-ref oc e)) (q (i32-vec-ref op e))
+             (pb (fx* c 12)) (xb (fx* q 3))
+             (zc (f64+ (dot3-m ps (fx+ pb 6) x xb) (v ps (fx+ pb 11)))))
+        (if (not (and (f64> zc 0.0) (finite-m zc)))
+          (let ((inf (f64/ 1.0 0.0))) (values inf inf))
+          (let* ((xc (f64+ (dot3-m ps pb x xb) (v ps (fx+ pb 9))))
+                 (yc (f64+ (dot3-m ps (fx+ pb 3) x xb) (v ps (fx+ pb 10))))
+                 (xn (f64/ xc zc)) (yn (f64/ yc zc))
+                 (xx (sq xn)) (yy (sq yn)) (xyn (f64* xn yn)) (r2 (f64+ xx yy))
+                 (kb (fx* c 9))
+                 (k1 (v cams (fx+ kb 4))) (k2 (v cams (fx+ kb 5)))
+                 (p1 (v cams (fx+ kb 6))) (p2 (v cams (fx+ kb 7))) (k3 (v cams (fx+ kb 8)))
+                 (rad (f64+ 1.0 (f64* r2 (f64+ k1 (f64* r2 (f64+ k2 (f64* r2 k3)))))))
+                 (u (f64+ (f64+ (f64* xn rad) (f64* (f64* p1 2.0) xyn)) (f64* p2 (f64+ r2 (f64* 2.0 xx)))))
+                 (w (f64+ (f64+ (f64* yn rad) (f64* (f64* p2 2.0) xyn)) (f64* p1 (f64+ r2 (f64* 2.0 yy)))))
+                 (px (f64+ (f64* (v cams kb) u) (v cams (fx+ kb 2))))
+                 (py (f64+ (f64* (v cams (fx+ kb 1)) w) (v cams (fx+ kb 3))))
+                 (j (fx* e 2)) (ex (f64- px (v xy j))) (ey (f64- py (v xy (fx+ j 1))))
+                 (s (f64+ (sq ex) (sq ey))))
+            (if (not (and (finite-m px) (finite-m py)))
+              (let ((inf (f64/ 1.0 0.0))) (values inf inf))
+              (let ((val (if (fx= mode 0) s (robust-rho s mode sc sc2))))
+                (evaluate cams oc op xy ps x mode sc sc2 (fx+ e 1) m (f64+ raw s) (f64+ cost val)))))))))
+
+  ;; Accumulates lower-triangle of wt * a^T a for one 6-lane Jacobian row (7 f64 args -> zero boxing).
+  (def- add-u-row! ((u !f64-vec) (ub i64) (wt f64) (a0 f64) (a1 f64) (a2 f64) (a3 f64) (a4 f64) (a5 f64)) -> !f64-vec
+    (let* ((w0 (f64* wt a0)) (w1 (f64* wt a1)) (w2 (f64* wt a2))
+           (w3 (f64* wt a3)) (w4 (f64* wt a4)) (w5 (f64* wt a5))
+           ((u1 !f64-vec) (inc-f64! u ub (f64* w0 a0)))
+           ((u2 !f64-vec) (inc-f64! u1 (fx+ ub 6) (f64* w1 a0)))
+           ((u3 !f64-vec) (inc-f64! u2 (fx+ ub 7) (f64* w1 a1)))
+           ((u4 !f64-vec) (inc-f64! u3 (fx+ ub 12) (f64* w2 a0)))
+           ((u5 !f64-vec) (inc-f64! u4 (fx+ ub 13) (f64* w2 a1)))
+           ((u6 !f64-vec) (inc-f64! u5 (fx+ ub 14) (f64* w2 a2)))
+           ((u7 !f64-vec) (inc-f64! u6 (fx+ ub 18) (f64* w3 a0)))
+           ((u8 !f64-vec) (inc-f64! u7 (fx+ ub 19) (f64* w3 a1)))
+           ((u9 !f64-vec) (inc-f64! u8 (fx+ ub 20) (f64* w3 a2)))
+           ((u10 !f64-vec) (inc-f64! u9 (fx+ ub 21) (f64* w3 a3)))
+           ((u11 !f64-vec) (inc-f64! u10 (fx+ ub 24) (f64* w4 a0)))
+           ((u12 !f64-vec) (inc-f64! u11 (fx+ ub 25) (f64* w4 a1)))
+           ((u13 !f64-vec) (inc-f64! u12 (fx+ ub 26) (f64* w4 a2)))
+           ((u14 !f64-vec) (inc-f64! u13 (fx+ ub 27) (f64* w4 a3)))
+           ((u15 !f64-vec) (inc-f64! u14 (fx+ ub 28) (f64* w4 a4)))
+           ((u16 !f64-vec) (inc-f64! u15 (fx+ ub 30) (f64* w5 a0)))
+           ((u17 !f64-vec) (inc-f64! u16 (fx+ ub 31) (f64* w5 a1)))
+           ((u18 !f64-vec) (inc-f64! u17 (fx+ ub 32) (f64* w5 a2)))
+           ((u19 !f64-vec) (inc-f64! u18 (fx+ ub 33) (f64* w5 a3)))
+           ((u20 !f64-vec) (inc-f64! u19 (fx+ ub 34) (f64* w5 a4))))
+      (inc-f64! u20 (fx+ ub 35) (f64* w5 a5))))
+
+  ;; Accumulates one 6-lane pre-weighted gradient row (w_err * a) into gc[gb..gb+5] (7 f64 args -> zero boxing).
+  (def- add-gc-row! ((gc !f64-vec) (gb i64) (we f64) (a0 f64) (a1 f64) (a2 f64) (a3 f64) (a4 f64) (a5 f64)) -> !f64-vec
+    (let* (((g1 !f64-vec) (inc-f64! gc gb (f64* we a0)))
+           ((g2 !f64-vec) (inc-f64! g1 (fx+ gb 1) (f64* we a1)))
+           ((g3 !f64-vec) (inc-f64! g2 (fx+ gb 2) (f64* we a2)))
+           ((g4 !f64-vec) (inc-f64! g3 (fx+ gb 3) (f64* we a3)))
+           ((g5 !f64-vec) (inc-f64! g4 (fx+ gb 4) (f64* we a4))))
+      (inc-f64! g5 (fx+ gb 5) (f64* we a5))))
+
+  ;; Writes one 1x3 row of W_k = Jc^T (wt * Jp) from pre-weighted camera lanes (8 f64 args -> zero boxing).
+  (def- write-w-row! ((w !f64-vec) (h i64) (wc0 f64) (wc1 f64)
+                      (p00 f64) (p01 f64) (p02 f64) (p10 f64) (p11 f64) (p12 f64)) -> !f64-vec
+    (let* (((w1 !f64-vec) (f64-vec-set w h (f64+ (f64* wc0 p00) (f64* wc1 p10))))
+           ((w2 !f64-vec) (f64-vec-set w1 (fx+ h 1) (f64+ (f64* wc0 p01) (f64* wc1 p11)))))
+      (f64-vec-set w2 (fx+ h 2) (f64+ (f64* wc0 p02) (f64* wc1 p12)))))
+
+  ;; Accumulates lower-triangle of wt * Jp^T Jp into vv[vb..] directly from unboxed scalars (7 f64 args).
+  (def- add-vv! ((vv !f64-vec) (vb i64) (wt f64) (p00 f64) (p01 f64) (p02 f64)
+                 (p10 f64) (p11 f64) (p12 f64)) -> !f64-vec
+    (let* (((v1 !f64-vec) (inc-f64! vv vb (f64* wt (f64+ (sq p00) (sq p10)))))
+           ((v2 !f64-vec) (inc-f64! v1 (fx+ vb 3) (f64* wt (f64+ (f64* p01 p00) (f64* p11 p10)))))
+           ((v3 !f64-vec) (inc-f64! v2 (fx+ vb 4) (f64* wt (f64+ (sq p01) (sq p11)))))
+           ((v4 !f64-vec) (inc-f64! v3 (fx+ vb 6) (f64* wt (f64+ (f64* p02 p00) (f64* p12 p10)))))
+           ((v5 !f64-vec) (inc-f64! v4 (fx+ vb 7) (f64* wt (f64+ (f64* p02 p01) (f64* p12 p11))))))
+      (inc-f64! v5 (fx+ vb 8) (f64* wt (f64+ (sq p02) (sq p12))))))
+
+  ;; Accumulates pre-weighted Jp^T (wt * e) into point gradient gp[gb..gb+2] (8 f64 args -> zero boxing).
+  (def- add-gp! ((gp !f64-vec) (gb i64) (wex f64) (wey f64) (p00 f64) (p01 f64) (p02 f64)
+                 (p10 f64) (p11 f64) (p12 f64)) -> !f64-vec
+    (let* (((g1 !f64-vec) (inc-f64! gp gb (f64+ (f64* p00 wex) (f64* p10 wey))))
+           ((g2 !f64-vec) (inc-f64! g1 (fx+ gb 1) (f64+ (f64* p01 wex) (f64* p11 wey)))))
+      (inc-f64! g2 (fx+ gb 2) (f64+ (f64* p02 wex) (f64* p12 wey)))))
+
+  ;; Assembles diagonal camera/point blocks and cross blocks in place with zero temporary allocations.
+  (def- assemble ((p Problem) (ps f64-vec) (x f64-vec) (e i64) (m i64)
+                  (u !f64-vec) (vv !f64-vec) (gc !f64-vec) (gp !f64-vec) (w !f64-vec)) -> (r/Option Normal)
+    (if (fx>= e m) (r/Some (make-normal u vv gc gp w))
+      (let* ((c (i32-vec-ref (problem-obs-cam p) e)) (q (i32-vec-ref (problem-obs-pt p) e))
+             (pb (fx* c 12)) (xb (fx* q 3))
+             (zc (f64+ (dot3-m ps (fx+ pb 6) x xb) (v ps (fx+ pb 11)))))
+        (if (not (and (f64> zc 0.0) (finite-m zc))) (r/None)
+          (let* ((xc (f64+ (dot3-m ps pb x xb) (v ps (fx+ pb 9))))
+                 (yc (f64+ (dot3-m ps (fx+ pb 3) x xb) (v ps (fx+ pb 10))))
+                 (xn (f64/ xc zc)) (yn (f64/ yc zc))
+                 (xx (sq xn)) (yy (sq yn)) (xyn (f64* xn yn)) (r2 (f64+ xx yy))
+                 (cams (problem-cams p)) (kb (fx* c 9))
+                 (fx (v cams kb)) (fy (v cams (fx+ kb 1)))
+                 (k1 (v cams (fx+ kb 4))) (k2 (v cams (fx+ kb 5)))
+                 (p1 (v cams (fx+ kb 6))) (p2 (v cams (fx+ kb 7))) (k3 (v cams (fx+ kb 8)))
+                 (pa (f64* p1 2.0)) (pb2 (f64* p2 2.0))
+                 (rad (f64+ 1.0 (f64* r2 (f64+ k1 (f64* r2 (f64+ k2 (f64* r2 k3)))))))
+                 (rad2 (f64* 2.0 (f64+ k1 (f64* r2 (f64+ (f64* 2.0 k2) (f64* r2 (f64* 3.0 k3)))))))
+                 (u0 (f64+ (f64+ (f64* xn rad) (f64* pa xyn)) (f64* p2 (f64+ r2 (f64* 2.0 xx)))))
+                 (w0 (f64+ (f64+ (f64* yn rad) (f64* pb2 xyn)) (f64* p1 (f64+ r2 (f64* 2.0 yy)))))
+                 (j11 (f64+ (f64+ rad (f64* rad2 xx)) (f64+ (f64* pa yn) (f64* 3.0 (f64* pb2 xn)))))
+                 (j12 (f64+ (f64* rad2 xyn) (f64+ (f64* pa xn) (f64* pb2 yn))))
+                 (j22 (f64+ (f64+ rad (f64* rad2 yy)) (f64+ (f64* 3.0 (f64* pa yn)) (f64* pb2 xn))))
+                 (a (f64/ (f64* fx j11) zc)) (b (f64/ (f64* fx j12) zc))
+                 (d (f64/ (f64* fy j12) zc)) (e0 (f64/ (f64* fy j22) zc))
+                 (c0 (f64- 0.0 (f64+ (f64* a xn) (f64* b yn))))
+                 (f0 (f64- 0.0 (f64+ (f64* d xn) (f64* e0 yn))))
+                 (px (f64+ (f64* fx u0) (v cams (fx+ kb 2))))
+                 (py (f64+ (f64* fy w0) (v cams (fx+ kb 3))))
+                 (j00 (f64- (f64* c0 yc) (f64* b zc))) (j01 (f64- (f64* a zc) (f64* c0 xc))) (j02 (f64- (f64* b xc) (f64* a yc)))
+                 (j10 (f64- (f64* f0 yc) (f64* e0 zc))) (j11r (f64- (f64* d zc) (f64* f0 xc))) (j12r (f64- (f64* e0 xc) (f64* d yc)))
+                 (r00 (v ps pb)) (r01 (v ps (fx+ pb 1))) (r02 (v ps (fx+ pb 2)))
+                 (r10 (v ps (fx+ pb 3))) (r11 (v ps (fx+ pb 4))) (r12 (v ps (fx+ pb 5)))
+                 (r20 (v ps (fx+ pb 6))) (r21 (v ps (fx+ pb 7))) (r22 (v ps (fx+ pb 8)))
+                 (pin (fx= q (problem-anchor-pt p))) (aa (problem-anchor-ax p))
+                 (jp00 (f64+ (f64+ (f64* a r00) (f64* b r10)) (f64* c0 r20)))
+                 (jp01 (f64+ (f64+ (f64* a r01) (f64* b r11)) (f64* c0 r21)))
+                 (jp02 (f64+ (f64+ (f64* a r02) (f64* b r12)) (f64* c0 r22)))
+                 (jp10 (f64+ (f64+ (f64* d r00) (f64* e0 r10)) (f64* f0 r20)))
+                 (jp11 (f64+ (f64+ (f64* d r01) (f64* e0 r11)) (f64* f0 r21)))
+                 (jp12 (f64+ (f64+ (f64* d r02) (f64* e0 r12)) (f64* f0 r22)))
+                 (chk1 (f64+ (f64+ (f64* 0.0 px) (f64* 0.0 py)) (f64+ (f64+ (f64* 0.0 j00) (f64* 0.0 j01)) (f64+ (f64* 0.0 j02) (f64* 0.0 a)))))
+                 (chk2 (f64+ (f64+ (f64* 0.0 b) (f64* 0.0 c0)) (f64+ (f64+ (f64* 0.0 j10) (f64* 0.0 j11r)) (f64+ (f64* 0.0 j12r) (f64* 0.0 d)))))
+                 (chk3 (f64+ (f64+ (f64* 0.0 e0) (f64* 0.0 f0)) (f64+ (f64+ (f64* 0.0 jp00) (f64* 0.0 jp01)) (f64+ (f64* 0.0 jp02) (f64* 0.0 jp10)))))
+                 (chk4 (f64+ (f64* 0.0 jp11) (f64* 0.0 jp12))))
+            (if (not (f64= (f64+ (f64+ chk1 chk2) (f64+ chk3 chk4)) 0.0)) (r/None)
+              (let* ((q00 (if (and pin (fx= aa 0)) 0.0 jp00)) (q01 (if (and pin (fx= aa 1)) 0.0 jp01)) (q02 (if (and pin (fx= aa 2)) 0.0 jp02))
+                     (q10 (if (and pin (fx= aa 0)) 0.0 jp10)) (q11 (if (and pin (fx= aa 1)) 0.0 jp11)) (q12 (if (and pin (fx= aa 2)) 0.0 jp12))
+                     (xy (problem-pixels p)) (j (fx* e 2))
+                     (ex (f64- px (v xy j))) (ey (f64- py (v xy (fx+ j 1))))
+                     (mode (problem-loss-mode p))
+                     (wt (if (fx= mode 0) 1.0 (robust-wt (f64+ (sq ex) (sq ey)) mode (problem-scale p) (problem-scale2 p))))
+                     (wex (f64* wt ex)) (wey (f64* wt ey))
+                     (ca (fx- c (problem-offset p)))
+                     ((vv1 !f64-vec) (add-vv! vv (fx* q 9) wt q00 q01 q02 q10 q11 q12))
+                     ((gp1 !f64-vec) (add-gp! gp (fx* q 3) wex wey q00 q01 q02 q10 q11 q12))
+                     ((u1 !f64-vec) (if (fx>= ca 0)
+                                      (let (((u0 !f64-vec) (add-u-row! u (fx* ca 36) wt j00 j01 j02 a b c0)))
+                                        (add-u-row! u0 (fx* ca 36) wt j10 j11r j12r d e0 f0))
+                                      u))
+                     ((gc1 !f64-vec) (if (fx>= ca 0)
+                                       (let (((g0 !f64-vec) (add-gc-row! gc (fx* ca 6) wex j00 j01 j02 a b c0)))
+                                         (add-gc-row! g0 (fx* ca 6) wey j10 j11r j12r d e0 f0))
+                                       gc))
+                     ((w1 !f64-vec)
+                      (if (fx>= ca 0)
+                        (let* ((wb (fx* e 18))
+                               ((wa !f64-vec) (write-w-row! w wb (f64* wt j00) (f64* wt j10) q00 q01 q02 q10 q11 q12))
+                               ((wb1 !f64-vec) (write-w-row! wa (fx+ wb 3) (f64* wt j01) (f64* wt j11r) q00 q01 q02 q10 q11 q12))
+                               ((wc !f64-vec) (write-w-row! wb1 (fx+ wb 6) (f64* wt j02) (f64* wt j12r) q00 q01 q02 q10 q11 q12))
+                               ((wd !f64-vec) (write-w-row! wc (fx+ wb 9) (f64* wt a) (f64* wt d) q00 q01 q02 q10 q11 q12))
+                               ((we !f64-vec) (write-w-row! wd (fx+ wb 12) (f64* wt b) (f64* wt e0) q00 q01 q02 q10 q11 q12)))
+                          (write-w-row! we (fx+ wb 15) (f64* wt c0) (f64* wt f0) q00 q01 q02 q10 q11 q12))
+                        w)))
+                (assemble p ps x (fx+ e 1) m u1 vv1 gc1 gp1 w1))))))))
+
+  ;; Inverts all damped symmetric 3x3 point blocks directly into vi in place with zero allocations.
+  (def- invert-points ((vv f64-vec) (mu f64) (k i64) (end i64) (o !f64-vec)) -> (r/Option f64-vec)
+    (if (fx>= k end) (r/Some o)
+      (let* ((l0 (f64sqrt (damp-m (v vv k) mu)))
+             (l10 (f64/ (v vv (fx+ k 3)) l0))
+             (l20 (f64/ (v vv (fx+ k 6)) l0))
+             (l1 (f64sqrt (f64- (damp-m (v vv (fx+ k 4)) mu) (sq l10))))
+             (l21 (f64/ (f64- (v vv (fx+ k 7)) (f64* l20 l10)) l1))
+             (l2 (f64sqrt (f64- (f64- (damp-m (v vv (fx+ k 8)) mu) (sq l20)) (sq l21))))
+             (a0 (f64/ 1.0 l0)) (b (f64/ 1.0 l1)) (c (f64/ 1.0 l2))
+             (d (f64* -1.0 (f64* l10 (f64* a0 b))))
+             (e (f64* -1.0 (f64* l21 (f64* b c))))
+             (f (f64* c (f64- 0.0 (f64+ (f64* l20 a0) (f64* l21 d)))))
+             (v00 (f64+ (f64+ (sq a0) (sq d)) (sq f)))
+             (v01 (f64+ (f64* d b) (f64* f e)))
+             (v02 (f64* f c))
+             (v11 (f64+ (sq b) (sq e)))
+             (v12 (f64* e c))
+             (v22 (sq c))
+             (chk (f64+ (f64+ (f64* 0.0 v00) (f64* 0.0 v01))
+                    (f64+ (f64+ (f64* 0.0 v02) (f64* 0.0 v11)) (f64+ (f64* 0.0 v12) (f64* 0.0 v22))))))
+        (if (not (f64= chk 0.0)) (r/None)
+          (let* (((o1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set o k v00) (fx+ k 1) v01) (fx+ k 2) v02))
+                 ((o2 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set o1 (fx+ k 3) v01) (fx+ k 4) v11) (fx+ k 5) v12))
+                 ((o3 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set o2 (fx+ k 6) v02) (fx+ k 7) v12) (fx+ k 8) v22)))
+            (invert-points vv mu (fx+ k 9) end o3))))))
+
+  ;; Writes lower-triangle damped camera diagonal blocks U into the reduced dense system s.
+  (def- camera-diagonal ((u f64-vec) (n i64) (mu f64) (c i64) (nc i64) (ri i64) (rj i64) (o !f64-vec)) -> !f64-vec
+    (cond
+      ((fx>= c nc) o)
+      ((fx>= ri 6) (camera-diagonal u n mu (fx+ c 1) nc 0 0 o))
+      ((fx> rj ri) (camera-diagonal u n mu c nc (fx+ ri 1) 0 o))
+      (t
+       (let* ((cb (fx* c 6)) (h (fx+ (fx* (fx+ cb ri) n) (fx+ cb rj)))
+              (x (v u (fx+ (fx* c 36) (fx+ (fx* ri 6) rj)))))
+         (camera-diagonal u n mu c nc ri (fx+ rj 1) (f64-vec-set o h (if (fx= ri rj) (damp-m x mu) x)))))))
+
+  ;; Computes all active B_e = W_e * V_q^-1 into flat 18*m workspace with multi-affine BCE.
+  (def- compute-b-all ((oa i32-vec) (op i32-vec) (w f64-vec) (vi f64-vec) (e i64) (m i64) (b !f64-vec)) -> f64-vec
+    (cond
+      ((fx>= e m) b)
+      ((fx< (i32-vec-ref oa e) 0) (compute-b-all oa op w vi (fx+ e 1) m b))
+      (t
+       (let* ((vq (fx* (i32-vec-ref op e) 9)) (we (fx* e 18))
+              (v00 (v vi vq)) (v01 (v vi (fx+ vq 1))) (v02 (v vi (fx+ vq 2)))
+              (v11 (v vi (fx+ vq 4))) (v12 (v vi (fx+ vq 5))) (v22 (v vi (fx+ vq 8)))
+              (w0 (v w we)) (w1 (v w (fx+ we 1))) (w2 (v w (fx+ we 2)))
+              (w3 (v w (fx+ we 3))) (w4 (v w (fx+ we 4))) (w5 (v w (fx+ we 5)))
+              (w6 (v w (fx+ we 6))) (w7 (v w (fx+ we 7))) (w8 (v w (fx+ we 8)))
+              (w9 (v w (fx+ we 9))) (w10 (v w (fx+ we 10))) (w11 (v w (fx+ we 11)))
+              (w12 (v w (fx+ we 12))) (w13 (v w (fx+ we 13))) (w14 (v w (fx+ we 14)))
+              (w15 (v w (fx+ we 15))) (w16 (v w (fx+ we 16))) (w17 (v w (fx+ we 17)))
+              ((b1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set b we
+                               (f64+ (f64+ (f64* w0 v00) (f64* w1 v01)) (f64* w2 v02)))
+                               (fx+ we 1) (f64+ (f64+ (f64* w0 v01) (f64* w1 v11)) (f64* w2 v12)))
+                               (fx+ we 2) (f64+ (f64+ (f64* w0 v02) (f64* w1 v12)) (f64* w2 v22))))
+              ((b2 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set b1 (fx+ we 3)
+                               (f64+ (f64+ (f64* w3 v00) (f64* w4 v01)) (f64* w5 v02)))
+                               (fx+ we 4) (f64+ (f64+ (f64* w3 v01) (f64* w4 v11)) (f64* w5 v12)))
+                               (fx+ we 5) (f64+ (f64+ (f64* w3 v02) (f64* w4 v12)) (f64* w5 v22))))
+              ((b3 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set b2 (fx+ we 6)
+                               (f64+ (f64+ (f64* w6 v00) (f64* w7 v01)) (f64* w8 v02)))
+                               (fx+ we 7) (f64+ (f64+ (f64* w6 v01) (f64* w7 v11)) (f64* w8 v12)))
+                               (fx+ we 8) (f64+ (f64+ (f64* w6 v02) (f64* w7 v12)) (f64* w8 v22))))
+              ((b4 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set b3 (fx+ we 9)
+                               (f64+ (f64+ (f64* w9 v00) (f64* w10 v01)) (f64* w11 v02)))
+                               (fx+ we 10) (f64+ (f64+ (f64* w9 v01) (f64* w10 v11)) (f64* w11 v12)))
+                               (fx+ we 11) (f64+ (f64+ (f64* w9 v02) (f64* w10 v12)) (f64* w11 v22))))
+              ((b5 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set b4 (fx+ we 12)
+                               (f64+ (f64+ (f64* w12 v00) (f64* w13 v01)) (f64* w14 v02)))
+                               (fx+ we 13) (f64+ (f64+ (f64* w12 v01) (f64* w13 v11)) (f64* w14 v12)))
+                               (fx+ we 14) (f64+ (f64+ (f64* w12 v02) (f64* w13 v12)) (f64* w14 v22))))
+              ((b6 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set b5 (fx+ we 15)
+                               (f64+ (f64+ (f64* w15 v00) (f64* w16 v01)) (f64* w17 v02)))
+                               (fx+ we 16) (f64+ (f64+ (f64* w15 v01) (f64* w16 v11)) (f64* w17 v12)))
+                               (fx+ we 17) (f64+ (f64+ (f64* w15 v02) (f64* w16 v12)) (f64* w17 v22)))))
+         (compute-b-all oa op w vi (fx+ e 1) m b6)))))
+
+  ;; Subtracts all B_e * gp_q into reduced camera gradient g with BCE.
+  (def- sub-grad-all ((oa i32-vec) (op i32-vec) (b f64-vec) (gp f64-vec) (e i64) (m i64) (g !f64-vec)) -> f64-vec
+    (if (fx>= e m) g
+      (let ((c (i32-vec-ref oa e)))
+        (if (fx< c 0) (sub-grad-all oa op b gp (fx+ e 1) m g)
+          (let* ((gq (fx* (i32-vec-ref op e) 3)) (be (fx* e 18)) (gc0 (fx* c 6))
+                 (gp0 (v gp gq)) (gp1 (v gp (fx+ gq 1))) (gp2 (v gp (fx+ gq 2)))
+                 ((g0 !f64-vec) (dec-f64! g gc0 (f64+ (f64+ (f64* (v b be) gp0) (f64* (v b (fx+ be 1)) gp1)) (f64* (v b (fx+ be 2)) gp2))))
+                 ((g1 !f64-vec) (dec-f64! g0 (fx+ gc0 1) (f64+ (f64+ (f64* (v b (fx+ be 3)) gp0) (f64* (v b (fx+ be 4)) gp1)) (f64* (v b (fx+ be 5)) gp2))))
+                 ((g2 !f64-vec) (dec-f64! g1 (fx+ gc0 2) (f64+ (f64+ (f64* (v b (fx+ be 6)) gp0) (f64* (v b (fx+ be 7)) gp1)) (f64* (v b (fx+ be 8)) gp2))))
+                 ((g3 !f64-vec) (dec-f64! g2 (fx+ gc0 3) (f64+ (f64+ (f64* (v b (fx+ be 9)) gp0) (f64* (v b (fx+ be 10)) gp1)) (f64* (v b (fx+ be 11)) gp2))))
+                 ((g4 !f64-vec) (dec-f64! g3 (fx+ gc0 4) (f64+ (f64+ (f64* (v b (fx+ be 12)) gp0) (f64* (v b (fx+ be 13)) gp1)) (f64* (v b (fx+ be 14)) gp2))))
+                 ((g5 !f64-vec) (dec-f64! g4 (fx+ gc0 5) (f64+ (f64+ (f64* (v b (fx+ be 15)) gp0) (f64* (v b (fx+ be 16)) gp1)) (f64* (v b (fx+ be 17)) gp2)))))
+            (sub-grad-all oa op b gp (fx+ e 1) m g5))))))
+
+  ;; Accumulates a 2x3 Schur sub-block (6 XMM accumulators, <= 14 live floats, zero spills, BCE on pbe/pwf).
+  (def- schur-2x3 ((pbe i32-vec) (pwf i32-vec) (b f64-vec) (w f64-vec) (p i64) (end i64) (boff i64) (woff i64)
+                   (a0 f64) (a1 f64) (a2 f64) (c0 f64) (c1 f64) (c2 f64)) -> (values f64 f64 f64 f64 f64 f64)
+    (if (fx>= p end) (values a0 a1 a2 c0 c1 c2)
+      (let* ((bi (fx+ (i32-vec-ref pbe p) boff)) (wf (fx+ (i32-vec-ref pwf p) woff))
+             (b0 (v b bi)) (b1 (v b (fx+ bi 1))) (b2 (v b (fx+ bi 2)))
+             (d0 (v b (fx+ bi 3))) (d1 (v b (fx+ bi 4))) (d2 (v b (fx+ bi 5)))
+             (w0 (v w wf)) (w1 (v w (fx+ wf 1))) (w2 (v w (fx+ wf 2)))
+             (na0 (f64+ a0 (f64+ (f64+ (f64* b0 w0) (f64* b1 w1)) (f64* b2 w2))))
+             (nc0 (f64+ c0 (f64+ (f64+ (f64* d0 w0) (f64* d1 w1)) (f64* d2 w2))))
+             (w3 (v w (fx+ wf 3))) (w4 (v w (fx+ wf 4))) (w5 (v w (fx+ wf 5)))
+             (na1 (f64+ a1 (f64+ (f64+ (f64* b0 w3) (f64* b1 w4)) (f64* b2 w5))))
+             (nc1 (f64+ c1 (f64+ (f64+ (f64* d0 w3) (f64* d1 w4)) (f64* d2 w5))))
+             (w6 (v w (fx+ wf 6))) (w7 (v w (fx+ wf 7))) (w8 (v w (fx+ wf 8)))
+             (na2 (f64+ a2 (f64+ (f64+ (f64* b0 w6) (f64* b1 w7)) (f64* b2 w8))))
+             (nc2 (f64+ c2 (f64+ (f64+ (f64* d0 w6) (f64* d1 w7)) (f64* d2 w8)))))
+        (schur-2x3 pbe pwf b w (fx+ p 1) end boff woff na0 na1 na2 nc0 nc1 nc2))))
+
+  ;; Subtracts one 2x3 Schur sub-block into s at rows (si, si+n).
+  (def- sub-2x3! ((pbe i32-vec) (pwf i32-vec) (b f64-vec) (w f64-vec) (p0 i64) (p1 i64)
+                  (boff i64) (woff i64) (si i64) (n i64) (s !f64-vec)) -> !f64-vec
+    (bind (a0 a1 a2 c0 c1 c2) (schur-2x3 pbe pwf b w p0 p1 boff woff 0.0 0.0 0.0 0.0 0.0 0.0)
+      (let* ((si2 (fx+ si n))
+             ((s0 !f64-vec) (dec-f64! s si a0))
+             ((s1 !f64-vec) (dec-f64! s0 (fx+ si 1) a1))
+             ((s2 !f64-vec) (dec-f64! s1 (fx+ si 2) a2))
+             ((s3 !f64-vec) (dec-f64! s2 si2 c0))
+             ((s4 !f64-vec) (dec-f64! s3 (fx+ si2 1) c1)))
+        (dec-f64! s4 (fx+ si2 2) c2))))
+
+  ;; Subtracts an off-diagonal 6x6 block (6 2x3 tiles) or lower-triangle diagonal block (4 tiles) into s.
+  (def- schur-block-pairs! ((pbe i32-vec) (pwf i32-vec) (b f64-vec) (w f64-vec) (p0 i64) (p1 i64)
+                            (n i64) (full bool) (si0 i64) (s !f64-vec)) -> !f64-vec
+    (let* ((si2 (fx+ si0 (fx* 2 n))) (si4 (fx+ si0 (fx* 4 n))))
+      (if full
+        (let* (((s1 !f64-vec) (sub-2x3! pbe pwf b w p0 p1 0 0 si0 n s))
+               ((s2 !f64-vec) (sub-2x3! pbe pwf b w p0 p1 0 9 (fx+ si0 3) n s1))
+               ((s3 !f64-vec) (sub-2x3! pbe pwf b w p0 p1 6 0 si2 n s2))
+               ((s4 !f64-vec) (sub-2x3! pbe pwf b w p0 p1 6 9 (fx+ si2 3) n s3))
+               ((s5 !f64-vec) (sub-2x3! pbe pwf b w p0 p1 12 0 si4 n s4)))
+          (sub-2x3! pbe pwf b w p0 p1 12 9 (fx+ si4 3) n s5))
+        (bind (a0 _a1 _a2 c0 c1 _c2) (schur-2x3 pbe pwf b w p0 p1 0 0 0.0 0.0 0.0 0.0 0.0 0.0)
+          (let* ((si1 (fx+ si0 n))
+                 ((s0 !f64-vec) (dec-f64! s si0 a0))
+                 ((s1 !f64-vec) (dec-f64! s0 si1 c0))
+                 ((s2 !f64-vec) (dec-f64! s1 (fx+ si1 1) c1))
+                 ((s3 !f64-vec) (sub-2x3! pbe pwf b w p0 p1 6 0 si2 n s2))
+                 ((s4 !f64-vec) (sub-2x3! pbe pwf b w p0 p1 12 0 si4 n s3)))
+            (bind (_e0 _e1 _e2 f0 _f1 _f2) (schur-2x3 pbe pwf b w p0 p1 6 9 0.0 0.0 0.0 0.0 0.0 0.0)
+              (let* (((s5 !f64-vec) (dec-f64! s4 (fx+ (fx+ si2 n) 3) f0)))
+                (bind (g0 g1 _g2 h0 h1 h2) (schur-2x3 pbe pwf b w p0 p1 12 9 0.0 0.0 0.0 0.0 0.0 0.0)
+                  (let* ((si5 (fx+ si4 n))
+                         ((s6 !f64-vec) (dec-f64! s5 (fx+ si4 3) g0))
+                         ((s7 !f64-vec) (dec-f64! s6 (fx+ si4 4) g1))
+                         ((s8 !f64-vec) (dec-f64! s7 (fx+ si5 3) h0))
+                         ((s9 !f64-vec) (dec-f64! s8 (fx+ si5 4) h1)))
+                    (dec-f64! s9 (fx+ si5 5) h2))))))))))
+
+  ;; Iterates over all lower-triangle camera-pair blocks (c, d) using pre-grouped BCE pair lists.
+  (def- eliminate-grouped ((bptr i32-vec) (pbe i32-vec) (pwf i32-vec) (b f64-vec) (w f64-vec)
+                           (nc i64) (n i64) (c i64) (d i64) (bid i64) (s !f64-vec)) -> !f64-vec
+    (cond
+      ((fx>= c nc) s)
+      ((fx> d c) (eliminate-grouped bptr pbe pwf b w nc n (fx+ c 1) 0 bid s))
+      (t
+       (let ((p0 (i32-vec-ref bptr bid)) (p1 (i32-vec-ref bptr (fx+ bid 1))))
+         (if (fx>= p0 p1)
+           (eliminate-grouped bptr pbe pwf b w nc n c (fx+ d 1) (fx+ bid 1) s)
+           (let* ((si0 (fx+ (fx* (fx* c 6) n) (fx* d 6)))
+                  ((s1 !f64-vec) (schur-block-pairs! pbe pwf b w p0 p1 n (fx< d c) si0 s)))
+             (eliminate-grouped bptr pbe pwf b w nc n c (fx+ d 1) (fx+ bid 1) s1)))))))
+
+  ;; Fallback linked-list Schur clique accumulator used only when pair tables exceed workspace budget.
+  (def- eliminate-all ((oa i32-vec) (op i32-vec) (head i32-vec) (next i32-vec) (w f64-vec) (b f64-vec)
+                       (n i64) (m i64) (e i64) (c6 i64) (be i64) (f i64) (wf i64) (d6 i64)
+                       (i i64) (si i64) (s !f64-vec)) -> !f64-vec
+    (cond
+      ((fx< f 0)
+       (if (fx>= e m) s
+         (let ((c (i32-vec-ref oa e)))
+           (if (fx< c 0)
+             (eliminate-all oa op head next w b n m (fx+ e 1) 0 0 -1 0 0 0 0 s)
+             (let* ((f0 (i32-vec-ref head (i32-vec-ref op e))) (nc6 (fx* c 6)))
+               (eliminate-all oa op head next w b n m (fx+ e 1) nc6 (fx* e 18) f0 0 0 -1 0 s))))))
+      ((fx< i 0)
+       (let ((d (i32-vec-ref oa f)))
+         (if (or (fx< d 0) (fx> (fx* d 6) c6))
+           (eliminate-all oa op head next w b n m e c6 be (i32-vec-ref next f) 0 0 -1 0 s)
+           (let ((nd6 (fx* d 6)))
+             (eliminate-all oa op head next w b n m e c6 be f (fx* f 18) nd6 0 (fx+ (fx* c6 n) nd6) s)))))
+      ((fx>= i 6)
+       (eliminate-all oa op head next w b n m e c6 be (i32-vec-ref next f) 0 0 -1 0 s))
+      (t
+       (let* ((bi (fx+ be (fx* i 3))) (b0 (v b bi)) (b1 (v b (fx+ bi 1))) (b2 (v b (fx+ bi 2)))
+              (p0 (f64+ (f64+ (f64* b0 (v w wf)) (f64* b1 (v w (fx+ wf 1)))) (f64* b2 (v w (fx+ wf 2)))))
+              ((o0 !f64-vec) (dec-f64! s si p0)))
+         (if (fx< d6 c6)
+           (let* ((p1 (f64+ (f64+ (f64* b0 (v w (fx+ wf 3))) (f64* b1 (v w (fx+ wf 4)))) (f64* b2 (v w (fx+ wf 5)))))
+                  (p2 (f64+ (f64+ (f64* b0 (v w (fx+ wf 6))) (f64* b1 (v w (fx+ wf 7)))) (f64* b2 (v w (fx+ wf 8)))))
+                  (p3 (f64+ (f64+ (f64* b0 (v w (fx+ wf 9))) (f64* b1 (v w (fx+ wf 10)))) (f64* b2 (v w (fx+ wf 11)))))
+                  (p4 (f64+ (f64+ (f64* b0 (v w (fx+ wf 12))) (f64* b1 (v w (fx+ wf 13)))) (f64* b2 (v w (fx+ wf 14)))))
+                  (p5 (f64+ (f64+ (f64* b0 (v w (fx+ wf 15))) (f64* b1 (v w (fx+ wf 16)))) (f64* b2 (v w (fx+ wf 17)))))
+                  ((o1 !f64-vec) (dec-f64! o0 (fx+ si 1) p1))
+                  ((o2 !f64-vec) (dec-f64! o1 (fx+ si 2) p2))
+                  ((o3 !f64-vec) (dec-f64! o2 (fx+ si 3) p3))
+                  ((o4 !f64-vec) (dec-f64! o3 (fx+ si 4) p4))
+                  ((o5 !f64-vec) (dec-f64! o4 (fx+ si 5) p5)))
+             (eliminate-all oa op head next w b n m e c6 be f wf d6 (fx+ i 1) (fx+ si n) o5))
+           (let* (((o1 !f64-vec) (if (fx>= i 1)
+                                   (dec-f64! o0 (fx+ si 1) (f64+ (f64+ (f64* b0 (v w (fx+ wf 3))) (f64* b1 (v w (fx+ wf 4)))) (f64* b2 (v w (fx+ wf 5))))) o0))
+                  ((o2 !f64-vec) (if (fx>= i 2)
+                                   (dec-f64! o1 (fx+ si 2) (f64+ (f64+ (f64* b0 (v w (fx+ wf 6))) (f64* b1 (v w (fx+ wf 7)))) (f64* b2 (v w (fx+ wf 8))))) o1))
+                  ((o3 !f64-vec) (if (fx>= i 3)
+                                   (dec-f64! o2 (fx+ si 3) (f64+ (f64+ (f64* b0 (v w (fx+ wf 9))) (f64* b1 (v w (fx+ wf 10)))) (f64* b2 (v w (fx+ wf 11))))) o2))
+                  ((o4 !f64-vec) (if (fx>= i 4)
+                                   (dec-f64! o3 (fx+ si 4) (f64+ (f64+ (f64* b0 (v w (fx+ wf 12))) (f64* b1 (v w (fx+ wf 13)))) (f64* b2 (v w (fx+ wf 14))))) o3))
+                  ((o5 !f64-vec) (if (fx>= i 5)
+                                   (dec-f64! o4 (fx+ si 5) (f64+ (f64+ (f64* b0 (v w (fx+ wf 15))) (f64* b1 (v w (fx+ wf 16)))) (f64* b2 (v w (fx+ wf 17))))) o4)))
+             (eliminate-all oa op head next w b n m e c6 be f wf d6 (fx+ i 1) (fx+ si n) o5)))))))
+
+  ;; Factors symmetric lower-triangle matrix s in place into L with 4-way unrolled inner dot.
+  (def- chol-factor ((s !f64-vec) (n i64) (i i64) (j i64) (ri i64) (rj i64) (k i64) (acc f64)) -> (r/Option f64-vec)
+    (cond
+      ((fx>= i n) (r/Some s))
+      ((fx> j i) (chol-factor s n (fx+ i 1) 0 (fx+ ri n) 0 0 0.0))
+      ((fx<= (fx+ k 4) j)
+       (let* ((a0 (fx+ ri k)) (b0 (fx+ rj k))
+              (s1 (f64+ acc (f64* (v s a0) (v s b0))))
+              (s2 (f64+ s1 (f64* (v s (fx+ a0 1)) (v s (fx+ b0 1)))))
+              (s3 (f64+ s2 (f64* (v s (fx+ a0 2)) (v s (fx+ b0 2)))))
+              (s4 (f64+ s3 (f64* (v s (fx+ a0 3)) (v s (fx+ b0 3))))))
+         (chol-factor s n i j ri rj (fx+ k 4) s4)))
+      ((fx< k j)
+       (let ((acc1 (f64+ acc (f64* (v s (fx+ ri k)) (v s (fx+ rj k))))))
+         (chol-factor s n i j ri rj (fx+ k 1) acc1)))
+      (t
+       (let* ((ij (fx+ ri j)) (rem (f64- (v s ij) acc)))
+         (if (fx= i j)
+           (if (and (finite-m rem) (f64> rem 0.0))
+             (chol-factor (f64-vec-set s ij (f64sqrt rem)) n (fx+ i 1) 0 (fx+ ri n) 0 0 0.0)
+             (r/None))
+           (let ((lval (f64/ rem (v s (fx+ rj j)))))
+             (chol-factor (f64-vec-set s ij lval) n i (fx+ j 1) ri (fx+ rj n) 0 0.0)))))))
+
+  ;; Solves L y = -g in place on d with 4-way unrolled inner dot.
+  (def- chol-fwd ((l f64-vec) (g f64-vec) (n i64) (i i64) (ri i64) (k i64) (acc f64) (d !f64-vec)) -> !f64-vec
+    (cond
+      ((fx>= i n) d)
+      ((fx<= (fx+ k 4) i)
+       (let* ((a0 (fx+ ri k))
+              (s1 (f64+ acc (f64* (v l a0) (v d k))))
+              (s2 (f64+ s1 (f64* (v l (fx+ a0 1)) (v d (fx+ k 1)))))
+              (s3 (f64+ s2 (f64* (v l (fx+ a0 2)) (v d (fx+ k 2)))))
+              (s4 (f64+ s3 (f64* (v l (fx+ a0 3)) (v d (fx+ k 3))))))
+         (chol-fwd l g n i ri (fx+ k 4) s4 d)))
+      ((fx< k i)
+       (chol-fwd l g n i ri (fx+ k 1) (f64+ acc (f64* (v l (fx+ ri k)) (v d k))) d))
+      (t
+       (let ((val (f64/ (f64- (f64- 0.0 (v g i)) acc) (v l (fx+ ri i)))))
+         (chol-fwd l g n (fx+ i 1) (fx+ ri n) 0 0.0 (f64-vec-set d i val))))))
+
+  ;; Solves L^T d = y in place while checking finiteness of every solved camera coordinate.
+  (def- chol-bwd ((l f64-vec) (n i64) (i i64) (k i64) (rk i64) (acc f64) (d !f64-vec)) -> (r/Option f64-vec)
+    (cond
+      ((fx< i 0) (r/Some d))
+      ((fx< k n)
+       (chol-bwd l n i (fx+ k 1) (fx+ rk n) (f64+ acc (f64* (v l (fx+ rk i)) (v d k))) d))
+      (t
+       (let ((val (f64/ (f64- (v d i) acc) (v l (fx+ (fx* i n) i)))))
+         (if (finite-m val)
+           (chol-bwd l n (fx- i 1) i (fx* i n) 0.0 (f64-vec-set d i val))
+           (r/None))))))
+
+  ;; Accumulates g_q + sum_{e in adj(q)} W_e^T dc_c in one fused pass over the point's camera list.
+  (def- point-rhs ((oc i32-vec) (next i32-vec) (w f64-vec) (dc f64-vec) (off i64)
+                   (e i64) (a f64) (b f64) (c f64)) -> (values f64 f64 f64)
+    (if (fx< e 0) (values a b c)
+      (let ((cam (fx- (i32-vec-ref oc e) off)) (nxt (i32-vec-ref next e)))
+        (if (fx< cam 0) (point-rhs oc next w dc off nxt a b c)
+          (let* ((wi (fx* e 18)) (ci (fx* cam 6))
+                 (d0 (v dc ci)) (d1 (v dc (fx+ ci 1))) (d2 (v dc (fx+ ci 2)))
+                 (d3 (v dc (fx+ ci 3))) (d4 (v dc (fx+ ci 4))) (d5 (v dc (fx+ ci 5)))
+                 (a1 (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ a (f64* (v w wi) d0)) (f64* (v w (fx+ wi 3)) d1))
+                                             (f64* (v w (fx+ wi 6)) d2)) (f64* (v w (fx+ wi 9)) d3))
+                                 (f64* (v w (fx+ wi 12)) d4)) (f64* (v w (fx+ wi 15)) d5)))
+                 (b1 (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ b (f64* (v w (fx+ wi 1)) d0)) (f64* (v w (fx+ wi 4)) d1))
+                                             (f64* (v w (fx+ wi 7)) d2)) (f64* (v w (fx+ wi 10)) d3))
+                                 (f64* (v w (fx+ wi 13)) d4)) (f64* (v w (fx+ wi 16)) d5)))
+                 (c1 (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ c (f64* (v w (fx+ wi 2)) d0)) (f64* (v w (fx+ wi 5)) d1))
+                                             (f64* (v w (fx+ wi 8)) d2)) (f64* (v w (fx+ wi 11)) d3))
+                                 (f64* (v w (fx+ wi 14)) d4)) (f64* (v w (fx+ wi 17)) d5))))
+            (point-rhs oc next w dc off nxt a1 b1 c1))))))
+
+  ;; Back-substitutes every landmark increment directly into dp in place while verifying finiteness.
+  (def- backsolve ((p Problem) (q Normal) (vi f64-vec) (dc f64-vec) (i i64) (npt i64) (dp !f64-vec)) -> (r/Option f64-vec)
+    (if (fx>= i npt) (r/Some dp)
+      (let* ((j (fx* i 3)) (k (fx* i 9)) (gp (normal-gp q)))
+        (bind (a b c) (point-rhs (problem-obs-cam p) (problem-next p) (normal-w q) dc
+                        (problem-offset p) (i32-vec-ref (problem-head p) i)
+                        (v gp j) (v gp (fx+ j 1)) (v gp (fx+ j 2)))
+          (let* ((d0 (f64- 0.0 (f64+ (f64+ (f64* (v vi k) a) (f64* (v vi (fx+ k 1)) b)) (f64* (v vi (fx+ k 2)) c))))
+                 (d1 (f64- 0.0 (f64+ (f64+ (f64* (v vi (fx+ k 3)) a) (f64* (v vi (fx+ k 4)) b)) (f64* (v vi (fx+ k 5)) c))))
+                 (d2 (f64- 0.0 (f64+ (f64+ (f64* (v vi (fx+ k 6)) a) (f64* (v vi (fx+ k 7)) b)) (f64* (v vi (fx+ k 8)) c)))))
+            (if (not (f64= (f64+ (f64+ (f64* 0.0 d0) (f64* 0.0 d1)) (f64* 0.0 d2)) 0.0)) (r/None)
+              (backsolve p q vi dc (fx+ i 1) npt
+                (f64-vec-set (f64-vec-set (f64-vec-set dp j d0) (fx+ j 1) d1) (fx+ j 2) d2))))))))
+
+  ;; Solves the camera Schur system, then reconstructs all point increments.
+  (def- solve ((p Problem) (q Normal) (mu f64)) -> (r/Option (pair f64-vec f64-vec))
+    (let ((npt (problem-npt p)) (nc (problem-ncam p)) (m (problem-nobs p)))
+      (match (invert-points (normal-vv q) mu 0 (fx* npt 9) (f64-vec-make (fx* npt 9) 0.0))
+        ((r/None) (r/None))
+        ((r/Some vi)
+         (let* ((n (fx* nc 6))
+                (dc (if (fx= n 0) (r/Some (f64-vec-make 0 0.0))
+                      (let* ((oa (problem-obs-act p)) (op (problem-obs-pt p)) (w (normal-w q))
+                             (b (compute-b-all oa op w vi 0 m (f64-vec-make (fx* m 18) 0.0)))
+                             (g (sub-grad-all oa op b (normal-gp q) 0 m (f64-vec-scale (normal-gc q) 1.0)))
+                             ((s0 !f64-vec) (camera-diagonal (normal-u q) n mu 0 nc 0 0 (f64-vec-make (fx* n n) 0.0)))
+                             ((s1 !f64-vec)
+                              (if (problem-use-pairs p)
+                                (eliminate-grouped (problem-bptr p) (problem-pbe p) (problem-pwf p) b w nc n 0 0 0 s0)
+                                (eliminate-all oa op (problem-head p) (problem-next p) w b n m 0 0 0 -1 0 0 0 0 s0))))
+                        (match (chol-factor s1 n 0 0 0 0 0 0.0)
+                          ((r/None) (r/None))
+                          ((r/Some l) (chol-bwd l n (fx- n 1) n (fx* n n) 0.0 (chol-fwd l g n 0 0 0 0.0 (f64-vec-make n 0.0)))))))))
+           (match dc
+             ((r/None) (r/None))
+             ((r/Some d)
+              (match (backsolve p q vi d 0 npt (f64-vec-make (fx* npt 3) 0.0))
+                ((r/None) (r/None))
+                ((r/Some dp) (r/Some (cons d dp)))))))))))
+
+  ;; Evaluates SO(3) exponential coefficients using Taylor series at the removable singularity.
+  (def- exp-coeff ((s f64)) -> (values f64 f64 f64)
+    (if (f64< s 1.0e-6)
+      (values (f64+ 1.0 (f64* s (f64+ -0.16666666666666666 (f64* s 0.008333333333333333))))
+        (f64+ 0.5 (f64* s (f64+ -0.041666666666666664 (f64* s 0.001388888888888889))))
+        (f64+ 0.16666666666666666 (f64* s (f64+ -0.008333333333333333 (f64* s 0.0001984126984126984)))))
+      (let* ((h (f64sqrt s)) (a (f64/ (math/sin h) h)))
+        (values a (f64/ (f64- 1.0 (math/cos h)) s) (f64/ (f64- 1.0 a) s)))))
+
+  ;; Applies left SE(3) exponential update exp(dc[j..j+5]) * pose[b..b+11] directly into dst[b..b+11].
+  (def- exp-pose-into! ((ps f64-vec) (dc f64-vec) (b i64) (j i64) (dst !f64-vec)) -> !f64-vec
+    (let* ((x (v dc j)) (y (v dc (fx+ j 1))) (z (v dc (fx+ j 2)))
+           (vx (v dc (fx+ j 3))) (vy (v dc (fx+ j 4))) (vz (v dc (fx+ j 5)))
+           (xx (sq x)) (yy (sq y)) (zz (sq z)) (xy (f64* x y)) (xz (f64* x z)) (yz (f64* y z))
+           (s (f64+ (f64+ xx yy) zz)))
+      (bind (a b0 c0) (exp-coeff s)
+        (let* ((d00 (f64+ 1.0 (f64* b0 (f64- 0.0 (f64+ yy zz)))))
+               (d01 (f64+ (f64* a (f64- 0.0 z)) (f64* b0 xy)))
+               (d02 (f64+ (f64* a y) (f64* b0 xz)))
+               (d10 (f64+ (f64* a z) (f64* b0 xy)))
+               (d11 (f64+ 1.0 (f64* b0 (f64- 0.0 (f64+ xx zz)))))
+               (d12 (f64+ (f64* a (f64- 0.0 x)) (f64* b0 yz)))
+               (d20 (f64+ (f64* a (f64- 0.0 y)) (f64* b0 xz)))
+               (d21 (f64+ (f64* a x) (f64* b0 yz)))
+               (d22 (f64+ 1.0 (f64* b0 (f64- 0.0 (f64+ xx yy)))))
+               (j00 (f64+ 1.0 (f64* c0 (f64- 0.0 (f64+ yy zz)))))
+               (j01 (f64+ (f64* b0 (f64- 0.0 z)) (f64* c0 xy)))
+               (j02 (f64+ (f64* b0 y) (f64* c0 xz)))
+               (j10 (f64+ (f64* b0 z) (f64* c0 xy)))
+               (j11 (f64+ 1.0 (f64* c0 (f64- 0.0 (f64+ xx zz)))))
+               (j12 (f64+ (f64* b0 (f64- 0.0 x)) (f64* c0 yz)))
+               (j20 (f64+ (f64* b0 (f64- 0.0 y)) (f64* c0 xz)))
+               (j21 (f64+ (f64* b0 x) (f64* c0 yz)))
+               (j22 (f64+ 1.0 (f64* c0 (f64- 0.0 (f64+ xx yy)))))
+               (p00 (v ps b)) (p01 (v ps (fx+ b 1))) (p02 (v ps (fx+ b 2)))
+               (p10 (v ps (fx+ b 3))) (p11 (v ps (fx+ b 4))) (p12 (v ps (fx+ b 5)))
+               (p20 (v ps (fx+ b 6))) (p21 (v ps (fx+ b 7))) (p22 (v ps (fx+ b 8)))
+               (pt0 (v ps (fx+ b 9))) (pt1 (v ps (fx+ b 10))) (pt2 (v ps (fx+ b 11)))
+               ((o1 !f64-vec) (f64-vec-set dst b (f64+ (f64+ (f64* d00 p00) (f64* d01 p10)) (f64* d02 p20))))
+               ((o2 !f64-vec) (f64-vec-set o1 (fx+ b 1) (f64+ (f64+ (f64* d00 p01) (f64* d01 p11)) (f64* d02 p21))))
+               ((o3 !f64-vec) (f64-vec-set o2 (fx+ b 2) (f64+ (f64+ (f64* d00 p02) (f64* d01 p12)) (f64* d02 p22))))
+               ((o4 !f64-vec) (f64-vec-set o3 (fx+ b 3) (f64+ (f64+ (f64* d10 p00) (f64* d11 p10)) (f64* d12 p20))))
+               ((o5 !f64-vec) (f64-vec-set o4 (fx+ b 4) (f64+ (f64+ (f64* d10 p01) (f64* d11 p11)) (f64* d12 p21))))
+               ((o6 !f64-vec) (f64-vec-set o5 (fx+ b 5) (f64+ (f64+ (f64* d10 p02) (f64* d11 p12)) (f64* d12 p22))))
+               ((o7 !f64-vec) (f64-vec-set o6 (fx+ b 6) (f64+ (f64+ (f64* d20 p00) (f64* d21 p10)) (f64* d22 p20))))
+               ((o8 !f64-vec) (f64-vec-set o7 (fx+ b 7) (f64+ (f64+ (f64* d20 p01) (f64* d21 p11)) (f64* d22 p21))))
+               ((o9 !f64-vec) (f64-vec-set o8 (fx+ b 8) (f64+ (f64+ (f64* d20 p02) (f64* d21 p12)) (f64* d22 p22))))
+               ((o10 !f64-vec) (f64-vec-set o9 (fx+ b 9)
+                                 (f64+ (f64+ (f64+ (f64* d00 pt0) (f64* d01 pt1)) (f64* d02 pt2))
+                                       (f64+ (f64+ (f64* j00 vx) (f64* j01 vy)) (f64* j02 vz)))))
+               ((o11 !f64-vec) (f64-vec-set o10 (fx+ b 10)
+                                 (f64+ (f64+ (f64+ (f64* d10 pt0) (f64* d11 pt1)) (f64* d12 pt2))
+                                       (f64+ (f64+ (f64* j10 vx) (f64* j11 vy)) (f64* j12 vz))))))
+          (f64-vec-set o11 (fx+ b 11)
+            (f64+ (f64+ (f64+ (f64* d20 pt0) (f64* d21 pt1)) (f64* d22 pt2))
+                  (f64+ (f64+ (f64* j20 vx) (f64* j21 vy)) (f64* j22 vz))))))))
+
+  ;; Updates all camera poses into pt in place, preserving fixed cameras verbatim.
+  (def- update-cameras ((ps f64-vec) (dc f64-vec) (off i64) (i i64) (nc i64) (pt !f64-vec)) -> (r/Option f64-vec)
+    (cond
+      ((fx>= i nc) (r/Some pt))
+      ((fx< i off)
+       (let* ((b (fx* i 12))
+              ((o1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set pt b (v ps b)) (fx+ b 1) (v ps (fx+ b 1))) (fx+ b 2) (v ps (fx+ b 2))))
+              ((o2 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set o1 (fx+ b 3) (v ps (fx+ b 3))) (fx+ b 4) (v ps (fx+ b 4))) (fx+ b 5) (v ps (fx+ b 5))))
+              ((o3 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set o2 (fx+ b 6) (v ps (fx+ b 6))) (fx+ b 7) (v ps (fx+ b 7))) (fx+ b 8) (v ps (fx+ b 8))))
+              ((o4 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set o3 (fx+ b 9) (v ps (fx+ b 9))) (fx+ b 10) (v ps (fx+ b 10))) (fx+ b 11) (v ps (fx+ b 11)))))
+         (update-cameras ps dc off (fx+ i 1) nc o4)))
+      (t
+       (let* ((b (fx* i 12))
+              ((pt1 !f64-vec) (exp-pose-into! ps dc b (fx* 6 (fx- i off)) pt)))
+         (if (rigid-slice-m pt1 b) (update-cameras ps dc off (fx+ i 1) nc pt1) (r/None))))))
+
+  ;; Adds landmark increments into xt in place while checking every lane for finiteness.
+  (def- update-points ((x f64-vec) (d f64-vec) (i i64) (n i64) (xt !f64-vec)) -> (r/Option f64-vec)
+    (if (fx>= i n) (r/Some xt)
+      (let ((val (f64+ (v x i) (v d i))))
+        (if (finite-m val) (update-points x d (fx+ i 1) n (f64-vec-set xt i val)) (r/None)))))
+
+  ;; Keeps objective and raw error at the same accepted iterate.
+  (struct Iterate (poses f64-vec) (points f64-vec) (raw f64) (cost f64))
+
+  ;; Creates a finite trial iterate only if the pose and point updates remain feasible.
+  (def- trial ((p Problem) (s Iterate) (d (pair f64-vec f64-vec))) -> (r/Option Iterate)
+    (let* ((ps (iterate-poses s)) (xp (iterate-points s)) (npt3 (len xp)) (nc (problem-ncam-all p)))
+      (match (update-points xp (cdr d) 0 npt3 (f64-vec-make npt3 0.0))
+        ((r/None) (r/None))
+        ((r/Some x1)
+         (match (update-cameras ps (car d) (problem-offset p) 0 nc (f64-vec-make (fx* nc 12) 0.0))
+           ((r/None) (r/None))
+           ((r/Some p1)
+            (bind (raw1 cost1) (evaluate (problem-cams p) (problem-obs-cam p) (problem-obs-pt p) (problem-pixels p)
+                                 p1 x1 (problem-loss-mode p) (problem-scale p) (problem-scale2 p)
+                                 0 (problem-nobs p) 0.0 0.0)
+              (if (and (finite-m raw1) (finite-m cost1))
+                (r/Some (make-iterate p1 x1 raw1 cost1)) (r/None)))))))))
+
+  ;; Repacks final flat pose array back into validated MvgPose structs once at completion.
+  (def- repack-poses ((ps f64-vec) (i i64) (n i64) (out (!vec pn/MvgPose))) -> (vec pn/MvgPose)
+    (if (fx>= i n) out
+      (let* ((b (fx* i 12))
+             (rot (f64-vec-set (f64-vec-set (f64-vec-set
+                    (f64-vec-set (f64-vec-set (f64-vec-set
+                      (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 9 0.0)
+                        0 (v ps b)) 1 (v ps (fx+ b 1))) 2 (v ps (fx+ b 2)))
+                      3 (v ps (fx+ b 3))) 4 (v ps (fx+ b 4))) 5 (v ps (fx+ b 5)))
+                    6 (v ps (fx+ b 6))) 7 (v ps (fx+ b 7))) 8 (v ps (fx+ b 8))))
+             (tr (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 3 0.0)
+                   0 (v ps (fx+ b 9))) 1 (v ps (fx+ b 10))) 2 (v ps (fx+ b 11)))))
+        (match (pn/mvg-pose rot tr)
+          ((r/Err _) (repack-poses ps (fx+ i 1) n out))
+          ((r/Ok q) (repack-poses ps (fx+ i 1) n (put out i q)))))))
+
+  ;; Records component-wise pixel RMSE and materializes final public MvgPose vector.
+  (def- finish ((p Problem) (orig (vec pn/MvgPose)) (s Iterate) (before f64) (iter i64) (yes i64)) -> MvgBaResult
+    (let* ((n (f64 (len (problem-pixels p))))
+           (nc (problem-ncam-all p))
+           (poses (if (fx= yes 0) orig (repack-poses (iterate-poses s) 0 nc (vec-make nc (at orig 0))))))
+      (make-mvgbaresult poses (iterate-points s) (f64sqrt (f64/ before n))
+        (f64sqrt (f64/ (iterate-raw s) n)) iter yes)))
+
+  ;; Builds sparse normals only at accepted iterates, never after rejected LM trials.
+  (def- optimize ((p Problem) (orig (vec pn/MvgPose)) (s Iterate) (before f64) (mu f64)
+                  (i i64) (yes i64) (n i64)) -> MvgBaResult
+    (if (or (fx>= i n) (f64<= (iterate-cost s) 1.0e-30)) (finish p orig s before i yes)
+      (let ((c (problem-ncam p)) (pt (problem-npt p)) (m (problem-nobs p)))
+        (match (assemble p (iterate-poses s) (iterate-points s) 0 m
+                 (f64-vec-make (fx* c 36) 0.0) (f64-vec-make (fx* pt 9) 0.0)
+                 (f64-vec-make (fx* c 6) 0.0) (f64-vec-make (fx* pt 3) 0.0)
+                 (f64-vec-make (fx* m 18) 0.0))
+          ((r/None) (finish p orig s before i yes))
+          ((r/Some q) (retry p orig s before mu i yes n q))))))
+
+  ;; Increases damping on rejected/infeasible trials and decreases it on a real objective improvement.
+  (def- retry ((p Problem) (orig (vec pn/MvgPose)) (s Iterate) (before f64) (mu f64)
+               (i i64) (yes i64) (n i64) (q Normal)) -> MvgBaResult
+    (if (or (fx>= i n) (f64> mu 1.0e12)) (finish p orig s before i yes)
+      (let ((j (fx+ i 1)) (up (f64* mu 8.0)))
+        (match (solve p q mu)
+          ((r/None) (retry p orig s before up j yes n q))
+          ((r/Some d)
+           (match (trial p s d)
+             ((r/None) (retry p orig s before up j yes n q))
+             ((r/Some s1)
+              (cond
+                ((f64< (iterate-cost s1) (iterate-cost s))
+                 (optimize p orig s1 before (if (f64> mu 4.0e-15) (f64* mu 0.25) 1.0e-15) j (fx+ yes 1) n))
+                ((f64<= (f64+ (f64-vec-dot (car d) (car d)) (f64-vec-dot (cdr d) (cdr d))) 1.0e-32)
+                 (finish p orig s before j yes))
+                (t (retry p orig s before up j yes n q))))))))))
+
+  ;; Adjusts camera and landmark estimates jointly; a visible finite initial scene is required.
+  (def (mvg-bundle-adjust a b c l) ((ks (vec a)) (ps (vec b)) (x f64-vec) (ix i64-vec) (xy f64-vec) (policy c) (lim l))
+    -> (r/Result MvgBaResult str)
+    (if (not (options? policy)) (r/Err "mvg: malformed bundle adjustment policy")
+      (let (((op MvgBaOptions) (narrow policy)))
+        (if (not (and (preflight? (len ks) (len ps) x ix xy op lim) (cameras? ks 0) (poses? ps 0)))
+          (r/Err "mvg: invalid bundle observations, calibration, pose, or limits")
+          (let* (((poses (vec pn/MvgPose)) (narrow ps))
+                 (nc-all (len poses)) (off (if (mvgbaoptions-fix-first op) 1 0)) (nc (fx- nc-all off))
+                 (npt (fx/ (len x) 3)) (m (fx/ (len xy) 2)) (n (mvgbaoptions-steps op))
+                 (loss-sym (mvgbaoptions-loss op))
+                 (lmode (cond ((eq loss-sym 'l2) 0) ((eq loss-sym 'huber) 1) (t 2)))
+                 (sc (mvgbaoptions-scale op)) (anc (mvgbaoptions-anchor op))
+                 (ap (if (and (fixnump anc) (fx>= anc 0)) (fx/ anc 3) -1))
+                 (aa (if (and (fixnump anc) (fx>= anc 0)) (fxmod anc 3) -1))
+                 (cams (unpack-cams ks 0 nc-all (f64-vec-make (fx* nc-all 9) 0.0)))
+                 (pflat (unpack-poses poses 0 nc-all (f64-vec-make (fx* nc-all 12) 0.0)))
+                 (adj (build-adj ix off 0 m (i32-vec-make m 0) (i32-vec-make m 0) (i32-vec-make m 0)
+                        (i32-vec-make npt -1) (i32-vec-make m -1)))
+                 (cap0 (ep/mvg-lane-cap lim)) (cap (if (fixnump cap0) (fx+ cap0 0) 0))
+                 (prs (build-pairs (at adj 1) (at adj 2) (at adj 3) (at adj 4) nc m cap))
+                 (prob (make-problem cams (at adj 0) (at adj 1) (at adj 2) (at adj 3) (at adj 4)
+                         (at prs 1) (at prs 2) (at prs 3) (at prs 0)
+                         xy off nc-all nc npt m lmode sc (sq sc) ap aa)))
+            (bind (raw0 cost0) (evaluate cams (at adj 0) (at adj 2) xy pflat x lmode sc (sq sc) 0 m 0.0 0.0)
+              (if (and (fixnump n) (finite-m raw0) (finite-m cost0))
+                (r/Ok (optimize prob poses (make-iterate pflat x raw0 cost0) raw0 (mvgbaoptions-damping op) 0 0 (fx+ n 0)))
+                (r/Err "mvg: initial scene has nonpositive depth or overflow")))))))))

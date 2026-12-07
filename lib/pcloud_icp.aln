@@ -1,0 +1,500 @@
+;;; Pure weighted rigid alignment and local point-cloud registration in SE(3).
+(module pcloud_icp
+  (import result :as r)
+  (import pcloud_kdtree :as kd)
+  (import ml.math_pure :as math)
+  (export pcloud-kabsch pcloud-icp-point pcloud-icp-plane pcloud-identity pcloud-transform
+    pcloud-symmetric-3 pcloud-solve-3)
+
+  ;; This row-major pose layout stores the translation in the last three lanes.
+  (def pcloud-identity () -> f64-vec
+    (f64-vec-from-list (list 1.0 0.0 0.0 0.0 1.0 0.0 0.0 0.0 1.0 0.0 0.0 0.0)))
+
+  ;; Keeps small, audited arithmetic expressions in binary64 scalar order.
+  (defmacro v (a i) `(f64-vec-ref ,a ,i))
+
+  ;; Squaring a scalar evaluates its expression once.
+  (defmacro sq (a) `(let ((x# ,a)) (f64* x# x#)))
+
+  ;; Absolute magnitude for numerical comparisons (inline form for loops that must stay call-free).
+  (defmacro abs-m (x) `(let ((x# ,x)) (if (f64< x# 0.0) (f64- 0.0 x#) x#)))
+
+  ;; Absolute magnitude for numerical comparisons.
+  (def- absf ((x f64)) -> f64 (abs-m x))
+
+  ;; Accepts validated scalars without allocating an intermediate vector.
+  (def- dot3 ((a f64) (b f64) (c f64) (x f64) (y f64) (z f64)) -> f64
+    (f64+ (f64+ (f64* a x) (f64* b y)) (f64* c z)))
+
+  ;; Row application shared by transformation, composition, and alignment.
+  (def- rot ((a f64-vec) (i i64) (x f64) (y f64) (z f64)) -> f64
+    (dot3 (v a i) (v a (fx+ i 1)) (v a (fx+ i 2)) x y z))
+
+  ;; Checks all entries of RR^T rather than accepting individual unit-length rows.
+  (def- orthogonal? ((a f64-vec) (i i64) (j i64)) -> bool
+    (cond ((fx= i 9) t) ((fx> j i) (orthogonal? a (fx+ i 3) 0))
+          (t (and (f64< (absf (f64- (rot a i (v a j) (v a (fx+ j 1)) (v a (fx+ j 2)))
+                                      (if (fx= i j) 1.0 0.0))) 1.0e-12)
+                  (orthogonal? a i (fx+ j 3))))))
+
+  ;; Computes a three-by-three determinant by the first row.
+  (def- det ((a f64-vec)) -> f64
+    (rot a 0 (f64- (f64* (v a 4) (v a 8)) (f64* (v a 5) (v a 7)))
+             (f64- (f64* (v a 5) (v a 6)) (f64* (v a 3) (v a 8)))
+             (f64- (f64* (v a 3) (v a 7)) (f64* (v a 4) (v a 6)))))
+
+  ;; Validates the pose shape, orientation, and representable translation.
+  (def- pose? ((a f64-vec)) -> bool
+    (and (fx= (len a) 12) (orthogonal? a 0 0) (f64< (absf (f64- (det a) 1.0)) 1.0e-12)
+         (kd/pcloud-coordinate? (v a 9)) (kd/pcloud-coordinate? (v a 10)) (kd/pcloud-coordinate? (v a 11))))
+
+  ;; Applies one pose directly to packed input; checks the coordinate envelope before yielding.
+  (def- transform-loop ((a f64-vec) (p f64-vec) (i i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i (len p)) out
+      (let* ((j (fx+ i 1)) (k (fx+ i 2)) (x (v p i)) (y (v p j)) (z (v p k))
+             (u (f64+ (rot a 0 x y z) (v a 9))) (w (f64+ (rot a 3 x y z) (v a 10)))
+             (q (f64+ (rot a 6 x y z) (v a 11))))
+        (if (and (kd/pcloud-coordinate? u) (kd/pcloud-coordinate? w) (kd/pcloud-coordinate? q))
+          (transform-loop a p (fx+ i 3) (put (put (put out i u) j w) k q)) (f64-vec-make 0 0.0)))))
+
+  ;; Applies a proper rigid transform to a validated nonempty cloud.
+  (def (pcloud-transform a) ((pose f64-vec) (p f64-vec) (l a)) -> (r/Result f64-vec str)
+    (if (not (and (pose? pose) (kd/pcloud-cloud? p l))) (r/Err "pcloud: invalid pose or cloud")
+      (let ((x (transform-loop pose p 0 (f64-vec-make (len p) 0.0))))
+        (if (fx= (len x) 0) (r/Err "pcloud: transformed cloud outside coordinate range") (r/Ok x)))))
+
+  ;; Largest absolute lane, or a negative sentinel for a nonfinite matrix.
+  (def- maxabs ((a f64-vec) (i i64) (mx f64)) -> f64
+    (if (fx= i (len a)) mx
+      (let ((x (absf (v a i))))
+        (if (kd/pcloud-finite? x) (maxabs a (fx+ i 1) (if (f64> x mx) x mx)) -1.0))))
+
+  ;; Copies a scaled n-square matrix and initializes the trailing eigenvector identity.
+  (def- jac-init ((a f64-vec) (out !f64-vec) (n i64) (i i64) (nn i64) (scale f64)) -> !f64-vec
+    (cond ((fx< i nn) (jac-init a (put out i (if (f64= scale 0.0) 0.0 (f64/ (v a i) scale))) n (fx+ i 1) nn scale))
+          ((fx< i (fx* nn 2))
+           (jac-init a (put out i (if (fx= (fxmod (fx- i nn) (fx+ n 1)) 0) 1.0 0.0)) n (fx+ i 1) nn scale))
+          (t out)))
+
+  ;; Applies the orthogonal similarity on off-diagonal entries and accumulates eigenvectors.
+  (def- jac-rows ((a !f64-vec) (n i64) (i i64) (j i64) (k i64) (s f64) (c f64)) -> !f64-vec
+    (if (fx= k n) a
+      (let* ((base (fx* k n)) (nn (fx* n n)) (ki (fx+ base i)) (kj (fx+ base j))
+             (ei (fx+ nn ki)) (ej (fx+ nn kj)) (u (v a ei)) (w (v a ej))
+             (x (v a ki)) (y (v a kj))
+             ((b !f64-vec) (put (put a ei (f64- (f64* c u) (f64* s w))) ej (f64+ (f64* s u) (f64* c w)))))
+        (if (or (fx= k i) (fx= k j)) (jac-rows b n i j (fx+ k 1) s c)
+          (let ((xx (f64- (f64* c x) (f64* s y))) (yy (f64+ (f64* s x) (f64* c y))))
+            (jac-rows (put (put (put (put b ki xx) kj yy) (fx+ (fx* i n) k) xx) (fx+ (fx* j n) k) yy)
+              n i j (fx+ k 1) s c))))))
+
+  ;; Diagonalizes a scaled symmetric matrix by cyclic Jacobi sweeps with a stable tangent.
+  (def- jacobi ((a !f64-vec) (n i64) (i i64) (j i64) (rounds i64) (changed bool)) -> f64-vec
+    (cond ((fx>= i (fx- n 1))
+           (if (and changed (fx> rounds 1)) (jacobi a n 0 1 (fx- rounds 1) nil) a))
+          ((fx= j n) (jacobi a n (fx+ i 1) (fx+ i 2) rounds changed))
+          (t (let* ((ij (fx+ (fx* i n) j)) (x (v a ij)))
+               (if (f64< (absf x) 1.0e-17) (jacobi a n i (fx+ j 1) rounds changed)
+                 (let* ((ii (fx* i (fx+ n 1))) (jj (fx* j (fx+ n 1))) (u (v a ii)) (w (v a jj))
+                        (d (f64* 0.5 (f64- w u))) (mag (f64+ (absf d) (f64sqrt (f64+ (sq d) (sq x)))))
+                        (tan (f64/ (if (f64< d 0.0) (f64- 0.0 x) x) mag))
+                        (c (f64/ 1.0 (f64sqrt (f64+ 1.0 (sq tan))))) (s (f64* c tan)) (tshift (f64* tan x))
+                        ((b !f64-vec) (put (put (put (put a ii (f64- u tshift)) jj (f64+ w tshift)) ij 0.0)
+                                           (fx+ (fx* j n) i) 0.0)))
+                   (jacobi (jac-rows b n i j 0 s c) n i (fx+ j 1) rounds t)))))))
+
+  ;; Rotates eigenvector row lanes base + i and base + j by (c, s), exactly as one jac-rows row step.
+  (defmacro eig-rot (b base i j s c)
+    `(let* (((b# !f64-vec) ,b) (ei# (fx+ ,base ,i)) (ej# (fx+ ,base ,j)) (u# (v b# ei#)) (w# (v b# ej#)))
+       (put (put b# ei# (f64- (f64* ,c u#) (f64* ,s w#))) ej# (f64+ (f64* ,s u#) (f64* ,c w#)))))
+
+  ;; jacobi specialized to n = 3: each rotation updates the three eigenvector rows and the remaining index m inline
+  ;; (the lanes jac-rows writes, from the same operands), so the sweep makes no call and gives the same bits.
+  (def- jacobi3 ((a !f64-vec) (i i64) (j i64) (rounds i64) (changed bool)) -> f64-vec
+    (cond ((fx>= i 2) (if (and changed (fx> rounds 1)) (jacobi3 a 0 1 (fx- rounds 1) nil) a))
+          ((fx= j 3) (jacobi3 a (fx+ i 1) (fx+ i 2) rounds changed))
+          (t (let* ((ij (fx+ (fx* i 3) j)) (x (v a ij)))
+               (if (f64< (abs-m x) 1.0e-17) (jacobi3 a i (fx+ j 1) rounds changed)
+                 (let* ((ii (fx* i 4)) (jj (fx* j 4)) (u (v a ii)) (w (v a jj))
+                        (d (f64* 0.5 (f64- w u))) (mag (f64+ (abs-m d) (f64sqrt (f64+ (sq d) (sq x)))))
+                        (tan (f64/ (if (f64< d 0.0) (f64- 0.0 x) x) mag))
+                        (c (f64/ 1.0 (f64sqrt (f64+ 1.0 (sq tan))))) (s (f64* c tan)) (tshift (f64* tan x))
+                        ((b !f64-vec) (put (put (put (put a ii (f64- u tshift)) jj (f64+ w tshift)) ij 0.0)
+                                           (fx+ (fx* j 3) i) 0.0))
+                        ((e !f64-vec) (eig-rot (eig-rot (eig-rot b 9 i j s c) 12 i j s c) 15 i j s c))
+                        (m (fx- (fx- 3 i) j)) (mi (fx+ (fx* m 3) i)) (mj (fx+ (fx* m 3) j))
+                        (x2 (v e mi)) (y2 (v e mj))
+                        (xx (f64- (f64* c x2) (f64* s y2))) (yy (f64+ (f64* s x2) (f64* c y2))))
+                   (jacobi3 (put (put (put (put e mi xx) mj yy) (fx+ (fx* i 3) m) xx) (fx+ (fx* j 3) m) yy)
+                            i (fx+ j 1) rounds t)))))))
+
+  ;; Returns scaled eigenvalues on the diagonal and column eigenvectors after the matrix.
+  (def pcloud-symmetric-3 ((a f64-vec)) -> (r/Result f64-vec str)
+    (if (and (fx= (len a) 9) (f64= (v a 1) (v a 3)) (f64= (v a 2) (v a 6)) (f64= (v a 5) (v a 7)))
+      (let ((scale (maxabs a 0 0.0)))
+        (if (f64< scale 0.0) (r/Err "pcloud: nonfinite symmetric matrix")
+          (r/Ok (jacobi3 (jac-init a (f64-vec-make 18 0.0) 3 0 9 scale) 0 1 24 nil))))
+      (r/Err "pcloud: expected a symmetric 3x3 matrix")))
+
+  ;; Finds the largest eigenvalue, keeping the first index on equality.
+  (def- largest ((a f64-vec) (i i64) (best i64)) -> i64
+    (if (fx= i 4) best (largest a (fx+ i 1) (if (f64> (v a (fx* i 5)) (v a (fx* best 5))) i best))))
+
+  ;; Converts a normalized scalar-first quaternion into a proper rotation.
+  (def- quaternion ((w f64) (x f64) (y f64) (z f64)) -> f64-vec
+    (let* ((n (dot3 w x y w x y)) (s (f64/ 2.0 (f64+ n (sq z))))
+           (xx (f64* s (sq x))) (yy (f64* s (sq y))) (zz (f64* s (sq z)))
+           (xy (f64* s (f64* x y))) (xz (f64* s (f64* x z))) (yz (f64* s (f64* y z)))
+           (wx (f64* s (f64* w x))) (wy (f64* s (f64* w y))) (wz (f64* s (f64* w z))))
+      (f64-vec-from-list (list (f64- 1.0 (f64+ yy zz)) (f64- xy wz) (f64+ xz wy)
+        (f64+ xy wz) (f64- 1.0 (f64+ xx zz)) (f64- yz wx) (f64- xz wy) (f64+ yz wx)
+        (f64- 1.0 (f64+ xx yy)) 0.0 0.0 0.0))))
+
+  ;; Packs Horn's symmetric Davenport matrix from the centered source-target cross moment.
+  (def- horn ((s f64-vec)) -> f64-vec
+    (let* ((xx (v s 0)) (yy (v s 4)) (zz (v s 8)) (trace (f64+ (f64+ xx yy) zz))
+           (a (f64- (v s 5) (v s 7))) (b (f64- (v s 6) (v s 2))) (c (f64- (v s 1) (v s 3)))
+           (d (f64+ (v s 1) (v s 3))) (e (f64+ (v s 2) (v s 6))) (f (f64+ (v s 5) (v s 7)))
+           (h (f64-vec-from-list (list trace a b c a (f64- (f64* 2.0 xx) trace) d e
+                b d (f64- (f64* 2.0 yy) trace) f c e f (f64- (f64* 2.0 zz) trace))))
+           (j (jacobi (jac-init h (f64-vec-make 32 0.0) 4 0 16 (maxabs h 0 0.0)) 4 0 1 32 nil))
+           (k (fx+ 16 (largest j 1 0))))
+      (quaternion (v j k) (v j (fx+ k 4)) (v j (fx+ k 8)) (v j (fx+ k 12)))))
+
+  ;; Certifies finite nonnegative weight lanes and finds the normalization scale.
+  (def- weight-scale ((w f64-vec) (i i64) (mx f64)) -> f64
+    (if (fx= i (len w)) mx
+      (let ((x (v w i)))
+        (if (or (f64< x 0.0) (not (kd/pcloud-finite? x))) -1.0
+          (weight-scale w (fx+ i 1) (if (f64> x mx) x mx))))))
+
+  ;; Empty weights mean unit mass; nonempty weights are normalized before accumulation.
+  (def- weight ((w f64-vec) (i i64) (s f64)) -> f64
+    (if (fx= (len w) 0) 1.0 (f64/ (v w i) s)))
+
+  ;; Accumulates both weighted centers in fixed source order.
+  (def- centers ((p f64-vec) (q f64-vec) (w f64-vec) (s f64) (i i64) (j i64) (sum f64)
+                 (ax f64) (ay f64) (az f64) (bx f64) (by f64) (bz f64)) -> f64-vec
+    (if (fx= i (len p)) (f64-vec-from-list (list (f64/ ax sum) (f64/ ay sum) (f64/ az sum)
+      (f64/ bx sum) (f64/ by sum) (f64/ bz sum)))
+      (let* ((ww (weight w j s)) (b (fx+ i 1)) (c (fx+ i 2)))
+        (centers p q w s (fx+ i 3) (fx+ j 1) (f64+ sum ww)
+          (f64+ ax (f64* ww (v p i))) (f64+ ay (f64* ww (v p b))) (f64+ az (f64* ww (v p c)))
+          (f64+ bx (f64* ww (v q i))) (f64+ by (f64* ww (v q b))) (f64+ bz (f64* ww (v q c)))))))
+
+  ;; Adds one row of the weighted cross covariance.
+  (def- cross-row ((a !f64-vec) (i i64) (x f64) (y f64) (z f64) (s f64)) -> !f64-vec
+    (let* ((j (fx+ i 1)) (k (fx+ i 2)) (u (f64+ (v a i) (f64* s x)))
+           (v0 (f64+ (v a j) (f64* s y))) (w (f64+ (v a k) (f64* s z))))
+      (put (put (put a i u) j v0) k w)))
+
+  ;; Bounds a centered triple without squaring quantities in the original units.
+  (def- max3 ((x f64) (y f64) (z f64)) -> f64
+    (let* ((a (absf x)) (b (absf y)) (c (absf z)) (m (if (f64> a b) a b)))
+      (if (f64> m c) m c)))
+
+  ;; Finds the scale of the weighted support, excluding points with no numerical mass.
+  (def- centered-scale ((p f64-vec) (w f64-vec) (s f64) (c f64-vec) (base i64) (i i64) (j i64) (mx f64)) -> f64
+    (if (fx= i (len p)) mx
+      (let ((d (if (f64= (weight w j s) 0.0) 0.0
+                 (max3 (f64- (v p i) (v c base)) (f64- (v p (fx+ i 1)) (v c (fx+ base 1)))
+                   (f64- (v p (fx+ i 2)) (v c (fx+ base 2)))))))
+        (centered-scale p w s c base (fx+ i 3) (fx+ j 1) (if (f64> d mx) d mx)))))
+
+  ;; Forms the dimensionless cross moment without underflowing tiny coordinate products.
+  (def- cross-moment ((p f64-vec) (q f64-vec) (w f64-vec) (s f64) (c f64-vec) (ps f64) (qs f64) (i i64) (j i64)
+                      (a !f64-vec)) -> f64-vec
+    (if (fx= i (len p)) a
+      (let ((ww (weight w j s)))
+        (if (f64= ww 0.0) (cross-moment p q w s c ps qs (fx+ i 3) (fx+ j 1) a)
+          (let* ((b (fx+ i 1)) (e (fx+ i 2))
+                 (x (f64/ (f64- (v q i) (v c 3)) qs)) (y (f64/ (f64- (v q b) (v c 4)) qs))
+                 (z (f64/ (f64- (v q e) (v c 5)) qs)))
+            (cross-moment p q w s c ps qs (fx+ i 3) (fx+ j 1)
+              (cross-row (cross-row (cross-row a 0 x y z (f64* ww (f64/ (f64- (v p i) (v c 0)) ps)))
+                3 x y z (f64* ww (f64/ (f64- (v p b) (v c 1)) ps)))
+                6 x y z (f64* ww (f64/ (f64- (v p e) (v c 2)) ps)))))))))
+
+  ;; Offsets the rotated source center by the target center.
+  (def- align ((p f64-vec) (q f64-vec) (w f64-vec) (s f64)) -> f64-vec
+    (let* ((c (centers p q w s 0 0 0.0 0.0 0.0 0.0 0.0 0.0 0.0))
+           (ps (centered-scale p w s c 0 0 0 0.0)) (qs (centered-scale q w s c 3 0 0 0.0))
+           (a (if (and (f64> ps 0.0) (f64> qs 0.0)) (horn (cross-moment p q w s c ps qs 0 0 (f64-vec-make 9 0.0)))
+                (pcloud-identity)))
+           (x (v c 0)) (y (v c 1)) (z (v c 2)))
+      (put (put (put a 9 (f64- (v c 3) (rot a 0 x y z))) 10 (f64- (v c 4) (rot a 3 x y z)))
+        11 (f64- (v c 5) (rot a 6 x y z)))))
+
+  ;; Solves weighted SO(3) Procrustes; a rank-deficient optimum is deterministic, not necessarily unique.
+  (def (pcloud-kabsch a) ((p f64-vec) (q f64-vec) (w f64-vec) (l a)) -> (r/Result f64-vec str)
+    (let ((cap (kd/pcloud-lane-limit l)))
+      (if (not (and (kd/pcloud-int? cap 32 33554432) (fx= (len p) (len q))
+                    (or (fx= (len w) 0) (fx= (len w) (fx/ (len p) 3)))
+                    (kd/pcloud-cloud? p l) (kd/pcloud-cloud? q l))) (r/Err "pcloud: invalid alignment input")
+        (let ((s (if (fx= (len w) 0) 1.0 (weight-scale w 0 0.0))))
+          (if (not (f64> s 0.0)) (r/Err "pcloud: invalid alignment weights ignored all points")
+            (let ((a (align p q w s)))
+              (if (pose? a) (r/Ok a) (r/Err "pcloud: alignment outside pose range"))))))))
+
+  ;; Finds the row with the largest pivot magnitude in the current column.
+  (def- pivot ((a &f64-vec) (stride i64) (j i64) (i i64) (n i64) (best i64) (mag f64)) -> (values i64 f64)
+    (if (fx= i n) (values best mag)
+      (let ((x (absf (v a (fx+ (fx* i stride) j)))))
+        (if (f64> x mag) (pivot a stride j (fx+ i 1) n i x) (pivot a stride j (fx+ i 1) n best mag)))))
+
+  ;; Swaps only the unsolved suffix of two augmented rows.
+  (def- swap-row ((a !f64-vec) (i i64) (j i64) (k i64) (n i64)) -> !f64-vec
+    (if (or (fx= i j) (fx> k n)) a
+      (let* ((x (fx+ i k)) (y (fx+ j k)) (u (v a x)) (w (v a y)))
+        (swap-row (put (put a x w) y u) i j (fx+ k 1) n))))
+
+  ;; Updates one row of the Schur complement, including the right-hand side.
+  (def- eliminate-row ((a !f64-vec) (i i64) (j i64) (k i64) (n i64) (scale f64)) -> !f64-vec
+    (if (fx> k n) a
+      (let* ((ix (fx+ i k)) (x (f64- (v a ix) (f64* scale (v a (fx+ j k))))))
+        (eliminate-row (put a ix x) i j (fx+ k 1) n scale))))
+
+  ;; Eliminates the rows below a pivot without a dense temporary.
+  (def- eliminate ((a !f64-vec) (i i64) (j i64) (base i64) (n i64) (d f64)) -> !f64-vec
+    (if (fx= i n) a
+      (let* ((off (fx* i (fx+ n 1))) (s (f64/ (v a (fx+ off j)) d)))
+        (eliminate (eliminate-row a off base (fx+ j 1) n s) (fx+ i 1) j base n d))))
+
+  ;; Dot product of the known suffix in back substitution.
+  (def- back-dot ((a f64-vec) (x &f64-vec) (base i64) (k i64) (n i64) (rhs f64)) -> f64
+    (if (fx= k n) rhs (back-dot a x base (fx+ k 1) n (f64- rhs (f64* (v a (fx+ base k)) (v x k))))))
+
+  ;; Checks solutions before returning, including overflow on extreme ill-conditioned cases.
+  (def- back ((a f64-vec) (x !f64-vec) (i i64) (n i64)) -> f64-vec
+    (if (fx< i 0) x
+      (let* ((base (fx* i (fx+ n 1))) (rhs (back-dot a x base (fx+ i 1) n (v a (fx+ base n))))
+             (z (f64/ rhs (v a (fx+ base i)))))
+        (if (kd/pcloud-finite? z) (back a (put x i z) (fx- i 1) n) (f64-vec-make 0 0.0)))))
+
+  ;; Gaussian elimination with partial pivoting; scale is the size of the original coefficients.
+  (def- solve ((a !f64-vec) (n i64) (j i64) (scale f64)) -> f64-vec
+    (if (fx= j n) (back a (f64-vec-make n 0.0) (fx- n 1) n)
+      (let* ((s (fx+ n 1)) (base (fx* j s)))
+        (bind ((best i64) (mag f64)) (pivot a s j j n j 0.0)
+          (if (not (f64> mag (f64* 1.0e-14 scale))) (f64-vec-make 0 0.0)
+            (let* (((b !f64-vec) (swap-row a base (fx* best s) j n)) (d (v b (fx+ base j))) (next (fx+ j 1)))
+              (solve (eliminate b next j base n d) n next scale)))))))
+
+  ;; Validates all 12 lanes but measures rank relative to the coefficients alone.
+  (def- coefficient-scale ((a f64-vec) (i i64) (mx f64)) -> f64
+    (if (fx= i 12) mx
+      (let* ((x (absf (v a i))) (scale? (not (fx= (fxmod i 4) 3))))
+        (if (kd/pcloud-finite? x) (coefficient-scale a (fx+ i 1) (if (and scale? (f64> x mx)) x mx)) -1.0))))
+
+  ;; Validates a fixed 3x4 augmented system and solves it for sphere fitting.
+  (def pcloud-solve-3 ((a f64-vec)) -> (r/Result f64-vec str)
+    (let ((s (if (fx= (len a) 12) (coefficient-scale a 0 0.0) -1.0)))
+      (if (not (f64> s 0.0)) (r/Err "pcloud: invalid 3x4 system")
+        (let ((out (solve (copy-matrix a 0 (f64-vec-make 12 0.0)) 3 0 s)))
+          (if (fx= (len out) 3) (r/Ok out) (r/Err "pcloud: singular 3x4 system"))))))
+
+  ;; Copies a caller's shared matrix into scratch before elimination.
+  (def- copy-matrix ((a f64-vec) (i i64) (out !f64-vec)) -> !f64-vec
+    (if (fx= i (len a)) out (copy-matrix a (fx+ i 1) (put out i (v a i)))))
+
+  ;; Controls a registration loop after validating all user inputs.
+  (struct Plan (target f64-vec) (normals f64-vec) (tree kd/PcloudTree) (radius2 f64) (loss sym)
+               (scale f64) (tol f64) (steps i64))
+
+  ;; Holds the pose, update count, weighted post-fit RMS and convergence status.
+  (type Registration (tuple f64-vec int f64 bool))
+
+  ;; Evaluates least-squares, Huber or Tukey influence as an IRLS weight.
+  (def- robust ((e f64) (scale f64) (loss sym)) -> f64
+    (cond
+      ((or (eq loss 'none) (f64= e 0.0)) 1.0)
+      ((eq loss 'huber) (if (f64< e scale) 1.0 (f64/ scale e)))
+      ((f64< e scale) (sq (f64- 1.0 (sq (f64/ e scale)))))
+      (t 0.0)))
+
+  ;; Maps exact packed neighbor indices back to checked XYZ offsets.
+  (def- match-offset ((hits f64-vec) (i i64)) -> i64
+    (let ((x (f64->int (v hits (fx+ (fx* i 2) 1))))) (if (fixnump x) (fx* x 3) 0)))
+
+  ;; Gathers matched targets and robust weights for the Horn update.
+  (def- point-pairs ((q f64-vec) (hits f64-vec) (plan Plan) (i i64) (j i64) (out !f64-vec) (w !f64-vec)
+                     (count i64) (mass f64) (err f64)) -> (values f64-vec f64-vec i64 f64 f64)
+    (if (fx= j (len out)) (values out w count mass err)
+      (let* ((off (match-offset hits i)) (dd (v hits (fx* i 2)))
+             (weight (if (f64> dd (plan-radius2 plan)) 0.0 (robust (f64sqrt dd) (plan-scale plan) (plan-loss plan)))))
+        (point-pairs q hits plan (fx+ i 1) (fx+ j 3)
+          (put (put (put out j (v q off)) (fx+ j 1) (v q (fx+ off 1))) (fx+ j 2) (v q (fx+ off 2))) (put w i weight)
+          (if (f64> weight 0.0) (fx+ count 1) count) (f64+ mass weight) (f64+ err (f64* weight dd))))))
+
+  ;; Adds J^T W [J|-r] to the full six-by-seven augmented system.
+  (def- plane-row ((a !f64-vec) (j &f64-vec) (w f64) (row i64) (col i64) (off i64)) -> !f64-vec
+    (cond ((fx= row 6) a)
+          ((fx= col 7) (plane-row a j w (fx+ row 1) 0 off))
+          (t (let ((x (f64+ (v a off) (f64* (f64* w (v j row)) (v j col)))))
+               (plane-row (put a off x) j w row (fx+ col 1) (fx+ off 1))))))
+
+  ;; Sets one rotational and translational Jacobian row in reusable affine scratch.
+  (def- jac-row ((a !f64-vec) (x f64) (y f64) (z f64) (nx f64) (ny f64) (nz f64) (res f64)) -> !f64-vec
+    (put (put (put (put (put (put (put a
+      0 (f64- (f64* y nz) (f64* z ny))) 1 (f64- (f64* z nx) (f64* x nz))) 2 (f64- (f64* x ny) (f64* y nx)))
+      3 nx) 4 ny) 5 nz) 6 res))
+
+  ;; Caches each robust weight and perpendicular residual, and centers accepted source samples.
+  (def- plane-metrics ((p f64-vec) (h f64-vec) (plan Plan) (i i64) (j i64) (rows !f64-vec)
+                       (count i64) (mass f64) (err f64) (cx f64) (cy f64) (cz f64))
+    -> (values f64-vec i64 f64 f64 f64 f64 f64)
+    (cond
+      ((fx= j (len p)) (values rows count mass err cx cy cz))
+      ((f64> (v h i) (plan-radius2 plan))
+       (plane-metrics p h plan (fx+ i 2) (fx+ j 3) rows count mass err cx cy cz))
+      (t
+       (let* ((q (plan-target plan)) (ns (plan-normals plan)) (off (match-offset h (fx/ i 2)))
+              (x (v p j)) (y (v p (fx+ j 1))) (z (v p (fx+ j 2)))
+              (res (dot3 (v ns off) (v ns (fx+ off 1)) (v ns (fx+ off 2))
+                       (f64- (v q off) x) (f64- (v q (fx+ off 1)) y) (f64- (v q (fx+ off 2)) z)))
+              (w (robust (absf res) (plan-scale plan) (plan-loss plan))))
+         (if (f64= w 0.0) (plane-metrics p h plan (fx+ i 2) (fx+ j 3) rows count mass err cx cy cz)
+           (let* ((next (f64+ mass w)) (u (f64/ w next)))
+             (plane-metrics p h plan (fx+ i 2) (fx+ j 3) (put (put rows i w) (fx+ i 1) res)
+               (fx+ count 1) next (f64+ err (f64* w (sq res)))
+               (f64+ cx (f64* u (f64- x cx))) (f64+ cy (f64* u (f64- y cy))) (f64+ cz (f64* u (f64- z cz))))))))))
+
+  ;; Recovers a length when a tiny centered point's squared norm would underflow.
+  (def- length3 ((x f64) (y f64) (z f64)) -> f64
+    (let ((d (dot3 x y z x y z)))
+      (if (f64> d 1.0e-300) (f64sqrt d)
+        (let ((s (max3 x y z)))
+          (if (f64= s 0.0) 0.0
+            (f64* s (f64sqrt (f64+ (f64+ (sq (f64/ x s)) (sq (f64/ y s))) (sq (f64/ z s))))))))))
+
+  ;; Gets a weighted length scale without enlarging coordinates or changing the IRLS weights.
+  (def- plane-radius ((p f64-vec) (rows f64-vec) (i i64) (j i64) (cx f64) (cy f64) (cz f64)
+                      (mass f64) (sum f64)) -> f64
+    (if (fx= j (len p))
+      (let ((r (f64/ sum mass))) (if (f64> r 1.0e-300) r 1.0e-300))
+      (let ((w (v rows i)))
+        (plane-radius p rows (fx+ i 2) (fx+ j 3) cx cy cz mass
+          (if (f64= w 0.0) sum (f64+ sum (f64* w (length3 (f64- (v p j) cx)
+            (f64- (v p (fx+ j 1)) cy) (f64- (v p (fx+ j 2)) cz)))))))))
+
+  ;; Accumulates conditioned Jacobians for [radius*rotation, translation] about the weighted center.
+  (def- plane-pairs ((p f64-vec) (h f64-vec) (rows f64-vec) (ns f64-vec) (i i64) (j i64)
+                     (cx f64) (cy f64) (cz f64) (radius f64) (a !f64-vec) (row !f64-vec)) -> !f64-vec
+    (if (fx= j (len p)) a
+      (let ((w (v rows i)))
+        (if (f64= w 0.0) (plane-pairs p h rows ns (fx+ i 2) (fx+ j 3) cx cy cz radius a row)
+          (let* ((off (match-offset h (fx/ i 2)))
+                 (x (f64/ (f64- (v p j) cx) radius)) (y (f64/ (f64- (v p (fx+ j 1)) cy) radius))
+                 (z (f64/ (f64- (v p (fx+ j 2)) cz) radius))
+                 ((jac !f64-vec) (jac-row row x y z (v ns off) (v ns (fx+ off 1)) (v ns (fx+ off 2)) (v rows (fx+ i 1))))
+                 ((acc !f64-vec) (plane-row a jac w 0 0 0)))
+            (plane-pairs p h rows ns (fx+ i 2) (fx+ j 3) cx cy cz radius acc jac))))))
+
+  ;; SE(3) exponential, using half-angle Rodrigues and the left Jacobian for translation.
+  (def- twist-exp ((u f64-vec)) -> f64-vec
+    (let* ((x (v u 0)) (y (v u 1)) (z (v u 2)) (th2 (dot3 x y z x y z)) (th (f64sqrt th2))
+           (q (if (f64< th 1.0e-4) (f64- 0.5 (f64/ th2 48.0)) (f64/ (math/sin (f64* th 0.5)) th)))
+           (b (f64* 2.0 (sq q)))
+           (c (if (f64< th 1.0e-3) (f64- (f64/ 1.0 6.0) (f64/ th2 120.0))
+                (f64/ (f64- 1.0 (f64/ (math/sin th) th)) th2)))
+           (a (quaternion (math/cos (f64* th 0.5)) (f64* q x) (f64* q y) (f64* q z)))
+           (u0 (v u 3)) (u1 (v u 4)) (u2 (v u 5))
+           (kx (f64- (f64* y u2) (f64* z u1))) (ky (f64- (f64* z u0) (f64* x u2))) (kz (f64- (f64* x u1) (f64* y u0))))
+      (put (put (put a 9 (f64+ (f64+ u0 (f64* b kx)) (f64* c (f64- (f64* y kz) (f64* z ky)))))
+             10 (f64+ (f64+ u1 (f64* b ky)) (f64* c (f64- (f64* z kx) (f64* x kz)))))
+        11 (f64+ (f64+ u2 (f64* b kz)) (f64* c (f64- (f64* x ky) (f64* y kx)))))))
+
+  ;; Multiplies two rigid transforms in row-major order.
+  (def- compose ((a f64-vec) (b f64-vec) (i i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i 12) out
+      (let ((x (if (fx< i 9)
+                   (let ((col (fxmod i 3))) (rot a (fx- i col) (v b col) (v b (fx+ col 3)) (v b (fx+ col 6))))
+                 (f64+ (rot a (fx* (fx- i 9) 3) (v b 9) (v b 10) (v b 11)) (v a i)))))
+        (compose a b (fx+ i 1) (put out i x)))))
+
+  ;; A coordinatewise small relative pose update is the explicit stopping condition.
+  (def- small-step? ((a f64-vec) (tol f64) (i i64)) -> bool
+    (or (fx= i 12) (and (not (f64> (absf (f64- (v a i) (if (or (fx= i 0) (fx= i 4) (fx= i 8)) 1.0 0.0))) tol))
+                      (small-step? a tol (fx+ i 1)))))
+
+  ;; Uses the normal-equation diagonal (not the RHS) as the scale for pivot rejection.
+  (def- diag-max ((a &f64-vec) (i i64) (mx f64)) -> f64
+    (if (fx= i 48) mx
+      (let ((x (absf (v a i)))) (diag-max a (fx+ i 8) (if (f64> x mx) x mx)))))
+
+  ;; Converts a centered increment back to world coordinates as t_local - (R-I)c.
+  (def- world-step ((a f64-vec) (x f64) (y f64) (z f64)) -> f64-vec
+    (put (put (put a 9 (f64- (v a 9) (dot3 (f64- (v a 0) 1.0) (v a 1) (v a 2) x y z)))
+      10 (f64- (v a 10) (dot3 (v a 3) (f64- (v a 4) 1.0) (v a 5) x y z)))
+      11 (f64- (v a 11) (dot3 (v a 6) (v a 7) (f64- (v a 8) 1.0) x y z))))
+
+  ;; Unscales the solved twist before exponentiation and rejects unrepresentable updates.
+  (def- plane-delta ((u f64-vec) (radius f64) (cx f64) (cy f64) (cz f64)) -> f64-vec
+    (if (not (and (fx= (len u) 6) (f64< (maxabs u 0 0.0) 1.0e101))) (f64-vec-make 0 0.0)
+      (let ((x (f64/ (v u 0) radius)) (y (f64/ (v u 1) radius)) (z (f64/ (v u 2) radius)))
+        (if (f64< (dot3 x y z x y z) 1.0e12)
+          (world-step (twist-exp (put (put (put u 0 x) 1 y) 2 z)) cx cy cz)
+          (f64-vec-make 0 0.0)))))
+
+  ;; Uses the final residual evaluation without constructing or solving a Jacobian.
+  (def- plane-step ((p f64-vec) (h f64-vec) (plan Plan) (final bool)) -> (values f64-vec f64)
+    (bind ((rows f64-vec) (n i64) (mass f64) (err f64) (cx f64) (cy f64) (cz f64))
+        (plane-metrics p h plan 0 0 (f64-vec-make (len h) 0.0) 0 0.0 0.0 0.0 0.0 0.0)
+      (cond ((fx< n 6) (values (f64-vec-make 0 0.0) -1.0))
+            (final (values (pcloud-identity) (f64sqrt (f64/ err mass))))
+            (t (let* ((r (plane-radius p rows 0 0 cx cy cz mass 0.0))
+                      ((a !f64-vec) (plane-pairs p h rows (plan-normals plan) 0 0 cx cy cz r
+                                       (f64-vec-make 42 0.0) (f64-vec-make 7 0.0)))
+                      (s (diag-max a 0 0.0)) (u (solve a 6 0 s)))
+                 (values (plane-delta u r cx cy cz) (f64sqrt (f64/ err mass))))))))
+
+  ;; Updates one robust point or plane linearization; the final evaluation keeps the pose unchanged.
+  (def- step ((p f64-vec) (h f64-vec) (plan Plan) (final bool)) -> (values f64-vec f64)
+    (if (not (fx= (len (plan-normals plan)) 0)) (plane-step p h plan final)
+      (bind ((q f64-vec) (w f64-vec) (n i64) (mass f64) (err f64))
+          (point-pairs (plan-target plan) h plan 0 0 (f64-vec-make (len p) 0.0) (f64-vec-make (fx/ (len p) 3) 0.0) 0 0.0 0.0)
+        (if (fx< n 3) (values (f64-vec-make 0 0.0) -1.0)
+          (values (if final (pcloud-identity) (align p q w (weight-scale w 0 0.0))) (f64sqrt (f64/ err mass)))))))
+
+  ;; Forms fresh nearest neighbors at each iteration, including the returned pose's final RMS.
+  (def- (iterate a) ((p f64-vec) (pose f64-vec) (plan Plan) (l a) (i i64) (done bool)) -> (r/Result Registration str)
+    (let ((moved (transform-loop pose p 0 (f64-vec-make (len p) 0.0))) (final (or done (fx= i (plan-steps plan)))))
+      (match (kd/pcloud-kdtree-knn-batch (plan-tree plan) moved 1 l)
+        ((r/Err e) (r/Err e))
+        ((r/Ok h) (bind ((delta f64-vec) (rms f64)) (step moved h plan final)
+          (cond ((not (and (pose? delta) (kd/pcloud-finite? rms))) (r/Err "pcloud: insufficient or degenerate ICP correspondences"))
+                (final (r/Ok (vec pose i rms done)))
+                (t (let ((next (compose delta pose 0 (f64-vec-make 12 0.0))))
+                     (if (pose? next) (iterate p next plan l (fx+ i 1) (and (f64> (plan-tol plan) 0.0) (small-step? delta (plan-tol plan) 0)))
+                       (r/Err "pcloud: ICP pose outside representable range"))))))))))
+
+  ;; Requires unit normals so the perpendicular residual and robust scale share distance units.
+  (def- normals? ((a f64-vec) (i i64)) -> bool
+    (or (fx= i (len a))
+      (let* ((x (v a i)) (y (v a (fx+ i 1))) (z (v a (fx+ i 2))))
+        (and (f64< (absf (f64- (dot3 x y z x y z) 1.0)) 1.0e-8) (normals? a (fx+ i 3))))))
+
+  ;; Validates inputs before building a target index or any iterative scratch.
+  (def- (icp a) ((p f64-vec) (q f64-vec) (normals f64-vec) (initial f64-vec) (iterations int)
+                 (max-distance f64) (loss sym) (scale f64) (tol f64) (l a)) -> (r/Result Registration str)
+    (if (not (and (kd/pcloud-int? iterations 1 (kd/pcloud-step-limit l)) (kd/pcloud-int? (kd/pcloud-lane-limit l) 42 33554432)
+                  (pose? initial) (kd/pcloud-cloud? p l) (kd/pcloud-cloud? q l)
+                  (or (fx= (len normals) 0) (and (fx= (len normals) (len q)) (normals? normals 0)))
+                  (or (eq loss 'none) (eq loss 'huber) (eq loss 'tukey)) (kd/pcloud-finite? scale) (f64> scale 0.0)
+                  (kd/pcloud-finite? tol) (not (f64< tol 0.0)) (kd/pcloud-finite? max-distance) (not (f64< max-distance 0.0))))
+      (r/Err "pcloud: invalid ICP inputs")
+      (match (kd/pcloud-kdtree-build q l)
+        ((r/Err e) (r/Err e))
+        ((r/Ok tree) (iterate p initial (make-plan q normals tree (if (f64= max-distance 0.0) 1.0e202 (sq max-distance))
+                          loss scale tol (if (fixnump iterations) iterations 0)) l 0 nil)))))
+
+  ;; Point-to-point ICP uses exact weighted Horn updates and Euclidean correspondence residuals.
+  (def (pcloud-icp-point a) ((p f64-vec) (q f64-vec) (initial f64-vec) (steps int) (max-distance f64)
+                             (loss sym) (scale f64) (tol f64) (l a)) -> (r/Result Registration str)
+    (icp p q (f64-vec-make 0 0.0) initial steps max-distance loss scale tol l))
+
+  ;; Point-to-plane ICP uses a six-dimensional Gauss-Newton update and perpendicular residuals.
+  (def (pcloud-icp-plane a) ((p f64-vec) (q f64-vec) (normals f64-vec) (initial f64-vec) (steps int) (max-distance f64)
+                             (loss sym) (scale f64) (tol f64) (l a)) -> (r/Result Registration str)
+    (if (fx= (len normals) 0) (r/Err "pcloud: point-to-plane ICP requires target normals")
+      (icp p q normals initial steps max-distance loss scale tol l))))

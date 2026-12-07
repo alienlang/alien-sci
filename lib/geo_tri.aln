@@ -1,0 +1,1184 @@
+;;; lib/geo_tri.aln -- Delaunay triangulation (sweep-hull, Delaunator design) and ear-clipping triangulation
+;;; Usage:
+;;;   (import geo_tri :as gt)
+;;;   (gt/delaunay-triangulate coords)     ; -> (res/Ok Delaunay) or (res/Err "geo: ...")
+;;;   (gt/triangulate-polygon (vec shell hole))  ; -> (res/Ok i32-vec of vertex triples) or (res/Err ...)
+;;;
+;;; 100% pure (`--caps none --strict-types`). The Delaunay builder sorts points by distance from a seed circumcircle,
+;;; grows a convex hull and legalizes new edges with Lawson flips. Every orientation and incircle decision is exact
+;;; (`geo_pred`), and flips happen only for points strictly inside a circumcircle, so collinear, cocircular and
+;;; duplicate inputs terminate with a valid triangulation (duplicates are skipped). All integer state lives in one
+;;; affine `!i32-vec`, updated in place.
+
+(module geo_tri
+  (import result :as res)
+  (import geo_pred :as gp)
+  (import geo_geom :as gg)
+  (export Delaunay delaunay-p delaunay-coords delaunay-triangles delaunay-halfedges delaunay-hull
+          delaunay-triangulate delaunay-triangle-count
+          triangulate-polygon triangulate-flat)
+
+  ;; A triangulation of `coords` (interleaved x y): `triangles` holds counter-clockwise vertex index triples,
+  ;; `halfedges[e]` is the twin of half-edge e (or -1 on the hull), `hull` lists hull vertices counter-clockwise.
+  (struct Delaunay
+    (coords f64-vec)
+    (triangles i32-vec)
+    (halfedges i32-vec)
+    (hull i32-vec))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Predicates on point ids (filters inline, exact fallbacks reload coordinates)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Exact orientation of points a, b, c of coords (cold path).
+  (def- orient-exact ((c f64-vec) (a i64) (b i64) (d i64)) -> i64
+    (gp/orient2d-exact (f64-vec-ref c (fx* 2 a)) (f64-vec-ref c (fx+ (fx* 2 a) 1)) (f64-vec-ref c (fx* 2 b))
+                       (f64-vec-ref c (fx+ (fx* 2 b) 1)) (f64-vec-ref c (fx* 2 d)) (f64-vec-ref c (fx+ (fx* 2 d) 1))))
+
+  ;; |x| without a data-dependent branch (maxsd): bit for bit the value of x * sign(x), -0.0, infinities and NaN
+  ;; included, so every filter bound, hash key and tangent is unchanged.
+  (defmacro absf (x) `(let* ((v# ,x) (n# (f64- 0.0 v#))) (if (f64> n# v#) n# v#)))
+
+  ;; Exact orientation sign of points a, b, d (positive when counter-clockwise). The filter runs inline: the 1e-300
+  ;; slack covers gradual underflow and overflow makes the bound infinite; anything undecided is settled exactly.
+  (def- orient ((c f64-vec) (a i64) (b i64) (d i64)) -> i64
+    (let* ((ia (fx* 2 a)) (ib (fx* 2 b)) (id (fx* 2 d)) (cx (f64-vec-ref c id)) (cy (f64-vec-ref c (fx+ id 1)))
+           (l (f64* (f64- (f64-vec-ref c ia) cx) (f64- (f64-vec-ref c (fx+ ib 1)) cy)))
+           (r (f64* (f64- (f64-vec-ref c (fx+ ia 1)) cy) (f64- (f64-vec-ref c ib) cx)))
+           (det (f64- l r))
+           (bd (f64+ (f64* 3.3306690738754716e-16 (f64+ (absf l) (absf r))) 1.0e-300)))
+      (cond ((f64> det bd) 1) ((f64< det (f64- 0.0 bd)) -1) (t (orient-exact c a b d)))))
+
+  ;; Exact incircle of points a, b, c, d (cold path).
+  (def- incircle-exact ((c f64-vec) (a i64) (b i64) (cc i64) (d i64)) -> i64
+    (gp/incircle2d-exact (f64-vec-ref c (fx* 2 a)) (f64-vec-ref c (fx+ (fx* 2 a) 1)) (f64-vec-ref c (fx* 2 b))
+                         (f64-vec-ref c (fx+ (fx* 2 b) 1)) (f64-vec-ref c (fx* 2 cc)) (f64-vec-ref c (fx+ (fx* 2 cc) 1))
+                         (f64-vec-ref c (fx* 2 d)) (f64-vec-ref c (fx+ (fx* 2 d) 1))))
+
+  ;; Smaller of two values without a data-dependent branch (minsd); used only in the band test, where a NaN fails.
+  (defmacro minf (x y) `(let* ((p# ,x) (q# ,y)) (if (f64< p# q#) p# q#)))
+
+  ;; Lower half of the filter's safe band for difference x with square sq: x is zero or x^2 > 1e-140 (|x| > 1e-70).
+  (defmacro safe-lo? (x sq)
+    `(or (f64= ,x 0.0) (f64> ,sq 1.0e-140)))
+
+  ;; Incircle sign of point d against counter-clockwise a, b, cc (1 strictly inside, 0 on, -1 outside), expanded
+  ;; inline into the flip loop, the hottest predicate of the sweep. The filter runs only when every difference is
+  ;; zero or has 1e-70 < |x| < 1e70 (the smallest magnitude above 1e-70 or each square above 1e-140, the six squares
+  ;; summing below 1e140; NaN and infinities fail), inside Shewchuk's 1e-72 .. 1e72 band where no filter product can
+  ;; overflow or underflow; anything else is decided exactly, so every answer is the exact sign.
+  (defmacro incircle-m (c a b cc d)
+    `(let* ((pc# ,c) (pa# ,a) (pb# ,b) (pcc# ,cc) (pd# ,d)
+           (ia# (fx* 2 pa#)) (ib# (fx* 2 pb#)) (ic# (fx* 2 pcc#)) (id# (fx* 2 pd#))
+           (dx# (f64-vec-ref pc# id#)) (dy# (f64-vec-ref pc# (fx+ id# 1)))
+           (adx# (f64- (f64-vec-ref pc# ia#) dx#)) (ady# (f64- (f64-vec-ref pc# (fx+ ia# 1)) dy#))
+           (bdx# (f64- (f64-vec-ref pc# ib#) dx#)) (bdy# (f64- (f64-vec-ref pc# (fx+ ib# 1)) dy#))
+           (cdx# (f64- (f64-vec-ref pc# ic#) dx#)) (cdy# (f64- (f64-vec-ref pc# (fx+ ic# 1)) dy#))
+           (adx2# (f64* adx# adx#)) (ady2# (f64* ady# ady#)) (bdx2# (f64* bdx# bdx#)) (bdy2# (f64* bdy# bdy#))
+           (cdx2# (f64* cdx# cdx#)) (cdy2# (f64* cdy# cdy#))
+           (al# (f64+ adx2# ady2#)) (bl# (f64+ bdx2# bdy2#)) (cl# (f64+ cdx2# cdy2#))
+           (m# (minf (minf (minf (absf adx#) (absf ady#)) (minf (absf bdx#) (absf bdy#))) (minf (absf cdx#) (absf cdy#)))))
+      (if (not (and (f64< (f64+ (f64+ al# bl#) cl#) 1.0e140)
+                    (or (f64> m# 1.0e-70)
+                        (and (safe-lo? adx# adx2#) (safe-lo? ady# ady2#) (safe-lo? bdx# bdx2#) (safe-lo? bdy# bdy2#)
+                             (safe-lo? cdx# cdx2#) (safe-lo? cdy# cdy2#)))))
+        (incircle-exact pc# pa# pb# pcc# pd#)
+        (let* ((bc1# (f64* bdx# cdy#)) (bc2# (f64* cdx# bdy#))
+               (ca1# (f64* cdx# ady#)) (ca2# (f64* adx# cdy#))
+               (ab1# (f64* adx# bdy#)) (ab2# (f64* bdx# ady#))
+               (det# (f64+ (f64+ (f64* al# (f64- bc1# bc2#)) (f64* bl# (f64- ca1# ca2#))) (f64* cl# (f64- ab1# ab2#))))
+               (perm# (f64+ (f64+ (f64* (f64+ (absf bc1#) (absf bc2#)) al#) (f64* (f64+ (absf ca1#) (absf ca2#)) bl#))
+                           (f64* (f64+ (absf ab1#) (absf ab2#)) cl#)))
+               (bound# (f64* 1.1102230246251577e-15 perm#)))
+          (cond ((f64> det# bound#) 1) ((f64< det# (f64- 0.0 bound#)) -1) (t (incircle-exact pc# pa# pb# pcc# pd#)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; State buffer: one !i32-vec holding every integer array of the sweep
+  ;; ---------------------------------------------------------------------------
+  ;; Header lanes: 0 n, 1 t3 (3 x max triangles), 2 hash size, 3 triangle lanes used, 4 hull start, 5 hull size.
+  ;; Regions from lane 8: triangles [t3], halfedges [t3], hull-prev [n], hull-next [n], hull-tri [n], hull-hash [hs].
+
+  ;; Lane macros: every read of the unique state goes through `at` (a borrow), so the buffer is never aliased.
+  ;; Lane of triangle slot e.
+  (defmacro l-tri (st e) `(fx+ 8 ,e))
+  ;; Lane of half-edge slot e.
+  (defmacro l-half (st e) `(fx+ (fx+ 8 (at ,st 1)) ,e))
+  ;; Lane of hull-prev[i].
+  (defmacro l-prev (st i) `(fx+ (fx+ 8 (fx* 2 (at ,st 1))) ,i))
+  ;; Lane of hull-next[i].
+  (defmacro l-next (st i) `(fx+ (fx+ (fx+ 8 (fx* 2 (at ,st 1))) (at ,st 0)) ,i))
+  ;; Lane of hull-tri[i].
+  (defmacro l-htri (st i) `(fx+ (fx+ (fx+ 8 (fx* 2 (at ,st 1))) (fx* 2 (at ,st 0))) ,i))
+  ;; Lane of hull-hash[i].
+  (defmacro l-hash (st i) `(fx+ (fx+ (fx+ 8 (fx* 2 (at ,st 1))) (fx* 3 (at ,st 0))) ,i))
+  ;; Half-edge twin of e.
+  (defmacro half (st e) `(at ,st (l-half ,st ,e)))
+  ;; Vertex at triangle slot e.
+  (defmacro tri (st e) `(at ,st (fx+ 8 ,e)))
+  ;; hull-next[i].
+  (defmacro hnext (st i) `(at ,st (l-next ,st ,i)))
+  ;; hull-prev[i].
+  (defmacro hprev (st i) `(at ,st (l-prev ,st ,i)))
+  ;; hull-tri[i].
+  (defmacro htri (st i) `(at ,st (l-htri ,st ,i)))
+
+  ;; Links half-edges a and b as twins (b may be -1), inline, with the half-edge region base hb (lane 8 + t3, constant
+  ;; during the sweep) already in hand, so a flip's or a new triangle's stores share one ownership check (every
+  ;; argument is a plain symbol).
+  (defmacro link-m (st hb a b)
+    `(let (((s1# !i32-vec) (put ,st (fx+ ,hb ,a) ,b)))
+       (if (fx>= ,b 0) (put s1# (fx+ ,hb ,b) ,a) s1#)))
+
+  ;; Appends triangle (i0 i1 i2) with neighbor half-edges a b c; its first slot is the old triangle length.
+  (def- add-tri ((st !i32-vec) (i0 i64) (i1 i64) (i2 i64) (a i64) (b i64) (c i64)) -> !i32-vec
+    (let* ((t (at st 3)) (lt (l-tri st t)) (hb (fx+ 8 (at st 1))) (t1 (fx+ t 1)) (t2 (fx+ t 2))
+           ((s1 !i32-vec) (put (put (put (put st lt i0) (fx+ lt 1) i1) (fx+ lt 2) i2) 3 (fx+ t 3)))
+           ((s2 !i32-vec) (link-m s1 hb t a))
+           ((s3 !i32-vec) (link-m s2 hb t1 b)))
+      (link-m s3 hb t2 c)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Hull hash (pseudo-angle around the seed circumcenter)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Bucket of a pseudo-angle v in [0, 4): floor(v / 4 * hs) mod hs; NaN maps to 0. Scaling by 0.25 is exactly the
+  ;; division by 4, and the modulo only runs when rounding reaches hs.
+  (def- angle-key ((v f64) (hs i64)) -> i64
+    (let ((k (f64* (f64* v 0.25) (f64 hs))))
+      (if (and (f64> k 0.0) (f64< k 1.0e15)) (let ((x (f64->int k))) (if (fx< x hs) x (fxmod x hs))) 0)))
+
+  ;; Hash key of point id i: the pseudo-angle of (x - cx, y - cy) (cx, cy in meta lanes 0 and 1).
+  (def- hash-key ((c f64-vec) (meta f64-vec) (i i64) (hs i64)) -> i64
+    (let* ((dx (f64- (f64-vec-ref c (fx* 2 i)) (f64-vec-ref meta 0)))
+           (dy (f64- (f64-vec-ref c (fx+ (fx* 2 i) 1)) (f64-vec-ref meta 1)))
+           (p (f64/ dx (f64+ (absf dx) (absf dy)))))
+      (if (f64> dy 0.0) (angle-key (f64- 3.0 p) hs) (angle-key (f64+ 1.0 p) hs))))
+
+  ;; Records point i in its hash bucket.
+  (def- hash-put ((st !i32-vec) (c f64-vec) (meta f64-vec) (i i64)) -> !i32-vec
+    (let ((lane (l-hash st (hash-key c meta i (at st 2)))))
+      (put st lane i)))
+
+  ;; Probes hash buckets from key for a live hull vertex over a read-only borrow of the state; returns it, or the
+  ;; last probe.
+  (def- hash-probe ((st &i32-vec) (key i64) (j i64) (hs i64) (last i64)) -> i64
+    (if (fx>= j hs)
+      last
+      (let ((s (at st (l-hash st (let ((q (fx+ key j))) (if (fx< q hs) q (fxmod q hs)))))))
+        (if (and (fx>= s 0) (not (fx= s (hnext st s)))) s (hash-probe st key (fx+ j 1) hs s)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Lawson flips
+  ;; ---------------------------------------------------------------------------
+
+  ;; Replaces the hull-tri entry equal to bl by a, walking the hull backward from e (rare hull-side flip).
+  (def- fix-hull-tri ((st !i32-vec) (e i64) (start i64) (bl i64) (a i64) (first bool)) -> !i32-vec
+    (cond
+      ((and (not first) (fx= e start)) st)
+      ((fx= (htri st e) bl) (let ((lane (l-htri st e))) (put st lane a)))
+      (t (let ((p (hprev st e))) (fix-hull-tri st p start bl a nil)))))
+
+  ;; Flips the edge pair (a, b) inline and yields the updated state; the caller then rechecks a and pushes br. p0
+  ;; and p1 are the vertices at slots ar and bl, and hb is the half-edge region base (plain symbols).
+  (defmacro flip-m (st a b ar bl p0 p1 hb)
+    `(let* ((hbl# (at ,st (fx+ ,hb ,bl)))
+            ((s1# !i32-vec) (put (put ,st (fx+ 8 ,a) ,p1) (fx+ 8 ,b) ,p0))
+            (hstart# (at s1# 4))
+            ((s2# !i32-vec) (if (fx< hbl# 0) (fix-hull-tri s1# hstart# hstart# ,bl ,a t) s1#))
+            ((s3# !i32-vec) (link-m s2# ,hb ,a hbl#))
+            (har# (at s3# (fx+ ,hb ,ar)))
+            ((s4# !i32-vec) (link-m s3# ,hb ,b har#)))
+       (link-m s4# ,hb ,ar ,bl)))
+
+  ;; Restores the Delaunay condition from half-edge a with an explicit stack; returns the state with lane 6 set
+  ;; to the final `ar` (the hull-side half-edge the caller records, as in Delaunator). Each step takes one
+  ;; remainder per half-edge: for r = e mod 3 the 2-bit fields of 9 and 18 at bit 2r are exactly (r + 1) mod 3 and
+  ;; (r + 2) mod 3, so the triangle's other slots come from shifts, with no further division or branch.
+  (def- legalize ((st !i32-vec) (c f64-vec) (a i64) (stack (list i64))) -> !i32-vec
+    (let* ((hb (fx+ 8 (at st 1)))
+           (b (at st (fx+ hb a)))
+           (ra (fxmod a 3))
+           (a0 (fx- a ra))
+           (ar (fx+ a0 (fxand (fxshr 18 (fx* 2 ra)) 3))))
+      (if (fx< b 0)
+        (if (null stack) (put st 6 ar) (legalize st c (car stack) (cdr stack)))
+        (let* ((rb (fxmod b 3))
+               (b0 (fx- b rb))
+               (al (fx+ a0 (fxand (fxshr 9 (fx* 2 ra)) 3)))
+               (bl (fx+ b0 (fxand (fxshr 18 (fx* 2 rb)) 3)))
+               (p0 (tri st ar))
+               (pr (tri st a))
+               (pl (tri st al))
+               (p1 (tri st bl)))
+          (cond
+            ((fx> (incircle-m c p0 pr pl p1) 0)
+             (legalize (flip-m st a b ar bl p0 p1 hb) c a (cons (fx+ b0 (fxand (fxshr 9 (fx* 2 rb)) 3)) stack)))
+            ((null stack) (put st 6 ar))
+            (t (legalize st c (car stack) (cdr stack))))))))
+
+  ;; Legalizes from half-edge a and returns the resulting `ar` lane value.
+  (def- legalize! ((st !i32-vec) (c f64-vec) (a i64)) -> !i32-vec
+    (legalize st c a nil))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Sweep
+  ;; ---------------------------------------------------------------------------
+
+  ;; Walks the hull from e until edge e -> next(e) is visible from p (orientation < 0), over a read-only borrow of
+  ;; the state; returns the edge start, or -1 when none is visible.
+  (def- find-visible ((st &i32-vec) (c f64-vec) (p i64) (e i64) (start i64)) -> i64
+    (let ((q (hnext st e)))
+      (cond
+        ((fx< (orient c p e q) 0) e)
+        ((fx= q start) -1)
+        (t (find-visible st c p q start)))))
+
+  ;; Adds fan triangles forward along visible hull edges from vertex n; returns state with lane 7 = last n.
+  (def- walk-forward ((st !i32-vec) (c f64-vec) (p i64) (n i64)) -> !i32-vec
+    (let ((q (hnext st n)))
+      (if (fx< (orient c p n q) 0)
+        (let* ((hp0 (htri st p)) (hn0 (htri st n))
+               ((s1 !i32-vec) (add-tri st n p q hp0 -1 hn0))
+               (t (fx- (at s1 3) 3))
+               ((s2 !i32-vec) (legalize! s1 c (fx+ t 2)))
+               (hp (l-htri s2 p)) (nn (l-next s2 n)) (ar (at s2 6)) (hsz (at s2 5))
+               ((s3 !i32-vec) (put (put (put s2 hp ar) nn n) 5 (fx- hsz 1))))
+          (walk-forward s3 c p q))
+        (put st 7 n))))
+
+  ;; Adds fan triangles backward along visible hull edges ending at vertex e; returns state with lane 7 = last e.
+  (def- walk-backward ((st !i32-vec) (c f64-vec) (p i64) (e i64)) -> !i32-vec
+    (let ((q (hprev st e)))
+      (if (fx< (orient c p q e) 0)
+        (let* ((he0 (htri st e)) (hq0 (htri st q))
+               ((s1 !i32-vec) (add-tri st q p e -1 he0 hq0))
+               (t (fx- (at s1 3) 3))
+               ((s2 !i32-vec) (legalize! s1 c (fx+ t 2)))
+               (hq (l-htri s2 q)) (ne (l-next s2 e)) (hsz (at s2 5))
+               ((s3 !i32-vec) (put (put (put s2 hq t) ne e) 5 (fx- hsz 1))))
+          (walk-backward s3 c p q))
+        (put st 7 e))))
+
+  ;; Inserts point p whose first visible hull edge starts at e (start is the probe origin).
+  (def- insert-point ((st !i32-vec) (c f64-vec) (meta f64-vec) (p i64) (e i64) (start i64)) -> !i32-vec
+    (let* ((ne0 (hnext st e)) (he0 (htri st e))
+           ((s1 !i32-vec) (add-tri st e p ne0 -1 -1 he0))
+           (t (fx- (at s1 3) 3))
+           ((s2 !i32-vec) (legalize! s1 c (fx+ t 2)))
+           (hp (l-htri s2 p)) (he (l-htri s2 e)) (ar (at s2 6)) (hsz (at s2 5))
+           ((s3 !i32-vec) (put (put (put s2 hp ar) he t) 5 (fx+ hsz 1)))
+           (ne1 (hnext s3 e))
+           ((s4 !i32-vec) (walk-forward s3 c p ne1))
+           (n (at s4 7))
+           ((s5 !i32-vec) (if (fx= e start) (walk-backward s4 c p e) (put s4 7 e)))
+           (e2 (at s5 7))
+           (l-prev-p (l-prev s5 p)) (l-next-e (l-next s5 e2)) (l-prev-n (l-prev s5 n)) (l-next-p (l-next s5 p))
+           ((s6 !i32-vec) (put (put (put (put (put s5 4 e2) l-prev-p e2) l-next-e p) l-prev-n p) l-next-p n)))
+      (hash-put (hash-put s6 c meta p) c meta e2)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Points inside the current hull (point location and 1-to-3, 2-to-4 or hull-edge splits)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Base slot of the triangle across half-edge e (h = twin of e, which must be >= 0).
+  (defmacro across (h) `(fx- ,h (fxmod ,h 3)))
+
+  ;; Linear scan for a triangle (base slots from b0) that contains vertex p in its closure; lane 6 <- base or -1.
+  (def- locate-scan ((st !i32-vec) (c f64-vec) (p i64) (b0 i64)) -> !i32-vec
+    (cond
+      ((fx>= b0 (at st 3)) (put st 6 -1))
+      ((and (fx>= (orient c (tri st b0) (tri st (fx+ b0 1)) p) 0) (fx>= (orient c (tri st (fx+ b0 1)) (tri st (fx+ b0 2)) p) 0)
+            (fx>= (orient c (tri st (fx+ b0 2)) (tri st b0) p) 0))
+       (put st 6 b0))
+      (t (locate-scan st c p (fx+ b0 3)))))
+
+  ;; Visibility walk from the triangle at base slot b0 toward p; lane 6 <- the base of a triangle containing p.
+  ;; Falls back to a linear scan when the step budget runs out or the walk would leave the hull.
+  (def- locate ((st !i32-vec) (c f64-vec) (p i64) (b0 i64) (steps i64)) -> !i32-vec
+    (let ((v0 (tri st b0)) (v1 (tri st (fx+ b0 1))) (v2 (tri st (fx+ b0 2))))
+      (cond
+        ((fx<= steps 0) (locate-scan st c p 0))
+        ((fx< (orient c v0 v1 p) 0) (let ((h (half st b0))) (if (fx< h 0) (locate-scan st c p 0) (locate st c p (across h) (fx- steps 1)))))
+        ((fx< (orient c v1 v2 p) 0)
+         (let ((h (half st (fx+ b0 1)))) (if (fx< h 0) (locate-scan st c p 0) (locate st c p (across h) (fx- steps 1)))))
+        ((fx< (orient c v2 v0 p) 0)
+         (let ((h (half st (fx+ b0 2)))) (if (fx< h 0) (locate-scan st c p 0) (locate st c p (across h) (fx- steps 1)))))
+        (t (put st 6 b0)))))
+
+  ;; Point p strictly inside the triangle at base slot b0: (v0, v1, v2) becomes (v0, v1, p), (v1, v2, p), (v2, v0, p).
+  (def- split-inside ((st !i32-vec) (c f64-vec) (p i64) (b0 i64)) -> !i32-vec
+    (let* ((v0 (tri st b0)) (v1 (tri st (fx+ b0 1))) (v2 (tri st (fx+ b0 2)))
+           (x1 (half st (fx+ b0 1))) (x2 (half st (fx+ b0 2))) (lt (l-tri st (fx+ b0 2)))
+           ((s1 !i32-vec) (put st lt p))
+           (t2 (at s1 3))
+           ((s2 !i32-vec) (add-tri s1 v1 v2 p x1 -1 (fx+ b0 1)))
+           (t3 (at s2 3))
+           ((s3 !i32-vec) (add-tri s2 v2 v0 p x2 (fx+ b0 2) (fx+ t2 1)))
+           ((s4 !i32-vec) (if (fx< x1 0) (let ((ln (l-htri s3 v1))) (put s3 ln t2)) s3))
+           ((s5 !i32-vec) (if (fx< x2 0) (let ((ln (l-htri s4 v2))) (put s4 ln t3)) s4)))
+      (legalize! (legalize! (legalize! s5 c b0) c t2) c t3)))
+
+  ;; p on the interior edge e (twin h): both adjacent triangles split in two (2-to-4), then the four outer edges
+  ;; are legalized.
+  (def- split-edge ((st !i32-vec) (c f64-vec) (p i64) (e i64)) -> !i32-vec
+    (let* ((h (half st e)) (e0 (across e)) (h0 (across h))
+           (en (fx+ e0 (fxmod (fx+ e 1) 3))) (ep (fx+ e0 (fxmod (fx+ e 2) 3)))
+           (hn (fx+ h0 (fxmod (fx+ h 1) 3))) (hp (fx+ h0 (fxmod (fx+ h 2) 3)))
+           (va (tri st e)) (vb (tri st en)) (vc (tri st ep)) (vd (tri st hp))
+           (xen (half st en)) (yhn (half st hn)) (len (l-tri st en)) (lhn (l-tri st hn))
+           ((s1 !i32-vec) (put (put st len p) lhn p))
+           (tb (at s1 3))
+           ((s2 !i32-vec) (add-tri s1 p vb vc h xen en))
+           (ub (at s2 3))
+           ((s3 !i32-vec) (add-tri s2 p va vd e yhn hn))
+           ((s4 !i32-vec) (if (fx< xen 0) (let ((ln (l-htri s3 vb))) (put s3 ln (fx+ tb 1))) s3))
+           ((s5 !i32-vec) (if (fx< yhn 0) (let ((ln (l-htri s4 va))) (put s4 ln (fx+ ub 1))) s4)))
+      (legalize! (legalize! (legalize! (legalize! s5 c ep) c (fx+ tb 1)) c hp) c (fx+ ub 1))))
+
+  ;; p on the hull edge e (va -> vb): the triangle splits in two and p joins the hull between va and vb. A flip of
+  ;; vb -> vc moves the hull edge p -> vb to another slot, so hull-tri[p] takes the slot legalize reports (the
+  ;; Delaunator `ar` rule); va -> p is never flipped and keeps slot e.
+  (def- split-hull-edge ((st !i32-vec) (c f64-vec) (meta f64-vec) (p i64) (e i64)) -> !i32-vec
+    (let* ((e0 (across e)) (en (fx+ e0 (fxmod (fx+ e 1) 3))) (ep (fx+ e0 (fxmod (fx+ e 2) 3)))
+           (va (tri st e)) (vb (tri st en)) (vc (tri st ep)) (xen (half st en)) (len (l-tri st en))
+           ((s1 !i32-vec) (put st len p))
+           (tb (at s1 3))
+           ((s2 !i32-vec) (add-tri s1 p vb vc -1 xen en))
+           (na (l-next s2 va)) (pp (l-prev s2 p)) (np (l-next s2 p)) (pb (l-prev s2 vb)) (ha (l-htri s2 va)) (hp (l-htri s2 p))
+           (hsz (at s2 5))
+           ((s3 !i32-vec) (put (put (put (put (put (put (put s2 na p) pp va) np vb) pb p) ha e) hp tb) 5 (fx+ hsz 1)))
+           ((s4 !i32-vec) (if (fx< xen 0) (let ((ln (l-htri s3 vb))) (put s3 ln (fx+ tb 1))) s3))
+           ((s5 !i32-vec) (legalize! (legalize! (hash-put s4 c meta p) c ep) c (fx+ tb 1)))
+           (ar (at s5 6)))
+      (put s5 hp ar)))
+
+  ;; Splits the edge slot e of the triangle containing p (interior edge or hull edge).
+  (def- split-on-edge ((st !i32-vec) (c f64-vec) (meta f64-vec) (p i64) (e i64)) -> !i32-vec
+    (if (fx< (half st e) 0) (split-hull-edge st c meta p e) (split-edge st c p e)))
+
+  ;; Inserts p, which lies inside or on the current hull, into the triangle found by locate (duplicates of a
+  ;; triangle vertex are skipped).
+  (def- insert-inside ((st !i32-vec) (c f64-vec) (meta f64-vec) (p i64) (start i64)) -> !i32-vec
+    (let* ((h0 (htri st start)) (t0 (if (fx< h0 0) 0 (across h0))) (budget (fx+ (at st 3) 3))
+           ((s1 !i32-vec) (locate st c p t0 budget))
+           (tt (at s1 6)))
+      (if (fx< tt 0)
+        s1
+        (let ((v0 (tri s1 tt)) (v1 (tri s1 (fx+ tt 1))) (v2 (tri s1 (fx+ tt 2))))
+          (cond
+            ((or (same-pt? c p v0) (same-pt? c p v1) (same-pt? c p v2)) s1)
+            ((fx= (orient c v0 v1 p) 0) (split-on-edge s1 c meta p tt))
+            ((fx= (orient c v1 v2 p) 0) (split-on-edge s1 c meta p (fx+ tt 1)))
+            ((fx= (orient c v2 v0 p) 0) (split-on-edge s1 c meta p (fx+ tt 2)))
+            (t (split-inside s1 c p tt)))))))
+
+  ;; Processes sorted points k..n; kp is the last point kept (exact duplicates are skipped), seeds are skipped.
+  ;; A point with no visible hull edge lies inside or on the hull and is inserted by point location.
+  (def- sweep ((st !i32-vec) (c f64-vec) (meta f64-vec) (ids i32-vec) (k i64) (kp i64) (seeds i32-vec)) -> !i32-vec
+    (if (fx>= k (len ids))
+      st
+      (let ((i (at ids k)))
+        (cond
+          ((and (fx>= kp 0) (same-pt? c i kp)) (sweep st c meta ids (fx+ k 1) kp seeds))
+          ((or (fx= i (at seeds 0)) (fx= i (at seeds 1)) (fx= i (at seeds 2)))
+           (sweep st c meta ids (fx+ k 1) i seeds))
+          (t (let* ((hs (at st 2))
+                    (s0 (hash-probe st (hash-key c meta i hs) 0 hs -1))
+                    (start (hprev st (if (fx< s0 0) (at st 4) s0)))
+                    (e (find-visible st c i start start)))
+               (if (fx< e 0)
+                 (sweep (insert-inside st c meta i start) c meta ids (fx+ k 1) i seeds)
+                 (sweep (insert-point st c meta i e start) c meta ids (fx+ k 1) i seeds))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Seeds, sorting and assembly
+  ;; ---------------------------------------------------------------------------
+
+  ;; Squared distance between point i and (x, y).
+  (def- dist2 ((c f64-vec) (i i64) (x f64) (y f64)) -> f64
+    (let ((dx (f64- (f64-vec-ref c (fx* 2 i)) x)) (dy (f64- (f64-vec-ref c (fx+ (fx* 2 i) 1)) y)))
+      (f64+ (f64* dx dx) (f64* dy dy))))
+
+  ;; Index of the point closest to (x, y) at a strictly positive distance, -1 when none.
+  (def- closest ((c f64-vec) (i i64) (n i64) (x f64) (y f64) (best i64)) -> i64
+    (if (fx>= i n)
+      best
+      (let ((d (dist2 c i x y)))
+        (if (and (f64> d 0.0) (or (fx< best 0) (f64< d (dist2 c best x y))))
+          (closest c (fx+ i 1) n x y i)
+          (closest c (fx+ i 1) n x y best)))))
+
+  ;; Index of the point closest to (x, y), distance zero allowed (the center seed).
+  (def- closest0 ((c f64-vec) (i i64) (n i64) (x f64) (y f64) (best i64)) -> i64
+    (cond
+      ((fx>= i n) best)
+      ((or (fx< best 0) (f64< (dist2 c i x y) (dist2 c best x y)))
+       (closest0 c (fx+ i 1) n x y i))
+      (t (closest0 c (fx+ i 1) n x y best))))
+
+  ;; Circumcenter offset of triangle (a, b, d) relative to a, as a 2-lane vector (non-finite for degenerate input).
+  (def- circum-offset ((c f64-vec) (a i64) (b i64) (d i64)) -> f64-vec
+    (let* ((ax (f64-vec-ref c (fx* 2 a))) (ay (f64-vec-ref c (fx+ (fx* 2 a) 1)))
+           (dx (f64- (f64-vec-ref c (fx* 2 b)) ax)) (dy (f64- (f64-vec-ref c (fx+ (fx* 2 b) 1)) ay))
+           (ex (f64- (f64-vec-ref c (fx* 2 d)) ax)) (ey (f64- (f64-vec-ref c (fx+ (fx* 2 d) 1)) ay))
+           (bl (f64+ (f64* dx dx) (f64* dy dy))) (cl (f64+ (f64* ex ex) (f64* ey ey)))
+           (den (f64/ 0.5 (f64- (f64* dx ey) (f64* dy ex)))))
+      (f64-vec-from-list (list (f64* (f64- (f64* ey bl) (f64* dy cl)) den) (f64* (f64- (f64* dx cl) (f64* ex bl)) den)))))
+
+  ;; Squared circumradius of triangle (a, b, d); +inf or NaN for (numerically) collinear points. Same arithmetic as
+  ;; circum-offset, without allocating the offset (the third-seed scan evaluates it for every point).
+  (def- circumradius ((c f64-vec) (a i64) (b i64) (d i64)) -> f64
+    (let* ((ax (f64-vec-ref c (fx* 2 a))) (ay (f64-vec-ref c (fx+ (fx* 2 a) 1)))
+           (dx (f64- (f64-vec-ref c (fx* 2 b)) ax)) (dy (f64- (f64-vec-ref c (fx+ (fx* 2 b) 1)) ay))
+           (ex (f64- (f64-vec-ref c (fx* 2 d)) ax)) (ey (f64- (f64-vec-ref c (fx+ (fx* 2 d) 1)) ay))
+           (bl (f64+ (f64* dx dx) (f64* dy dy))) (cl (f64+ (f64* ex ex) (f64* ey ey)))
+           (den (f64/ 0.5 (f64- (f64* dx ey) (f64* dy ex))))
+           (ox (f64* (f64- (f64* ey bl) (f64* dy cl)) den)) (oy (f64* (f64- (f64* dx cl) (f64* ex bl)) den)))
+      (f64+ (f64* ox ox) (f64* oy oy))))
+
+  ;; Third seed: the non-collinear point minimizing the circumradius with seeds i0 and i1; when no circumradius is
+  ;; finite, the first non-collinear point (-1 when all points are collinear).
+  (def- third-seed ((c f64-vec) (i i64) (n i64) (i0 i64) (i1 i64) (best i64) (any i64)) -> i64
+    (cond
+      ((fx>= i n) (if (fx>= best 0) best any))
+      ((or (fx= i i0) (fx= i i1)) (third-seed c (fx+ i 1) n i0 i1 best any))
+      ((fx= (orient c i0 i1 i) 0) (third-seed c (fx+ i 1) n i0 i1 best any))
+      (t
+       (let ((r (circumradius c i0 i1 i)) (a2 (if (fx< any 0) i any)))
+         (if (and (f64< r 1.0e+309) (or (fx< best 0) (f64< r (circumradius c i0 i1 best))))
+           (third-seed c (fx+ i 1) n i0 i1 i a2)
+           (third-seed c (fx+ i 1) n i0 i1 best a2))))))
+
+  ;; (key, 0, id) triples ordering points by distance from the seed circumcenter without cancellation:
+  ;; key = |p - a|^2 - 2 (p - a) . off, where off (lanes 2, 3 of kq) is the circumcenter offset from a (lanes 0, 1).
+  (def- key-trips ((out !f64-vec) (c f64-vec) (i i64) (n i64) (kq f64-vec)) -> !f64-vec
+    (if (fx>= i n)
+      out
+      (let* ((dx (f64- (f64-vec-ref c (fx* 2 i)) (f64-vec-ref kq 0))) (dy (f64- (f64-vec-ref c (fx+ (fx* 2 i) 1)) (f64-vec-ref kq 1)))
+             (d (f64- (f64+ (f64* dx dx) (f64* dy dy)) (f64* 2.0 (f64+ (f64* dx (f64-vec-ref kq 2)) (f64* dy (f64-vec-ref kq 3))))))
+             (q (fx* 3 i)))
+        (key-trips (f64-vec-set (f64-vec-set (f64-vec-set out q d) (fx+ q 1) 0.0) (fx+ q 2) (f64 i)) c (fx+ i 1) n kq))))
+
+  ;; Id lane of sorted triples.
+  (def- trip-ids ((out !i32-vec) (trip f64-vec) (i i64)) -> !i32-vec
+    (if (fx>= i (len out)) out (trip-ids (put out i (f64->int (f64-vec-ref trip (fx+ (fx* 3 i) 2)))) trip (fx+ i 1))))
+
+  ;; Ceiling of the square root of a positive integer.
+  (def- isqrt-ceil ((n i64)) -> i64
+    (let ((r (f64->int (f64sqrt (f64 n)))))
+      (cond ((fx< (fx* r r) n) (fx+ r 1)) ((and (fx> r 1) (fx>= (fx* (fx- r 1) (fx- r 1)) n)) (fx- r 1)) (t r))))
+
+  ;; Fills hull-hash lanes with -1.
+  (def- clear-hash ((st !i32-vec) (lane i64) (end i64)) -> !i32-vec
+    (if (fx>= lane end) st (clear-hash (put st lane -1) (fx+ lane 1) end)))
+
+  ;; Fresh state buffer with the header filled and the hash cleared.
+  (def- new-state ((n i64)) -> !i32-vec
+    (let* ((t3 (fx* 3 (if (fx> (fx- (fx* 2 n) 5) 1) (fx- (fx* 2 n) 5) 1)))
+           (hs (isqrt-ceil n))
+           (size (fx+ (fx+ (fx+ 8 (fx* 2 t3)) (fx* 3 n)) hs))
+           ((s0 !i32-vec) (put (put (put (i32-vec-make size 0) 0 n) 1 t3) 2 hs))
+           (h0 (fx+ (fx+ 8 (fx* 2 t3)) (fx* 3 n))))
+      (clear-hash s0 h0 (fx+ h0 hs))))
+
+  ;; Copies lanes [base, base + cnt) into a fresh vector.
+  (def- lanes ((out !i32-vec) (st i32-vec) (base i64) (i i64)) -> !i32-vec
+    (if (fx>= i (len out)) out (lanes (put out i (at st (fx+ base i))) st base (fx+ i 1))))
+
+  ;; Hull vertices from start following hull-next, cnt of them.
+  (def- hull-list ((out !i32-vec) (st i32-vec) (e i64) (i i64)) -> !i32-vec
+    (if (fx>= i (len out)) out (hull-list (put out i e) st (hnext st e) (fx+ i 1))))
+
+  ;; (x, y, id) triples of the collinear set using raw coordinates so extreme-range or mixed-scale points never overflow
+  ;; or absorb into equal keys before sorting.
+  (def- line-trips ((out !f64-vec) (c f64-vec) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n)
+      out
+      (let ((q (fx* 3 i)) (x (f64-vec-ref c (fx* 2 i))) (y (f64-vec-ref c (fx+ (fx* 2 i) 1))))
+        (line-trips (f64-vec-set (f64-vec-set (f64-vec-set out q x) (fx+ q 1) y) (fx+ q 2) (f64 i)) c (fx+ i 1) n))))
+
+  ;; Keeps the first id of every distinct (x, y) point from lexicographically sorted (x, y, id) triples.
+  (def- distinct-keys ((trip f64-vec) (i i64) (n i64) (acc (list i64))) -> (list i64)
+    (cond
+      ((fx>= i n) (reverse acc))
+      ((or (fx= i 0)
+           (not (and (f64= (f64-vec-ref trip (fx* 3 i)) (f64-vec-ref trip (fx* 3 (fx- i 1))))
+                     (f64= (f64-vec-ref trip (fx+ (fx* 3 i) 1)) (f64-vec-ref trip (fx+ (fx* 3 (fx- i 1)) 1))))))
+       (distinct-keys trip (fx+ i 1) n (cons (f64->int (f64-vec-ref trip (fx+ (fx* 3 i) 2))) acc)))
+      (t (distinct-keys trip (fx+ i 1) n acc))))
+
+  ;; Collinear (or degenerate) input: no triangles; the hull lists the distinct points in lexicographic order along the
+  ;; line using the original coordinates c (zero subtraction, overflow or absorption).
+  (def- collinear-result ((_w f64-vec) (c f64-vec) (n i64)) -> Delaunay
+    (let ((sorted (gg/sort-triples (line-trips (gg/f64-vec-zeros (fx* 3 n)) c 0 n) n)))
+      (make-delaunay c (i32-vec-make 0 0) (i32-vec-make 0 0) (i32-vec-from-list (distinct-keys sorted 0 n nil)))))
+
+  ;; Finite value or 0.0.
+  (def- finite-or-0 ((x f64)) -> f64
+    (if (gg/finite? x) x 0.0))
+
+  ;; Seeds the triangulation with counter-clockwise (i0, i1, i2) on the working coordinates w and sweeps the rest;
+  ;; the result carries the original coordinates c.
+  (def- build ((w f64-vec) (c f64-vec) (n i64) (i0 i64) (i1 i64) (i2 i64)) -> Delaunay
+    (let* ((off (circum-offset w i0 i1 i2)) (ax (f64-vec-ref w (fx* 2 i0))) (ay (f64-vec-ref w (fx+ (fx* 2 i0) 1)))
+           (kq (f64-vec-from-list (list ax ay (finite-or-0 (f64-vec-ref off 0)) (finite-or-0 (f64-vec-ref off 1)))))
+           (meta (f64-vec-from-list (list (f64+ (f64+ (f64/ ax 3.0) (f64/ (f64-vec-ref w (fx* 2 i1)) 3.0)) (f64/ (f64-vec-ref w (fx* 2 i2)) 3.0))
+                                          (f64+ (f64+ (f64/ ay 3.0) (f64/ (f64-vec-ref w (fx+ (fx* 2 i1) 1)) 3.0))
+                                                (f64/ (f64-vec-ref w (fx+ (fx* 2 i2) 1)) 3.0)))))
+           (ids (trip-ids (i32-vec-make n 0) (gg/sort-triples (key-trips (gg/f64-vec-zeros (fx* 3 n)) w 0 n kq) n) 0))
+           ((s0 !i32-vec) (new-state n))
+           (n0 (l-next s0 i0)) (p2 (l-prev s0 i2)) (n1 (l-next s0 i1)) (p0 (l-prev s0 i0)) (n2 (l-next s0 i2))
+           (p1 (l-prev s0 i1)) (t0 (l-htri s0 i0)) (t1 (l-htri s0 i1)) (t2 (l-htri s0 i2))
+           ((s1 !i32-vec) (put (put (put (put (put (put s0 n0 i1) p2 i1) n1 i2) p0 i2) n2 i0) p1 i0))
+           ((s2 !i32-vec) (put (put (put (put (put s1 t0 0) t1 1) t2 2) 4 i0) 5 3))
+           ((s3 !i32-vec) (hash-put (hash-put (hash-put s2 w meta i0) w meta i1) w meta i2))
+           ((s4 !i32-vec) (add-tri s3 i0 i1 i2 -1 -1 -1))
+           ((st i32-vec) (sweep s4 w meta ids 0 -1 (i32-vec-from-list (list i0 i1 i2))))
+           (tl (at st 3)))
+      (make-delaunay c (lanes (i32-vec-make tl 0) st 8 0) (lanes (i32-vec-make tl 0) st (fx+ 8 (at st 1)) 0)
+                     (hull-list (i32-vec-make (at st 5) 0) st (at st 4) 0))))
+
+  ;; True when every coordinate is finite.
+  (def- all-finite? ((c f64-vec) (i i64)) -> bool
+    (if (fx>= i (len c)) t (and (gg/finite? (f64-vec-ref c i)) (all-finite? c (fx+ i 1)))))
+
+  ;; Largest coordinate magnitude.
+  (def- max-mag ((c f64-vec) (i i64) (m f64)) -> f64
+    (if (fx>= i (len c))
+      m
+      (let ((a (absf (f64-vec-ref c i)))) (max-mag c (fx+ i 1) (if (f64> a m) a m)))))
+
+  ;; Power of two s with m * s in [0.5, 1) (s capped at 2^1000 for subnormal m).
+  (def- pow2-inv ((m f64) (s f64)) -> f64
+    (cond ((not (f64< (f64* m s) 1.0)) (pow2-inv m (f64* s 0.5)))
+          ((and (f64< (f64* m s) 0.5) (f64< s 1.0715086071862673e+301)) (pow2-inv m (f64* s 2.0)))
+          (t s)))
+
+  ;; Working coordinates: c scaled by an exact power of two into [-1, 1] when that scaling loses no bits (so every
+  ;; exact predicate keeps its sign and the floating-point seeds and keys stay in range), else c itself.
+  (def- working-coords ((c f64-vec)) -> f64-vec
+    (let* ((m (max-mag c 0 0.0)) (sc (if (f64> m 0.0) (pow2-inv m 1.0) 1.0)) (w (f64-vec-scale c sc)))
+      (if (equal (bytes-from-tvec (f64-vec-scale w (f64/ 1.0 sc)) 0 (len c)) (bytes-from-tvec c 0 (len c))) w c)))
+
+  ;; Seeds and builds the triangulation of n >= 3 finite points (working coordinates w, original c).
+  (def- triangulate-points ((w f64-vec) (c f64-vec) (n i64)) -> Delaunay
+    (let* ((bb (gg/bbox-of w))
+           (cx (f64+ (f64* 0.5 (f64-vec-ref bb 0)) (f64* 0.5 (f64-vec-ref bb 2))))
+           (cy (f64+ (f64* 0.5 (f64-vec-ref bb 1)) (f64* 0.5 (f64-vec-ref bb 3))))
+           (i0 (closest0 w 0 n cx cy -1))
+           (i1 (closest w 0 n (f64-vec-ref w (fx* 2 i0)) (f64-vec-ref w (fx+ (fx* 2 i0) 1)) -1))
+           (i2 (if (fx< i1 0) -1 (third-seed w 0 n i0 i1 -1 -1))))
+      (cond
+        ((fx< i2 0) (collinear-result w c n))
+        ((fx< (orient w i0 i1 i2) 0) (build w c n i0 i2 i1))
+        (t (build w c n i0 i1 i2)))))
+
+  ;; Delaunay triangulation of interleaved points. Errors on an odd lane count, a non-finite coordinate, or more
+  ;; than 2,000,000 points (the working buffers would pass the vector lane cap). Exact duplicates are skipped;
+  ;; fully collinear input yields no triangles and an ordered hull. Every predicate is exact, every distinct input
+  ;; point is a vertex, and the empty-circumcircle property holds at any magnitude.
+  (def delaunay-triangulate ((c f64-vec)) -> (res/Result Delaunay str)
+    (let ((n (fxshr (len c) 1)))
+      (cond
+        ((fx= (fxand (len c) 1) 1) (res/Err "geo: delaunay coordinates must come in x y pairs"))
+        ((fx> n 2000000) (res/Err "geo: delaunay input exceeds 2000000 points"))
+        ((not (all-finite? c 0)) (res/Err "geo: delaunay coordinates must be finite"))
+        ((fx< n 3) (res/Ok (collinear-result (working-coords c) c n)))
+        (t (res/Ok (triangulate-points (working-coords c) c n))))))
+
+  ;; Number of triangles of a triangulation.
+  (def delaunay-triangle-count ((d Delaunay)) -> i64
+    (fx/ (len (delaunay-triangles d)) 3))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Ear clipping (earcut design: hole bridges, filtering, local cures, splits)
+  ;; ---------------------------------------------------------------------------
+  ;; State: one !i32-vec. Lane 0 node capacity, 1 nodes used, 2 triangle lanes used, 3 split budget, 4 z list live
+  ;; (1 while the prevZ/nextZ lanes index the ring being clipped), 6 result. Regions from lane 8: vertex [cap], prev
+  ;; [cap], next [cap], triangles [3 cap], prevZ [cap], nextZ [cap], then per input vertex its z-order key, x cell
+  ;; and y cell. Query helpers either borrow the state read-only (`&i32-vec`) and return their answer, or take and
+  ;; return it and leave the answer in lane 6.
+
+  ;; Lane of node i's vertex index.
+  (defmacro e-lv (st i) `(fx+ 8 ,i))
+  ;; Lane of node i's prev link.
+  (defmacro e-lp (st i) `(fx+ (fx+ 8 (at ,st 0)) ,i))
+  ;; Lane of node i's next link.
+  (defmacro e-ln (st i) `(fx+ (fx+ 8 (fx* 2 (at ,st 0))) ,i))
+  ;; Vertex index of node i.
+  (defmacro e-v (st i) `(at ,st (fx+ 8 ,i)))
+  ;; Prev node of i.
+  (defmacro e-p (st i) `(at ,st (e-lp ,st ,i)))
+  ;; Next node of i.
+  (defmacro e-n (st i) `(at ,st (e-ln ,st ,i)))
+  ;; Lane of node i's predecessor in the z list (a ring's nodes in z-order key order, -1 past either end).
+  (defmacro e-lpz (st i) `(fx+ (fx+ 8 (fx* 6 (at ,st 0))) ,i))
+  ;; Lane of node i's successor in the z list.
+  (defmacro e-lnz (st i) `(fx+ (fx+ 8 (fx* 7 (at ,st 0))) ,i))
+  ;; Lane of vertex v's z-order key; its x and y cells follow at offsets n and 2n (n input vertices).
+  (defmacro e-lzk (st v) `(fx+ (fx+ 8 (fx* 8 (at ,st 0))) ,v))
+  ;; z-order key of node i's vertex.
+  (defmacro e-z (st i) `(at ,st (e-lzk ,st (e-v ,st ,i))))
+
+  ;; True when vertices a and b coincide.
+  (def- same-pt? ((c f64-vec) (a i64) (b i64)) -> bool
+    (and (f64= (f64-vec-ref c (fx* 2 a)) (f64-vec-ref c (fx* 2 b)))
+         (f64= (f64-vec-ref c (fx+ (fx* 2 a) 1)) (f64-vec-ref c (fx+ (fx* 2 b) 1)))))
+
+  ;; Closed point-in-triangle test for counter-clockwise vertices (a, b, d) against vertex p (exact).
+  (def- in-tri? ((c f64-vec) (a i64) (b i64) (d i64) (p i64)) -> bool
+    (and (fx>= (orient c p d a) 0) (fx>= (orient c p a b) 0) (fx>= (orient c p b d) 0)))
+
+  ;; Vertex q within the closed bounding box of vertices p and r.
+  (def- box-on? ((c f64-vec) (p i64) (q i64) (r i64)) -> bool
+    (let ((px (f64-vec-ref c (fx* 2 p))) (py (f64-vec-ref c (fx+ (fx* 2 p) 1)))
+          (qx (f64-vec-ref c (fx* 2 q))) (qy (f64-vec-ref c (fx+ (fx* 2 q) 1)))
+          (rx (f64-vec-ref c (fx* 2 r))) (ry (f64-vec-ref c (fx+ (fx* 2 r) 1))))
+      (and (or (not (f64> qx px)) (not (f64> qx rx))) (or (not (f64< qx px)) (not (f64< qx rx)))
+           (or (not (f64> qy py)) (not (f64> qy ry))) (or (not (f64< qy py)) (not (f64< qy ry))))))
+
+  ;; Segments (p1, q1) and (p2, q2) of vertices cross or touch (earcut `intersects`, exact signs).
+  (def- seg-x? ((c f64-vec) (p1 i64) (q1 i64) (p2 i64) (q2 i64)) -> bool
+    (let ((o1 (orient c p1 q1 p2)) (o2 (orient c p1 q1 q2)) (o3 (orient c p2 q2 p1)) (o4 (orient c p2 q2 q1)))
+      (or (and (not (fx= o1 o2)) (not (fx= o3 o4)))
+          (and (fx= o1 0) (box-on? c p1 p2 q1)) (and (fx= o2 0) (box-on? c p1 q2 q1))
+          (and (fx= o3 0) (box-on? c p2 p1 q2)) (and (fx= o4 0) (box-on? c p2 q1 q2)))))
+
+  ;; earcut `locallyInside` on vertices: diagonal a -> b leaves vertex a (neighbors ap, an) into the interior.
+  (def- loc-in? ((c f64-vec) (ap i64) (a i64) (an i64) (b i64)) -> bool
+    (if (fx> (orient c ap a an) 0)
+      (and (fx<= (orient c a b an) 0) (fx<= (orient c a ap b) 0))
+      (or (fx> (orient c a b ap) 0) (fx> (orient c a an b) 0))))
+
+  ;; Appends a node for vertex v after node last (a self-loop when last < 0).
+  (def- e-insert ((st !i32-vec) (v i64) (last i64)) -> !i32-vec
+    (let* ((i (at st 1)) (lv (e-lv st i)) (lp (e-lp st i)) (ln (e-ln st i)))
+      (if (fx< last 0)
+        (put (put (put (put st lv v) lp i) ln i) 1 (fx+ i 1))
+        (let* ((nx (e-n st last)) (lpn (e-lp st nx)) (lnl (e-ln st last)))
+          (put (put (put (put (put (put st lv v) lp last) ln nx) lpn i) lnl i) 1 (fx+ i 1))))))
+
+  ;; Unlinks node i (its neighbors now point at each other; i keeps its own links), from the z list too while it
+  ;; is live.
+  (def- e-remove ((st !i32-vec) (i i64)) -> !i32-vec
+    (let* ((pv (e-p st i)) (nx (e-n st i)) (l1 (e-ln st pv)) (l2 (e-lp st nx)) ((s1 !i32-vec) (put (put st l1 nx) l2 pv)))
+      (if (fx= (at s1 4) 0)
+        s1
+        (let* ((pz (at s1 (e-lpz s1 i))) (nz (at s1 (e-lnz s1 i)))
+               ((s2 !i32-vec) (if (fx>= pz 0) (put s1 (e-lnz s1 pz) nz) s1)))
+          (if (fx>= nz 0) (put s2 (e-lpz s2 nz) pz) s2)))))
+
+  ;; Records triangle (a b d) of vertex indices.
+  (def- e-emit ((st !i32-vec) (a i64) (b i64) (d i64)) -> !i32-vec
+    (let* ((k (at st 2)) (base (fx+ (fx+ 8 (fx* 3 (at st 0))) k)))
+      (put (put (put (put st base a) (fx+ base 1) b) (fx+ base 2) d) 2 (fx+ k 3))))
+
+  ;; Links vertices from v (step dir) up to stop as one ring; lane 6 gets the last node.
+  (def- e-ring ((st !i32-vec) (v i64) (stop i64) (dir i64) (last i64)) -> !i32-vec
+    (if (fx= v stop)
+      (put st 6 last)
+      (let* (((s1 !i32-vec) (e-insert st v last)) (nl (fx- (at s1 1) 1)))
+        (e-ring s1 (fx+ v dir) stop dir nl))))
+
+  ;; Twice the signed area of vertices [lo, hi) (positive when counter-clockwise).
+  (def- span-area ((c f64-vec) (i i64) (hi i64) (lo i64) (acc f64)) -> f64
+    (if (fx>= i hi)
+      acc
+      (let* ((j (if (fx= i lo) (fx- hi 1) (fx- i 1)))
+             (xi (f64-vec-ref c (fx* 2 i))) (yi (f64-vec-ref c (fx+ (fx* 2 i) 1)))
+             (xj (f64-vec-ref c (fx* 2 j))) (yj (f64-vec-ref c (fx+ (fx* 2 j) 1))))
+        (span-area c (fx+ i 1) hi lo (f64+ acc (f64- (f64* xj yi) (f64* xi yj)))))))
+
+  ;; Builds the ring of vertices [lo, hi): counter-clockwise for the shell (ccw true), clockwise for holes, and
+  ;; drops a closing vertex equal to the first; lane 6 gets a node of the ring (-1 when empty).
+  (def- e-list ((st !i32-vec) (c f64-vec) (lo i64) (hi i64) (ccw bool)) -> !i32-vec
+    (let* ((a (span-area c lo hi lo 0.0))
+           ((s1 !i32-vec) (if (eq ccw (f64> a 0.0)) (e-ring st lo hi 1 -1) (e-ring st (fx- hi 1) (fx- lo 1) -1 -1)))
+           (last (at s1 6)))
+      (if (and (fx>= last 0) (not (fx= last (e-n s1 last))) (same-pt? c (e-v s1 last) (e-v s1 (e-n s1 last))))
+        (let ((nx (e-n s1 last))) (put (e-remove s1 last) 6 nx))
+        s1)))
+
+  ;; earcut `filterPoints`: removes duplicate and collinear nodes until a clean lap ends at end; lane 6 = end.
+  (def- e-filter ((st !i32-vec) (c f64-vec) (p i64) (end i64)) -> !i32-vec
+    (let* ((pv (e-p st p))
+           (nx (e-n st p))
+           (vp (e-v st p))
+           (vn (e-v st nx))
+           (vv (e-v st pv)))
+      (cond
+        ((or (same-pt? c vp vn) (fx= (orient c vv vp vn) 0))
+         (let (((s1 !i32-vec) (e-remove st p)))
+           (if (fx= pv (e-n s1 pv)) (put s1 6 pv) (e-filter s1 c pv pv))))
+        ((fx= nx end) (put st 6 end))
+        (t (e-filter st c nx end)))))
+
+  ;; Filters from start up to end (no-op on an empty ring).
+  (def- e-filter-from ((st !i32-vec) (c f64-vec) (start i64) (end i64)) -> !i32-vec
+    (if (fx< start 0) (put st 6 start) (e-filter st c start end)))
+
+  ;; ---- z-order index (earcut's hashed ear test for large rings) ----
+
+  ;; Spreads the low 15 bits of x to the even bit positions.
+  (def- spread15 ((x i64)) -> i64
+    (let* ((a (fxand (fxor x (fxshl x 8)) 16711935)) (b (fxand (fxor a (fxshl a 4)) 252645135))
+           (d (fxand (fxor b (fxshl b 2)) 858993459)))
+      (fxand (fxor d (fxshl d 1)) 1431655765)))
+
+  ;; z-order key of cells (qx, qy): x bits on even and y bits on odd positions, monotone in each cell.
+  (def- z-code ((qx i64) (qy i64)) -> i64 (fxor (spread15 qx) (fxshl (spread15 qy) 1)))
+
+  ;; Cell of an offset already scaled to [0, 32767]: floor, clamped, so monotone in the coordinate.
+  (def- cell15 ((v f64)) -> i64
+    (cond ((not (f64> v 0.0)) 0)
+          ((not (f64< v 32767.0)) 32767)
+          (t (let ((k (f64->int v))) (if (fixnump k) k 0)))))
+
+  ;; Bounding box of the coordinates from vertex i on, as (x0 y0 x1 y1).
+  (def- coord-box ((c f64-vec) (i i64) (x0 f64) (y0 f64) (x1 f64) (y1 f64)) -> f64-vec
+    (if (fx>= (fx* 2 i) (len c))
+      (f64-vec-from-list (list x0 y0 x1 y1))
+      (let ((x (f64-vec-ref c (fx* 2 i))) (y (f64-vec-ref c (fx+ (fx* 2 i) 1))))
+        (coord-box c (fx+ i 1) (if (f64< x x0) x x0) (if (f64< y y0) y y0) (if (f64> x x1) x x1) (if (f64> y y1) y y1)))))
+
+  ;; Writes the key and the x and y cells of vertices [i, n) (cells of 32767 / inv steps from (x0, y0)).
+  (def- z-cells ((st !i32-vec) (c f64-vec) (i i64) (n i64) (x0 f64) (y0 f64) (inv f64)) -> !i32-vec
+    (if (fx>= i n)
+      st
+      (let* ((qx (cell15 (f64* (f64- (f64-vec-ref c (fx* 2 i)) x0) inv)))
+             (qy (cell15 (f64* (f64- (f64-vec-ref c (fx+ (fx* 2 i) 1)) y0) inv)))
+             (k (e-lzk st i)))
+        (z-cells (put (put (put st k (z-code qx qy)) (fx+ k n) qx) (fx+ k (fx* 2 n)) qy) c (fx+ i 1) n x0 y0 inv))))
+
+  ;; Number of nodes on the ring through r, counted from p.
+  (def- ring-len ((st &i32-vec) (r i64) (p i64) (k i64)) -> i64
+    (if (fx= p r) k (ring-len st r (e-n st p) (fx+ k 1))))
+
+  ;; (key, 0, node) sort triples of k ring nodes from p.
+  (def- z-trips ((out !f64-vec) (st &i32-vec) (p i64) (j i64) (k i64)) -> !f64-vec
+    (if (fx>= j k)
+      out
+      (let ((z (e-z st p)) (nx (e-n st p)))
+        (z-trips (f64-vec-set (f64-vec-set out (fx* 3 j) (f64 z)) (fx+ (fx* 3 j) 2) (f64 p)) st nx (fx+ j 1) k))))
+
+  ;; Links the sorted nodes of tr from triple j through the prevZ and nextZ lanes (prev is the node before).
+  (def- z-link ((st !i32-vec) (tr f64-vec) (j i64) (k i64) (prev i64)) -> !i32-vec
+    (if (fx>= j k)
+      (if (fx>= prev 0) (put st (e-lnz st prev) -1) st)
+      (let* ((v (f64->int (f64-vec-ref tr (fx+ (fx* 3 j) 2)))) (p (if (fixnump v) v 0)) (lp (e-lpz st p))
+             ((s1 !i32-vec) (put st lp prev)))
+        (z-link (if (fx>= prev 0) (put s1 (e-lnz s1 prev) p) s1) tr (fx+ j 1) k p))))
+
+  ;; Rebuilds the z list over exactly the ring through node r (earcut `indexCurve`), its nodes in key order.
+  (def- z-index ((st !i32-vec) (r i64)) -> !i32-vec
+    (let* ((k (ring-len st r (e-n st r) 1)) (tr (gg/sort-triples (z-trips (f64-vec-make (fx* 3 k) 0.0) st r 0 k) k)))
+      (z-link st tr 0 k -1)))
+
+  ;; Clips the ring through ear from pass 0, first indexing it in z order while hashing is on (earcut's pass 0
+  ;; entry); later passes and clipped ears keep the list current through e-remove.
+  (def- e-cut-entry ((st !i32-vec) (c f64-vec) (ear i64)) -> !i32-vec
+    (if (or (fx< ear 0) (fx= (at st 4) 0)) (e-cut st c ear ear 0) (e-cut (z-index st ear) c ear ear 0)))
+
+  ;; Smallest and largest of three finite doubles (plain symbols), for an ear's bounding box.
+  (defmacro min3 (x y z) `(let ((m# (if (f64< ,x ,y) ,x ,y))) (if (f64< ,z m#) ,z m#)))
+  ;; See min3.
+  (defmacro max3 (x y z) `(let ((m# (if (f64> ,x ,y) ,x ,y))) (if (f64> ,z m#) ,z m#)))
+
+  ;; Scans nodes from p (exclusive stop), over a read-only borrow of the state, for a vertex that blocks ear (a, b,
+  ;; d); true when none does. A vertex outside the ear's bounding box [x0, x1] x [y0, y1] cannot lie in the closed
+  ;; triangle, so it skips the three exact orientations of in-tri? with the same answer.
+  (def- ear-scan ((st &i32-vec) (c f64-vec) (a i64) (b i64) (d i64) (p i64) (stop i64) (x0 f64) (y0 f64) (x1 f64)
+                  (y1 f64)) -> bool
+    (if (fx= p stop)
+      t
+      (let* ((vp (e-v st p)) (px (f64-vec-ref c (fx* 2 vp))) (py (f64-vec-ref c (fx+ (fx* 2 vp) 1))))
+        (if (and (not (f64< px x0)) (not (f64> px x1)) (not (f64< py y0)) (not (f64> py y1)) (in-tri? c a b d vp)
+                 (fx<= (orient c (e-v st (e-p st p)) vp (e-v st (e-n st p))) 0))
+          nil
+          (ear-scan st c a b d (e-n st p) stop x0 y0 x1 y1)))))
+
+  ;; Node p blocks ear (a, b, d) whose neighbors are nodes pa and pc: the ear-scan test for one node of the z list.
+  (def- z-blocks? ((st &i32-vec) (c f64-vec) (a i64) (b i64) (d i64) (pa i64) (pc i64) (p i64) (x0 f64) (y0 f64)
+                   (x1 f64) (y1 f64)) -> bool
+    (and (not (fx= p pa)) (not (fx= p pc))
+         (let* ((vp (e-v st p)) (px (f64-vec-ref c (fx* 2 vp))) (py (f64-vec-ref c (fx+ (fx* 2 vp) 1))))
+           (and (not (f64< px x0)) (not (f64> px x1)) (not (f64< py y0)) (not (f64> py y1)) (in-tri? c a b d vp)
+                (fx<= (orient c (e-v st (e-p st p)) vp (e-v st (e-n st p))) 0)))))
+
+  ;; Walks the z list from p (dir -1 toward smaller keys, 1 toward larger) while keys stay within zlim; true when no
+  ;; node there blocks the ear. Every vertex in the ear's box has a key between the keys of the box corners, and
+  ;; the list holds exactly the ring's nodes, so both walks together see every node ear-scan could reject.
+  (def- z-walk ((st &i32-vec) (c f64-vec) (a i64) (b i64) (d i64) (pa i64) (pc i64) (p i64) (dir i64) (zlim i64)
+                (x0 f64) (y0 f64) (x1 f64) (y1 f64)) -> bool
+    (cond ((fx< p 0) t)
+          ((if (fx< dir 0) (fx< (e-z st p) zlim) (fx> (e-z st p) zlim)) t)
+          ((z-blocks? st c a b d pa pc p x0 y0 x1 y1) nil)
+          (t (z-walk st c a b d pa pc (at st (if (fx< dir 0) (e-lpz st p) (e-lnz st p))) dir zlim x0 y0 x1 y1))))
+
+  ;; Smallest and largest of three integers (plain symbols).
+  (defmacro imin3 (x y z) `(let ((m# (if (fx< ,x ,y) ,x ,y))) (if (fx< ,z m#) ,z m#)))
+  ;; See imin3.
+  (defmacro imax3 (x y z) `(let ((m# (if (fx> ,x ,y) ,x ,y))) (if (fx> ,z m#) ,z m#)))
+
+  ;; The ear test through the z list (earcut `isEarHashed`): the box corners' keys come from the cells of a, b and d,
+  ;; since cells are monotone in each coordinate.
+  (def- ear-hashed? ((st &i32-vec) (c f64-vec) (ear i64) (pv i64) (nx i64) (a i64) (b i64) (d i64) (x0 f64) (y0 f64)
+                     (x1 f64) (y1 f64)) -> bool
+    (let* ((n (fxshr (len c) 1)) (ka (e-lzk st a)) (kb (e-lzk st b)) (kd (e-lzk st d))
+           (xa (at st (fx+ ka n))) (xb (at st (fx+ kb n))) (xd (at st (fx+ kd n)))
+           (ya (at st (fx+ ka (fx* 2 n)))) (yb (at st (fx+ kb (fx* 2 n)))) (yd (at st (fx+ kd (fx* 2 n))))
+           (zmin (z-code (imin3 xa xb xd) (imin3 ya yb yd))) (zmax (z-code (imax3 xa xb xd) (imax3 ya yb yd))))
+      (and (z-walk st c a b d pv nx (at st (e-lpz st ear)) -1 zmin x0 y0 x1 y1)
+           (z-walk st c a b d pv nx (at st (e-lnz st ear)) 1 zmax x0 y0 x1 y1))))
+
+  ;; earcut `isEar` over a read-only borrow of the state: node ear is convex and its triangle holds no blocking
+  ;; vertex (through the z list while it is live).
+  (def- ear? ((st &i32-vec) (c f64-vec) (ear i64)) -> bool
+    (let* ((pv (e-p st ear)) (nx (e-n st ear)) (a (e-v st pv)) (b (e-v st ear)) (d (e-v st nx)) (start (e-n st nx)))
+      (and (fx> (orient c a b d) 0)
+           (let* ((ax (f64-vec-ref c (fx* 2 a))) (ay (f64-vec-ref c (fx+ (fx* 2 a) 1)))
+                  (bx (f64-vec-ref c (fx* 2 b))) (by (f64-vec-ref c (fx+ (fx* 2 b) 1)))
+                  (dx (f64-vec-ref c (fx* 2 d))) (dy (f64-vec-ref c (fx+ (fx* 2 d) 1)))
+                  (x0 (min3 ax bx dx)) (y0 (min3 ay by dy)) (x1 (max3 ax bx dx)) (y1 (max3 ay by dy)))
+             (if (fx= (at st 4) 0)
+               (ear-scan st c a b d start pv x0 y0 x1 y1)
+               (ear-hashed? st c ear pv nx a b d x0 y0 x1 y1))))))
+
+  ;; earcut `intersectsPolygon`: lane 6 = 1 when diagonal (a, b) crosses an edge not incident to its vertices.
+  (def- q-xpoly ((st !i32-vec) (c f64-vec) (va i64) (vb i64) (p i64) (stop i64) (first bool)) -> !i32-vec
+    (if (and (not first) (fx= p stop))
+      (put st 6 0)
+      (let* ((nx (e-n st p)) (vp (e-v st p)) (vn (e-v st nx)))
+        (if (and (not (fx= vp va)) (not (fx= vn va)) (not (fx= vp vb)) (not (fx= vn vb)) (seg-x? c vp vn va vb))
+          (put st 6 1)
+          (q-xpoly st c va vb nx stop nil)))))
+
+  ;; earcut `middleInside`: ray parity of the diagonal midpoint (mid lanes 0 and 1) over the ring from p.
+  (def- q-midin ((st !i32-vec) (c f64-vec) (mid f64-vec) (p i64) (stop i64) (inside i64)) -> !i32-vec
+    (let* ((nx (e-n st p)) (vp (e-v st p)) (vn (e-v st nx))
+           (px (f64-vec-ref c (fx* 2 vp))) (py (f64-vec-ref c (fx+ (fx* 2 vp) 1)))
+           (qx (f64-vec-ref c (fx* 2 vn))) (qy (f64-vec-ref c (fx+ (fx* 2 vn) 1)))
+           (mx (f64-vec-ref mid 0)) (my (f64-vec-ref mid 1))
+           (flip (and (not (eq (f64> py my) (f64> qy my))) (not (f64= qy py))
+                      (f64< mx (f64+ (f64/ (f64* (f64- qx px) (f64- my py)) (f64- qy py)) px))))
+           (ins (if flip (fx- 1 inside) inside)))
+      (if (fx= nx stop) (put st 6 ins) (q-midin st c mid nx stop ins))))
+
+  ;; earcut `isValidDiagonal` between nodes a and b; lane 6 = 1 when valid.
+  (def- q-valid ((st !i32-vec) (c f64-vec) (a i64) (b i64)) -> !i32-vec
+    (let* ((va (e-v st a)) (vb (e-v st b)) (ap (e-v st (e-p st a))) (an (e-v st (e-n st a)))
+           (bp (e-v st (e-p st b))) (bn (e-v st (e-n st b))))
+      (if (or (fx= an vb) (fx= ap vb))
+        (put st 6 0)
+        (let* (((s1 !i32-vec) (q-xpoly st c va vb a a t)))
+          (if (fx= (at s1 6) 1)
+            (put s1 6 0)
+            (let* ((mid (f64-vec-from-list (list (f64* 0.5 (f64+ (f64-vec-ref c (fx* 2 va)) (f64-vec-ref c (fx* 2 vb))))
+                                                 (f64* 0.5 (f64+ (f64-vec-ref c (fx+ (fx* 2 va) 1)) (f64-vec-ref c (fx+ (fx* 2 vb) 1)))))))
+                   ((s2 !i32-vec) (q-midin s1 c mid a a 0))
+                   (vis (and (loc-in? c ap va an vb) (loc-in? c bp vb bn va) (fx= (at s2 6) 1)
+                             (or (not (fx= (orient c ap va bp) 0)) (not (fx= (orient c va bp vb) 0)))))
+                   (zero (and (same-pt? c va vb) (fx< (orient c ap va an) 0) (fx< (orient c bp vb bn) 0))))
+              (put s2 6 (if (or vis zero) 1 0))))))))
+
+  ;; Links nodes a and b with a bridge (splitting or merging rings); lane 6 gets the second new node, -1 when
+  ;; the node budget is exhausted.
+  (def- e-split ((st !i32-vec) (a i64) (b i64)) -> !i32-vec
+    (let* ((cap (at st 0)) (a2 (at st 1)) (b2 (fx+ a2 1)))
+      (if (fx> (fx+ b2 1) cap)
+        (put st 6 -1)
+        (let* ((an (e-n st a)) (bp (e-p st b)) (va (e-v st a)) (vb (e-v st b))
+               (l1 (e-ln st a)) (l2 (e-lp st b)) (l3 (e-lv st a2)) (l4 (e-lv st b2)) (l5 (e-ln st a2))
+               (l6 (e-lp st an)) (l7 (e-ln st b2)) (l8 (e-lp st a2)) (l9 (e-ln st bp)) (l10 (e-lp st b2))
+               (z1 (e-lpz st a2)) (z2 (e-lnz st a2)) (z3 (e-lpz st b2)) (z4 (e-lnz st b2))
+               ((s1 !i32-vec) (if (fx= (at st 4) 0) st (put (put (put (put st z1 -1) z2 -1) z3 -1) z4 -1))))
+          (put (put (put (put (put (put (put (put (put (put (put (put s1 l1 b) l2 a) l3 va) l4 vb) l5 an) l6 a2)
+                                        l7 a2) l8 b2) l9 b2) l10 bp) 1 (fx+ b2 1)) 6 b2)))))
+
+  ;; earcut `cureLocalIntersections`: clips (a, p, b) where edges a-p and p.next-b cross; lane 6 gets the ring.
+  (def- e-cure ((st !i32-vec) (c f64-vec) (p i64) (start i64)) -> !i32-vec
+    (let* ((a (e-p st p))
+           (pn (e-n st p))
+           (b (e-n st pn))
+           (va (e-v st a))
+           (vp (e-v st p))
+           (vpn (e-v st pn))
+           (vb (e-v st b))
+           (cut (and (not (same-pt? c va vb)) (seg-x? c va vp vpn vb)
+                     (loc-in? c (e-v st (e-p st a)) va (e-v st (e-n st a)) vb)
+                     (loc-in? c (e-v st (e-p st b)) vb (e-v st (e-n st b)) va))))
+      (cond
+        (cut
+         (let* (((s1 !i32-vec) (e-remove (e-remove (e-emit st va vp vb) p) pn)) (nb (e-n s1 b)))
+           (if (fx= nb b) (put s1 6 b) (e-cure s1 c nb b))))
+        ((fx= pn start) (e-filter-from st c pn pn))
+        (t (e-cure st c pn start)))))
+
+  ;; Clips ears around the ring from ear; pass 0 then filters, pass 1 cures, pass 2 splits (earcut `earcutLinked`).
+  (def- e-cut ((st !i32-vec) (c f64-vec) (ear i64) (stop i64) (pass i64)) -> !i32-vec
+    (if (or (fx< ear 0) (fx= (e-p st ear) (e-n st ear)))
+      st
+      (let* ((pv (e-p st ear))
+             (nx (e-n st ear))
+             (is-ear (ear? st c ear))
+             ((s1 !i32-vec) st))
+        (cond
+          (is-ear
+           (let* ((a (e-v s1 pv)) (b (e-v s1 ear)) (d (e-v s1 nx))
+                  ((s2 !i32-vec) (e-remove (e-emit s1 a b d) ear))
+                  (nn (e-n s2 nx)))
+             (e-cut s2 c nn nn pass)))
+          ((fx= nx stop)
+           (cond
+             ((fx= pass 0)
+              (let* (((s2 !i32-vec) (e-filter-from s1 c nx nx))
+                     (r (at s2 6)))
+                (e-cut s2 c r r 1)))
+             ((fx= pass 1)
+              (let* (((s2 !i32-vec) (e-filter-from s1 c nx nx)) (r (at s2 6))
+                     ((s3 !i32-vec) (if (fx< r 0) s2 (e-cure s2 c r r))) (r2 (at s3 6)))
+                (e-cut s3 c r2 r2 2)))
+             (t (e-split-cut s1 c nx nx))))
+          (t (e-cut s1 c nx stop pass))))))
+
+  ;; earcut `splitEarcut`: finds a valid diagonal from some node a, splits there and clips both halves.
+  (def- e-split-cut ((st !i32-vec) (c f64-vec) (a i64) (start i64)) -> !i32-vec
+    (if (fx<= (at st 3) 0)
+      st
+      (let ((b (e-n st (e-n st a))))
+        (e-split-try st c a b start))))
+
+  ;; Tries diagonals (a, b) for b walking forward from a.next.next until a.prev.
+  (def- e-split-try ((st !i32-vec) (c f64-vec) (a i64) (b i64) (start i64)) -> !i32-vec
+    (if (fx= b (e-p st a))
+      (let ((na (e-n st a))) (if (fx= na start) st (e-split-cut st c na start)))
+      (let* ((same (fx= (e-v st a) (e-v st b))) ((s1 !i32-vec) (if same st (q-valid st c a b))))
+        (if (and (not same) (fx= (at s1 6) 1))
+          (let* ((budget (at s1 3)) ((s2 !i32-vec) (e-split (put s1 3 (fx- budget 1)) a b)) (cn (at s2 6)))
+            (if (fx< cn 0)
+              s2
+              (let* ((an (e-n s2 a)) ((s3 !i32-vec) (e-filter-from s2 c a an)) (ra (at s3 6))
+                     (cnn (e-n s3 cn)) ((s4 !i32-vec) (e-filter-from s3 c cn cnn)) (rc (at s4 6))
+                     ((s5 !i32-vec) (e-cut-entry s4 c ra)))
+                (e-cut-entry s5 c rc))))
+          (let ((nb (e-n s1 b))) (e-split-try s1 c a nb start))))))
+
+  ;; ---- Hole bridging on plain vertex arrays (Eberly's method, as in earcut) ----
+
+  ;; Vertex at ring position i (wrapping).
+  (def- rv ((ring i32-vec) (i i64)) -> i64
+    (let ((m (len ring))) (at ring (fxmod (fx+ (fxmod i m) m) m))))
+
+  ;; Leftward ray from hole vertex h: hit lanes 0 best x, 1 candidate position (-1 none), 2 exact-touch flag.
+  (def- ray-hit ((c f64-vec) (ring i32-vec) (h i64) (i i64) (hit !f64-vec)) -> !f64-vec
+    (if (fx>= i (len ring))
+      hit
+      (let* ((hx (f64-vec-ref c (fx* 2 h))) (hy (f64-vec-ref c (fx+ (fx* 2 h) 1)))
+             (vp (rv ring i)) (vn (rv ring (fx+ i 1)))
+             (px (f64-vec-ref c (fx* 2 vp))) (py (f64-vec-ref c (fx+ (fx* 2 vp) 1)))
+             (qx (f64-vec-ref c (fx* 2 vn))) (qy (f64-vec-ref c (fx+ (fx* 2 vn) 1))))
+        (if (and (not (f64> hy py)) (not (f64< hy qy)) (not (f64= qy py)))
+          (let ((x (f64+ px (f64/ (f64* (f64- hy py) (f64- qx px)) (f64- qy py)))))
+            (if (and (not (f64> x hx)) (f64> x (f64-vec-ref hit 0)))
+              (let (((h2 !f64-vec) (f64-vec-set (f64-vec-set hit 0 x) 1 (f64 (if (f64< px qx) i (fx+ i 1))))))
+                (if (f64= x hx) (f64-vec-set h2 2 1.0) (ray-hit c ring h (fx+ i 1) h2)))
+              (ray-hit c ring h (fx+ i 1) hit)))
+          (ray-hit c ring h (fx+ i 1) hit)))))
+
+  ;; Lane i of an f64-vec holding a small integer.
+  (def- f64-vec-ref-int ((v f64-vec) (i i64)) -> i64
+    (f64->int (f64-vec-ref v i)))
+
+  ;; Closed test of p inside the triangle (hole point or hit, m, hit or hole point) used by the refinement.
+  (def- tri-hit? ((c f64-vec) (h i64) (vm i64) (qx f64) (vp i64)) -> bool
+    (let* ((hx (f64-vec-ref c (fx* 2 h))) (hy (f64-vec-ref c (fx+ (fx* 2 h) 1)))
+           (mx (f64-vec-ref c (fx* 2 vm))) (my (f64-vec-ref c (fx+ (fx* 2 vm) 1)))
+           (px (f64-vec-ref c (fx* 2 vp))) (py (f64-vec-ref c (fx+ (fx* 2 vp) 1)))
+           (lo (f64< hy my)))
+      (if lo
+        (and (not (f64< (f64* (f64- qx px) (f64- hy py)) (f64* (f64- hx px) (f64- hy py))))
+             (not (f64< (f64* (f64- hx px) (f64- my py)) (f64* (f64- mx px) (f64- hy py))))
+             (not (f64< (f64* (f64- mx px) (f64- hy py)) (f64* (f64- qx px) (f64- my py)))))
+        (and (not (f64< (f64* (f64- hx px) (f64- hy py)) (f64* (f64- qx px) (f64- hy py))))
+             (not (f64< (f64* (f64- qx px) (f64- my py)) (f64* (f64- mx px) (f64- hy py))))
+             (not (f64< (f64* (f64- mx px) (f64- hy py)) (f64* (f64- hx px) (f64- my py))))))))
+
+  ;; earcut `sectorContainsSector` for ring positions m and p.
+  (def- sector-in? ((c f64-vec) (ring i32-vec) (m i64) (p i64)) -> bool
+    (and (fx> (orient c (rv ring (fx- m 1)) (rv ring m) (rv ring (fx- p 1))) 0)
+         (fx> (orient c (rv ring (fx+ p 1)) (rv ring m) (rv ring (fx+ m 1))) 0)))
+
+  ;; Refines the candidate (lanes 1 position, 3 best tangent; 0 hit x; 4 original candidate) by visiting ring
+  ;; positions k from the original candidate once around: the visible vertex inside the hit triangle with the
+  ;; smallest angle to the ray wins (earcut's tie rules).
+  (def- bridge-refine ((c f64-vec) (ring i32-vec) (h i64) (k i64) (left i64) (best !f64-vec)) -> !f64-vec
+    (if (fx<= left 0)
+      best
+      (let* ((m0 (f64->int (f64-vec-ref best 4))) (vm0 (rv ring m0)) (vp (rv ring k)) (m (f64->int (f64-vec-ref best 1)))
+             (hx (f64-vec-ref c (fx* 2 h))) (hy (f64-vec-ref c (fx+ (fx* 2 h) 1)))
+             (mx (f64-vec-ref c (fx* 2 vm0))) (px (f64-vec-ref c (fx* 2 vp))) (py (f64-vec-ref c (fx+ (fx* 2 vp) 1)))
+             (bx (f64-vec-ref c (fx* 2 (rv ring m)))))
+        (if (and (not (f64< hx px)) (not (f64< px mx)) (not (f64= hx px)) (tri-hit? c h vm0 (f64-vec-ref best 0) vp))
+          (let* ((dy (f64- hy py)) (tn (f64/ (absf dy) (f64- hx px)))
+                 (tmin (f64-vec-ref best 3))
+                 (vis (loc-in? c (rv ring (fx- k 1)) vp (rv ring (fx+ k 1)) h)))
+            (if (and vis (or (f64< tn tmin)
+                             (and (f64= tn tmin) (or (f64> px bx) (and (f64= px bx) (sector-in? c ring m k))))))
+              (bridge-refine c ring h (fxmod (fx+ k 1) (len ring)) (fx- left 1) (f64-vec-set (f64-vec-set best 1 (f64 k)) 3 tn))
+              (bridge-refine c ring h (fxmod (fx+ k 1) (len ring)) (fx- left 1) best)))
+          (bridge-refine c ring h (fxmod (fx+ k 1) (len ring)) (fx- left 1) best)))))
+
+  ;; Ring position bridging hole vertex h into the ring; -1 when no ring edge lies to its left.
+  (def- find-bridge ((c f64-vec) (ring i32-vec) (h i64)) -> i64
+    (let (((hit f64-vec) (ray-hit c ring h 0 (f64-vec-from-list (list -1.0e+308 -1.0 0.0)))))
+      (cond
+        ((f64< (f64-vec-ref hit 1) 0.0) -1)
+        ((f64= (f64-vec-ref hit 2) 1.0) (fxmod (f64-vec-ref-int hit 1) (len ring)))
+        (t (let* ((m (fxmod (f64-vec-ref-int hit 1) (len ring)))
+                  ((best f64-vec) (bridge-refine c ring h m (len ring)
+                                                (f64-vec-from-list (list (f64-vec-ref hit 0) (f64 m) 0.0 1.0e+308 (f64 m))))))
+             (f64-vec-ref-int best 1))))))
+
+  ;; Copies ring positions [from, from + cnt) (wrapping) into out from slot k.
+  (def- copy-ring ((out !i32-vec) (ring i32-vec) (from i64) (cnt i64) (k i64)) -> !i32-vec
+    (if (fx<= cnt 0) out (copy-ring (put out k (rv ring from)) ring (fx+ from 1) (fx- cnt 1) (fx+ k 1))))
+
+  ;; earcut `splitPolygon` on arrays: ring[0..m], hole from j around, hole[j] again, ring[m] again, ring[m+1..].
+  (def- splice ((ring i32-vec) (m i64) (hole i32-vec) (j i64)) -> i32-vec
+    (let* ((rn (len ring)) (hn (len hole))
+           ((o1 !i32-vec) (copy-ring (i32-vec-make (fx+ (fx+ rn hn) 2) 0) ring 0 (fx+ m 1) 0))
+           ((o2 !i32-vec) (copy-ring o1 hole j hn (fx+ m 1)))
+           (k (fx+ (fx+ m 1) hn))
+           (hj (rv hole j)) (rm (rv ring m))
+           ((o3 !i32-vec) (put (put o2 k hj) (fx+ k 1) rm)))
+      (copy-ring o3 ring (fx+ m 1) (fx- (fx- rn m) 1) (fx+ k 2))))
+
+  ;; Position of the leftmost (smallest x, then y) vertex of a ring.
+  (def- leftmost ((c f64-vec) (ring i32-vec) (i i64) (best i64)) -> i64
+    (if (fx>= i (len ring))
+      best
+      (let* ((vp (at ring i)) (vb (at ring best))
+             (px (f64-vec-ref c (fx* 2 vp))) (bx (f64-vec-ref c (fx* 2 vb))))
+        (if (or (f64< px bx) (and (f64= px bx) (f64< (f64-vec-ref c (fx+ (fx* 2 vp) 1)) (f64-vec-ref c (fx+ (fx* 2 vb) 1)))))
+          (leftmost c ring (fx+ i 1) i)
+          (leftmost c ring (fx+ i 1) best)))))
+
+  ;; Merges holes (sorted by leftmost x) into the shell ring one by one.
+  (def- merge-holes ((c f64-vec) (ring i32-vec) (holes (list i32-vec))) -> i32-vec
+    (if (null holes)
+      ring
+      (let* ((hole (car holes)) (j (leftmost c hole 1 0)) (m (find-bridge c ring (at hole j))))
+        (merge-holes c (if (fx< m 0) ring (splice ring m hole j)) (cdr holes)))))
+
+  ;; ---- Ring preparation ----
+
+  ;; Vertex ids lo .. hi - 1 in order (dir 1) or reversed.
+  (def- id-run ((out !i32-vec) (lo i64) (hi i64) (rev bool) (i i64)) -> !i32-vec
+    (if (fx>= i (len out)) out (id-run (put out i (if rev (fx- (fx- hi 1) i) (fx+ lo i))) lo hi rev (fx+ i 1))))
+
+  ;; Ring of vertex ids [lo, hi) oriented counter-clockwise (ccw true) or clockwise.
+  (def- oriented ((c f64-vec) (lo i64) (hi i64) (ccw bool)) -> i32-vec
+    (let ((a (span-area c lo hi lo 0.0)))
+      (id-run (i32-vec-make (fx- hi lo) 0) lo hi (not (eq ccw (f64> a 0.0))) 0)))
+
+  ;; Number of ring vertices after dropping a closing vertex equal to the first.
+  (def- open-count ((r f64-vec)) -> i64
+    (let ((n (fxshr (len r) 1)))
+      (if (and (fx> n 1) (f64= (f64-vec-ref r 0) (f64-vec-ref r (fx* 2 (fx- n 1))))
+               (f64= (f64-vec-ref r 1) (f64-vec-ref r (fx+ (fx* 2 (fx- n 1)) 1))))
+        (fx- n 1) n)))
+
+  ;; Appends the open coordinates of every ring to out from lane k.
+  (def- flatten ((out !f64-vec) (rings (vec f64-vec)) (i i64) (j i64) (k i64)) -> !f64-vec
+    (cond
+      ((fx>= i (len rings)) out)
+      ((fx>= j (fx* 2 (open-count (at rings i)))) (flatten out rings (fx+ i 1) 0 k))
+      (t (let ((x (f64-vec-ref (at rings i) j))) (flatten (f64-vec-set out k x) rings i (fx+ j 1) (fx+ k 1))))))
+
+  ;; Total open vertex count.
+  (def- total-open ((rings (vec f64-vec)) (i i64) (acc i64)) -> i64
+    (if (fx>= i (len rings)) acc (total-open rings (fx+ i 1) (fx+ acc (open-count (at rings i))))))
+
+  ;; Hole rings (clockwise vertex id arrays) with at least 3 vertices, from ring i at vertex offset off.
+  (def- hole-rings ((c f64-vec) (rings (vec f64-vec)) (i i64) (off i64) (acc (list i32-vec))) -> (list i32-vec)
+    (if (fx>= i (len rings))
+      (reverse acc)
+      (let ((n (open-count (at rings i))))
+        (hole-rings c rings (fx+ i 1) (fx+ off n) (if (fx>= n 3) (cons (oriented c off (fx+ off n) nil) acc) acc)))))
+
+  ;; Fills (leftmost x, -i, i) sort triples for holes hv[i..).
+  (def- hole-trips ((out !f64-vec) (c f64-vec) (hv (vec i32-vec)) (i i64)) -> !f64-vec
+    (if (fx>= i (len hv))
+      out
+      (let* ((h (at hv i)) (q (fx* 3 i)) (x (f64-vec-ref c (fx* 2 (at h (leftmost c h 1 0))))))
+        (hole-trips (f64-vec-set (f64-vec-set (f64-vec-set out q x) (fx+ q 1) (f64 (fx- 0 i))) (fx+ q 2) (f64 i))
+                    c hv (fx+ i 1)))))
+
+  ;; Holes in sorted-triple order, collected from triple i down to 0.
+  (def- trips-holes ((trip f64-vec) (hv (vec i32-vec)) (i i64) (acc (list i32-vec))) -> (list i32-vec)
+    (if (fx< i 0)
+      acc
+      (trips-holes trip hv (fx- i 1) (cons (at hv (f64->int (f64-vec-ref trip (fx+ (fx* 3 i) 2)))) acc))))
+
+  ;; Holes sorted by leftmost x in O(H log H) with no recursion depth; equal keys put later holes first, the order the
+  ;; former insertion sort produced (its O(H^2) scans and H-deep recursion overflowed the stack near 100,000 holes).
+  (def- sort-holes ((c f64-vec) (xs (list i32-vec))) -> (list i32-vec)
+    (let* ((hv (apply vec xs)) (n (len hv)))
+      (if (fx< n 2)
+        xs
+        (trips-holes (gg/sort-triples (hole-trips (gg/f64-vec-zeros (fx* 3 n)) c hv 0) n) hv (fx- n 1) nil))))
+
+  ;; Builds the linked ring from vertex ids; lane 6 gets its last node.
+  (def- link-ring ((st !i32-vec) (ring i32-vec) (i i64) (last i64)) -> !i32-vec
+    (if (fx>= i (len ring))
+      (put st 6 last)
+      (let* (((s1 !i32-vec) (e-insert st (at ring i) last)) (nl (fx- (at s1 1) 1)))
+        (link-ring s1 ring (fx+ i 1) nl))))
+
+  ;; Triangle lanes of a finished state.
+  (def- tri-lanes ((out !i32-vec) (st i32-vec) (i i64)) -> !i32-vec
+    (if (fx>= i (len out)) out (tri-lanes (put out i (at st (fx+ (fx+ 8 (fx* 3 (at st 0))) i))) st (fx+ i 1))))
+
+  ;; Ear-clips one merged ring of vertex ids.
+  (def- clip-ring ((c f64-vec) (ring i32-vec)) -> i32-vec
+    (let* ((m (len ring)) (cap (fx+ (fx* 4 m) 16)) (n (fxshr (len c) 1))
+           (hash (and (fx>= m 80) (fx<= (fx+ 8 (fx+ (fx* 8 cap) (fx* 3 n))) 33554432)))
+           ((s0 !i32-vec) (put (put (i32-vec-make (if hash (fx+ 8 (fx+ (fx* 8 cap) (fx* 3 n))) (fx+ 8 (fx* 6 cap))) 0) 0 cap)
+                               3 64))
+           ((s1 !i32-vec) (link-ring s0 ring 0 -1))
+           (last (at s1 6))
+           ((s2 !i32-vec) (e-filter-from s1 c last last))
+           (start (at s2 6))
+           ((s3 !i32-vec) (if hash (put (z-cells-of s2 c n) 4 1) s2))
+           ((st i32-vec) (e-cut-entry s3 c start)))
+      (tri-lanes (i32-vec-make (at st 2) 0) st 0)))
+
+  ;; Keys and cells of all n input vertices on their bounding box (earcut's 32767 / size scale, 0 for a point set
+  ;; of zero extent, which leaves every key 0 and the walks exhaustive).
+  (def- z-cells-of ((st !i32-vec) (c f64-vec) (n i64)) -> !i32-vec
+    (let* ((x (f64-vec-ref c 0)) (y (f64-vec-ref c 1)) (bx (coord-box c 0 x y x y))
+           (x0 (f64-vec-ref bx 0)) (y0 (f64-vec-ref bx 1))
+           (size (let ((w (f64- (f64-vec-ref bx 2) x0)) (h (f64- (f64-vec-ref bx 3) y0))) (if (f64> w h) w h)))
+           (inv (if (and (f64> size 0.0) (f64< size 1.0e300)) (f64/ 32767.0 size) 0.0)))
+      (z-cells st c 0 n x0 y0 inv)))
+
+  ;; Ear-clipping triangulation of a polygon (shell hole ...): returns counter-clockwise vertex index triples
+  ;; into the concatenation of the rings' open vertices (a closing vertex equal to the first is dropped).
+  ;; Holes are bridged into the shell (Eberly); collinear and duplicate vertices are filtered out first, and
+  ;; self-touching input degrades through earcut's filter, cure and split passes instead of looping.
+  (def triangulate-polygon ((rings (vec f64-vec))) -> (res/Result i32-vec str)
+    (let ((n (total-open rings 0 0)))
+      (cond
+        ((fx= (len rings) 0) (res/Ok (i32-vec-make 0 0)))
+        ((fx> n 1000000) (res/Err "geo: triangulation input exceeds 1000000 vertices"))
+        (t (let ((c (flatten (gg/f64-vec-zeros (fx* 2 n)) rings 0 0 0)))
+             (cond
+               ((not (all-finite? c 0)) (res/Err "geo: triangulation coordinates must be finite"))
+               ((fx< (open-count (at rings 0)) 3) (res/Ok (i32-vec-make 0 0)))
+               (t (let* ((shell (oriented c 0 (open-count (at rings 0)) t))
+                         (holes (sort-holes c (hole-rings c rings 1 (open-count (at rings 0)) nil))))
+                    (res/Ok (clip-ring c (merge-holes c shell holes)))))))))))
+
+  ;; Triangulates one ring given as a flat coordinate vector.
+  (def triangulate-flat ((c f64-vec)) -> (res/Result i32-vec str)
+    (triangulate-polygon (vec c))))

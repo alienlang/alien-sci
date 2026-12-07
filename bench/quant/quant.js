@@ -1,5 +1,5 @@
 'use strict';
-// bench/quant/quant.js: Node.js arm of bench/quant, a line-by-line port of the exp.sobol, exp.pde_fd and exp.quant
+// bench/quant/quant.js: Node.js arm of bench/quant, a line-by-line port of the sobol, pde_fd and quant
 // algorithms with the same operation order as the Alien and C arms (Sobol integers stay below 2^32 via >>> 0).
 // Usage: node quant.js asian|psor|iv
 const maxF = (x, y) => (x > y ? x : y);

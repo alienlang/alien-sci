@@ -17,7 +17,7 @@ OPS = {ast.Add: '+', ast.Sub: '-', ast.Mult: '*', ast.Div: '/', ast.Lt: '<', ast
 
 
 def tab(name):
-    source = (ROOT / 'lib/exp/color_spectral.aln').read_text()
+    source = (ROOT / 'lib/color_spectral.aln').read_text()
     body = re.search(r'\(def- ' + name + r' \(\)[^\n]*\n\s*\(pack-f64\s+([^)]+)\)', source)
     return [float(x) for x in body.group(1).split()]
 
