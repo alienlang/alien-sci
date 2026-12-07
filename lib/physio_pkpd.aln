@@ -1,0 +1,474 @@
+;;; Exact linear compartment responses and bounded PK/PD analysis of synthetic data.
+(module physio_pkpd
+  (import result :as r)
+  (import ml.math_pure :as m)
+  (export PhysioLimits physio-limits physio-default-limits physio-limits-fit?
+    PkModel physio-pk-1comp physio-pk-2comp pkmodel-alpha pkmodel-beta pkmodel-fast pkmodel-slow
+    physio-pk-concentration physio-pk-multidose physio-pk-profile physio-pk-steady-at physio-pk-steady
+    PkSteady pksteady-cmax pksteady-cmin pksteady-tmax pksteady-auc
+    Nca nca-auc nca-aumc nca-lambda-z nca-auc-inf nca-aumc-inf nca-mrt nca-cl nca-vss physio-nca
+    physio-hill physio-indirect-response physio-pk-mm-solve)
+
+  ;; Ordered inclusive comparisons leave NaN unordered.
+  (defmacro f64<= (a b) `(let ((x# ,a) (y# ,b)) (or (f64< x# y#) (f64= x# y#))))
+
+  ;; Ordered inclusive comparisons leave NaN unordered.
+  (defmacro f64>= (a b) `(f64<= ,b ,a))
+
+  ;; A shared ceiling on output cells and on independent work units.
+  (struct PhysioLimits (cells int) (steps int))
+
+  ;; Central concentration after a unit bolus is (fast exp(-alpha t) + slow exp(-beta t))/volume.
+  (struct PkModel (volume f64) (clearance f64) (alpha f64) (beta f64) (fast f64) (slow f64))
+
+  ;; Continuous-cycle extrema, peak phase, and integrated concentration at periodic steady state.
+  (struct PkSteady (cmax f64) (cmin f64) (tmax f64) (auc f64))
+
+  ;; Observed and extrapolated IV-bolus exposure, moments, residence time, clearance and volume.
+  (struct Nca (auc f64) (aumc f64) (lambda-z f64) (auc-inf f64) (aumc-inf f64) (mrt f64) (cl f64) (vss f64))
+
+  ;; An IEEE finite check that accepts both signs of zero and rejects both infinities.
+  (defmacro fin (x) `(let ((v# ,x)) (f64= (f64- v# v#) 0.0)))
+
+  ;; Strictly positive, finite physical input.
+  (defmacro pos (x) `(let ((v# ,x)) (and (f64> v# 0.0) (fin v#))))
+
+  ;; Nonnegative, finite physical input or computed concentration.
+  (defmacro nonneg (x) `(let ((v# ,x)) (and (f64>= v# 0.0) (fin v#))))
+
+  ;; Cast a packed-vector index/value without generic arithmetic dispatch.
+  (defmacro v (a i) `(f64-vec-ref ,a ,i))
+
+  ;; Check exact integer bounds before narrowing to an unboxed index.
+  (def- count? ((n int)) -> bool
+    (and (fixnump n) (fx> n 0) (fx<= n 33554432)))
+
+  ;; Construct a budget that cannot exceed the runtime vector capacity.
+  (def physio-limits ((cells int) (steps int)) -> (r/Result PhysioLimits str)
+    (if (and (count? cells) (count? steps)) (r/Ok (make-physiolimits cells steps))
+      (r/Err "physio: invalid limits")))
+
+  ;; Keep normal workloads well below the hard vector limit by default.
+  (def physio-default-limits () -> PhysioLimits
+    (make-physiolimits 1048576 1048576))
+
+  ;; Validate nominal shape and fields, including reader-produced vectors and wide integers.
+  (def (physio-limits-fit? a) ((limits a) (cells int) (steps int)) -> bool
+    (if (and (fixnump cells) (fixnump steps) (count? cells) (count? steps) (physiolimits-p limits) (vecp limits))
+      (let* ((c (at limits 1)) (n (at limits 2)))
+        (and (fixnump c) (fixnump n) (count? c) (count? n) (fx<= cells c) (fx<= steps n))) nil))
+
+  ;; Evaluate (1-exp(-x))/x with its continuous limit at zero. Horner form avoids subtracting near one.
+  (def- phi ((x f64)) -> f64
+    (if (f64< x 0.01)
+      (let* ((a (f64- 0.001388888888888889 (f64* x 0.0001984126984126984)))
+             (b (f64- 0.008333333333333333 (f64* x a)))
+             (c (f64- 0.041666666666666664 (f64* x b)))
+             (d (f64- 0.16666666666666666 (f64* x c)))
+             (e (f64- 0.5 (f64* x d))))
+        (f64- 1.0 (f64* x e)))
+      (f64/ (f64- 1.0 (m/exp (f64- 0.0 x))) x)))
+
+  ;; Use the stable small-rate limit without multiplying infinity by zero.
+  (def- one-minus-exp ((x f64)) -> f64
+    (if (f64< x 0.01) (f64* x (phi x)) (f64- 1.0 (m/exp (f64- 0.0 x)))))
+
+  ;; Divide by k only when it is better conditioned than using t times the divided exponential.
+  (def- integrated-decay ((k f64) (t0 f64)) -> f64
+    (let ((x (f64* k t0)))
+      (if (f64< x 0.01) (f64* t0 (phi x)) (f64/ (one-minus-exp x) k))))
+
+  ;; A positive first-order elimination model, with one active exponential.
+  (def physio-pk-1comp ((volume f64) (clearance f64)) -> (r/Result PkModel str)
+    (let ((k (f64/ clearance volume)))
+      (if (and (pos volume) (pos clearance) (pos k)) (r/Ok (make-pkmodel volume clearance k k 1.0 0.0))
+        (r/Err "physio: invalid one-compartment parameters"))))
+
+  ;; Obtain the two positive rates from scaled micro-rates, using determinant/alpha for the slow rate.
+  (def- pk-eigen ((vol f64) (cl f64) (k10 f64) (k12 f64) (k21 f64)) -> (r/Result PkModel str)
+    (let* ((s0 (if (f64> k10 k12) k10 k12)) (s (if (f64> s0 k21) s0 k21))
+           (u (f64/ k10 s)) (v0 (f64/ k12 s)) (w (f64/ k21 s))
+           (y (f64- (f64+ u v0) w)) (root (f64* (f64sqrt v0) (f64sqrt w)))
+           (k (f64* 2.0 root)) (d (f64sqrt (f64+ (f64* y y) (f64* k k))))
+           (af (f64* 0.5 (f64+ (f64+ (f64+ u v0) w) d)))
+           (alpha (f64* s af)) (beta (f64* k10 (f64/ w af)))
+           (small (f64* (f64/ k d) (f64/ root (f64+ d (if (f64< y 0.0) (f64- 0.0 y) y)))))
+           (a (if (f64< y 0.0) small (f64- 1.0 small)))
+           (b (if (f64< y 0.0) (f64- 1.0 small) small)))
+      (if (and (pos beta) (pos alpha) (f64>= alpha beta) (nonneg small) (f64<= small 0.5))
+        (r/Ok (make-pkmodel vol cl alpha beta a b)) (r/Err "physio: unresolved compartment rates"))))
+
+  ;; Build a mammillary two-compartment model with elimination from the central compartment.
+  (def physio-pk-2comp ((v1 f64) (v2 f64) (cl f64) (q f64)) -> (r/Result PkModel str)
+    (let ((k10 (f64/ cl v1)) (k12 (f64/ q v1)) (k21 (f64/ q v2)))
+      (if (and (pos v1) (pos v2) (pos cl) (pos q) (pos k10) (pos k12) (pos k21))
+        (pk-eigen v1 cl k10 k12 k21) (r/Err "physio: invalid two-compartment parameters"))))
+
+  ;; Require the raw f64 layout and finite, ordered physical fields before any downstream kernel uses them.
+  (def- (model? a) ((x a)) -> bool
+    (if (pkmodel-p x)
+      (let ((p x))
+        (and (pos (pkmodel-volume p)) (pos (pkmodel-clearance p)) (pos (pkmodel-alpha p))
+          (pos (pkmodel-beta p)) (f64>= (pkmodel-alpha p) (pkmodel-beta p))
+          (nonneg (pkmodel-fast p)) (nonneg (pkmodel-slow p))
+          (f64= (f64+ (pkmodel-fast p) (pkmodel-slow p)) 1.0))) nil))
+
+  ;; The extra route argument is infusion duration or oral absorption rate; IV bolus uses zero.
+  (def- route? ((route sym) (parameter f64)) -> bool
+    (case route ((bolus) (f64= parameter 0.0)) ((infusion oral) (pos parameter)) (else nil)))
+
+  ;; Positive divided exponential for a unit oral dose, including equal rates and underflowed tails.
+  (def- oral-dose ((k f64) (ka f64) (t0 f64)) -> f64
+    (let* ((a (if (f64< k ka) k ka)) (b (if (f64< k ka) ka k)) (d (f64- b a)) (x (f64* a t0)))
+      (if (f64> x 760.0) 0.0
+        (let* ((z (f64* d t0))
+               (scale (if (and (f64>= d a) (f64>= z 0.01))
+                        (f64* (f64/ ka d) (one-minus-exp z)) (f64* (f64* ka t0) (phi z)))))
+          (if (and (f64> x 700.0) (f64> scale 0.0))
+            (f64+ 0.0 (m/exp (f64- (m/log scale) x)))
+            (f64* scale (m/exp (f64- 0.0 x))))))))
+
+  ;; Single-dose unit modal response, evaluating Bateman via a positive divided difference.
+  (def- response ((k f64) (route sym) (p f64) (t0 f64)) -> f64
+    (case route
+      ((bolus) (f64+ 0.0 (m/exp (f64* (f64- 0.0 k) t0))))
+      ((infusion)
+       (let ((s (if (f64< t0 p) t0 p)))
+         (f64* (f64/ (integrated-decay k s) p) (m/exp (f64* (f64- 0.0 k) (f64- t0 s))))))
+      (else (oral-dose k p t0))))
+
+  ;; Central concentration, reusing the one-mode kernel without a redundant exponential.
+  (def- central ((model PkModel) (dose f64) (route sym) (p f64) (t0 f64)) -> f64
+    (let* ((w (pkmodel-fast model)) (fast (response (pkmodel-alpha model) route p t0))
+           (w2 (pkmodel-slow model))
+           (sum (if (f64= w2 0.0) fast
+                  (f64+ (f64* w fast) (f64* w2 (response (pkmodel-beta model) route p t0))))))
+      (f64* (f64/ dose (pkmodel-volume model)) sum)))
+
+  ;; Sample a single dose at elapsed time t0; doses are central IV or fully bioavailable oral.
+  (def (physio-pk-concentration a) ((model a) (dose f64) (route sym) (parameter f64) (t0 f64)) -> (r/Result f64 str)
+    (if (and (pkmodel-p model) (model? model) (pos dose) (route? route parameter) (nonneg t0))
+      (let ((c (central model dose route parameter t0)))
+        (if (nonneg c) (r/Ok c) (r/Err "physio: unrepresentable concentration")))
+      (r/Err "physio: invalid model, dose, route or time")))
+
+  ;; Sum doses given no later than the observation time. Future entries still must be valid.
+  (def- sum-doses ((model PkModel) (times f64-vec) (doses f64-vec) (route sym) (p f64) (t0 f64)
+                   (i i64) (n i64) (sum f64)) -> (r/Result f64 str)
+    (if (fx= i n) (if (nonneg sum) (r/Ok sum) (r/Err "physio: unrepresentable exposure"))
+      (let ((time (v times i)) (dose (v doses i)))
+        (if (and (nonneg time) (pos dose))
+          (let ((next (if (f64<= time t0) (f64+ sum (central model dose route p (f64- t0 time))) sum)))
+            (sum-doses model times doses route p t0 (fx+ i 1) n next))
+          (r/Err "physio: invalid dose event")))))
+
+  ;; Superpose arbitrary times and amounts for one route without constructing a dose-by-time matrix.
+  (def (physio-pk-multidose a b c d) ((model a) (times b) (doses c) (route sym) (p f64) (t0 f64) (limits d))
+    -> (r/Result f64 str)
+    (if (and (pkmodel-p model) (model? model) (f64-vecp times) (f64-vecp doses) (route? route p) (nonneg t0))
+      (let* ((ts times) (ds doses) (n (len ts)))
+        (if (and (fx= n (len ds)) (physio-limits-fit? limits n n))
+          (sum-doses model ts ds route p t0 0 n 0.0) (r/Err "physio: dose schedule exceeds limits")))
+      (r/Err "physio: invalid dose schedule")))
+
+  ;; Validate a schedule once before the allocation and reuse it across observations.
+  (def- events? ((times f64-vec) (doses f64-vec) (i i64) (n i64)) -> bool
+    (if (fx= i n) t
+      (and (nonneg (v times i)) (pos (v doses i)) (events? times doses (fx+ i 1) n))))
+
+  ;; Evaluate one observation without rebuilding Results or revalidating the dose table.
+  (def- sample-doses ((model PkModel) (times f64-vec) (doses f64-vec) (route sym) (rate f64) (t0 f64)
+                       (i i64) (n i64) (sum f64)) -> f64
+    (if (fx= i n) (f64+ sum 0.0)
+      (let* ((time (v times i)) (next (if (f64<= time t0)
+                                       (f64+ sum (central model (v doses i) route rate (f64- t0 time))) sum)))
+        (sample-doses model times doses route rate t0 (fx+ i 1) n next))))
+
+  ;; Fill the observation profile in order with a unique destination buffer.
+  (def- profile-loop ((model PkModel) (events f64-vec) (doses f64-vec) (samples f64-vec) (route sym) (rate f64)
+                       (i i64) (n i64) (m0 i64) (out !f64-vec)) -> (r/Result f64-vec str)
+    (if (fx= i n) (r/Ok out)
+      (let ((t0 (v samples i)))
+        (if (nonneg t0)
+          (let ((x (sample-doses model events doses route rate t0 0 m0 0.0)))
+            (if (nonneg x) (profile-loop model events doses samples route rate (fx+ i 1) n m0 (f64-vec-set out i x))
+              (r/Err "physio: unrepresentable profile concentration")))
+          (r/Err "physio: invalid profile time")))))
+
+  ;; Batched multi-dose evaluation. Bound both output and total event/observation pairs.
+  (def (physio-pk-profile a b c d e) ((model a) (times b) (doses c) (samples d) (route sym) (p f64) (limits e))
+    -> (r/Result f64-vec str)
+    (if (and (pkmodel-p model) (model? model) (f64-vecp times) (f64-vecp doses) (f64-vecp samples) (route? route p))
+      (let ((m0 (len times)) (n (len samples)))
+        (if (and (fx= m0 (len doses)) (physio-limits-fit? limits n (fx* n m0)) (events? times doses 0 m0))
+          (profile-loop model times doses samples route p 0 n m0 (f64-vec-make n 0.0))
+          (r/Err "physio: invalid profile limits or events")))
+      (r/Err "physio: invalid profile input")))
+
+  ;; Periodic response for one exponential mode, with a continuous oral equal-rate limit.
+  (def- steady-mode ((k f64) (route sym) (p f64) (t0 f64) (tau f64)) -> f64
+    (case route
+      ((bolus) (f64/ (response k route p t0) (one-minus-exp (f64* k tau))))
+      ((infusion)
+       (let* ((phase (if (f64<= t0 p) (f64+ (f64- tau p) t0) (f64- t0 p)))
+              (prior (f64* (f64/ (integrated-decay k p) p) (m/exp (f64* (f64- 0.0 k) phase))))
+              (accum (f64/ prior (one-minus-exp (f64* k tau)))))
+         (if (f64<= t0 p) (f64+ accum (f64/ (integrated-decay k t0) p)) accum)))
+      (else
+        (let* ((a (if (f64< k p) k p)) (b (if (f64< k p) p k))
+               (ea (one-minus-exp (f64* a tau))) (eb (one-minus-exp (f64* b tau)))
+               (current (oral-dose k p t0))
+               (residual (f64* (f64/ (oral-dose k p tau) eb) (m/exp (f64* (f64- 0.0 b) t0)))))
+          (f64/ (f64+ current residual) ea)))))
+
+  ;; Blend macro-exponential modes at one cycle phase.
+  (def- steady-central ((model PkModel) (dose f64) (route sym) (p f64) (t0 f64) (tau f64)) -> f64
+    (let* ((w (pkmodel-fast model)) (a (steady-mode (pkmodel-alpha model) route p t0 tau))
+           (w2 (pkmodel-slow model))
+           (c (if (f64= w2 0.0) a
+                (f64+ (f64* w a) (f64* w2 (steady-mode (pkmodel-beta model) route p t0 tau))))))
+      (f64* (f64/ dose (pkmodel-volume model)) c)))
+
+  ;; Periodic infusions may finish at the next dose but cannot overlap in this API.
+  (def- steady? ((dose f64) (route sym) (p f64) (tau f64)) -> bool
+    (and (pos dose) (pos tau) (route? route p) (or (not (eq route 'infusion)) (f64<= p tau))))
+
+  ;; Phase zero is immediately after dosing; phase tau is immediately before the next dose.
+  (def (physio-pk-steady-at a) ((model a) (dose f64) (route sym) (p f64) (tau f64) (phase f64)) -> (r/Result f64 str)
+    (if (and (pkmodel-p model) (model? model) (steady? dose route p tau) (nonneg phase) (f64<= phase tau))
+      (let ((c (steady-central model dose route p phase tau)))
+        (if (nonneg c) (r/Ok c) (r/Err "physio: unrepresentable steady concentration")))
+      (r/Err "physio: invalid steady-state parameters")))
+
+  ;; (1-phi(z))/z through zero, used to form the positive derivative at dose time.
+  (def- phi-gap-factor ((z f64)) -> f64
+    (let* ((a (f64- 0.001388888888888889 (f64* z 0.0001984126984126984)))
+           (b (f64- 0.008333333333333333 (f64* z a)))
+           (c (f64- 0.041666666666666664 (f64* z b)))
+           (d (f64- 0.16666666666666666 (f64* z c))))
+      (f64- 0.5 (f64* z d))))
+
+  ;; (1-x/(exp(x)-1))/x through zero, evaluated with the Bernoulli series.
+  (def- theta-gap-factor ((x f64)) -> f64
+    (let ((q (f64* x x)))
+      (f64- 0.5 (f64* x (f64- 0.08333333333333333
+        (f64* q (f64- 0.001388888888888889 (f64* q 0.00003306878306878307))))))))
+
+  ;; Initial derivative divided by ka: the divided difference of rate/(1-exp(-rate*tau)).
+  (def- oral-start-slope ((a f64) (b f64) (d f64) (tau f64)) -> f64
+    (let* ((x (f64* a tau)) (y (f64* b tau)) (z (f64* d tau)))
+      (if (f64< y 0.01)
+        (let* ((g (theta-gap-factor x)) (theta (f64- 1.0 (f64* x g))))
+          (f64/ (f64+ (f64* (f64/ a b) g) (f64* (f64* theta (f64/ d b)) (phi-gap-factor z))) (phi y)))
+        (let* ((theta (cond ((f64< x 0.01) (f64- 1.0 (f64* x (theta-gap-factor x))))
+                          ((f64> x 745.0) 0.0)
+                          (else (f64* (f64/ 1.0 (phi x)) (m/exp (f64- 0.0 x))))))
+               (gx (if (f64< x 0.01) (f64* x (theta-gap-factor x)) (f64- 1.0 theta)))
+               (gz (if (f64< z 0.01) (f64* z (phi-gap-factor z)) (f64- 1.0 (phi z)))))
+          (f64/ (f64+ gx (f64* theta gz)) (one-minus-exp y))))))
+
+  ;; Far-separated rates need the difference of the two small terms, not 1 minus an almost-unit loss.
+  (def- oral-separated-slope ((a f64) (b f64) (d f64) (tau f64) (z f64)) -> f64
+    (let* ((x (f64* a tau))
+           (fast (f64/ (f64* (f64/ b d) (m/exp (f64- 0.0 z))) (one-minus-exp (f64* b tau))))
+           (slow (if (f64< x 0.01) (f64/ (f64/ 1.0 (f64* d tau)) (phi x))
+                   (f64/ (f64/ a d) (one-minus-exp x)))))
+      (f64- fast slow)))
+
+  ;; Scale every modal slope by exp(lambda*t)/ka, so a vanished concentration cannot fake a peak.
+  (def- oral-slope ((k f64) (ka f64) (t0 f64) (tau f64) (lambda0 f64)) -> f64
+    (let* ((a (if (f64< k ka) k ka)) (b (if (f64< k ka) ka k)) (d (f64- b a)) (x (f64* (f64- a lambda0) t0)))
+      (if (f64> x 760.0) 0.0
+        (let* ((y (f64* b tau)) (z (f64* d t0))
+               (value (if (and (f64>= d a) (f64>= z 0.1)) (oral-separated-slope a b d tau z)
+                        (let ((loss (cond ((f64< y 0.01) (f64/ (f64* (f64/ t0 tau) (phi z)) (phi y)))
+                                      ((f64< z 0.01) (f64/ (f64* (f64* b t0) (phi z)) (one-minus-exp y)))
+                                      (else (f64/ (f64* (f64/ b d) (one-minus-exp z)) (one-minus-exp y))))))
+                          (f64- (oral-start-slope a b d tau) loss)))))
+          (f64* (m/exp (f64- 0.0 x)) value)))))
+
+  ;; Bisect until adjacent representable times, allowing the full binary64 exponent range.
+  (def- oral-peak ((model PkModel) (ka f64) (tau f64) (lambda0 f64) (lo f64) (hi f64) (budget i64)) -> f64
+    (let* ((mid (f64+ lo (f64* 0.5 (f64- hi lo)))) (w (pkmodel-fast model)) (w2 (pkmodel-slow model))
+           (a (oral-slope (pkmodel-alpha model) ka mid tau lambda0))
+           (ds (if (f64= w2 0.0) a
+                 (f64+ (f64* w a) (f64* w2 (oral-slope (pkmodel-beta model) ka mid tau lambda0))))))
+      (cond ((not (fin ds)) (f64/ 0.0 0.0))
+        ((or (fx= budget 0) (f64= mid lo) (f64= mid hi) (f64= ds 0.0)) (f64+ mid 0.0))
+        ((f64> ds 0.0) (oral-peak model ka tau lambda0 mid hi (fx- budget 1)))
+        (else (oral-peak model ka tau lambda0 lo mid (fx- budget 1))))))
+
+  ;; The latest isolated modal peak bounds the mixture peak above, and prior doses can only move it earlier.
+  (def- oral-tmax ((model PkModel) (ka f64) (tau f64)) -> f64
+    (let* ((k (if (f64= (pkmodel-slow model) 0.0) (pkmodel-alpha model) (pkmodel-beta model)))
+           (a (if (f64< k ka) k ka)) (b (if (f64< k ka) ka k))
+           (single (if (f64= a b) (f64/ 1.0 a) (f64/ (log-ratio b a) (f64- b a))))
+           (bound (if (f64< single tau) single tau)))
+      (oral-peak model ka tau a 0.0 bound 2200)))
+
+  ;; Use mass balance for AUC and solve the continuous extrema, not sampled maxima/minima.
+  (def (physio-pk-steady a) ((model a) (dose f64) (route sym) (p f64) (tau f64)) -> (r/Result PkSteady str)
+    (if (and (pkmodel-p model) (model? model) (steady? dose route p tau))
+      (let* ((m0 model) (peak (case route ((bolus) 0.0) ((infusion) p) (else (oral-tmax m0 p tau))))
+             (lo (steady-central m0 dose route p (if (eq route 'bolus) tau 0.0) tau))
+             (hi (steady-central m0 dose route p peak tau)) (auc (f64/ dose (pkmodel-clearance m0))))
+        (if (and (nonneg peak) (nonneg lo) (nonneg hi) (pos auc))
+          (r/Ok (make-pksteady (if (f64< hi lo) lo hi) lo peak auc)) (r/Err "physio: unrepresentable steady-state result")))
+      (r/Err "physio: invalid steady-state parameters")))
+
+  ;; Compute log(a/b) without loss near a=b, without ever forming a potentially overflowing ratio.
+  (def- log-ratio ((a f64) (b f64)) -> f64
+    (let ((x (f64/ (f64- a b) a)))
+      (cond
+        ((f64< x 0.001)
+         (f64* x (f64+ 1.0 (f64* x (f64+ 0.5 (f64* x (f64+ 0.3333333333333333
+           (f64* x (f64+ 0.25 (f64* x (f64+ 0.2 (f64* x 0.16666666666666666))))))))))))
+        ((f64< x 0.5) (f64- 0.0 (m/log (f64- 1.0 x))))
+        (t (f64- (m/log a) (m/log b))))))
+
+  ;; Taylor terms for the integral from 0 to 1 of u exp(-x u), including the x=0 limit.
+  (def- moment-series ((x f64) (j i64) (term f64) (sum f64)) -> f64
+    (if (fx= j 15) (f64+ sum 0.0)
+      (moment-series x (fx+ j 1) (f64/ (f64* term (f64- 0.0 x)) (f64 (fx+ j 1)))
+        (f64+ sum (f64/ term (f64 (fx+ j 2)))))))
+
+  ;; Integrate concentration and its first moment exactly along a linear-up or log-down segment.
+  (def- segment ((t0 f64) (dt f64) (a f64) (b f64)) -> (values f64 f64)
+    (if (and (f64> a b) (f64> b 0.0))
+      (let* ((x (log-ratio a b)) (c (f64* a dt))
+             (area (f64* c (phi x)))
+             (moment (if (f64< x 0.5) (moment-series x 0 1.0 0.0)
+                       (f64/ (f64- (phi x) (f64/ b a)) x))))
+        (values area (f64+ (f64* t0 area) (f64* (f64* c moment) dt))))
+      (let* ((area (f64* dt (f64+ (f64* 0.5 a) (f64* 0.5 b))))
+             (moment (f64+ (f64* 0.16666666666666666 a) (f64* 0.3333333333333333 b))))
+        (values area (f64+ (f64* t0 area) (f64* (f64* dt moment) dt))))))
+
+  ;; Terminal regression uses Welford covariance on time and log concentration.
+  (struct Terminal (mean-x f64) (mean-y f64) (xx f64) (xy f64))
+
+  ;; Shift log concentrations by the terminal endpoint before accumulating to preserve small slopes.
+  (def- terminal-add ((s Terminal) (tx f64) (y f64) (count i64)) -> Terminal
+    (let* ((n (f64 count)) (dx (f64- tx (terminal-mean-x s))) (dy (f64- y (terminal-mean-y s)))
+           (mx (f64+ (terminal-mean-x s) (f64/ dx n))) (my (f64+ (terminal-mean-y s) (f64/ dy n))))
+      (make-terminal mx my (f64+ (terminal-xx s) (f64* dx (f64- tx mx)))
+        (f64+ (terminal-xy s) (f64* dx (f64- y my))))))
+
+  ;; Calculate the extrapolated IV-bolus summaries and reject non-decaying terminal fits.
+  (def- nca-finish ((t0 f64) (c f64) (dose f64) (a f64) (u f64) (s Terminal)) -> (r/Result Nca str)
+    (let* ((k (f64/ (f64- 0.0 (terminal-xy s)) (terminal-xx s))) (tail (f64/ c k))
+           (ai (f64+ a tail)) (ui (f64+ u (f64* tail (f64+ t0 (f64/ 1.0 k)))))
+           (mrt (f64/ ui ai)) (cl (f64/ dose ai)) (vs (f64* mrt cl)))
+      (if (and (pos k) (pos a) (nonneg u) (pos ai) (pos ui) (pos mrt) (pos cl) (pos vs))
+        (r/Ok (make-nca a u k ai ui mrt cl vs)) (r/Err "physio: invalid terminal fit or exposure"))))
+
+  ;; Check samples and integrate the observed series in one pass; the terminal window is explicit.
+  (def- nca-loop ((ts f64-vec) (cs f64-vec) (dose f64) (i i64) (n i64) (start i64) (s Terminal)
+                   (a f64) (u f64)) -> (r/Result Nca str)
+    (if (fx= i n)
+      (nca-finish (v ts (fx- n 1)) (v cs (fx- n 1)) dose a u s)
+      (let* ((time (v ts i))
+             (c (v cs i))
+             (j (fx- i 1))
+             (prev (if (fx= i 0) 0.0 (v ts j))))
+        (if (and (nonneg time) (nonneg c) (if (fx= i 0) (f64= time 0.0) (f64> time prev))
+              (or (fx< i start) (pos c)))
+          (let* ((last-c (v cs (fx- n 1)))
+                 (y
+                   (cond
+                     ((fx< i start) 0.0)
+                     ((f64>= c last-c) (log-ratio c last-c))
+                     (t (f64- 0.0 (log-ratio last-c c)))))
+                 (next (if (fx< i start) s (terminal-add s (f64- time (v ts start)) y (fx+ 1 (fx- i start))))))
+            (if (fx= i 0) (nca-loop ts cs dose 1 n start next a u)
+              (bind (area moment) (segment prev (f64- time prev) (v cs j) c)
+                (nca-loop ts cs dose (fx+ i 1) n start next (f64+ a area) (f64+ u moment)))))
+          (r/Err "physio: invalid NCA sampling series")))))
+
+  ;; IV-bolus NCA requires a sample at zero and at least two positive terminal samples.
+  (def (physio-nca a b c) ((times a) (concentrations b) (dose f64) (terminal-count int) (limits c)) -> (r/Result Nca str)
+    (if (and (f64-vecp times) (f64-vecp concentrations) (pos dose) (fixnump terminal-count) (count? terminal-count))
+      (let* ((ts times) (cs concentrations) (n (len ts)))
+        (if (and (fx>= terminal-count 2) (fx<= terminal-count n) (fx= n (len cs))
+              (physio-limits-fit? limits n n) (pos (v cs (fx- n 1))))
+          (nca-loop ts cs dose 0 n (fx- n terminal-count) (make-terminal 0.0 0.0 0.0 0.0) 0.0 0.0)
+          (r/Err "physio: invalid NCA budget or terminal window")))
+      (r/Err "physio: invalid NCA input")))
+
+  ;; Reduce occupancy to a bounded ratio before applying the Hill exponent.
+  (def- occupancy ((c f64) (ec50 f64) (hill f64)) -> f64
+    (if (f64= c 0.0) 0.0
+      (let* ((above (f64>= c ec50)) (lo (if above ec50 c)) (hi (if above c ec50)) (q (f64/ lo hi))
+             (e (cond ((f64= hill 1.0) q) ((f64= hill 2.0) (f64* q q))
+                  (else (m/exp (f64* (f64- 0.0 hill) (log-ratio hi lo))))))
+             (d (f64+ 1.0 e)))
+        (if above (f64/ 1.0 d) (f64/ e d)))))
+
+  ;; Direct sigmoid Emax; hill=1 is the ordinary Emax model and negative Emax represents inhibition.
+  (def physio-hill ((c f64) (baseline f64) (emax f64) (ec50 f64) (hill f64)) -> (r/Result f64 str)
+    (if (and (nonneg c) (fin baseline) (fin emax) (pos ec50) (pos hill))
+      (let ((out (f64+ baseline (f64* emax (occupancy c ec50 hill)))))
+        (if (fin out) (r/Ok out) (r/Err "physio: unrepresentable direct response")))
+      (r/Err "physio: invalid direct response")))
+
+  ;; Exact constant-concentration indirect response, modulating production or loss over an interval.
+  (def physio-indirect-response ((initial f64) (kin f64) (kout f64) (factor f64) (target sym) (dt f64)) -> (r/Result f64 str)
+    (if (and (nonneg initial) (nonneg kin) (pos kout) (nonneg factor) (nonneg dt)
+          (or (eq target 'production) (eq target 'loss)))
+      (let* ((production (if (eq target 'production) (f64* factor kin) kin))
+             (loss (if (eq target 'loss) (f64* factor kout) kout))
+             (next (f64+ (f64* initial (m/exp (f64* (f64- 0.0 loss) dt))) (f64* production (integrated-decay loss dt)))))
+        (if (nonneg next) (r/Ok next) (r/Err "physio: unrepresentable indirect response")))
+      (r/Err "physio: invalid indirect response")))
+
+  ;; Integration coefficients are concentration/time for Vmax and input rate, concentration for Km.
+  (struct Mm (vmax f64) (km f64) (input f64) (dt f64))
+
+  ;; Fraction c/(Km+c) without an overflowing denominator for finite physical inputs.
+  (def- saturation ((c f64) (km f64)) -> f64
+    (if (f64>= c km) (f64/ 1.0 (f64+ 1.0 (f64/ km c)))
+      (let ((z (f64/ c km))) (f64/ z (f64+ 1.0 z)))))
+
+  ;; Concentration slope for Michaelis-Menten elimination with constant input.
+  (def- mm-rhs ((c f64) (m0 Mm)) -> f64
+    (f64- (mm-input m0) (f64* (mm-vmax m0) (saturation c (mm-km m0)))))
+
+  ;; Reject intermediate stages outside the physical domain rather than clipping a divergent step.
+  (def- mm-rk4 ((x f64) (m0 Mm)) -> f64
+    (let* ((dt (mm-dt m0)) (h (f64* dt 0.5)) (a (mm-rhs x m0)) (x2 (f64+ x (f64* h a)))
+           (b (mm-rhs x2 m0)) (x3 (f64+ x (f64* h b))) (c (mm-rhs x3 m0)) (x4 (f64+ x (f64* dt c)))
+           (d (mm-rhs x4 m0)))
+      (if (and (nonneg x2) (nonneg x3) (nonneg x4))
+        (f64+ x (f64* (f64/ dt 6.0) (f64+ (f64+ a d) (f64* 2.0 (f64+ b c))))) (f64/ 0.0 0.0))))
+
+  ;; Rosenbrock-Euler substeps use the analytic scalar Jacobian and no nonlinear iteration.
+  (def- mm-ros-chain ((x f64) (m0 Mm) (h f64) (n i64)) -> f64
+    (if (fx= n 0) (f64+ 0.0 x)
+      (let* ((km (mm-km m0)) (free (saturation km x))
+             (j (f64* (f64/ (f64* (mm-vmax m0) free) km) free))
+             (next (f64+ x (f64* (f64/ h (f64+ 1.0 (f64* h j))) (mm-rhs x m0)))))
+        (if (nonneg next) (mm-ros-chain next m0 h (fx- n 1)) (f64/ 0.0 0.0)))))
+
+  ;; Fourth-order extrapolation of 1,2,3,4 Rosenbrock-Euler substep sequences.
+  (def- mm-ros4 ((x f64) (m0 Mm)) -> f64
+    (let* ((h (mm-dt m0)) (a (mm-ros-chain x m0 h 1)) (b (mm-ros-chain x m0 (f64/ h 2.0) 2))
+           (c (mm-ros-chain x m0 (f64/ h 3.0) 3)) (d (mm-ros-chain x m0 (f64/ h 4.0) 4)))
+      (f64+ d (f64+ (f64/ (f64- d a) 6.0) (f64+ (f64* 4.0 (f64- b d)) (f64* 13.5 (f64- d c)))))))
+
+  ;; Fill one bounded packed trajectory including the initial sample.
+  (def- mm-loop ((m0 Mm) (ros bool) (out !f64-vec) (i i64) (n i64) (x f64)) -> (r/Result f64-vec str)
+    (if (fx= i n) (r/Ok out)
+      (let* ((next (if ros (mm-ros4 x m0) (mm-rk4 x m0))))
+        (if (nonneg next) (mm-loop m0 ros (f64-vec-set out i next) (fx+ i 1) n next)
+          (r/Err "physio: nonphysical MM step; reduce dt")))))
+
+  ;; Fixed-step saturable-clearance integrator. Methods are 'rk4 and 'rosenbrock4.
+  (def (physio-pk-mm-solve a) ((c0 f64) (vmax f64) (km f64) (input f64) (dt f64) (steps int) (method sym) (limits a))
+    -> (r/Result f64-vec str)
+    (if (and (nonneg c0) (pos vmax) (pos km) (nonneg input) (pos dt) (fixnump steps) (count? steps)
+          (or (eq method 'rk4) (eq method 'rosenbrock4)))
+      (let* ((n (fx+ steps 1)) (work (if (eq method 'rk4) steps (fx* steps 10))))
+        (if (physio-limits-fit? limits n work)
+          (mm-loop (make-mm vmax km input dt) (eq method 'rosenbrock4) (f64-vec-make n c0) 1 n c0)
+          (r/Err "physio: MM trajectory exceeds limits")))
+      (r/Err "physio: invalid MM inputs"))))
