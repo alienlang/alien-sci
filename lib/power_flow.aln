@@ -17,14 +17,15 @@
   (struct Index (p i64-vec) (q i64-vec))
 
   ;; In the iterative core all vectors and dimensions have been checked at entry.
-  ;; nz lists each Ybus row's stored couplings (offsets, then ascending columns) for sparse sweeps.
-  (struct Model (n i64) (y f64-vec) (nz i64-vec) (bus f64-vec) (limit i64) (steps i64) (tol f64) (qlimits bool))
-
-  ;; Accumulates the Eval of an accepted Newton step so the next iteration reuses its injections.
-  (struct Eval (v f64-vec) (z f64-vec) (s f64-vec))
+  ;; nz lists each Ybus row's stored couplings (offsets, then ascending columns) and yg/yb hold their values contiguously.
+  (struct Model (n i64) (y f64-vec) (nz i64-vec) (yg f64-vec) (yb f64-vec)
+    (bus f64-vec) (limit i64) (steps i64) (tol f64) (qlimits bool))
 
   ;; Equal-length voltage, injection target and bus mode state for one active set.
   (struct State (v f64-vec) (target f64-vec) (kinds i64-vec) (idx Index))
+
+  ;; Carries active-set metadata alongside reusable NR workspaces (no unique vectors inside the struct).
+  (struct NrCtx (m Model) (target f64-vec) (kinds i64-vec) (idx Index) (cols Index) (d i64) (w i64) (end i64))
 
   ;; Signed magnitudes without the generic arithmetic path.
   (def- absf ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
@@ -105,9 +106,9 @@
       (let ((x (at v i)))
         (if (fixnump x) (pack-kinds v (fx+ i 1) (i64-vec-set out i x)) out))))
 
-  ;; Converts records to the solver's two-block layout for state and specified injection.
-  (def- unpack ((bus f64-vec) (n i64) (i i64) (a i64) (b i64) (out !f64-vec)) -> f64-vec
-    (if (fx= i n) out
+  ;; Converts records to the solver's two-block layout for state and specified injection, preserving uniqueness.
+  (def- unpack ((bus f64-vec) (n i64) (i i64) (a i64) (b i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= i n) out
       (let ((j (fx* i 9)))
         (unpack bus n (fx+ i 1) a b
           (f64-vec-set (f64-vec-set out i (f64-vec-ref bus (fx+ j a))) (fx+ n i) (f64-vec-ref bus (fx+ j b)))))))
@@ -130,9 +131,9 @@
     (make-index (index-fill kinds nil 0 0 (i64-vec-make (fx- (len kinds) 1) 0))
       (index-fill kinds t 0 0 (i64-vec-make (count-pq kinds 0 0) 0))))
 
-  ;; Convert polar state once per evaluation, not once per nonzero of Ybus.
-  (def- cartesian ((v f64-vec) (n i64) (i i64) (out !f64-vec)) -> f64-vec
-    (if (fx= i n) out
+  ;; Convert polar state into a reusable Cartesian buffer [Re_0..Re_{n-1}, Im_0..Im_{n-1}].
+  (def- cartesian ((v &f64-vec) (n i64) (i i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= i n) out
       (let* ((a (f64-vec-ref v i)) (m (f64-vec-ref v (fx+ n i)))
              (x (f64* m (math/cos a))) (y (f64* m (math/sin a))))
         (cartesian v n (fx+ i 1) (f64-vec-set (f64-vec-set out i x) (fx+ n i) y)))))
@@ -158,45 +159,56 @@
                  (columns y n i (fx+ j 1) (fx+ c 1) (i64-vec-set out (fx+ (fx+ n 1) c) j))
                  (columns y n i (fx+ j 1) c out))))))
 
+  ;; Copies the offset lanes into the full-length coupling index.
+  (def- copy-index ((src i64-vec) (i i64) (out !i64-vec)) -> !i64-vec
+    (if (fx>= i (len src)) out (copy-index src (fx+ i 1) (i64-vec-set out i (i64-vec-ref src i)))))
+
   ;; Sparse row structure of a validated nodal matrix; zero couplings contribute nothing to any sweep.
   (def- couplings ((y f64-vec) (n i64)) -> i64-vec
     (let* ((o (offsets y n 0 0 (i64-vec-make (fx+ n 1) 0))) (total (i64-vec-ref o n)))
       (columns y n 0 0 0 (copy-index o 0 (i64-vec-make (fx+ (fx+ n 1) total) 0)))))
 
-  ;; Copies the offset lanes into the full-length coupling index.
-  (def- copy-index ((src i64-vec) (i i64) (out !i64-vec)) -> !i64-vec
-    (if (fx>= i (len src)) out (copy-index src (fx+ i 1) (i64-vec-set out i (i64-vec-ref src i)))))
+  ;; Packs conductance or susceptance values matching the CSR coupling order into a compact L1-resident f64-vec.
+  (def- pack-csr-val ((y f64-vec) (nz i64-vec) (n i64) (i i64) (k i64) (imag i64) (out !f64-vec)) -> f64-vec
+    (cond ((fx>= i n) out)
+          ((fx>= k (i64-vec-ref nz (fx+ i 1))) (pack-csr-val y nz n (fx+ i 1) k imag out))
+          (t (let* ((j (i64-vec-ref nz (fx+ (fx+ n 1) k))) (c (fx+ (fxshl (fx+ (fx* i n) j) 1) imag)))
+               (pack-csr-val y nz n i (fx+ k 1) imag (f64-vec-set out k (f64-vec-ref y c)))))))
 
-  ;; Evaluates S = V * conj(Ybus V) over stored couplings in ascending bus order, including shunts and slack.
-  ;; Each row sums the same nonzero terms in the same order as a dense sweep that skips zero coefficients.
-  (def- powers ((y f64-vec) (z f64-vec) (nz &i64-vec) (n i64) (i i64) (k i64) (x f64) (w f64) (out !f64-vec)) -> !f64-vec
+  ;; Evaluates S = V * conj(Ybus V) over compact CSR values (yg, yb) in ascending bus order, reusing out.
+  (def- powers ((yg f64-vec) (yb f64-vec) (z &f64-vec) (nz &i64-vec) (n i64) (i i64) (k i64) (x f64) (w f64)
+                (out !f64-vec)) -> !f64-vec
     (cond ((fx>= i n) out)
           ((fx>= k (i64-vec-ref nz (fx+ i 1)))
            (let* ((u (f64-vec-ref z i)) (v (f64-vec-ref z (fx+ n i)))
                   (p (f64+ (f64* u x) (f64* v w))) (q (f64- (f64* v x) (f64* u w))))
-             (powers y z nz n (fx+ i 1) k 0.0 0.0 (f64-vec-set (f64-vec-set out i p) (fx+ n i) q))))
-          (t (let* ((j (i64-vec-ref nz (fx+ (fx+ n 1) k))) (c (fx* 2 (fx+ (fx* i n) j)))
-                    (g (f64-vec-ref y c)) (b (f64-vec-ref y (fx+ c 1))))
-               (if (and (f64= g 0.0) (f64= b 0.0)) (powers y z nz n i (fx+ k 1) x w out)
-                 (let ((u (f64-vec-ref z j)) (v (f64-vec-ref z (fx+ n j))))
-                   (powers y z nz n i (fx+ k 1) (f64+ x (f64- (f64* g u) (f64* b v)))
+             (powers yg yb z nz n (fx+ i 1) k 0.0 0.0 (f64-vec-set (f64-vec-set out i p) (fx+ n i) q))))
+          (t (let ((g (f64-vec-ref yg k)) (b (f64-vec-ref yb k)))
+               (if (and (f64= g 0.0) (f64= b 0.0)) (powers yg yb z nz n i (fx+ k 1) x w out)
+                 (let* ((j (i64-vec-ref nz (fx+ (fx+ n 1) k)))
+                        (u (f64-vec-ref z j)) (v (f64-vec-ref z (fx+ n j))))
+                   (powers yg yb z nz n i (fx+ k 1) (f64+ x (f64- (f64* g u) (f64* b v)))
                      (f64+ w (f64+ (f64* b u) (f64* g v))) out)))))))
 
-  ;; Injections at a Cartesian voltage, through the model's coupling index.
-  (def- injections ((m Model) (z f64-vec)) -> f64-vec
-    (let ((n (model-n m))) (powers (model-y m) z (model-nz m) n 0 0 0.0 0.0 (f64-vec-make (fx* 2 n) 0.0))))
+  ;; Injections at a Cartesian voltage into a reusable output buffer, through the model's CSR coupling tables.
+  (def- injections! ((m Model) (z &f64-vec) (out !f64-vec)) -> !f64-vec
+    (powers (model-yg m) (model-yb m) z (model-nz m) (model-n m) 0 0 0.0 0.0 out))
 
-  ;; Supplies unscaled AC injection mismatches in Jacobian row order.
-  (def- diff ((target f64-vec) (s f64-vec) (idx i64-vec) (i i64) (off i64) (dst i64) (out !f64-vec)) -> !f64-vec
-    (if (fx= i (len idx)) out
+  ;; Supplies unscaled AC injection mismatches in Jacobian row order into a reusable output buffer.
+  (def- diff ((target &f64-vec) (s &f64-vec) (idx i64-vec) (i i64) (off i64) (dst i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= i (len idx)) out
       (let* ((k (fx+ off (i64-vec-ref idx i))) (d (f64- (f64-vec-ref target k) (f64-vec-ref s k))))
         (diff target s idx (fx+ i 1) off dst (f64-vec-set out (fx+ dst i) d)))))
 
   ;; Both algorithms use the full, unscaled mismatch as their convergence certificate.
+  (def- mismatch! ((n i64) (target &f64-vec) (idx Index) (s &f64-vec) (out !f64-vec)) -> !f64-vec
+    (let* ((p (index-p idx)) (q (index-q idx)) (np (len p)))
+      (diff target s q 0 n np (diff target s p 0 0 0 out))))
+
+  ;; Computes mismatch into a freshly allocated vector for the fast-decoupled solver.
   (def- mismatch ((m Model) (state State) (s f64-vec)) -> f64-vec
-    (let* ((idx (state-idx state)) (p (index-p idx)) (q (index-q idx)) (np (len p)))
-      (diff (state-target state) s q 0 (model-n m) np
-        (diff (state-target state) s p 0 0 0 (f64-vec-make (fx+ np (len q)) 0.0)))))
+    (let* ((idx (state-idx state)) (d (fx+ (len (index-p idx)) (len (index-q idx)))))
+      (mismatch! (model-n m) (state-target state) idx s (f64-vec-make d 0.0))))
 
   ;; Computes the two analytic derivatives of a diagonal injection with respect to angle and magnitude.
   ;; Expanded inline, so the pair never leaves registers.
@@ -215,66 +227,312 @@
 
   ;; Inverts a compact row map; -1 identifies a fixed angle or magnitude with no unknown column.
   (def- column-map ((idx i64-vec) (off i64) (i i64) (out !i64-vec)) -> i64-vec
-    (if (fx= i (len idx)) out
+    (if (fx>= i (len idx)) out
       (column-map idx off (fx+ i 1) (i64-vec-set out (i64-vec-ref idx i) (fx+ off i)))))
 
-  ;; Visits a row's stored couplings, skipping zero off-diagonal ones and buses without an unknown column.
-  (def- jac-columns ((y f64-vec) (v f64-vec) (z f64-vec) (s f64-vec) (cols Index) (nz &i64-vec) (n i64)
-                     (i i64) (k i64) (qr bool) (row i64) (out !f64-vec)) -> !f64-vec
-    (if (fx>= k (i64-vec-ref nz (fx+ i 1))) out
-      (let* ((j (i64-vec-ref nz (fx+ (fx+ n 1) k))) (c (fx* 2 (fx+ (fx* n i) j)))
-             (g (f64-vec-ref y c)) (b (f64-vec-ref y (fx+ c 1)))
-             (p (i64-vec-ref (index-p cols) j)) (q (i64-vec-ref (index-q cols) j)))
+  ;; Zeroes a reusable f64-vec in place via 128-bit SLP (zero allocation, zero kernel page faults).
+  (def- zero-f64! ((out !f64-vec) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) out (zero-f64! (f64-vec-set out i 0.0) (fx+ i 1) n)))
+
+  ;; Copies lanes [0, n) of src into a reusable f64-vec buffer in place via 128-bit SLP.
+  (def- copy-f64! ((src &f64-vec) (i i64) (n i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= i n) out (copy-f64! src (fx+ i 1) n (f64-vec-set out i (f64-vec-ref src i)))))
+
+  ;; Checks finiteness of a borrowed vector without consuming its affine handle.
+  (def- finite-buf? ((v &f64-vec) (i i64) (n i64)) -> bool
+    (or (fx>= i n) (let ((x (f64-vec-ref v i))) (and (f64= (f64- x x) 0.0) (finite-buf? v (fx+ i 1) n)))))
+
+  ;; Computes max |v[i]| over a borrowed vector without consuming its affine handle.
+  (def- max-abs-buf ((v &f64-vec) (i i64) (n i64) (best f64)) -> f64
+    (if (fx>= i n) best
+      (let* ((x (f64-vec-ref v i)) (a (if (f64< x 0.0) (f64- 0.0 x) x)))
+        (max-abs-buf v (fx+ i 1) n (if (f64> a best) a best)))))
+
+  ;; Updates column scale peak[col] with |val| using exact max(val, 0 - val) semantics matching power_core/peaks.
+  (defmacro bump-peak (pk col val)
+    `(let* ((c# ,col) (x# ,val) (y# (f64- 0.0 x#)) (z# (if (f64> x# y#) x# y#)) (m# (f64-vec-ref ,pk c#)))
+       (if (f64> z# m#) (f64-vec-set ,pk c# z#) ,pk)))
+
+  ;; Writes err[r] into column d of row r in the augmented [J | err] workspace (single-latch BCE loop).
+  (def- stamp-rhs ((work !f64-vec) (err &f64-vec) (r i64) (d i64) (w i64)) -> !f64-vec
+    (if (fx>= r d) work
+      (stamp-rhs (f64-vec-set work (fx+ (fx* r w) d) (f64-vec-ref err r)) err (fx+ r 1) d w)))
+
+  ;; Stamps sparse Jacobian entries of one row directly into augmented [J | err] workspace while updating peak and finiteness.
+  (def- stamp-cols ((ctx NrCtx) (v !f64-vec) (z !f64-vec) (s !f64-vec) (err !f64-vec)
+                    (vt !f64-vec) (zt !f64-vec) (st !f64-vec) (et !f64-vec)
+                    (work !f64-vec) (peak !f64-vec) (delta !f64-vec) (it i64) (norm f64)
+                    (rows i64-vec) (ri i64) (off i64) (qr bool) (i i64) (k i64) (kend i64) (row i64) (chk f64))
+    -> (r/Result PowerAC str)
+    (if (fx>= k kend)
+      (stamp-rows ctx v z s err vt zt st et work peak delta it norm rows (fx+ ri 1) off qr chk)
+      (let* ((m (nrctx-m ctx)) (n (model-n m)) (nz (model-nz m))
+             (g (f64-vec-ref (model-yg m) k)) (b (f64-vec-ref (model-yb m) k))
+             (j (i64-vec-ref nz (fx+ (fx+ n 1) k)))
+             (cols (nrctx-cols ctx)) (p (i64-vec-ref (index-p cols) j)) (q (i64-vec-ref (index-q cols) j)))
         (if (or (and (fx< p 0) (fx< q 0)) (and (not (fx= i j)) (f64= g 0.0) (f64= b 0.0)))
-          (jac-columns y v z s cols nz n i (fx+ k 1) qr row out)
+          (stamp-cols ctx v z s err vt zt st et work peak delta it norm rows ri off qr i (fx+ k 1) kend row chk)
           (bind ((dt f64) (dv f64))
                 (if (fx= i j) (diagonal (f64-vec-ref s i) (f64-vec-ref s (fx+ n i)) g b (f64-vec-ref v (fx+ n i)) qr)
                   (off-diagonal z v n i j g b qr))
-            (let (((next !f64-vec) (if (fx< p 0) out (f64-vec-set out (fx+ row p) dt))))
-              (jac-columns y v z s cols nz n i (fx+ k 1) qr row
-                (if (fx< q 0) next (f64-vec-set next (fx+ row q) dv)))))))))
+            (let* (((w1 !f64-vec) (if (fx< p 0) work (f64-vec-set work (fx+ row p) dt)))
+                   ((pk1 !f64-vec) (if (fx< p 0) peak (bump-peak peak p dt)))
+                   (c1 (if (fx< p 0) chk (f64+ chk (f64- dt dt))))
+                   ((w2 !f64-vec) (if (fx< q 0) w1 (f64-vec-set w1 (fx+ row q) dv)))
+                   ((pk2 !f64-vec) (if (fx< q 0) pk1 (bump-peak pk1 q dv)))
+                   (c2 (if (fx< q 0) c1 (f64+ c1 (f64- dv dv)))))
+              (stamp-cols ctx v z s err vt zt st et w2 pk2 delta it norm rows ri off qr i (fx+ k 1) kend row c2)))))))
 
-  ;; Assembles one P or Q row at a time in the original dense equation order.
-  (def- jac-rows ((y f64-vec) (v f64-vec) (z f64-vec) (s f64-vec) (rows i64-vec) (cols Index) (nz &i64-vec)
-                  (n i64) (d i64) (k i64) (off i64) (qr bool) (out !f64-vec)) -> !f64-vec
-    (if (fx= k (len rows)) out
-      (let ((i (i64-vec-ref rows k)))
-        (jac-rows y v z s rows cols nz n d (fx+ k 1) off qr
-          (jac-columns y v z s cols nz n i (i64-vec-ref nz i) qr (fx* d (fx+ k off)) out)))))
+  ;; Stamps all P rows then all Q rows into augmented workspace [J | err], then invokes in-place blocked LU.
+  (def- stamp-rows ((ctx NrCtx) (v !f64-vec) (z !f64-vec) (s !f64-vec) (err !f64-vec)
+                    (vt !f64-vec) (zt !f64-vec) (st !f64-vec) (et !f64-vec)
+                    (work !f64-vec) (peak !f64-vec) (delta !f64-vec) (it i64) (norm f64)
+                    (rows i64-vec) (ri i64) (off i64) (qr bool) (chk f64)) -> (r/Result PowerAC str)
+    (if (fx>= ri (len rows))
+      (if qr
+        (if (not (f64= chk 0.0)) (r/Err "power: invalid real system")
+          (let (((w1 !f64-vec) (stamp-rhs work err 0 (nrctx-d ctx) (nrctx-w ctx))))
+            (nr-solve ctx v z s err vt zt st et w1 peak delta it norm)))
+        (stamp-rows ctx v z s err vt zt st et work peak delta it norm (index-q (nrctx-idx ctx)) 0 (len rows) t chk))
+      (let* ((nz (model-nz (nrctx-m ctx))) (i (i64-vec-ref rows ri)))
+        (stamp-cols ctx v z s err vt zt st et work peak delta it norm rows ri off qr i
+          (i64-vec-ref nz i) (i64-vec-ref nz (fx+ i 1)) (fx* (nrctx-w ctx) (fx+ ri off)) chk))))
 
-  ;; Stamps all analytic Jacobian blocks into the zeroed dense solve workspace.
-  (def- jacobian ((m Model) (state State) (z f64-vec) (s f64-vec) (d i64)) -> f64-vec
-    (let* ((n (model-n m)) (idx (state-idx state)) (p (index-p idx)) (q (index-q idx)) (np (len p))
-           (cols (make-index (column-map p 0 0 (i64-vec-make n -1)) (column-map q np 0 (i64-vec-make n -1))))
-           (y (model-y m)) (nz (model-nz m)) (v (state-v state)))
-      (jac-rows y v z s q cols nz n d 0 np t
-        (jac-rows y v z s p cols nz n d 0 0 nil (f64-vec-make (fx* d d) 0.0)))))
+  ;; Swaps trailing portions of two augmented LU rows (fx>= triggers #505 BCE).
+  (def- lu-swap ((a !f64-vec) (i i64) (j i64) (end i64)) -> !f64-vec
+    (if (or (fx>= i end) (fx= i j)) a
+      (let ((x (f64-vec-ref a i)) (y (f64-vec-ref a j)))
+        (lu-swap (f64-vec-set (f64-vec-set a i y) j x) (fx+ i 1) (fx+ j 1) end))))
+
+  ;; Finds the maximum magnitude pivot in column k with deterministic first-max ties.
+  (def- lu-pivot ((a &f64-vec) (i i64) (end i64) (w i64) (k i64) (best i64) (mx f64)) -> i64
+    (if (fx>= i end) best
+      (let* ((x (f64-vec-ref a (fx+ i k))) (z (if (f64< x 0.0) (f64- 0.0 x) x)))
+        (if (f64> z mx) (lu-pivot a (fx+ i w) end w k i z) (lu-pivot a (fx+ i w) end w k best mx)))))
+
+  ;; Final panel column: only stores nonzero multipliers into dead column col (zero TLS spills, skips zero rows in 3 insns).
+  (def- lu-mult0 ((a !f64-vec) (row i64) (end i64) (w i64) (col i64) (den f64)) -> !f64-vec
+    (if (fx>= row end) a
+      (let* ((i (fx+ row col)) (x (f64-vec-ref a i)))
+        (if (f64= x 0.0) (lu-mult0 a (fx+ row w) end w col den)
+          (lu-mult0 (f64-vec-set a i (f64/ x den)) (fx+ row w) end w col den)))))
+
+  ;; Lean 1-lane panel multiplier sweep with preloaded pivot entry p0 (zero pivot-scan overhead on zero rows).
+  (def- lu-mult1 ((a !f64-vec) (row i64) (end i64) (w i64) (col i64) (den f64) (p0 f64)) -> !f64-vec
+    (if (fx>= row end) a
+      (let* ((i (fx+ row col)) (x (f64-vec-ref a i)))
+        (if (f64= x 0.0) (lu-mult1 a (fx+ row w) end w col den p0)
+          (let* ((s (f64/ x den)) ((a1 !f64-vec) (f64-vec-set a i s)))
+            (if (f64= s 0.0) (lu-mult1 a1 (fx+ row w) end w col den p0)
+              (let* ((i1 (fx+ i 1)) (y1 (f64- (f64-vec-ref a1 i1) (f64* s p0))))
+                (lu-mult1 (f64-vec-set a1 i1 y1) (fx+ row w) end w col den p0))))))))
+
+  ;; Lean 2-lane panel multiplier sweep with preloaded pivot entries (p0, p1).
+  (def- lu-mult2 ((a !f64-vec) (row i64) (end i64) (w i64) (col i64) (den f64) (p0 f64) (p1 f64)) -> !f64-vec
+    (if (fx>= row end) a
+      (let* ((i (fx+ row col)) (x (f64-vec-ref a i)))
+        (if (f64= x 0.0) (lu-mult2 a (fx+ row w) end w col den p0 p1)
+          (let* ((s (f64/ x den)) ((a1 !f64-vec) (f64-vec-set a i s)))
+            (if (f64= s 0.0) (lu-mult2 a1 (fx+ row w) end w col den p0 p1)
+              (let* ((i1 (fx+ i 1)) (i2 (fx+ i 2))
+                     (y1 (f64- (f64-vec-ref a1 i1) (f64* s p0)))
+                     (y2 (f64- (f64-vec-ref a1 i2) (f64* s p1))))
+                (lu-mult2 (f64-vec-set (f64-vec-set a1 i1 y1) i2 y2) (fx+ row w) end w col den p0 p1))))))))
+
+  ;; Lean 3-lane panel multiplier sweep with preloaded pivot entries (p0, p1, p2).
+  (def- lu-mult3 ((a !f64-vec) (row i64) (end i64) (w i64) (col i64) (den f64) (p0 f64) (p1 f64) (p2 f64)) -> !f64-vec
+    (if (fx>= row end) a
+      (let* ((i (fx+ row col)) (x (f64-vec-ref a i)))
+        (if (f64= x 0.0) (lu-mult3 a (fx+ row w) end w col den p0 p1 p2)
+          (let* ((s (f64/ x den)) ((a1 !f64-vec) (f64-vec-set a i s)))
+            (if (f64= s 0.0) (lu-mult3 a1 (fx+ row w) end w col den p0 p1 p2)
+              (let* ((i1 (fx+ i 1)) (i2 (fx+ i 2)) (i3 (fx+ i 3))
+                     (y1 (f64- (f64-vec-ref a1 i1) (f64* s p0)))
+                     (y2 (f64- (f64-vec-ref a1 i2) (f64* s p1)))
+                     (y3 (f64- (f64-vec-ref a1 i3) (f64* s p2))))
+                (lu-mult3 (f64-vec-set (f64-vec-set (f64-vec-set a1 i1 y1) i2 y2) i3 y3)
+                          (fx+ row w) end w col den p0 p1 p2))))))))
+
+  ;; Copies lanes [j, end) between row offsets for pivot-row staging.
+  (def- lu-copy ((dst !f64-vec) (src &f64-vec) (od i64) (os i64) (j i64) (end i64)) -> !f64-vec
+    (if (fx>= j end) dst
+      (lu-copy (f64-vec-set dst (fx+ od j) (f64-vec-ref src (fx+ os j))) src od os (fx+ j 1) end)))
+
+  ;; Subtracts one staged pivot row from lanes [j, end) of row base via 128-bit SLP.
+  (def- lu-fuse1 ((a !f64-vec) (p &f64-vec) (base i64) (off i64) (j i64) (end i64) (s f64)) -> !f64-vec
+    (if (fx>= j end) a
+      (lu-fuse1 (f64-vec-set a (fx+ base j) (f64- (f64-vec-ref a (fx+ base j)) (f64* s (f64-vec-ref p (fx+ off j)))))
+        p base off (fx+ j 1) end s)))
+
+  ;; Subtracts two staged pivot rows at offsets (o0, o1) from row base in one 128-bit SLP pass.
+  (def- lu-fuse2 ((a !f64-vec) (p &f64-vec) (base i64) (o0 i64) (o1 i64) (j i64) (end i64) (s0 f64) (s1 f64))
+    -> !f64-vec
+    (if (fx>= j end) a
+      (let* ((x0 (f64- (f64-vec-ref a (fx+ base j)) (f64* s0 (f64-vec-ref p (fx+ o0 j)))))
+             (x1 (f64- x0 (f64* s1 (f64-vec-ref p (fx+ o1 j))))))
+        (lu-fuse2 (f64-vec-set a (fx+ base j) x1) p base o0 o1 (fx+ j 1) end s0 s1))))
+
+  ;; Subtracts three staged pivot rows at offsets (o0, o1, o2) from row base in one 128-bit SLP pass.
+  (def- lu-fuse3 ((a !f64-vec) (p &f64-vec) (base i64) (o0 i64) (o1 i64) (o2 i64) (j i64) (end i64)
+                  (s0 f64) (s1 f64) (s2 f64)) -> !f64-vec
+    (if (fx>= j end) a
+      (let* ((x0 (f64- (f64-vec-ref a (fx+ base j)) (f64* s0 (f64-vec-ref p (fx+ o0 j)))))
+             (x1 (f64- x0 (f64* s1 (f64-vec-ref p (fx+ o1 j)))))
+             (x2 (f64- x1 (f64* s2 (f64-vec-ref p (fx+ o2 j))))))
+        (lu-fuse3 (f64-vec-set a (fx+ base j) x2) p base o0 o1 o2 (fx+ j 1) end s0 s1 s2))))
+
+  ;; Subtracts four staged pivot rows per pass via compact 128-bit SLP in exact pivot order (zero XMM spills).
+  (def- lu-fuse4 ((a !f64-vec) (p &f64-vec) (base i64) (w i64) (j i64) (end i64)
+                  (s0 f64) (s1 f64) (s2 f64) (s3 f64)) -> !f64-vec
+    (if (fx>= j end) a
+      (let* ((x0 (f64- (f64-vec-ref a (fx+ base j)) (f64* s0 (f64-vec-ref p j))))
+             (x1 (f64- x0 (f64* s1 (f64-vec-ref p (fx+ w j)))))
+             (x2 (f64- x1 (f64* s2 (f64-vec-ref p (fx+ (fxshl w 1) j)))))
+             (x3 (f64- x2 (f64* s3 (f64-vec-ref p (fx+ (fx* 3 w) j))))))
+        (lu-fuse4 (f64-vec-set a (fx+ base j) x3) p base w (fx+ j 1) end s0 s1 s2 s3))))
+
+  ;; Applies a 4-pivot panel to one sparse row in a single minimal SLP pass (0, 1, 2, or 3 nonzero pivots).
+  (def- lu-sparse4 ((a !f64-vec) (p &f64-vec) (row i64) (pe i64) (w i64)
+                    (s0 f64) (s1 f64) (s2 f64) (s3 f64)) -> !f64-vec
+    (let ((z0 (f64= s0 0.0)) (z1 (f64= s1 0.0)) (z2 (f64= s2 0.0)) (z3 (f64= s3 0.0))
+          (w2 (fxshl w 1)) (w3 (fx* 3 w)))
+      (cond
+        ((and z0 z1 z2 z3) a)
+        ((and z0 z1 z2) (lu-fuse1 a p row w3 pe w s3))
+        ((and z0 z1 z3) (lu-fuse1 a p row w2 pe w s2))
+        ((and z0 z2 z3) (lu-fuse1 a p row w pe w s1))
+        ((and z1 z2 z3) (lu-fuse1 a p row 0 pe w s0))
+        ((and z0 z1) (lu-fuse2 a p row w2 w3 pe w s2 s3))
+        ((and z0 z2) (lu-fuse2 a p row w w3 pe w s1 s3))
+        ((and z0 z3) (lu-fuse2 a p row w w2 pe w s1 s2))
+        ((and z1 z2) (lu-fuse2 a p row 0 w3 pe w s0 s3))
+        ((and z1 z3) (lu-fuse2 a p row 0 w2 pe w s0 s2))
+        ((and z2 z3) (lu-fuse2 a p row 0 w pe w s0 s1))
+        (z0 (lu-fuse3 a p row w w2 w3 pe w s1 s2 s3))
+        (z1 (lu-fuse3 a p row 0 w2 w3 pe w s0 s2 s3))
+        (z2 (lu-fuse3 a p row 0 w w3 pe w s0 s1 s3))
+        (t (lu-fuse3 a p row 0 w w2 pe w s0 s1 s2)))))
+
+  ;; Applies staged pivots 0..c-1 to lanes [pe, w) of one panel row.
+  (def- lu-each ((a !f64-vec) (p &f64-vec) (row i64) (k0 i64) (c i64) (pe i64) (l i64) (w i64)) -> !f64-vec
+    (if (fx>= l c) a
+      (let ((s (f64-vec-ref a (fx+ row (fx+ k0 l)))))
+        (lu-each (if (f64= s 0.0) a (lu-fuse1 a p row (fx* l w) pe w s)) p row k0 c pe (fx+ l 1) w))))
+
+  ;; Factors panel columns [kk, pe) using lean 6-GPR multiplier loops; returns empty f64-vec on a rejected pivot.
+  (def- lu-panel ((a !f64-vec) (p !f64-vec) (peak &f64-vec) (k0 i64) (pe i64) (kk i64) (n i64) (w i64)
+                  (end i64)) -> !f64-vec
+    (if (fx>= kk pe) (lu-settle a p peak k0 pe 0 n w end)
+      (let* ((row (fx* kk w)) (p0 (lu-pivot a row end w kk row 0.0))
+             (z (f64-vec-ref a (fx+ p0 kk))) (floor (f64* 1e-15 (f64-vec-ref peak kk))))
+        (if (and (f64= (f64- z z) 0.0) (f64> (num/abs z) floor))
+          (let* (((b !f64-vec) (lu-swap a (fx+ row k0) (fx+ p0 k0) (fx+ row w)))
+                 (next (fx+ row w)) (left (fx- pe (fx+ kk 1))) (pi0 (fx+ row (fx+ kk 1)))
+                 ((b1 !f64-vec)
+                  (cond
+                    ((fx<= left 0) (lu-mult0 b next end w kk z))
+                    ((fx= left 1) (let ((v0 (f64-vec-ref b pi0))) (lu-mult1 b next end w kk z v0)))
+                    ((fx= left 2)
+                     (let ((v0 (f64-vec-ref b pi0)) (v1 (f64-vec-ref b (fx+ pi0 1))))
+                       (lu-mult2 b next end w kk z v0 v1)))
+                    (t
+                     (let ((v0 (f64-vec-ref b pi0)) (v1 (f64-vec-ref b (fx+ pi0 1))) (v2 (f64-vec-ref b (fx+ pi0 2))))
+                       (lu-mult3 b next end w kk z v0 v1 v2))))))
+            (lu-panel b1 p peak k0 pe (fx+ kk 1) n w end))
+          (f64-vec-make 0 0.0)))))
+
+  ;; Stages finished panel pivot rows into p and enters the trailing row sweep.
+  (def- lu-settle ((a !f64-vec) (p !f64-vec) (peak &f64-vec) (k0 i64) (pe i64) (l i64) (n i64) (w i64) (end i64))
+    -> !f64-vec
+    (if (fx>= (fx+ k0 l) pe) (lu-trailing a p peak k0 pe (fx* pe w) n w end)
+      (let* ((row (fx* (fx+ k0 l) w)) ((b !f64-vec) (lu-each a p row k0 l pe 0 w))
+             ((q !f64-vec) (lu-copy p b (fx* l w) row pe w)))
+        (lu-settle b q peak k0 pe (fx+ l 1) n w end))))
+
+  ;; Applies the 4-column panel to every later row via single-pass lu-fuse4 (dense) or lu-sparse4 (1..3 nonzeros).
+  (def- lu-trailing ((a !f64-vec) (p !f64-vec) (peak &f64-vec) (k0 i64) (pe i64) (row i64) (n i64) (w i64) (end i64))
+    -> !f64-vec
+    (if (fx>= row end) (lu-elim a p peak pe n w end)
+      (let* ((i (fx+ row k0)) (s0 (f64-vec-ref a i)) (s1 (f64-vec-ref a (fx+ i 1)))
+             (s2 (f64-vec-ref a (fx+ i 2))) (s3 (f64-vec-ref a (fx+ i 3)))
+             ((b !f64-vec)
+              (cond
+                ((and (f64= s0 0.0) (f64= s1 0.0) (f64= s2 0.0) (f64= s3 0.0)) a)
+                ((or (f64= s0 0.0) (f64= s1 0.0) (f64= s2 0.0) (f64= s3 0.0)) (lu-sparse4 a p row pe w s0 s1 s2 s3))
+                (t (lu-fuse4 a p row w pe w s0 s1 s2 s3)))))
+        (lu-trailing b p peak k0 pe (fx+ row w) n w end))))
+
+  ;; Blocked 4-column right-looking LU elimination returning the factored workspace in place.
+  (def- lu-elim ((a !f64-vec) (p !f64-vec) (peak &f64-vec) (k0 i64) (n i64) (w i64) (end i64)) -> !f64-vec
+    (if (fx>= k0 n) a
+      (let ((pe (if (fx< (fx+ k0 4) n) (fx+ k0 4) n)))
+        (lu-panel a p peak k0 pe k0 n w end))))
+
+  ;; 4x-unrolled back substitution dot product matching power_core/back-dot1 bit-for-bit.
+  (def- lu-back-dot ((a &f64-vec) (out &f64-vec) (row i64) (k i64) (n i64) (s f64)) -> f64
+    (cond
+      ((fx<= (fx+ k 4) n)
+       (let* ((r (fx+ row k))
+              (s1 (f64- s (f64* (f64-vec-ref a r) (f64-vec-ref out k))))
+              (s2 (f64- s1 (f64* (f64-vec-ref a (fx+ r 1)) (f64-vec-ref out (fx+ k 1)))))
+              (s3 (f64- s2 (f64* (f64-vec-ref a (fx+ r 2)) (f64-vec-ref out (fx+ k 2)))))
+              (s4 (f64- s3 (f64* (f64-vec-ref a (fx+ r 3)) (f64-vec-ref out (fx+ k 3))))))
+         (lu-back-dot a out row (fx+ k 4) n s4)))
+      ((fx< k n)
+       (lu-back-dot a out row (fx+ k 1) n (f64- s (f64* (f64-vec-ref a (fx+ row k)) (f64-vec-ref out k)))))
+      (t s)))
+
+  ;; Back-substitutes upper-triangular factored workspace a into reusable delta vector without consuming a.
+  (def- lu-back1 ((a &f64-vec) (n i64) (w i64) (i i64) (out !f64-vec)) -> !f64-vec
+    (if (fx< i 0) out
+      (let* ((row (fx* i w))
+             (s (lu-back-dot a out row (fx+ i 1) n (f64-vec-ref a (fx+ row n))))
+             (x (f64/ s (f64-vec-ref a (fx+ row i)))))
+        (lu-back1 a n w (fx- i 1) (f64-vec-set out i x)))))
 
   ;; Applies a compact step in one block, leaving the slack and fixed magnitudes alone.
-  (def- update ((idx i64-vec) (delta f64-vec) (scale f64) (i i64) (src i64) (dst i64) (out !f64-vec)) -> !f64-vec
-    (if (fx= i (len idx)) out
+  (def- update ((idx i64-vec) (delta &f64-vec) (scale f64) (i i64) (src i64) (dst i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= i (len idx)) out
       (let* ((j (fx+ dst (i64-vec-ref idx i)))
              (x (f64+ (f64-vec-ref out j) (f64* scale (f64-vec-ref delta (fx+ src i))))))
         (update idx delta scale (fx+ i 1) src dst (f64-vec-set out j x)))))
 
   ;; No iteration may accept a nonpositive magnitude or any nonfinite state.
-  (def- physical? ((v f64-vec) (i i64)) -> bool
-    (or (fx= i (len v)) (and (f64> (f64-vec-ref v i) 1e-8) (physical? v (fx+ i 1)))))
+  (def- physical? ((v &f64-vec) (i i64) (n2 i64)) -> bool
+    (or (fx>= i n2) (and (f64> (f64-vec-ref v i) 1e-8) (physical? v (fx+ i 1) n2))))
 
-  ;; Try a full Newton step first, damping only when it fails to improve the true residual.
-  ;; The accepted point keeps its Cartesian voltage and injections for the next iteration.
-  (def- line-search ((m Model) (state State) (delta f64-vec) (norm f64) (step f64) (left i64)) -> (r/Result Eval str)
+  ;; Factors the stamped augmented workspace in place, back-substitutes into delta, and starts zero-alloc line search.
+  (def- nr-solve ((ctx NrCtx) (v !f64-vec) (z !f64-vec) (s !f64-vec) (err !f64-vec)
+                  (vt !f64-vec) (zt !f64-vec) (st !f64-vec) (et !f64-vec)
+                  (work !f64-vec) (peak !f64-vec) (delta !f64-vec) (it i64) (norm f64)) -> (r/Result PowerAC str)
+    (let* ((d (nrctx-d ctx)) (w (nrctx-w ctx)) (end (nrctx-end ctx))
+           ((u !f64-vec) (lu-elim work (f64-vec-make (fx* (if (fx< d 4) d 4) w) 0.0) peak 0 d w end)))
+      (if (fx= (len u) 0) (r/Err "power: singular real matrix")
+        (let (((d1 !f64-vec) (lu-back1 u d w (fx- d 1) delta)))
+          (if (not (finite-buf? d1 0 d)) (r/Err "power: nonfinite result")
+            (nr-search ctx v z s err vt zt st et u peak d1 it norm 1.0 14))))))
+
+  ;; Zero-allocation backtracking line search swapping (v, z, s, err) with (vt, zt, st, et) upon acceptance.
+  (def- nr-search ((ctx NrCtx) (v !f64-vec) (z !f64-vec) (s !f64-vec) (err !f64-vec)
+                   (vt !f64-vec) (zt !f64-vec) (st !f64-vec) (et !f64-vec)
+                   (work !f64-vec) (peak !f64-vec) (delta !f64-vec) (it i64) (norm f64) (step f64) (left i64))
+    -> (r/Result PowerAC str)
     (if (fx= left 0) (r/Err "power: Newton step did not decrease the residual")
-      (let* ((idx (state-idx state)) (p (index-p idx)) (q (index-q idx)) (n (model-n m))
-             (v (update q delta step 0 (len p) n (update p delta step 0 0 0 (f64-vec-scale (state-v state) 1.0)))))
-        (if (and (num/finite-vector? v) (physical? v n))
-          (let* ((z (cartesian v n 0 (f64-vec-make (fx* 2 n) 0.0))) (s (injections m z)) (err (mismatch m state s)))
-            (if (and (num/finite-vector? s) (num/finite-vector? err) (f64< (num/max-abs err) norm))
-              (r/Ok (make-eval v z s)) (line-search m state delta norm (f64* step 0.5) (fx- left 1))))
-          (line-search m state delta norm (f64* step 0.5) (fx- left 1))))))
+      (let* ((m (nrctx-m ctx)) (n (model-n m)) (n2 (fxshl n 1)) (idx (nrctx-idx ctx))
+             (p (index-p idx)) (q (index-q idx)) (d (nrctx-d ctx))
+             ((vt1 !f64-vec) (update q delta step 0 (len p) n (update p delta step 0 0 0 (copy-f64! v 0 n2 vt)))))
+        (if (and (finite-buf? vt1 0 n2) (physical? vt1 n n2))
+          (let* (((zt1 !f64-vec) (cartesian vt1 n 0 zt))
+                 ((st1 !f64-vec) (injections! m zt1 st))
+                 ((et1 !f64-vec) (mismatch! n (nrctx-target ctx) idx st1 et))
+                 (nrm (max-abs-buf et1 0 d 0.0)))
+            (if (and (finite-buf? st1 0 n2) (finite-buf? et1 0 d) (f64< nrm norm))
+              (nr-loop ctx vt1 zt1 st1 et1 v z s err work peak delta (fx+ it 1) nrm)
+              (nr-search ctx v z s err vt1 zt1 st1 et1 work peak delta it norm (f64* step 0.5) (fx- left 1))))
+          (nr-search ctx v z s err vt1 zt st et work peak delta it norm (f64* step 0.5) (fx- left 1))))))
 
   ;; Demotes only the worst violating PV per converged solve, allowing other voltages to settle first.
-  (def- worst-pv ((m Model) (s f64-vec) (kinds i64-vec) (i i64) (best i64) (score f64) (target f64)) -> (values i64 f64)
+  (def- worst-pv ((m Model) (s &f64-vec) (kinds i64-vec) (i i64) (best i64) (score f64) (target f64)) -> (values i64 f64)
     (cond
       ((fx= i (model-n m)) (values best target))
       ((not (fx= (i64-vec-ref kinds i) 1)) (worst-pv m s kinds (fx+ i 1) best score target))
@@ -306,24 +564,44 @@
   (def- switched? ((a State) (b State)) -> bool
     (not (fx= (len (index-q (state-idx a))) (len (index-q (state-idx b))))))
 
-  ;; Newton loop with analytic Jacobian, residual-decreasing damping and finite iteration cap.
-  ;; z and s are the Cartesian voltage and injections at the state's own voltage.
-  (def- nr ((m Model) (state State) (z f64-vec) (s f64-vec) (it i64)) -> (r/Result PowerAC str)
-    (let* ((v (state-v state)) (err (mismatch m state s)) (norm (num/max-abs err)) (d (len err)))
-      (cond ((not (and (num/finite-vector? s) (num/finite-vector? err))) (r/Err "power: nonfinite AC mismatch"))
-            ((not (f64> norm (model-tol m)))
-             (let ((next (enforce m state s)))
-               (if (switched? state next) (nr m next z s it) (r/Ok (make-powerac v s (state-kinds state) it norm)))))
-            ((fx= it (model-steps m)) (r/Err "power: Newton iteration limit"))
-            (t (match (c/dense-solve
-                        (jacobian m state z s d)
-                        err (model-limit m))
-                 ((r/Err why) (r/Err why))
-                 ((r/Ok delta)
-                  (match (line-search m state delta norm 1.0 14)
-                    ((r/Err why) (r/Err why))
-                    ((r/Ok e) (nr m (make-state (eval-v e) (state-target state) (state-kinds state) (state-idx state))
-                                (eval-z e) (eval-s e) (fx+ it 1))))))))))
+  ;; Builds an NrCtx with precomputed column map and dense workspace dimensions for the current active set.
+  (def- make-nr-ctx ((m Model) (target f64-vec) (kinds i64-vec) (idx Index)) -> NrCtx
+    (let* ((n (model-n m)) (p (index-p idx)) (q (index-q idx)) (np (len p)) (d (fx+ np (len q))) (w (fx+ d 1))
+           (cols (make-index (column-map p 0 0 (i64-vec-make n -1)) (column-map q np 0 (i64-vec-make n -1)))))
+      (make-nrctx m target kinds idx cols d w (fx* d w))))
+
+  ;; Allocates active-set-sized NR workspaces and enters nr-loop after checking initial mismatch finiteness.
+  (def- nr-start ((m Model) (target f64-vec) (kinds i64-vec) (idx Index)
+                  (v !f64-vec) (z !f64-vec) (s !f64-vec) (vt !f64-vec) (zt !f64-vec) (st !f64-vec) (it i64))
+    -> (r/Result PowerAC str)
+    (let* ((ctx (make-nr-ctx m target kinds idx)) (d (nrctx-d ctx)) (n2 (fxshl (model-n m) 1))
+           ((err !f64-vec) (mismatch! (model-n m) target idx s (f64-vec-make d 0.0)))
+           (norm (max-abs-buf err 0 d 0.0)))
+      (if (not (and (finite-buf? s 0 n2) (finite-buf? err 0 d)))
+        (r/Err "power: nonfinite AC mismatch")
+        (nr-loop ctx v z s err vt zt st (f64-vec-make d 0.0)
+          (f64-vec-make (nrctx-end ctx) 0.0) (f64-vec-make d 0.0) (f64-vec-make d 0.0) it norm))))
+
+  ;; Zero-allocation Newton-Raphson iteration loop reusing augmented [J | err], peak, delta, and trial state buffers.
+  (def- nr-loop ((ctx NrCtx) (v !f64-vec) (z !f64-vec) (s !f64-vec) (err !f64-vec)
+                 (vt !f64-vec) (zt !f64-vec) (st !f64-vec) (et !f64-vec)
+                 (work !f64-vec) (peak !f64-vec) (delta !f64-vec) (it i64) (norm f64)) -> (r/Result PowerAC str)
+    (let ((m (nrctx-m ctx)))
+      (cond
+        ((not (f64> norm (model-tol m)))
+         (if (model-qlimits m)
+           (let ((k (nrctx-kinds ctx)) (n (model-n m)))
+             (bind ((i i64) (q f64)) (worst-pv m s k 0 -1 (model-tol m) 0.0)
+               (if (fx< i 0) (r/Ok (make-powerac v s k it norm))
+                 (let* ((ks (i64-vec-set (copy-kinds k 0 (i64-vec-make n 0)) i 0))
+                        (target (f64-vec-set (f64-vec-scale (nrctx-target ctx) 1.0) (fx+ n i) q)))
+                   (nr-start m target ks (indices ks) v z s vt zt st it)))))
+           (r/Ok (make-powerac v s (nrctx-kinds ctx) it norm))))
+        ((fx= it (model-steps m)) (r/Err "power: Newton iteration limit"))
+        (t
+         (let (((w0 !f64-vec) (zero-f64! work 0 (nrctx-end ctx)))
+               ((pk0 !f64-vec) (zero-f64! peak 0 (nrctx-d ctx))))
+           (stamp-rows ctx v z s err vt zt st et w0 pk0 delta it norm (index-p (nrctx-idx ctx)) 0 0 nil 0.0))))))
 
   ;; Reduces -Im(Y) to the requested electrical block before factoring it.
   (def- reduce-b ((y f64-vec) (idx i64-vec) (n i64) (d i64) (i i64) (j i64) (out !f64-vec)) -> f64-vec
@@ -355,7 +633,8 @@
 
   ;; Evaluate injections at the current polar point.
   (def- evaluate ((m Model) (v f64-vec)) -> f64-vec
-    (let ((n (model-n m))) (injections m (cartesian v n 0 (f64-vec-make (fx* 2 n) 0.0)))))
+    (let* ((n (model-n m)) (n2 (fxshl n 1)) ((z !f64-vec) (cartesian v n 0 (f64-vec-make n2 0.0))))
+      (injections! m z (f64-vec-make n2 0.0))))
 
   ;; Shares controls between alternate P and Q solves and fresh Q-limit partitions.
   (def- fd ((m Model) (state State) (pi0 f64-vec) (bq f64-vec) (qi f64-vec) (it i64)) -> (r/Result PowerAC str)
@@ -373,7 +652,7 @@
                       (half (make-state vp target kinds idx)))
                  (if (not (num/finite-vector? vp)) (r/Err "power: nonfinite XB angles")
                    (let ((vq (fd-step qi (index-q idx) half (evaluate m vp) n n 0 (f64-vec-scale vp 1.0))))
-                     (if (and (num/finite-vector? vq) (physical? vq n))
+                     (if (and (num/finite-vector? vq) (physical? vq n (fxshl n 1)))
                        (fd m (make-state vq target kinds idx) pi0 bq qi (fx+ it 1))
                        (r/Err "power: nonphysical XB voltage")))))))))
 
@@ -393,12 +672,20 @@
                   (y (ybus bus ends v n 'ac)))
              (if (not (and (num/finite-vector? y) (fx<= (fx* d0 (fx+ d0 1)) limit)))
                (r/Err "power: AC matrix exceeds numeric or resource limits")
-               (let* ((m (make-model n y (couplings y n) bus limit steps tol qlim))
-                      (state (make-state (unpack bus n 0 3 2 (f64-vec-make (fx* 2 n) 0.0))
-                               (unpack bus n 0 0 1 (f64-vec-make (fx* 2 n) 0.0)) ks idx)))
+               (let* ((nz (couplings y n)) (nnz (i64-vec-ref nz n))
+                      (yg (pack-csr-val y nz n 0 0 0 (f64-vec-make nnz 0.0)))
+                      (yb (pack-csr-val y nz n 0 0 1 (f64-vec-make nnz 0.0)))
+                      (m (make-model n y nz yg yb bus limit steps tol qlim))
+                      (n2 (fxshl n 1))
+                      (target (unpack bus n 0 0 1 (f64-vec-make n2 0.0))))
                  (if (not xb)
-                   (let ((z (cartesian (state-v state) n 0 (f64-vec-make (fx* 2 n) 0.0)))) (nr m state z (injections m z) 0))
-                   (let ((bp (ybus bus ends v n 'bp)) (bq (ybus bus ends v n 'bq)))
+                   (let* (((v0 !f64-vec) (unpack bus n 0 3 2 (f64-vec-make n2 0.0)))
+                          ((z0 !f64-vec) (cartesian v0 n 0 (f64-vec-make n2 0.0)))
+                          ((s0 !f64-vec) (injections! m z0 (f64-vec-make n2 0.0))))
+                     (nr-start m target ks idx v0 z0 s0
+                       (f64-vec-make n2 0.0) (f64-vec-make n2 0.0) (f64-vec-make n2 0.0) 0))
+                   (let ((state (make-state (unpack bus n 0 3 2 (f64-vec-make n2 0.0)) target ks idx))
+                         (bp (ybus bus ends v n 'bp)) (bq (ybus bus ends v n 'bq)))
                      (match (b-inverse bp (index-p idx) m)
                        ((r/Err why) (r/Err why))
                        ((r/Ok pp) (match (b-inverse bq (index-q idx) m)
@@ -443,7 +730,7 @@
       ((r/Ok cap)
        (let ((n (fx/ (len voltage) 2)))
          (if (and (fx= (len voltage) (fx* 2 n)) (c/grid-shape? n ends branches cap)
-                  (num/finite-vector? voltage) (physical? voltage n))
+                  (num/finite-vector? voltage) (physical? voltage n (fxshl n 1)))
            (c/finite-output (flows ends branches (cartesian voltage n 0 (f64-vec-make (fx* 2 n) 0.0)) n 0
                               (f64-vec-make (fx* 5 (fx/ (len ends) 2)) 0.0)))
            (r/Err "power: invalid voltage or branch records")))))))
