@@ -36,14 +36,18 @@
   (struct Fields3D (ex f64-vec) (ey f64-vec) (ez f64-vec) (hx f64-vec) (hy f64-vec) (hz f64-vec))
 
   ;; Internal pre-sliced static permittivity slab built once before parallel waves.
-  (struct MatSlab3D (z0 i64) (z1 i64) (hz0 i64) (nz-loc i64) (fix-lo bool) (fix-hi bool) (inv-eps f64-vec))
+  (struct MatSlab3D (z0 i64) (z1 i64) (hz0 i64) (nz-loc i64) (fix-lo bool) (fix-hi bool)
+    (inv-eps f64-vec) (slab-unit bool))
 
   ;; Internal per-worker wave output holding all 6 owned z-plane fields packed contiguously in one f64-vec.
   (struct Slab3D (z0 i64) (z1 i64) (buf f64-vec))
 
-  ;; Internal unpacked monomorphic stepping context (scalars only, zero array capture).
+  ;; Internal per-worker wave task holding only the neighbor slabs overlapping ms (avoids capturing all nw slabs in pmap-vec).
+  (struct Task3D (ms MatSlab3D) (near (vec Slab3D)) (nnear i64))
+
+  ;; Internal unpacked monomorphic stepping context (scalars + tiny nz-byte per-plane unit-eps mask).
   (struct Ctx3D (nx i64) (ny i64) (nz i64) (nxy i64) (dx f64) (dy f64) (dz f64) (dt f64) (c0 f64)
-    (rx f64) (ry f64) (rz f64) (per-x bool) (per-y bool) (per-z bool))
+    (rx f64) (ry f64) (rz f64) (per-x bool) (per-y bool) (per-z bool) (unit-eps bool) (plane-unit u8-vec))
 
   ;; Type-erasing cast used strictly after explicit runtime tag, arity, and field checks.
   (def- (cast a b) ((x a)) -> b (let ((k 1)) (vec-ref (vec 0 x) k)))
@@ -61,18 +65,48 @@
   (def- any-comp? ((c sym)) -> bool
     (or (eq c 'ex) (eq c 'ey) (eq c 'ez) (eq c 'hx) (eq c 'hy) (eq c 'hz)))
 
-  ;; Fast private 4x two-latch SLP slice copy src[s0 + i .. s0 + cnt) -> dst[d0 + i .. d0 + cnt).
+  ;; Single-latch #505-BCE 4x SLP slice copy src[s0 + i .. s0 + cnt4) -> dst[d0 + i .. d0 + cnt4).
+  (def- copy4-body ((src f64-vec) (dst !f64-vec) (s0 i64) (d0 i64) (i i64) (cnt4 i64)) -> !f64-vec
+    (if (fx>= i cnt4) dst
+      (let ((s (fx+ s0 i)) (d (fx+ d0 i)))
+        (copy4-body src
+          (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set dst d (f64-vec-ref src s))
+            (fx+ d 1) (f64-vec-ref src (fx+ s 1))) (fx+ d 2) (f64-vec-ref src (fx+ s 2)))
+            (fx+ d 3) (f64-vec-ref src (fx+ s 3)))
+          s0 d0 (fx+ i 4) cnt4))))
+
+  ;; Scalar tail copy for remaining 0..3 elements of copy4-local.
+  (def- copy1-tail ((src f64-vec) (dst !f64-vec) (s0 i64) (d0 i64) (i i64) (cnt i64)) -> !f64-vec
+    (if (fx>= i cnt) dst
+      (copy1-tail src (f64-vec-set dst (fx+ d0 i) (f64-vec-ref src (fx+ s0 i))) s0 d0 (fx+ i 1) cnt)))
+
+  ;; Fast private 4x #505-BCE SLP slice copy src[s0 + i .. s0 + cnt) -> dst[d0 + i .. d0 + cnt).
   (def- copy4-local ((src f64-vec) (dst !f64-vec) (s0 i64) (d0 i64) (i i64) (cnt i64)) -> !f64-vec
-    (cond
-      ((fx<= (fx+ i 4) cnt)
-       (let ((s (fx+ s0 i)) (d (fx+ d0 i)))
-         (copy4-local src
-           (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set dst d (f64-vec-ref src s))
-             (fx+ d 1) (f64-vec-ref src (fx+ s 1))) (fx+ d 2) (f64-vec-ref src (fx+ s 2)))
-             (fx+ d 3) (f64-vec-ref src (fx+ s 3)))
-           s0 d0 (fx+ i 4) cnt)))
-      ((fx< i cnt) (copy4-local src (f64-vec-set dst (fx+ d0 i) (f64-vec-ref src (fx+ s0 i))) s0 d0 (fx+ i 1) cnt))
-      (t dst)))
+    (let ((cnt4 (fx+ i (fxand (fx- cnt i) -4))))
+      (copy1-tail src (copy4-body src dst s0 d0 i cnt4) s0 d0 cnt4 cnt)))
+
+  ;; True when every entry in v[i..end) equals 1.0 (bit-exact unit-permittivity check per plane or slice).
+  (def- all-one-range? ((v f64-vec) (i i64) (end i64)) -> bool
+    (if (fx>= i end) t
+      (and (f64= (f64-vec-ref v i) 1.0) (all-one-range? v (fx+ i 1) end))))
+
+  ;; Builds an nz-byte mask where out[z] == 1 iff every cell in z-plane z has inv-eps == 1.0, plus global all-unit flag.
+  (def- build-plane-unit ((ie f64-vec) (nxy i64) (z i64) (nz i64) (all-u bool) (out !u8-vec)) -> (pair u8-vec bool)
+    (if (fx>= z nz) (cons out all-u)
+      (let* ((p0 (fx* z nxy)) (u (all-one-range? ie p0 (fx+ p0 nxy))))
+        (build-plane-unit ie nxy (fx+ z 1) nz (and all-u u) (u8-vec-set out z (if u 1 0))))))
+
+  ;; True when every global z-plane in [gz0+lo .. gz0+hi) has inv-eps == 1.0 (handles wrap-z).
+  (def- span-unit? ((c Ctx3D) (lo i64) (hi i64) (gz0 i64) (wrap-z bool)) -> bool
+    (if (ctx3d-unit-eps c) t (span-unit-loop (ctx3d-plane-unit c) (ctx3d-nz c) lo hi gz0 wrap-z)))
+
+  ;; Loop over local planes [k..hi) checking plane-unit mask (safe modulo wrap for periodic-z).
+  (def- span-unit-loop ((pu u8-vec) (nz i64) (k i64) (hi i64) (gz0 i64) (wrap-z bool)) -> bool
+    (if (fx>= k hi) t
+      (let* ((raw (fx+ gz0 k))
+             (gz (if wrap-z (fxmod (fx+ (fxmod raw nz) nz) nz) raw)))
+        (and (fx>= gz 0) (fx< gz nz) (fx= (u8-vec-ref pu gz) 1)
+             (span-unit-loop pu nz (fx+ k 1) hi gz0 wrap-z)))))
 
   ;; Clone an f64-vec into a fresh unique !f64-vec preserving exact IEEE-754 bits.
   (def- clone-vec ((src f64-vec)) -> !f64-vec
@@ -418,14 +452,17 @@
     `(f64+ (f64- (f64-vec-ref ,hx ,k) (f64* ,ry (f64- (f64-vec-ref ,ez (fx+ ,k ,nx)) (f64-vec-ref ,ez ,k))))
        (f64* ,rz (f64- (f64-vec-ref ,ey (fx+ ,k ,nxy)) (f64-vec-ref ,ey ,k)))))
 
-  ;; Flat Hx update on contiguous slice [k..end) via 2x two-latch v2f64 SLP (bit-exact IEEE-754 order).
+  ;; Flat Hx update on contiguous slice [k..end) via 4x store-first two-latch v2f64 SLP (zero GPR spills, bit-exact).
   (def- hx-flat ((hx !f64-vec) (ey &f64-vec) (ez &f64-vec) (nx i64) (nxy i64)
                  (ry f64) (rz f64) (k i64) (end i64)) -> !f64-vec
     (cond
-      ((fx<= (fx+ k 2) end)
-       (let ((v0 (hx3d-lane hx ey ez nx nxy ry rz k))
-             (v1 (hx3d-lane hx ey ez nx nxy ry rz (fx+ k 1))))
-         (hx-flat (f64-vec-set (f64-vec-set hx k v0) (fx+ k 1) v1) ey ez nx nxy ry rz (fx+ k 2) end)))
+      ((fx<= (fx+ k 4) end)
+       (let* ((v0 (hx3d-lane hx ey ez nx nxy ry rz k))
+              (v1 (hx3d-lane hx ey ez nx nxy ry rz (fx+ k 1)))
+              ((h1 !f64-vec) (f64-vec-set (f64-vec-set hx k v0) (fx+ k 1) v1))
+              (v2 (hx3d-lane h1 ey ez nx nxy ry rz (fx+ k 2)))
+              (v3 (hx3d-lane h1 ey ez nx nxy ry rz (fx+ k 3))))
+         (hx-flat (f64-vec-set (f64-vec-set h1 (fx+ k 2) v2) (fx+ k 3) v3) ey ez nx nxy ry rz (fx+ k 4) end)))
       ((fx< k end) (hx-flat (f64-vec-set hx k (hx3d-lane hx ey ez nx nxy ry rz k)) ey ez nx nxy ry rz (fx+ k 1) end))
       (t hx)))
 
@@ -477,14 +514,17 @@
     `(f64+ (f64- (f64-vec-ref ,hy ,k) (f64* ,rz (f64- (f64-vec-ref ,ex (fx+ ,k ,nxy)) (f64-vec-ref ,ex ,k))))
        (f64* ,rx (f64- (f64-vec-ref ,ez (fx+ ,k 1)) (f64-vec-ref ,ez ,k)))))
 
-  ;; Flat Hy update on contiguous slice [k..end) via 2x two-latch v2f64 SLP (bit-exact IEEE-754 order).
+  ;; Flat Hy update on contiguous slice [k..end) via 4x store-first two-latch v2f64 SLP (zero GPR spills, bit-exact).
   (def- hy-flat ((hy !f64-vec) (ex &f64-vec) (ez &f64-vec) (nxy i64)
                  (rx f64) (rz f64) (k i64) (end i64)) -> !f64-vec
     (cond
-      ((fx<= (fx+ k 2) end)
-       (let ((v0 (hy3d-lane hy ex ez nxy rx rz k))
-             (v1 (hy3d-lane hy ex ez nxy rx rz (fx+ k 1))))
-         (hy-flat (f64-vec-set (f64-vec-set hy k v0) (fx+ k 1) v1) ex ez nxy rx rz (fx+ k 2) end)))
+      ((fx<= (fx+ k 4) end)
+       (let* ((v0 (hy3d-lane hy ex ez nxy rx rz k))
+              (v1 (hy3d-lane hy ex ez nxy rx rz (fx+ k 1)))
+              ((h1 !f64-vec) (f64-vec-set (f64-vec-set hy k v0) (fx+ k 1) v1))
+              (v2 (hy3d-lane h1 ex ez nxy rx rz (fx+ k 2)))
+              (v3 (hy3d-lane h1 ex ez nxy rx rz (fx+ k 3))))
+         (hy-flat (f64-vec-set (f64-vec-set h1 (fx+ k 2) v2) (fx+ k 3) v3) ex ez nxy rx rz (fx+ k 4) end)))
       ((fx< k end) (hy-flat (f64-vec-set hy k (hy3d-lane hy ex ez nxy rx rz k)) ex ez nxy rx rz (fx+ k 1) end))
       (t hy)))
 
@@ -537,14 +577,17 @@
     `(f64+ (f64- (f64-vec-ref ,hz ,k) (f64* ,rx (f64- (f64-vec-ref ,ey (fx+ ,k 1)) (f64-vec-ref ,ey ,k))))
        (f64* ,ry (f64- (f64-vec-ref ,ex (fx+ ,k ,nx)) (f64-vec-ref ,ex ,k)))))
 
-  ;; Flat Hz update on contiguous slice [k..end) via 2x two-latch v2f64 SLP (bit-exact IEEE-754 order).
+  ;; Flat Hz update on contiguous slice [k..end) via 4x store-first two-latch v2f64 SLP (zero GPR spills, bit-exact).
   (def- hz-flat ((hz !f64-vec) (ex &f64-vec) (ey &f64-vec) (nx i64)
                  (rx f64) (ry f64) (k i64) (end i64)) -> !f64-vec
     (cond
-      ((fx<= (fx+ k 2) end)
-       (let ((v0 (hz3d-lane hz ex ey nx rx ry k))
-             (v1 (hz3d-lane hz ex ey nx rx ry (fx+ k 1))))
-         (hz-flat (f64-vec-set (f64-vec-set hz k v0) (fx+ k 1) v1) ex ey nx rx ry (fx+ k 2) end)))
+      ((fx<= (fx+ k 4) end)
+       (let* ((v0 (hz3d-lane hz ex ey nx rx ry k))
+              (v1 (hz3d-lane hz ex ey nx rx ry (fx+ k 1)))
+              ((h1 !f64-vec) (f64-vec-set (f64-vec-set hz k v0) (fx+ k 1) v1))
+              (v2 (hz3d-lane h1 ex ey nx rx ry (fx+ k 2)))
+              (v3 (hz3d-lane h1 ex ey nx rx ry (fx+ k 3))))
+         (hz-flat (f64-vec-set (f64-vec-set h1 (fx+ k 2) v2) (fx+ k 3) v3) ex ey nx rx ry (fx+ k 4) end)))
       ((fx< k end) (hz-flat (f64-vec-set hz k (hz3d-lane hz ex ey nx rx ry k)) ex ey nx rx ry (fx+ k 1) end))
       (t hz)))
 
@@ -599,16 +642,40 @@
          (f64- (f64* ,ry (f64- (f64-vec-ref ,hz ,k) (f64-vec-ref ,hz (fx- ,k ,nx))))
            (f64* ,rz (f64- (f64-vec-ref ,hy ,k) (f64-vec-ref ,hy (fx- ,k ,nxy))))))))
 
-  ;; Flat Ex update on contiguous slice [k..end) via 2x two-latch v2f64 SLP (bit-exact IEEE-754 order).
+  ;; One bit-exact 3D Ex unit-eps update lane (inv_eps == 1.0): ex[k] + (ry*(hz[k]-hz[k-nx]) - rz*(hy[k]-hy[k-nxy])).
+  (defmacro ex3d-unit-lane (ex hy hz nx nxy ry rz k)
+    `(f64+ (f64-vec-ref ,ex ,k)
+       (f64- (f64* ,ry (f64- (f64-vec-ref ,hz ,k) (f64-vec-ref ,hz (fx- ,k ,nx))))
+         (f64* ,rz (f64- (f64-vec-ref ,hy ,k) (f64-vec-ref ,hy (fx- ,k ,nxy)))))))
+
+  ;; Flat Ex update on contiguous slice [k..end) via 4x store-first two-latch v2f64 SLP (bit-exact IEEE-754 order).
   (def- ex-flat ((ex !f64-vec) (hy &f64-vec) (hz &f64-vec) (ie &f64-vec) (nx i64) (nxy i64)
                  (ry f64) (rz f64) (k i64) (end i64)) -> !f64-vec
     (cond
-      ((fx<= (fx+ k 2) end)
-       (let ((v0 (ex3d-lane ex hy hz ie nx nxy ry rz k))
-             (v1 (ex3d-lane ex hy hz ie nx nxy ry rz (fx+ k 1))))
-         (ex-flat (f64-vec-set (f64-vec-set ex k v0) (fx+ k 1) v1) hy hz ie nx nxy ry rz (fx+ k 2) end)))
+      ((fx<= (fx+ k 4) end)
+       (let* ((v0 (ex3d-lane ex hy hz ie nx nxy ry rz k))
+              (v1 (ex3d-lane ex hy hz ie nx nxy ry rz (fx+ k 1)))
+              ((e1 !f64-vec) (f64-vec-set (f64-vec-set ex k v0) (fx+ k 1) v1))
+              (v2 (ex3d-lane e1 hy hz ie nx nxy ry rz (fx+ k 2)))
+              (v3 (ex3d-lane e1 hy hz ie nx nxy ry rz (fx+ k 3))))
+         (ex-flat (f64-vec-set (f64-vec-set e1 (fx+ k 2) v2) (fx+ k 3) v3) hy hz ie nx nxy ry rz (fx+ k 4) end)))
       ((fx< k end)
        (ex-flat (f64-vec-set ex k (ex3d-lane ex hy hz ie nx nxy ry rz k)) hy hz ie nx nxy ry rz (fx+ k 1) end))
+      (t ex)))
+
+  ;; Flat unit-eps Ex update (inv_eps == 1.0): drops ie array loads & mul, 4x store-first v2f64 SLP (100% bit-exact).
+  (def- ex-flat-unit ((ex !f64-vec) (hy &f64-vec) (hz &f64-vec) (nx i64) (nxy i64)
+                      (ry f64) (rz f64) (k i64) (end i64)) -> !f64-vec
+    (cond
+      ((fx<= (fx+ k 4) end)
+       (let* ((v0 (ex3d-unit-lane ex hy hz nx nxy ry rz k))
+              (v1 (ex3d-unit-lane ex hy hz nx nxy ry rz (fx+ k 1)))
+              ((e1 !f64-vec) (f64-vec-set (f64-vec-set ex k v0) (fx+ k 1) v1))
+              (v2 (ex3d-unit-lane e1 hy hz nx nxy ry rz (fx+ k 2)))
+              (v3 (ex3d-unit-lane e1 hy hz nx nxy ry rz (fx+ k 3))))
+         (ex-flat-unit (f64-vec-set (f64-vec-set e1 (fx+ k 2) v2) (fx+ k 3) v3) hy hz nx nxy ry rz (fx+ k 4) end)))
+      ((fx< k end)
+       (ex-flat-unit (f64-vec-set ex k (ex3d-unit-lane ex hy hz nx nxy ry rz k)) hy hz nx nxy ry rz (fx+ k 1) end))
       (t ex)))
 
   ;; General wrapped Ex update for one z-plane (used when y or z wraps periodically).
@@ -656,7 +723,10 @@
                (hi0 (fx- (fx- nz 1) gz0)) (hi (if (fx< hi0 lk-end) hi0 lk-end)))
           (if (fx>= lo hi) ex
             (let* ((p0 (fx+ (fx* lo nxy) nx)) (pe (fx- (fx* hi nxy) nx))
-                   ((e0 !f64-vec) (ex-flat ex hy hz ie nx nxy (ctx3d-ry c) (ctx3d-rz c) p0 pe)))
+                   ((e0 !f64-vec)
+                    (if (span-unit? c lo hi gz0 wrap-z)
+                      (ex-flat-unit ex hy hz nx nxy (ctx3d-ry c) (ctx3d-rz c) p0 pe)
+                      (ex-flat ex hy hz ie nx nxy (ctx3d-ry c) (ctx3d-rz c) p0 pe))))
               (mask-ex-vol e0 nx ny nxy lo lo hi))))
         (sweep-ex-planes ex hy hz ie c lk lk-end gz0 wrap-z))))
 
@@ -693,16 +763,40 @@
          (f64- (f64* ,rz (f64- (f64-vec-ref ,hx ,k) (f64-vec-ref ,hx (fx- ,k ,nxy))))
            (f64* ,rx (f64- (f64-vec-ref ,hz ,k) (f64-vec-ref ,hz (fx- ,k 1))))))))
 
-  ;; Flat Ey update on contiguous slice [k..end) via 2x two-latch v2f64 SLP (bit-exact IEEE-754 order).
+  ;; One bit-exact 3D Ey unit-eps update lane (inv_eps == 1.0): ey[k] + (rz*(hx[k]-hx[k-nxy]) - rx*(hz[k]-hz[k-1])).
+  (defmacro ey3d-unit-lane (ey hx hz nxy rx rz k)
+    `(f64+ (f64-vec-ref ,ey ,k)
+       (f64- (f64* ,rz (f64- (f64-vec-ref ,hx ,k) (f64-vec-ref ,hx (fx- ,k ,nxy))))
+         (f64* ,rx (f64- (f64-vec-ref ,hz ,k) (f64-vec-ref ,hz (fx- ,k 1)))))))
+
+  ;; Flat Ey update on contiguous slice [k..end) via 4x store-first two-latch v2f64 SLP (bit-exact IEEE-754 order).
   (def- ey-flat ((ey !f64-vec) (hx &f64-vec) (hz &f64-vec) (ie &f64-vec) (nxy i64)
                  (rx f64) (rz f64) (k i64) (end i64)) -> !f64-vec
     (cond
-      ((fx<= (fx+ k 2) end)
-       (let ((v0 (ey3d-lane ey hx hz ie nxy rx rz k))
-             (v1 (ey3d-lane ey hx hz ie nxy rx rz (fx+ k 1))))
-         (ey-flat (f64-vec-set (f64-vec-set ey k v0) (fx+ k 1) v1) hx hz ie nxy rx rz (fx+ k 2) end)))
+      ((fx<= (fx+ k 4) end)
+       (let* ((v0 (ey3d-lane ey hx hz ie nxy rx rz k))
+              (v1 (ey3d-lane ey hx hz ie nxy rx rz (fx+ k 1)))
+              ((e1 !f64-vec) (f64-vec-set (f64-vec-set ey k v0) (fx+ k 1) v1))
+              (v2 (ey3d-lane e1 hx hz ie nxy rx rz (fx+ k 2)))
+              (v3 (ey3d-lane e1 hx hz ie nxy rx rz (fx+ k 3))))
+         (ey-flat (f64-vec-set (f64-vec-set e1 (fx+ k 2) v2) (fx+ k 3) v3) hx hz ie nxy rx rz (fx+ k 4) end)))
       ((fx< k end)
        (ey-flat (f64-vec-set ey k (ey3d-lane ey hx hz ie nxy rx rz k)) hx hz ie nxy rx rz (fx+ k 1) end))
+      (t ey)))
+
+  ;; Flat unit-eps Ey update (inv_eps == 1.0): drops ie array loads & mul, 4x store-first v2f64 SLP (100% bit-exact).
+  (def- ey-flat-unit ((ey !f64-vec) (hx &f64-vec) (hz &f64-vec) (nxy i64)
+                      (rx f64) (rz f64) (k i64) (end i64)) -> !f64-vec
+    (cond
+      ((fx<= (fx+ k 4) end)
+       (let* ((v0 (ey3d-unit-lane ey hx hz nxy rx rz k))
+              (v1 (ey3d-unit-lane ey hx hz nxy rx rz (fx+ k 1)))
+              ((e1 !f64-vec) (f64-vec-set (f64-vec-set ey k v0) (fx+ k 1) v1))
+              (v2 (ey3d-unit-lane e1 hx hz nxy rx rz (fx+ k 2)))
+              (v3 (ey3d-unit-lane e1 hx hz nxy rx rz (fx+ k 3))))
+         (ey-flat-unit (f64-vec-set (f64-vec-set e1 (fx+ k 2) v2) (fx+ k 3) v3) hx hz nxy rx rz (fx+ k 4) end)))
+      ((fx< k end)
+       (ey-flat-unit (f64-vec-set ey k (ey3d-unit-lane ey hx hz nxy rx rz k)) hx hz nxy rx rz (fx+ k 1) end))
       (t ey)))
 
   ;; General wrapped Ey update for one z-plane (used when x or z wraps periodically).
@@ -735,7 +829,10 @@
                (hi0 (fx- (fx- nz 1) gz0)) (hi (if (fx< hi0 lk-end) hi0 lk-end)))
           (if (fx>= lo hi) ey
             (let* ((p0 (fx+ (fx* lo nxy) 1)) (pe (fx- (fx- (fx* hi nxy) nx) 1))
-                   ((e0 !f64-vec) (ey-flat ey hx hz ie nxy (ctx3d-rx c) (ctx3d-rz c) p0 pe)))
+                   ((e0 !f64-vec)
+                    (if (span-unit? c lo hi gz0 wrap-z)
+                      (ey-flat-unit ey hx hz nxy (ctx3d-rx c) (ctx3d-rz c) p0 pe)
+                      (ey-flat ey hx hz ie nxy (ctx3d-rx c) (ctx3d-rz c) p0 pe))))
               (mask-ey-vol e0 nx ny nxy lo hi))))
         (sweep-ey-planes ey hx hz ie c lk lk-end gz0 wrap-z))))
 
@@ -767,16 +864,40 @@
          (f64- (f64* ,rx (f64- (f64-vec-ref ,hy ,k) (f64-vec-ref ,hy (fx- ,k 1))))
            (f64* ,ry (f64- (f64-vec-ref ,hx ,k) (f64-vec-ref ,hx (fx- ,k ,nx))))))))
 
-  ;; Flat Ez update on contiguous slice [k..end) via 2x two-latch v2f64 SLP (bit-exact IEEE-754 order).
+  ;; One bit-exact 3D Ez unit-eps update lane (inv_eps == 1.0): ez[k] + (rx*(hy[k]-hy[k-1]) - ry*(hx[k]-hx[k-nx])).
+  (defmacro ez3d-unit-lane (ez hx hy nx rx ry k)
+    `(f64+ (f64-vec-ref ,ez ,k)
+       (f64- (f64* ,rx (f64- (f64-vec-ref ,hy ,k) (f64-vec-ref ,hy (fx- ,k 1))))
+         (f64* ,ry (f64- (f64-vec-ref ,hx ,k) (f64-vec-ref ,hx (fx- ,k ,nx)))))))
+
+  ;; Flat Ez update on contiguous slice [k..end) via 4x store-first two-latch v2f64 SLP (bit-exact IEEE-754 order).
   (def- ez-flat ((ez !f64-vec) (hx &f64-vec) (hy &f64-vec) (ie &f64-vec) (nx i64)
                  (rx f64) (ry f64) (k i64) (end i64)) -> !f64-vec
     (cond
-      ((fx<= (fx+ k 2) end)
-       (let ((v0 (ez3d-lane ez hx hy ie nx rx ry k))
-             (v1 (ez3d-lane ez hx hy ie nx rx ry (fx+ k 1))))
-         (ez-flat (f64-vec-set (f64-vec-set ez k v0) (fx+ k 1) v1) hx hy ie nx rx ry (fx+ k 2) end)))
+      ((fx<= (fx+ k 4) end)
+       (let* ((v0 (ez3d-lane ez hx hy ie nx rx ry k))
+              (v1 (ez3d-lane ez hx hy ie nx rx ry (fx+ k 1)))
+              ((e1 !f64-vec) (f64-vec-set (f64-vec-set ez k v0) (fx+ k 1) v1))
+              (v2 (ez3d-lane e1 hx hy ie nx rx ry (fx+ k 2)))
+              (v3 (ez3d-lane e1 hx hy ie nx rx ry (fx+ k 3))))
+         (ez-flat (f64-vec-set (f64-vec-set e1 (fx+ k 2) v2) (fx+ k 3) v3) hx hy ie nx rx ry (fx+ k 4) end)))
       ((fx< k end)
        (ez-flat (f64-vec-set ez k (ez3d-lane ez hx hy ie nx rx ry k)) hx hy ie nx rx ry (fx+ k 1) end))
+      (t ez)))
+
+  ;; Flat unit-eps Ez update (inv_eps == 1.0): drops ie array loads & mul, 4x store-first v2f64 SLP (100% bit-exact).
+  (def- ez-flat-unit ((ez !f64-vec) (hx &f64-vec) (hy &f64-vec) (nx i64)
+                      (rx f64) (ry f64) (k i64) (end i64)) -> !f64-vec
+    (cond
+      ((fx<= (fx+ k 4) end)
+       (let* ((v0 (ez3d-unit-lane ez hx hy nx rx ry k))
+              (v1 (ez3d-unit-lane ez hx hy nx rx ry (fx+ k 1)))
+              ((e1 !f64-vec) (f64-vec-set (f64-vec-set ez k v0) (fx+ k 1) v1))
+              (v2 (ez3d-unit-lane e1 hx hy nx rx ry (fx+ k 2)))
+              (v3 (ez3d-unit-lane e1 hx hy nx rx ry (fx+ k 3))))
+         (ez-flat-unit (f64-vec-set (f64-vec-set e1 (fx+ k 2) v2) (fx+ k 3) v3) hx hy nx rx ry (fx+ k 4) end)))
+      ((fx< k end)
+       (ez-flat-unit (f64-vec-set ez k (ez3d-unit-lane ez hx hy nx rx ry k)) hx hy nx rx ry (fx+ k 1) end))
       (t ez)))
 
   ;; General wrapped Ez update for one z-plane (used when x or y wraps periodically).
@@ -810,7 +931,10 @@
                (hi0 (fx- (fx- nz 1) gz0)) (hi (if (fx< hi0 lk-end) hi0 lk-end)))
           (if (fx>= lk hi) ez
             (let* ((p0 (fx+ (fx+ (fx* lk nxy) nx) 1)) (pe (fx- (fx- (fx* hi nxy) nx) 1))
-                   ((e0 !f64-vec) (ez-flat ez hx hy ie nx (ctx3d-rx c) (ctx3d-ry c) p0 pe)))
+                   ((e0 !f64-vec)
+                    (if (span-unit? c lk hi gz0 wrap-z)
+                      (ez-flat-unit ez hx hy nx (ctx3d-rx c) (ctx3d-ry c) p0 pe)
+                      (ez-flat ez hx hy ie nx (ctx3d-rx c) (ctx3d-ry c) p0 pe))))
               (mask-ez-vol e0 nx ny nxy lk lk hi))))
         (sweep-ez-planes ez hx hy ie c lk lk-end gz0 wrap-z))))
 
@@ -904,28 +1028,55 @@
             srcs vals comp c lk-lo lk-hi gz0 wrap-z (fx+ idx 1) ns)
           (inject-comp-3d fld srcs vals comp c lk-lo lk-hi gz0 wrap-z (fx+ idx 1) ns)))))
 
-  ;; Run k serial in-place 3D Yee leapfrog steps (zero per-step allocations).
+  ;; L2-tiled Z-plane wavefront step on PEC 3D grids (!px && !py && !pz): updates Hx,Hy,Hz,Ex,Ey,Ez in 8-plane z-tiles
+  ;; so all 6 fields stay L2-resident while halving per-tile dispatch overhead (100% bit-exact, zero per-step allocs).
+  (def- run-serial-pec-tile ((ex !f64-vec) (ey !f64-vec) (ez !f64-vec) (hx !f64-vec) (hy !f64-vec) (hz !f64-vec)
+                             (ie f64-vec) (c Ctx3D) (srcs (vec FdtdSource3D)) (ns i64)
+                             (lk i64) (hi i64) (step i64) (left i64)) -> (r/Result Fields3D str)
+    (if (fx>= lk hi)
+      (if (fx= ns 0)
+        (run-serial-3d ex ey ez hx hy hz ie c srcs ns (fx+ step 1) (fx- left 1))
+        (let ((t-now (f64* (f64 (fx+ step 1)) (ctx3d-dt c))) (nz (ctx3d-nz c)))
+          (match (eval-srcs3d srcs t-now 0 ns (f64-vec-make ns 0.0))
+            ((r/Err e) (r/Err e))
+            ((r/Ok vals)
+             (let (((ex2 !f64-vec) (inject-comp-3d ex srcs vals 'ex c 0 nz 0 nil 0 ns))
+                   ((ey2 !f64-vec) (inject-comp-3d ey srcs vals 'ey c 0 nz 0 nil 0 ns))
+                   ((ez2 !f64-vec) (inject-comp-3d ez srcs vals 'ez c 0 nz 0 nil 0 ns)))
+               (run-serial-3d ex2 ey2 ez2 hx hy hz ie c srcs ns (fx+ step 1) (fx- left 1)))))))
+      (let* ((t1 (let ((x (fx+ lk 8))) (if (fx< x hi) x hi)))
+             ((hx1 !f64-vec) (sweep-hx-3d hx ey ez c lk t1 0 nil))
+             ((hy1 !f64-vec) (sweep-hy-3d hy ex ez c lk t1 0 nil))
+             ((hz1 !f64-vec) (sweep-hz-3d hz ex ey c lk t1 0 nil))
+             ((ex1 !f64-vec) (sweep-ex-3d ex hy1 hz1 ie c lk t1 0 nil))
+             ((ey1 !f64-vec) (sweep-ey-3d ey hx1 hz1 ie c lk t1 0 nil))
+             ((ez1 !f64-vec) (sweep-ez-3d ez hx1 hy1 ie c lk t1 0 nil)))
+        (run-serial-pec-tile ex1 ey1 ez1 hx1 hy1 hz1 ie c srcs ns t1 hi step left))))
+
+  ;; Run k serial in-place 3D Yee leapfrog steps (zero per-step allocations; L2-tiled z-wavefront on PEC grids).
   (def- run-serial-3d ((ex !f64-vec) (ey !f64-vec) (ez !f64-vec) (hx !f64-vec) (hy !f64-vec) (hz !f64-vec)
                        (ie f64-vec) (c Ctx3D) (srcs (vec FdtdSource3D)) (ns i64) (step i64) (left i64))
       -> (r/Result Fields3D str)
     (if (fx<= left 0) (r/Ok (make-fields3d ex ey ez hx hy hz))
-      (let* ((nz (ctx3d-nz c))
-             ((hx1 !f64-vec) (sweep-hx-3d hx ey ez c 0 nz 0 nil))
-             ((hy1 !f64-vec) (sweep-hy-3d hy ex ez c 0 nz 0 nil))
-             ((hz1 !f64-vec) (sweep-hz-3d hz ex ey c 0 nz 0 nil))
-             ((ex1 !f64-vec) (sweep-ex-3d ex hy1 hz1 ie c 0 nz 0 nil))
-             ((ey1 !f64-vec) (sweep-ey-3d ey hx1 hz1 ie c 0 nz 0 nil))
-             ((ez1 !f64-vec) (sweep-ez-3d ez hx1 hy1 ie c 0 nz 0 nil)))
-        (if (fx= ns 0)
-          (run-serial-3d ex1 ey1 ez1 hx1 hy1 hz1 ie c srcs ns (fx+ step 1) (fx- left 1))
-          (let ((t-now (f64* (f64 (fx+ step 1)) (ctx3d-dt c))))
-            (match (eval-srcs3d srcs t-now 0 ns (f64-vec-make ns 0.0))
-              ((r/Err e) (r/Err e))
-              ((r/Ok vals)
-               (let (((ex2 !f64-vec) (inject-comp-3d ex1 srcs vals 'ex c 0 nz 0 nil 0 ns))
-                     ((ey2 !f64-vec) (inject-comp-3d ey1 srcs vals 'ey c 0 nz 0 nil 0 ns))
-                     ((ez2 !f64-vec) (inject-comp-3d ez1 srcs vals 'ez c 0 nz 0 nil 0 ns)))
-                 (run-serial-3d ex2 ey2 ez2 hx1 hy1 hz1 ie c srcs ns (fx+ step 1) (fx- left 1))))))))))
+      (let ((nz (ctx3d-nz c)))
+        (if (and (not (ctx3d-per-x c)) (not (ctx3d-per-y c)) (not (ctx3d-per-z c)))
+          (run-serial-pec-tile ex ey ez hx hy hz ie c srcs ns 0 (fx- nz 1) step left)
+          (let* (((hx1 !f64-vec) (sweep-hx-3d hx ey ez c 0 nz 0 nil))
+                 ((hy1 !f64-vec) (sweep-hy-3d hy ex ez c 0 nz 0 nil))
+                 ((hz1 !f64-vec) (sweep-hz-3d hz ex ey c 0 nz 0 nil))
+                 ((ex1 !f64-vec) (sweep-ex-3d ex hy1 hz1 ie c 0 nz 0 nil))
+                 ((ey1 !f64-vec) (sweep-ey-3d ey hx1 hz1 ie c 0 nz 0 nil))
+                 ((ez1 !f64-vec) (sweep-ez-3d ez hx1 hy1 ie c 0 nz 0 nil)))
+            (if (fx= ns 0)
+              (run-serial-3d ex1 ey1 ez1 hx1 hy1 hz1 ie c srcs ns (fx+ step 1) (fx- left 1))
+              (let ((t-now (f64* (f64 (fx+ step 1)) (ctx3d-dt c))))
+                (match (eval-srcs3d srcs t-now 0 ns (f64-vec-make ns 0.0))
+                  ((r/Err e) (r/Err e))
+                  ((r/Ok vals)
+                   (let (((ex2 !f64-vec) (inject-comp-3d ex1 srcs vals 'ex c 0 nz 0 nil 0 ns))
+                         ((ey2 !f64-vec) (inject-comp-3d ey1 srcs vals 'ey c 0 nz 0 nil 0 ns))
+                         ((ez2 !f64-vec) (inject-comp-3d ez1 srcs vals 'ez c 0 nz 0 nil 0 ns)))
+                     (run-serial-3d ex2 ey2 ez2 hx1 hy1 hz1 ie c srcs ns (fx+ step 1) (fx- left 1))))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Bit-exact 3D persistent-slab temporal-halo pmap-vec runner
@@ -942,6 +1093,38 @@
          (extract-planes src (copy4-local src dst (fx* gz nxy) (fx* lk nxy) 0 nxy)
            nxy nz hz0 wrap-z (fx+ lk 1) nz-loc)))))
 
+  ;; L2-tiled Z-plane wavefront substep inside slab-march-3d for PEC grids (!px && !py && !pz), enabling per-tile
+  ;; unit-eps dispatch and L2 cache locality on 6-field worker slabs (100% bit-exact).
+  (def- slab-pec-tile ((ex !f64-vec) (ey !f64-vec) (ez !f64-vec) (hx !f64-vec) (hy !f64-vec) (hz !f64-vec)
+                       (ie f64-vec) (c Ctx3D) (srcs (vec FdtdSource3D)) (ns i64)
+                       (hz0 i64) (nz-loc i64) (fix-lo bool) (fix-hi bool)
+                       (lk i64) (hi-h i64) (lo-e i64) (hi-e i64) (hi-ez i64)
+                       (s i64) (tau i64) (step0 i64)) -> (r/Result Fields3D str)
+    (if (fx>= lk hi-h)
+      (if (fx= ns 0)
+        (slab-march-3d ex ey ez hx hy hz ie c srcs ns hz0 nz-loc nil fix-lo fix-hi (fx+ s 1) tau step0)
+        (let ((t-now (f64* (f64 (fx+ (fx+ step0 s) 1)) (ctx3d-dt c))))
+          (match (eval-srcs3d srcs t-now 0 ns (f64-vec-make ns 0.0))
+            ((r/Err e) (r/Err e))
+            ((r/Ok vals)
+             (let (((ex2 !f64-vec) (inject-comp-3d ex srcs vals 'ex c lo-e hi-e hz0 nil 0 ns))
+                   ((ey2 !f64-vec) (inject-comp-3d ey srcs vals 'ey c lo-e hi-e hz0 nil 0 ns))
+                   ((ez2 !f64-vec) (inject-comp-3d ez srcs vals 'ez c lo-e hi-ez hz0 nil 0 ns)))
+               (slab-march-3d ex2 ey2 ez2 hx hy hz ie c srcs ns hz0 nz-loc nil fix-lo fix-hi
+                 (fx+ s 1) tau step0))))))
+      (let* ((t1 (let ((x (fx+ lk 8))) (if (fx< x hi-h) x hi-h)))
+             (e0 (if (fx> lo-e lk) lo-e lk))
+             (e1 (if (fx< hi-e t1) hi-e t1))
+             (ez1 (if (fx< hi-ez t1) hi-ez t1))
+             ((hx1 !f64-vec) (sweep-hx-3d hx ey ez c lk t1 hz0 nil))
+             ((hy1 !f64-vec) (sweep-hy-3d hy ex ez c lk t1 hz0 nil))
+             ((hz1 !f64-vec) (if (fx< e0 e1) (sweep-hz-3d hz ex ey c e0 e1 hz0 nil) hz))
+             ((ex1 !f64-vec) (if (fx< e0 e1) (sweep-ex-3d ex hy1 hz1 ie c e0 e1 hz0 nil) ex))
+             ((ey1 !f64-vec) (if (fx< e0 e1) (sweep-ey-3d ey hx1 hz1 ie c e0 e1 hz0 nil) ey))
+             ((ez2 !f64-vec) (if (fx< e0 ez1) (sweep-ez-3d ez hx1 hy1 ie c e0 ez1 hz0 nil) ez)))
+        (slab-pec-tile ex1 ey1 ez2 hx1 hy1 hz1 ie c srcs ns hz0 nz-loc fix-lo fix-hi
+          t1 hi-h lo-e hi-e hi-ez s tau step0))))
+
   ;; Run tau temporal-halo substeps in place on a z-slab covering global planes [hz0..hz0+nz-loc).
   (def- slab-march-3d ((ex !f64-vec) (ey !f64-vec) (ez !f64-vec) (hx !f64-vec) (hy !f64-vec) (hz !f64-vec)
                        (ie f64-vec) (c Ctx3D) (srcs (vec FdtdSource3D)) (ns i64)
@@ -950,39 +1133,76 @@
     (if (fx>= s tau) (r/Ok (make-fields3d ex ey ez hx hy hz))
       (let* ((lo-h (if fix-lo 0 s)) (hi-h (if fix-hi nz-loc (fx- (fx- nz-loc 1) s)))
              (lo-e (if fix-lo 0 (fx+ s 1))) (hi-e hi-h)
-             (hi-ez (if (or fix-hi (fx= (fx+ s 1) tau)) hi-e (fx- hi-e 1)))
-             ((hx1 !f64-vec) (sweep-hx-3d hx ey ez c lo-h hi-h hz0 wrap-z))
-             ((hy1 !f64-vec) (sweep-hy-3d hy ex ez c lo-h hi-h hz0 wrap-z))
-             ((hz1 !f64-vec) (sweep-hz-3d hz ex ey c lo-e hi-e hz0 wrap-z))
-             ((ex1 !f64-vec) (sweep-ex-3d ex hy1 hz1 ie c lo-e hi-e hz0 wrap-z))
-             ((ey1 !f64-vec) (sweep-ey-3d ey hx1 hz1 ie c lo-e hi-e hz0 wrap-z))
-             ((ez1 !f64-vec) (sweep-ez-3d ez hx1 hy1 ie c lo-e hi-ez hz0 wrap-z)))
-        (if (fx= ns 0)
-          (slab-march-3d ex1 ey1 ez1 hx1 hy1 hz1 ie c srcs ns hz0 nz-loc wrap-z fix-lo fix-hi (fx+ s 1) tau step0)
-          (let ((t-now (f64* (f64 (fx+ (fx+ step0 s) 1)) (ctx3d-dt c))))
-            (match (eval-srcs3d srcs t-now 0 ns (f64-vec-make ns 0.0))
-              ((r/Err e) (r/Err e))
-              ((r/Ok vals)
-               (let (((ex2 !f64-vec) (inject-comp-3d ex1 srcs vals 'ex c lo-e hi-e hz0 wrap-z 0 ns))
-                     ((ey2 !f64-vec) (inject-comp-3d ey1 srcs vals 'ey c lo-e hi-e hz0 wrap-z 0 ns))
-                     ((ez2 !f64-vec) (inject-comp-3d ez1 srcs vals 'ez c lo-e hi-ez hz0 wrap-z 0 ns)))
-                 (slab-march-3d ex2 ey2 ez2 hx1 hy1 hz1 ie c srcs ns hz0 nz-loc wrap-z fix-lo fix-hi
-                   (fx+ s 1) tau step0)))))))))
+             (hi-ez (if (or fix-hi (fx= (fx+ s 1) tau)) hi-e (fx- hi-e 1))))
+        (if (and (not wrap-z) (not (ctx3d-per-x c)) (not (ctx3d-per-y c)) (not (ctx3d-per-z c)))
+          (slab-pec-tile ex ey ez hx hy hz ie c srcs ns hz0 nz-loc fix-lo fix-hi
+            lo-h hi-h lo-e hi-e hi-ez s tau step0)
+          (let* (((hx1 !f64-vec) (sweep-hx-3d hx ey ez c lo-h hi-h hz0 wrap-z))
+                 ((hy1 !f64-vec) (sweep-hy-3d hy ex ez c lo-h hi-h hz0 wrap-z))
+                 ((hz1 !f64-vec) (sweep-hz-3d hz ex ey c lo-e hi-e hz0 wrap-z))
+                 ((ex1 !f64-vec) (sweep-ex-3d ex hy1 hz1 ie c lo-e hi-e hz0 wrap-z))
+                 ((ey1 !f64-vec) (sweep-ey-3d ey hx1 hz1 ie c lo-e hi-e hz0 wrap-z))
+                 ((ez1 !f64-vec) (sweep-ez-3d ez hx1 hy1 ie c lo-e hi-ez hz0 wrap-z)))
+            (if (fx= ns 0)
+              (slab-march-3d ex1 ey1 ez1 hx1 hy1 hz1 ie c srcs ns hz0 nz-loc wrap-z fix-lo fix-hi (fx+ s 1) tau step0)
+              (let ((t-now (f64* (f64 (fx+ (fx+ step0 s) 1)) (ctx3d-dt c))))
+                (match (eval-srcs3d srcs t-now 0 ns (f64-vec-make ns 0.0))
+                  ((r/Err e) (r/Err e))
+                  ((r/Ok vals)
+                   (let (((ex2 !f64-vec) (inject-comp-3d ex1 srcs vals 'ex c lo-e hi-e hz0 wrap-z 0 ns))
+                         ((ey2 !f64-vec) (inject-comp-3d ey1 srcs vals 'ey c lo-e hi-e hz0 wrap-z 0 ns))
+                         ((ez2 !f64-vec) (inject-comp-3d ez1 srcs vals 'ez c lo-e hi-ez hz0 wrap-z 0 ns)))
+                     (slab-march-3d ex2 ey2 ez2 hx1 hy1 hz1 ie c srcs ns hz0 nz-loc wrap-z fix-lo fix-hi
+                       (fx+ s 1) tau step0)))))))))))
 
-  ;; Build static pre-sliced MatSlab3D vector once before parallel waves.
+  ;; Build static pre-sliced MatSlab3D vector once before parallel waves (skips inv-eps copy on all-unit PEC slabs).
   (def- build-mat-slabs ((ie f64-vec) (c Ctx3D) (spans (vec (pair i64 i64))) (max-tau i64)
                          (i i64) (acc (list MatSlab3D))) -> (vec MatSlab3D)
     (if (fx< i 0) (apply vec acc)
       (let* ((sp (at spans i)) (z0 (car sp)) (z1 (cdr sp))
              (nxy (ctx3d-nxy c)) (nz (ctx3d-nz c)) (pz (ctx3d-per-z c))
+             (pec? (and (not (ctx3d-per-x c)) (not (ctx3d-per-y c)) (not pz)))
              (raw0 (fx- z0 max-tau)) (raw1 (fx+ z1 max-tau))
              (hz0 (if (and (not pz) (fx< raw0 0)) 0 raw0))
              (hz1 (if (and (not pz) (fx> raw1 nz)) nz raw1))
              (fix-lo (and (not pz) (fx= hz0 0))) (fix-hi (and (not pz) (fx= hz1 nz)))
              (nz-loc (fx- hz1 hz0))
-             (lie (extract-planes ie (f64-vec-make (fx* nz-loc nxy) 0.0) nxy nz hz0 pz 0 nz-loc)))
+             (su (and pec? (span-unit? c 0 nz-loc hz0 nil)))
+             (lie (if su
+                    (f64-vec-make 0 0.0)
+                    (extract-planes ie (f64-vec-make (fx* nz-loc nxy) 0.0) nxy nz hz0 pz 0 nz-loc))))
         (build-mat-slabs ie c spans max-tau (fx- i 1)
-          (cons (make-matslab3d z0 z1 hz0 nz-loc fix-lo fix-hi lie) acc)))))
+          (cons (make-matslab3d z0 z1 hz0 nz-loc fix-lo fix-hi lie su) acc)))))
+
+  ;; True when Slab3D st overlaps global z-window [hz0..hz0+nz-loc) (accounting for wrap-z when periodic).
+  (def- slab-overlaps? ((st Slab3D) (hz0 i64) (nz-loc i64) (nz i64) (wrap-z bool)) -> bool
+    (let ((z0 (slab3d-z0 st))
+          (z1 (slab3d-z1 st))
+          (g1 (fx+ hz0 nz-loc)))
+      (cond
+        ((not wrap-z) (and (fx< hz0 z1) (fx< z0 g1)))
+        ((fx>= nz-loc nz) t)
+        (t
+         (or (and (fx< hz0 z1) (fx< z0 g1))
+             (and (fx< (fx+ hz0 nz) z1) (fx< z0 (fx+ g1 nz)))
+             (and (fx< (fx- hz0 nz) z1) (fx< z0 (fx- g1 nz))))))))
+
+  ;; Collect only the slabs overlapping [hz0..hz0+nz-loc) so each pmap-vec worker transfers ~3 slabs instead of all nw.
+  (def- collect-near-slabs ((slabs (vec Slab3D)) (nw i64) (hz0 i64) (nz-loc i64) (nz i64) (wrap-z bool)
+                            (i i64) (acc (list Slab3D))) -> (vec Slab3D)
+    (if (fx< i 0) (apply vec acc)
+      (let ((st (at slabs i)))
+        (collect-near-slabs slabs nw hz0 nz-loc nz wrap-z (fx- i 1)
+          (if (slab-overlaps? st hz0 nz-loc nz wrap-z) (cons st acc) acc)))))
+
+  ;; Build per-worker Task3D vector pairing each MatSlab3D with only its overlapping neighbor slabs.
+  (def- build-wave-tasks ((mats (vec MatSlab3D)) (slabs (vec Slab3D)) (nw i64) (nz i64) (wrap-z bool)
+                          (i i64) (acc (list Task3D))) -> (vec Task3D)
+    (if (fx< i 0) (apply vec acc)
+      (let* ((ms (at mats i))
+             (near (collect-near-slabs slabs nw (matslab3d-hz0 ms) (matslab3d-nz-loc ms) nz wrap-z (fx- nw 1) nil)))
+        (build-wave-tasks mats slabs nw nz wrap-z (fx- i 1)
+          (cons (make-task3d ms near (len near)) acc)))))
 
   ;; Execute wave 0 directly from global fields inside pmap-vec (eliminates sequential Core-0 build-init-slabs).
   (def- run-wave0-slab ((ms MatSlab3D) (ex f64-vec) (ey f64-vec) (ez f64-vec)
@@ -1004,20 +1224,21 @@
                 (off (fx* (fx- z0 hz0) nxy)) (cnt (fx* (fx- z1 z0) nxy)))
            (r/Ok (pack-owned-slab f z0 z1 off cnt)))))))
 
-  ;; Execute one 3D temporal-halo wave inside a pmap-vec worker (supports arbitrary multi-neighbor tau & packed return).
-  (def- run-slab-task ((ms MatSlab3D) (slabs (vec Slab3D)) (c Ctx3D) (srcs (vec FdtdSource3D)) (ns i64)
-                       (nw i64) (tau i64) (step0 i64)) -> (r/Result Slab3D str)
-    (let* ((nxy (ctx3d-nxy c)) (nz (ctx3d-nz c)) (pz (ctx3d-per-z c))
+  ;; Execute one 3D temporal-halo wave inside a pmap-vec worker using only its neighbor slabs (zero global capture).
+  (def- run-slab-task ((tk Task3D) (c Ctx3D) (srcs (vec FdtdSource3D)) (ns i64)
+                       (tau i64) (step0 i64)) -> (r/Result Slab3D str)
+    (let* ((ms (task3d-ms tk)) (near (task3d-near tk)) (nn (task3d-nnear tk))
+           (nxy (ctx3d-nxy c)) (nz (ctx3d-nz c)) (pz (ctx3d-per-z c))
            (hz0 (matslab3d-hz0 ms)) (nz-loc (matslab3d-nz-loc ms))
            (flo (matslab3d-fix-lo ms)) (fhi (matslab3d-fix-hi ms))
            (hi-tr (if fhi nz-loc (fx- nz-loc 1)))
            (lo-hz (if flo 0 1))
-           ((lex !f64-vec) (gather-field-slab slabs nw nxy nz 0 hz0 nz-loc 0 nz-loc pz))
-           ((ley !f64-vec) (gather-field-slab slabs nw nxy nz 1 hz0 nz-loc 0 nz-loc pz))
-           ((lez !f64-vec) (gather-field-slab slabs nw nxy nz 2 hz0 nz-loc 0 hi-tr pz))
-           ((lhx !f64-vec) (gather-field-slab slabs nw nxy nz 3 hz0 nz-loc 0 hi-tr pz))
-           ((lhy !f64-vec) (gather-field-slab slabs nw nxy nz 4 hz0 nz-loc 0 hi-tr pz))
-           ((lhz !f64-vec) (gather-field-slab slabs nw nxy nz 5 hz0 nz-loc lo-hz hi-tr pz)))
+           ((lex !f64-vec) (gather-field-slab near nn nxy nz 0 hz0 nz-loc 0 nz-loc pz))
+           ((ley !f64-vec) (gather-field-slab near nn nxy nz 1 hz0 nz-loc 0 nz-loc pz))
+           ((lez !f64-vec) (gather-field-slab near nn nxy nz 2 hz0 nz-loc 0 hi-tr pz))
+           ((lhx !f64-vec) (gather-field-slab near nn nxy nz 3 hz0 nz-loc 0 hi-tr pz))
+           ((lhy !f64-vec) (gather-field-slab near nn nxy nz 4 hz0 nz-loc 0 hi-tr pz))
+           ((lhz !f64-vec) (gather-field-slab near nn nxy nz 5 hz0 nz-loc lo-hz hi-tr pz)))
       (match (slab-march-3d lex ley lez lhx lhy lhz (matslab3d-inv-eps ms) c srcs ns hz0 nz-loc pz flo fhi 0 tau step0)
         ((r/Err e) (r/Err e))
         ((r/Ok f)
@@ -1087,22 +1308,25 @@
                 (join-slab-field slabs 0 nw nxy 4 (f64-vec-make n 0.0))
                 (join-slab-field slabs 0 nw nxy 5 (f64-vec-make n 0.0))))
         (let* ((tau (if (fx< left max-tau) left max-tau))
-               (parts (pmap-vec (lambda ((ms MatSlab3D)) -> (r/Result Slab3D str)
-                                  (run-slab-task ms slabs c srcs ns nw tau step)) mats)))
+               (tasks (build-wave-tasks mats slabs nw (ctx3d-nz c) (ctx3d-per-z c) (fx- nw 1) nil))
+               (parts (pmap-vec (lambda ((tk Task3D)) -> (r/Result Slab3D str)
+                                  (run-slab-task tk c srcs ns tau step)) tasks)))
           (match (unwrap-slabs parts (fx- nw 1) nil)
             ((r/Err e) (r/Err e))
             ((r/Ok next-slabs)
              (run-parallel-3d next-slabs mats c srcs ns nw max-tau (fx+ step tau) (fx- left tau))))))))
 
-  ;; Construct internal monomorphic Ctx3D from a validated Maxwell3D state.
+  ;; Construct internal monomorphic Ctx3D from a validated Maxwell3D state (with per-plane unit-eps mask).
   (def- make-ctx3d-from ((s Maxwell3D)) -> Ctx3D
     (let* ((w (to-i64 (maxwell3d-nx s))) (h (to-i64 (maxwell3d-ny s))) (d (to-i64 (maxwell3d-nz s)))
+           (nxy (fx* w h))
            (dx (maxwell3d-dx s)) (dy (maxwell3d-dy s)) (dz (maxwell3d-dz s))
            (dt (maxwell3d-dt s)) (c0 (maxwell3d-c0 s)) (c0-dt (f64* c0 dt))
            (rx (f64/ c0-dt dx)) (ry (f64/ c0-dt dy)) (rz (f64/ c0-dt dz))
            (px (eq (maxwell3d-bc-x s) 'periodic)) (py (eq (maxwell3d-bc-y s) 'periodic))
-           (pz (eq (maxwell3d-bc-z s) 'periodic)))
-      (make-ctx3d w h d (fx* w h) dx dy dz dt c0 rx ry rz px py pz)))
+           (pz (eq (maxwell3d-bc-z s) 'periodic))
+           (pu (build-plane-unit (maxwell3d-inv-eps s) nxy 0 d t (u8-vec-make d 0))))
+      (make-ctx3d w h d nxy dx dy dz dt c0 rx ry rz px py pz (cdr pu) (car pu))))
 
   ;; Advance a 3D 6-component Maxwell state by steps Yee leapfrog iterations using 1..8 workers.
   (def (maxwell3d-run st sv) ((raw st) (steps int) (sources (vec sv)) (workers int)) -> (r/Result Maxwell3D str)
