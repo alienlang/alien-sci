@@ -8,8 +8,48 @@
   (export gnss-code-range gnss-geodetic-ecef gnss-ecef-geodetic gnss-ecef-enu
           gnss-spp-solve gnss-dop gnss-spp-dop gnss-raim-fde)
 
-  ;; Packs a constant-width numerical record without walking a caller-supplied list.
-  (defmacro f64-vec (&rest xs) `(f64-vec-from-list (list ,@xs)))
+  ;; Packs a constant-width numerical record directly via in-place lane stores without a temporary list.
+  (defmacro f64-vec (&rest xs)
+    (let ((go (lambda (self i rest acc)
+                (if (null rest) acc (self self (fx+ i 1) (cdr rest) `(f64-vec-set ,acc ,i ,(car rest)))))))
+      (go go 0 xs `(f64-vec-make ,(len xs) 0.0))))
+
+  ;; Packs f64 literals into a read-only little-endian byte table at expansion time.
+  (defmacro pack-f64 (&rest ws)
+    (let ((go (lambda (self xs acc)
+                (if (null xs) (bytes-concat (reverse acc))
+                  (self self (cdr xs) (cons (bytes-u64 (f64->bits (car xs))) acc))))))
+      (go go ws nil)))
+
+  ;; Exact copy of ml.math_pure's small-angle sin/cos Estrin kernel constants (|a| < pi/4, dr = 0).
+  (defmacro trig-tab ()
+    `(pack-f64 0.008333333333333331 -0.00019841269841265063 2.755731921933705e-06
+               -2.505210623165715e-08 1.6058531486513813e-10 -7.586688955864934e-13
+               -0.16666666666666666 1.0 0.5
+               0.041666666666666664 -0.0013888888888887398 2.4801587298764788e-05
+               -2.7557317271175225e-07 2.087614613858505e-09 -1.1382622252384216e-11))
+
+  ;; Reads constant i of trig-tab in one movsd instruction.
+  (defmacro tc (tab i) `(bytes-f64-at ,tab ,(fx* 8 i)))
+
+  ;; Inline simultaneous sin/cos for |a| < pi/4 (matching ml.math_pure/trig-k bit for bit, zero calls).
+  (defmacro with-small-sincos (a sv cv body)
+    `(let* ((a# ,a) (z# (f64* a# a#)))
+       (cond
+         ((f64< z# 5.551115123125783e-17) (let ((,sv a#) (,cv 1.0)) ,body))
+         ((f64< z# 0.6168502750680848)
+          (let* ((tab# (trig-tab)) (v# (f64* z# a#)) (z2# (f64* z# z#))
+                 (p# (f64+ (f64+ (tc tab# 0) (f64* z# (tc tab# 1)))
+                           (f64* z2# (f64+ (f64+ (tc tab# 2) (f64* z# (tc tab# 3)))
+                                           (f64* z2# (f64+ (tc tab# 4) (f64* z# (tc tab# 5))))))))
+                 (q# (f64+ (f64+ (tc tab# 9) (f64* z# (tc tab# 10)))
+                           (f64* z2# (f64+ (f64+ (tc tab# 11) (f64* z# (tc tab# 12)))
+                                           (f64* z2# (f64+ (tc tab# 13) (f64* z# (tc tab# 14))))))))
+                 (w# (f64- (tc tab# 7) (f64* (tc tab# 8) z#)))
+                 (,sv (f64+ a# (f64+ (f64* v# (tc tab# 6)) (f64+ (f64* (f64* v# z#) p#) 0.0))))
+                 (,cv (f64+ w# (f64+ (f64- (f64- (tc tab# 7) w#) (f64* (tc tab# 8) z#)) (f64- (f64* z2# q#) 0.0)))))
+            ,body))
+         (t (let ((,sv (m/sin a#)) (,cv (m/cos a#))) ,body)))))
 
   ;; Refines a static type only after checking the physical representation.
   (def- (narrow a b) ((x a)) -> b (let ((i 1)) (at (vec 0 x) i)))
@@ -20,33 +60,67 @@
   ;; Reads a lane from an already validated workspace.
   (defmacro lane (a i) `(f64-vec-ref ,a ,i))
 
-  ;; Checks both endpoints of a closed magnitude bound, rejecting NaN.
-  (def- abs-le? ((x f64) (b f64)) -> bool
-    (and (not (f64> x b)) (not (f64< x (f64- 0.0 b))) (f64= x x)))
+  ;; Checks both endpoints of a closed magnitude bound inline, rejecting NaN.
+  (defmacro abs-le? (x b)
+    `(let ((ax# ,x)) (and (not (f64> ax# ,b)) (not (f64< ax# (f64- 0.0 ,b))) (f64= ax# ax#))))
 
   ;; Norm on civil position scales, where no component can overflow on squaring.
-  (def- norm3 ((x f64) (y f64) (z f64)) -> f64
-    (f64sqrt (f64+ (f64+ (sq x) (sq y)) (sq z))))
+  (defmacro norm3 (x y z)
+    `(f64sqrt (f64+ (f64+ (sq ,x) (sq ,y)) (sq ,z))))
 
   ;; Protects all subsequent rotating-frame and difference arithmetic.
-  (def- xyz? ((x f64) (y f64) (z f64)) -> bool
-    (and (abs-le? x 1.0e8) (abs-le? y 1.0e8) (abs-le? z 1.0e8)))
+  (defmacro xyz? (x y z)
+    `(and (abs-le? ,x 1.0e8) (abs-le? ,y 1.0e8) (abs-le? ,z 1.0e8)))
 
-  ;; Solves rho=|R(-omega*rho/c)s-r| by contraction; four sweeps suffice at GPS radius.
-  (def- flight-time ((sx f64) (sy f64) (sz f64) (rx f64) (ry f64) (rz f64) (rho f64) (left i64))
-    -> (values f64 f64 f64 f64 f64)
-    (let* ((a (f64* 7.2921151467e-5 (f64/ rho 299792458.0)))
-           (sn (m/sin a)) (cs (m/cos a))
+  ;; Cold fallback for flight-time when |a| >= pi/4 (unreachable for valid coordinates <= 1e8 m).
+  (def- flight-into-slow ((sx f64) (sy f64) (rx f64) (ry f64) (dz2 f64) (rho f64) (left i64) (q !f64-vec)) -> !f64-vec
+    (let* ((a (f64* 7.2921151467e-5 (f64/ rho 299792458.0))) (sn (m/sin a)) (cs (m/cos a))
            (x (f64+ (f64* cs sx) (f64* sn sy))) (y (f64- (f64* cs sy) (f64* sn sx)))
-           (dx (f64- x rx)) (dy (f64- y ry)) (dz (f64- sz rz)) (d (norm3 dx dy dz)))
+           (dx (f64- x rx)) (dy (f64- y ry)) (d (f64sqrt (f64+ (f64+ (sq dx) (sq dy)) dz2))))
       (if (or (fx= left 0) (f64= rho d))
-        (values dx dy dz d (f64* 7.2921151467e-5 (f64- (f64* dx y) (f64* dy x))))
-        (flight-time sx sy sz rx ry rz d (fx- left 1)))))
+        (let ((ds (f64* 7.2921151467e-5 (f64- (f64* dx y) (f64* dy x)))))
+          (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set q 20 dx) 21 dy) 22 d) 23 ds))
+        (flight-into-slow sx sy rx ry dz2 d (fx- left 1) q))))
+
+  ;; Solves rho=|R(-omega*rho/c)s-r| by contraction with call-free inline sin/cos so zero xmm regs spill.
+  ;; Writes [dx, dy, d, ds] directly into q[20..23] so zero boxed values are allocated.
+  (def- flight-into ((sx f64) (sy f64) (rx f64) (ry f64) (dz2 f64) (rho f64) (left i64) (q !f64-vec)) -> !f64-vec
+    (let* ((a (f64* 7.2921151467e-5 (f64/ rho 299792458.0))) (z (f64* a a)))
+      (if (not (f64< z 0.6168502750680848))
+        (flight-into-slow sx sy rx ry dz2 rho left q)
+        (let* ((tab (trig-tab)) (v (f64* z a)) (z2 (f64* z z))
+               (p (f64+ (f64+ (tc tab 0) (f64* z (tc tab 1)))
+                        (f64* z2 (f64+ (f64+ (tc tab 2) (f64* z (tc tab 3)))
+                                       (f64* z2 (f64+ (tc tab 4) (f64* z (tc tab 5))))))))
+               (q0 (f64+ (f64+ (tc tab 9) (f64* z (tc tab 10)))
+                         (f64* z2 (f64+ (f64+ (tc tab 11) (f64* z (tc tab 12)))
+                                        (f64* z2 (f64+ (tc tab 13) (f64* z (tc tab 14))))))))
+               (w (f64- (tc tab 7) (f64* (tc tab 8) z)))
+               (tiny (f64< z 5.551115123125783e-17))
+               (sn (if tiny a (f64+ a (f64+ (f64* v (tc tab 6)) (f64+ (f64* (f64* v z) p) 0.0)))))
+               (cs (if tiny 1.0 (f64+ w (f64+ (f64- (f64- (tc tab 7) w) (f64* (tc tab 8) z)) (f64- (f64* z2 q0) 0.0)))))
+               (x (f64+ (f64* cs sx) (f64* sn sy))) (y (f64- (f64* cs sy) (f64* sn sx)))
+               (dx (f64- x rx)) (dy (f64- y ry)) (d (f64sqrt (f64+ (f64+ (sq dx) (sq dy)) dz2))))
+          (if (or (fx= left 0) (f64= rho d))
+            (let ((ds (f64* 7.2921151467e-5 (f64- (f64* dx y) (f64* dy x)))))
+              (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set q 20 dx) 21 dy) 22 d) 23 ds))
+            (flight-into sx sy rx ry dz2 d (fx- left 1) q))))))
+
+  ;; Scalar geometric range contraction for gnss-code-range, returning unboxed f64 directly with zero allocation.
+  (def- flight-dist ((sx f64) (sy f64) (rx f64) (ry f64) (dz2 f64) (rho f64) (left i64)) -> f64
+    (let ((a (f64* 7.2921151467e-5 (f64/ rho 299792458.0))))
+      (with-small-sincos a sn cs
+        (let* ((x (f64+ (f64* cs sx) (f64* sn sy))) (y (f64- (f64* cs sy) (f64* sn sx)))
+               (dx (f64- x rx)) (dy (f64- y ry)) (d (f64sqrt (f64+ (f64+ (sq dx) (sq dy)) dz2))))
+          (if (or (fx= left 0) (f64= rho d)) d
+            (flight-dist sx sy rx ry dz2 d (fx- left 1)))))))
 
   ;; Computes the implicit Earth-rotation-corrected geometric range in meters.
   (def gnss-code-range ((sx f64) (sy f64) (sz f64) (rx f64) (ry f64) (rz f64)) -> (r/Result f64 str)
     (if (and (xyz? sx sy sz) (xyz? rx ry rz))
-      (bind (dx dy dz d _) (flight-time sx sy sz rx ry rz (norm3 (f64- sx rx) (f64- sy ry) (f64- sz rz)) 5)
+      (let* ((dz (f64- sz rz)) (dz2 (sq dz))
+             (d0 (f64sqrt (f64+ (f64+ (sq (f64- sx rx)) (sq (f64- sy ry))) dz2)))
+             (d (flight-dist sx sy rx ry dz2 d0 5)))
         (if (f64> d 0.0) (r/Ok d) (r/Err "gnss: zero geometric range")))
       (r/Err "gnss: invalid rotating-frame coordinates")))
 
@@ -89,7 +163,7 @@
 
   ;; Requires physical coordinates and bounded strictly positive code variance.
   (def- rows? ((obs f64-vec) (i i64) (end i64)) -> bool
-    (or (fx= i end)
+    (or (fx>= i end)
         (let ((p (lane obs (fx+ i 3))) (v (lane obs (fx+ i 4))))
           (and (xyz? (lane obs i) (lane obs (fx+ i 1)) (lane obs (fx+ i 2)))
                (f64> p 0.0) (not (f64> p 2.0e8)) (f64> v 1.0e-12) (not (f64> v 1.0e12))
@@ -105,112 +179,144 @@
   (def- guess? ((s f64-vec)) -> bool
     (and (fx= (f64-vec-len s) 4) (xyz? (lane s 0) (lane s 1) (lane s 2)) (abs-le? (lane s 3) 1.0e8)))
 
-  ;; Finishes one Givens rotation in the shared triangular and incoming-row scratch.
-  (def- rotate-tail ((q !f64-vec) (base i64) (j i64) (c f64) (s f64)) -> !f64-vec
-    (if (fx= j 5) q
-      (let* ((k (fx+ base j)) (l (fx+ 20 j)) (p (lane q k)) (u (lane q l)))
-        (rotate-tail (f64-vec-set (f64-vec-set q k (f64+ (f64* c p) (f64* s u)))
-                                 l (f64- (f64* c u) (f64* s p))) base (fx+ j 1) c s))))
+  ;; Precomputes inverse-sigma weights 1/sqrt(var) once per epoch so WLS and RAIM reuse them.
+  (def- build-weights ((obs f64-vec) (j i64) (k i64) (out !f64-vec)) -> f64-vec
+    (if (fx>= j k) out
+      (build-weights obs (fx+ j 1) k
+        (f64-vec-set out j (f64/ 1.0 (f64sqrt (lane obs (fx+ (fx* j 5) 4))))))))
 
   ;; Uses fast squared length for normal pivots, with scaling before tiny squares underflow.
-  (def- givens-norm ((a f64) (b f64)) -> f64
-    (let ((d2 (f64+ (sq a) (sq b))))
-      (if (f64< d2 1.0e-300)
-        (let* ((ab (if (f64< b 0.0) (f64- 0.0 b) b))
-               (scale (if (f64> a ab) a ab)) (small (if (f64> a ab) ab a)))
-          (f64* scale (f64sqrt (f64+ 1.0 (sq (f64/ small scale))))))
-        (f64sqrt d2))))
+  (defmacro givens-norm (a b)
+    `(let* ((ga# ,a) (gb# ,b) (d2# (f64+ (sq ga#) (sq gb#))))
+       (if (f64< d2# 1.0e-300)
+         (let* ((ab# (if (f64< gb# 0.0) (f64- 0.0 gb#) gb#))
+                (scale# (if (f64> ga# ab#) ga# ab#)) (small# (if (f64> ga# ab#) ab# ga#)))
+           (f64* scale# (f64sqrt (f64+ 1.0 (sq (f64/ small# scale#))))))
+         (f64sqrt d2#))))
 
-  ;; Incremental QR of one whitened design row, avoiding the squared condition number of normal equations.
-  (def- qr-rotate ((q !f64-vec) (i i64)) -> !f64-vec
-    (if (fx= i 4) q
-      (let* ((base (fx* i 5)) (k (fx+ base i)) (a (lane q k)) (b (lane q (fx+ 20 i))))
-        (if (f64= b 0.0) (qr-rotate q (fx+ i 1))
-          (let* ((d (givens-norm a b)) (c (f64/ a d)) (s (f64/ b d)))
-            (qr-rotate (rotate-tail (f64-vec-set q k d) base (fx+ i 1) c s) (fx+ i 1)))))))
+  ;; Unrolled register-based Givens elimination of one incoming 5-element row (r0..r4) into q[0..19].
+  ;; Single flat function keeps all 5 incoming row lanes strictly unboxed with zero sub-calls or allocations.
+  (def- qr-row ((q !f64-vec) (r0 f64) (r1 f64) (r2 f64) (r3 f64) (r4 f64)) -> !f64-vec
+    (let* ((s0 (not (f64= r0 0.0)))
+           (a0 (if s0 (lane q 0) 0.0)) (d0 (if s0 (givens-norm a0 r0) 1.0))
+           (c0 (if s0 (f64/ a0 d0) 1.0)) (sn0 (if s0 (f64/ r0 d0) 0.0))
+           (p01 (lane q 1)) (p02 (lane q 2)) (p03 (lane q 3)) (p04 (lane q 4))
+           ((q1 !f64-vec) (if s0
+                            (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set q 0 d0)
+                              1 (f64+ (f64* c0 p01) (f64* sn0 r1))) 2 (f64+ (f64* c0 p02) (f64* sn0 r2)))
+                              3 (f64+ (f64* c0 p03) (f64* sn0 r3))) 4 (f64+ (f64* c0 p04) (f64* sn0 r4)))
+                            q))
+           (t1 (if s0 (f64- (f64* c0 r1) (f64* sn0 p01)) (f64* 1.0 r1)))
+           (t2 (if s0 (f64- (f64* c0 r2) (f64* sn0 p02)) (f64* 1.0 r2)))
+           (t3 (if s0 (f64- (f64* c0 r3) (f64* sn0 p03)) (f64* 1.0 r3)))
+           (t4 (if s0 (f64- (f64* c0 r4) (f64* sn0 p04)) (f64* 1.0 r4)))
+           (s1 (not (f64= t1 0.0)))
+           (a1 (if s1 (lane q1 6) 0.0)) (d1 (if s1 (givens-norm a1 t1) 1.0))
+           (c1 (if s1 (f64/ a1 d1) 1.0)) (sn1 (if s1 (f64/ t1 d1) 0.0))
+           (p12 (lane q1 7)) (p13 (lane q1 8)) (p14 (lane q1 9))
+           ((q2 !f64-vec) (if s1
+                            (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set q1 6 d1)
+                              7 (f64+ (f64* c1 p12) (f64* sn1 t2))) 8 (f64+ (f64* c1 p13) (f64* sn1 t3)))
+                              9 (f64+ (f64* c1 p14) (f64* sn1 t4)))
+                            q1))
+           (u2 (if s1 (f64- (f64* c1 t2) (f64* sn1 p12)) t2))
+           (u3 (if s1 (f64- (f64* c1 t3) (f64* sn1 p13)) t3))
+           (u4 (if s1 (f64- (f64* c1 t4) (f64* sn1 p14)) t4))
+           (s2 (not (f64= u2 0.0)))
+           (a2 (if s2 (lane q2 12) 0.0)) (d2 (if s2 (givens-norm a2 u2) 1.0))
+           (c2 (if s2 (f64/ a2 d2) 1.0)) (sn2 (if s2 (f64/ u2 d2) 0.0))
+           (p23 (lane q2 13)) (p24 (lane q2 14))
+           ((q3 !f64-vec) (if s2
+                            (f64-vec-set (f64-vec-set (f64-vec-set q2 12 d2)
+                              13 (f64+ (f64* c2 p23) (f64* sn2 u3))) 14 (f64+ (f64* c2 p24) (f64* sn2 u4)))
+                            q2))
+           (v3 (if s2 (f64- (f64* c2 u3) (f64* sn2 p23)) u3))
+           (v4 (if s2 (f64- (f64* c2 u4) (f64* sn2 p24)) u4)))
+      (if (f64= v3 0.0) q3
+        (let* ((a3 (lane q3 18)) (d3 (givens-norm a3 v3)) (c3 (f64/ a3 d3)) (sn3 (f64/ v3 d3)) (p34 (lane q3 19)))
+          (f64-vec-set (f64-vec-set q3 18 d3) 19 (f64+ (f64* c3 p34) (f64* sn3 v4)))))))
 
-  ;; Writes the new row into the fixed affine scratch and eliminates it.
-  (def- qr-row ((q !f64-vec) (x f64) (y f64) (z f64) (w f64) (v f64)) -> !f64-vec
-    (qr-rotate (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set q 20 x) 21 y) 22 z) 23 w) 24 v) 0))
+  ;; Resets the 14 active upper-triangular lanes of the reused QR scratch buffer to 0.0.
+  (def- q-clear ((q !f64-vec)) -> !f64-vec
+    (let* (((q1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set q 0 0.0) 1 0.0) 2 0.0) 3 0.0) 4 0.0))
+           ((q2 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set q1 6 0.0) 7 0.0) 8 0.0) 9 0.0))
+           ((q3 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set q2 12 0.0) 13 0.0) 14 0.0)))
+      (f64-vec-set (f64-vec-set (f64-vec-set q3 18 0.0) 19 0.0) 24 0.0)))
 
-  ;; Accumulates the linearization and independently sums the nonlinear whitened residual squares.
-  (def- accumulate ((obs f64-vec) (state f64-vec) (i i64) (skip i64) (q !f64-vec) (sse f64))
-    -> (values f64-vec f64)
-    (cond ((fx= i (f64-vec-len obs)) (values q sse))
-          ((fx= i skip) (accumulate obs state (fx+ i 5) skip q sse))
+  ;; Accumulates the linearization and nonlinear whitened SSE in place into q[0..19], storing SSE in q[24].
+  ;; Stores -1.0 in q[24] if any geometric range fails d > 1.0, avoiding zero-length error allocations.
+  (def- accumulate ((obs f64-vec) (ws f64-vec) (rx f64) (ry f64) (rz f64) (rb f64)
+                    (j i64) (k i64) (skip-j i64) (q !f64-vec) (sse f64)) -> !f64-vec
+    (cond ((fx>= j k) (f64-vec-set q 24 sse))
+          ((fx= j skip-j) (accumulate obs ws rx ry rz rb (fx+ j 1) k skip-j q sse))
           (t
-           (let* ((sx (lane obs i)) (sy (lane obs (fx+ i 1))) (sz (lane obs (fx+ i 2)))
-                  (rx (lane state 0)) (ry (lane state 1)) (rz (lane state 2)))
-             (bind (x y z d ds) (flight-time sx sy sz rx ry rz (norm3 (f64- sx rx) (f64- sy ry) (f64- sz rz)) 5)
-               (if (not (f64> d 1.0)) (values (f64-vec-make 0 0.0) sse)
-                 (let* ((w (f64/ 1.0 (f64sqrt (lane obs (fx+ i 4)))))
-                        (f (f64/ (f64- 0.0 w) (f64- d (f64/ ds 299792458.0))))
-                        (v (f64* w (f64- (lane obs (fx+ i 3)) (f64+ d (lane state 3))))))
-                   (accumulate obs state (fx+ i 5) skip (qr-row q (f64* f x) (f64* f y) (f64* f z) w v) (f64+ sse (sq v))))))))))
+           (let* ((i (fx* j 5)) (sx (lane obs i)) (sy (lane obs (fx+ i 1))) (sz (lane obs (fx+ i 2)))
+                  (dz (f64- sz rz)) (dz2 (sq dz))
+                  (d0 (f64sqrt (f64+ (f64+ (sq (f64- sx rx)) (sq (f64- sy ry))) dz2)))
+                  ((q1 !f64-vec) (flight-into sx sy rx ry dz2 d0 5 q))
+                  (x (lane q1 20)) (y (lane q1 21)) (d (lane q1 22)) (ds (lane q1 23)))
+             (if (not (f64> d 1.0)) (f64-vec-set q1 24 -1.0)
+               (let* ((w (lane ws j))
+                      (f (f64/ (f64- 0.0 w) (f64- d (f64/ ds 299792458.0))))
+                      (v (f64* w (f64- (lane obs (fx+ i 3)) (f64+ d rb)))))
+                 (accumulate obs ws rx ry rz rb (fx+ j 1) k skip-j
+                   (qr-row q1 (f64* f x) (f64* f y) (f64* f dz) w v) (f64+ sse (sq v)))))))))
 
   ;; Screens unusable geometry relative to the largest triangular pivot.
-  (def- full-rank? ((q f64-vec)) -> bool
-    (and (fx= (f64-vec-len q) 25)
+  (def- full-rank-q? ((q &f64-vec)) -> bool
+    (and (not (f64< (lane q 24) 0.0))
          (let* ((a (lane q 0)) (b (lane q 6)) (c (lane q 12)) (d (lane q 18))
                 (tol (f64* 1.0e-10 (f64+ (f64+ a b) (f64+ c d)))))
            (and (f64> a tol) (f64> b tol) (f64> c tol) (f64> d tol)))))
 
-  ;; Uses one substitution routine for the WLS correction and the inverse-R columns.
-  (def- back-dot ((q f64-vec) (x &f64-vec) (base i64) (j i64) (v f64)) -> f64
-    (if (fx= j 4) v (back-dot q x base (fx+ j 1) (f64- v (f64* (lane q (fx+ base j)) (lane x j))))))
-
-  ;; Solves the triangular system with the augmented RHS or a coordinate unit vector.
-  (def- back ((q f64-vec) (column i64) (i i64) (x !f64-vec)) -> f64-vec
-    (if (fx< i 0)
-      x
-      (let* ((base (fx* i 5))
-             (rhs
-               (cond
-                 ((fx= column 4) (lane q (fx+ base 4)))
-                 ((fx= column i) 1.0)
-                 (t 0.0)))
-             (v (f64/ (back-dot q x base (fx+ i 1) rhs) (lane q (fx+ base i)))))
-        (back q column (fx- i 1) (f64-vec-set x i v)))))
-
   ;; Recomputes residuals at the returned solution rather than reusing linearized residuals.
-  (def- solution ((obs f64-vec) (state f64-vec) (skip i64)) -> (r/Result f64-vec str)
-    (bind (q sse) (accumulate obs state 0 skip (f64-vec-make 25 0.0) 0.0)
-      (if (and (full-rank? q) (f64= (f64- sse sse) 0.0))
-        (r/Ok (f64-vec (lane state 0) (lane state 1) (lane state 2) (lane state 3) sse))
+  (def- solution ((obs f64-vec) (ws f64-vec) (rx f64) (ry f64) (rz f64) (rb f64)
+                  (k i64) (skip-j i64) (q !f64-vec)) -> (r/Result f64-vec str)
+    (let* (((q1 !f64-vec) (accumulate obs ws rx ry rz rb 0 k skip-j (q-clear q) 0.0))
+           (sse (lane q1 24)))
+      (if (and (full-rank-q? q1) (f64= (f64- sse sse) 0.0))
+        (r/Ok (f64-vec rx ry rz rb sse))
         (r/Err "gnss: uncertifiable final residuals"))))
 
-  ;; Iterates Gauss-Newton from the supplied state, rejecting rank loss and nonconvergence.
-  (def- fit ((obs f64-vec) (state f64-vec) (skip i64) (left i64)) -> (r/Result f64-vec str)
+  ;; Iterates Gauss-Newton with unboxed state scalars, unrolled 4x4 back-substitution, and reused QR scratch.
+  (def- fit ((obs f64-vec) (ws f64-vec) (rx f64) (ry f64) (rz f64) (rb f64)
+             (k i64) (skip-j i64) (left i64) (q !f64-vec)) -> (r/Result f64-vec str)
     (if (fx= left 0) (r/Err "gnss: WLS did not converge")
-      (bind (q _) (accumulate obs state 0 skip (f64-vec-make 25 0.0) 0.0)
-        (if (not (full-rank? q)) (r/Err "gnss: singular range geometry")
-          (let* ((d (back q 4 3 (f64-vec-make 4 0.0)))
-                 (next (f64-vec (f64+ (lane state 0) (lane d 0)) (f64+ (lane state 1) (lane d 1))
-                                (f64+ (lane state 2) (lane d 2)) (f64+ (lane state 3) (lane d 3)))))
-            (cond ((not (guess? next)) (r/Err "gnss: WLS left the supported position domain"))
-                  ((and (f64< (norm3 (lane d 0) (lane d 1) (lane d 2)) 1.0e-7) (abs-le? (lane d 3) 1.0e-7))
-                   (solution obs next skip))
-                  (t (fit obs next skip (fx- left 1)))))))))
+      (let (((q1 !f64-vec) (accumulate obs ws rx ry rz rb 0 k skip-j (q-clear q) 0.0)))
+        (if (not (full-rank-q? q1)) (r/Err "gnss: singular range geometry")
+          (let* ((d3 (f64/ (lane q1 19) (lane q1 18)))
+                 (d2 (f64/ (f64- (lane q1 14) (f64* (lane q1 13) d3)) (lane q1 12)))
+                 (d1 (f64/ (f64- (f64- (lane q1 9) (f64* (lane q1 7) d2)) (f64* (lane q1 8) d3)) (lane q1 6)))
+                 (d0 (f64/ (f64- (f64- (f64- (lane q1 4) (f64* (lane q1 1) d1)) (f64* (lane q1 2) d2))
+                                 (f64* (lane q1 3) d3)) (lane q1 0)))
+                 (nx (f64+ rx d0)) (ny (f64+ ry d1)) (nz (f64+ rz d2)) (nb (f64+ rb d3)))
+            (cond ((not (and (xyz? nx ny nz) (abs-le? nb 1.0e8)))
+                   (r/Err "gnss: WLS left the supported position domain"))
+                  ((and (f64< (norm3 d0 d1 d2) 1.0e-7) (abs-le? d3 1.0e-7))
+                   (solution obs ws nx ny nz nb k skip-j q1))
+                  (t (fit obs ws nx ny nz nb k skip-j (fx- left 1) q1))))))))
 
   ;; Solves position and clock bias; output lanes are [x, y, z, b in meters, weighted SSE].
   (def (gnss-spp-solve a b c) ((raw a) (seed b) (lim c)) -> (r/Result f64-vec str)
     (if (and (f64-vecp raw) (f64-vecp seed) (ep/gnss-fits? lim 1 25))
       (let (((obs f64-vec) (narrow raw)) ((start f64-vec) (narrow seed)))
-        (if (and (epoch? obs lim 4 33554432) (guess? start)) (fit obs start -1 24)
+        (if (and (epoch? obs lim 4 33554432) (guess? start))
+          (let* ((k (fx/ (f64-vec-len obs) 5)) (ws (build-weights obs 0 k (f64-vec-make k 0.0))))
+            (fit obs ws (lane start 0) (lane start 1) (lane start 2) (lane start 3) k -1 24 (f64-vec-make 25 0.0)))
           (r/Err "gnss: invalid or oversized positioning epoch")))
       (r/Err "gnss: expected packed observations, seed, and limits")))
 
-  ;; Tests the residual-only chi-square decision and rejects ambiguous exclusions.
-  (def- exclude ((obs f64-vec) (seed f64-vec) (cut f64) (i i64) (found int) (best f64-vec))
-    -> (r/Result (pair int f64-vec) str)
-    (if (fx= i (f64-vec-len obs))
+  ;; Tests the residual-only chi-square decision and rejects ambiguous exclusions, reusing precomputed weights.
+  (def- exclude ((obs f64-vec) (ws f64-vec) (rx f64) (ry f64) (rz f64) (rb f64)
+                 (cut f64) (j i64) (k i64) (found int) (best f64-vec)) -> (r/Result (pair int f64-vec) str)
+    (if (fx>= j k)
       (if (and (fixnump found) (fx>= found 0)) (r/Ok (cons found best)) (r/Err "gnss: no defensible fault exclusion"))
-      (match (fit obs seed i 24)
-        ((r/Err _) (exclude obs seed cut (fx+ i 5) found best))
+      (match (fit obs ws rx ry rz rb k j 24 (f64-vec-make 25 0.0))
+        ((r/Err _) (exclude obs ws rx ry rz rb cut (fx+ j 1) k found best))
         ((r/Ok s)
-         (cond ((f64> (lane s 4) cut) (exclude obs seed cut (fx+ i 5) found best))
+         (cond ((f64> (lane s 4) cut) (exclude obs ws rx ry rz rb cut (fx+ j 1) k found best))
                ((and (fixnump found) (fx>= found 0)) (r/Err "gnss: ambiguous fault exclusion"))
-               (t (exclude obs seed cut (fx+ i 5) (fx/ i 5) s)))))))
+               (t (exclude obs ws rx ry rz rb cut (fx+ j 1) k j s)))))))
 
   ;; Uses caller-supplied chi-square critical values for df=n-4 and df=n-5, respectively.
   (def (gnss-raim-fde a b c) ((raw a) (seed b) (detect f64) (after f64) (lim c)) -> (r/Result (pair int f64-vec) str)
@@ -218,36 +324,57 @@
              (f64> detect 0.0) (f64> after 0.0) (abs-le? detect 1.0e9) (abs-le? after 1.0e9))
       (let (((obs f64-vec) (narrow raw)) ((start f64-vec) (narrow seed)))
         (if (and (epoch? obs lim 5 256) (guess? start))
-          (match (fit obs start -1 24)
-            ((r/Err why) (r/Err why))
-            ((r/Ok all)
-             (cond ((not (f64> (lane all 4) detect)) (r/Ok (cons -1 all)))
-                   ((fx< (f64-vec-len obs) 30) (r/Err "gnss: fault detected without exclusion redundancy"))
-                   (t (exclude obs start after 0 -1 all)))))
+          (let* ((k (fx/ (f64-vec-len obs) 5)) (ws (build-weights obs 0 k (f64-vec-make k 0.0)))
+                 (rx (lane start 0)) (ry (lane start 1)) (rz (lane start 2)) (rb (lane start 3)))
+            (match (fit obs ws rx ry rz rb k -1 24 (f64-vec-make 25 0.0))
+              ((r/Err why) (r/Err why))
+              ((r/Ok all)
+               (cond ((not (f64> (lane all 4) detect)) (r/Ok (cons -1 all)))
+                     ((fx< k 6) (r/Err "gnss: fault detected without exclusion redundancy"))
+                     (t (exclude obs ws rx ry rz rb after 0 k -1 all))))))
           (r/Err "gnss: RAIM requires 5 to 256 valid satellites")))
       (r/Err "gnss: invalid RAIM inputs")))
 
-  ;; Sums squared rows of R^-1; the resulting diagonals equal diag((H^T H)^-1).
-  (def- dop-sum ((q f64-vec) (i i64) (e f64) (n f64) (u f64) (dt f64)) -> f64-vec
-    (if (fx= i 4)
-      (let* ((h (f64+ e n)) (p (f64+ h u)))
-        (f64-vec (f64sqrt (f64+ p dt)) (f64sqrt p) (f64sqrt h) (f64sqrt u) (f64sqrt dt)))
-      (let ((x (back q i 3 (f64-vec-make 4 0.0))))
-        (dop-sum q (fx+ i 1) (f64+ e (sq (lane x 0))) (f64+ n (sq (lane x 1)))
-          (f64+ u (sq (lane x 2))) (f64+ dt (sq (lane x 3)))))))
+  ;; Computes diag((H^T H)^-1) directly from R^-1 columns in unboxed registers without scratch allocations.
+  (def- dop-sum ((q f64-vec)) -> f64-vec
+    (let* ((r00 (lane q 0)) (r01 (lane q 1)) (r02 (lane q 2)) (r03 (lane q 3))
+           (r11 (lane q 6)) (r12 (lane q 7)) (r13 (lane q 8))
+           (r22 (lane q 12)) (r23 (lane q 13)) (r33 (lane q 18))
+           ;; Column 0 of R^-1
+           (c00 (f64/ 1.0 r00))
+           ;; Column 1 of R^-1
+           (c11 (f64/ 1.0 r11))
+           (c01 (f64/ (f64- 0.0 (f64* r01 c11)) r00))
+           ;; Column 2 of R^-1
+           (c22 (f64/ 1.0 r22))
+           (c12 (f64/ (f64- 0.0 (f64* r12 c22)) r11))
+           (c02 (f64/ (f64- (f64- 0.0 (f64* r01 c12)) (f64* r02 c22)) r00))
+           ;; Column 3 of R^-1
+           (c33 (f64/ 1.0 r33))
+           (c23 (f64/ (f64- 0.0 (f64* r23 c33)) r22))
+           (c13 (f64/ (f64- (f64- 0.0 (f64* r12 c23)) (f64* r13 c33)) r11))
+           (c03 (f64/ (f64- (f64- (f64- 0.0 (f64* r01 c13)) (f64* r02 c23)) (f64* r03 c33)) r00))
+           ;; Exact row-square summation order matching column loop i = 0, 1, 2, 3
+           (e (f64+ (f64+ (f64+ (f64+ 0.0 (sq c00)) (sq c01)) (sq c02)) (sq c03)))
+           (n (f64+ (f64+ (f64+ (f64+ 0.0 0.0) (sq c11)) (sq c12)) (sq c13)))
+           (u (f64+ (f64+ (f64+ (f64+ 0.0 0.0) 0.0) (sq c22)) (sq c23)))
+           (dt (f64+ (f64+ (f64+ (f64+ 0.0 0.0) 0.0) 0.0) (sq c33)))
+           (h (f64+ e n)) (p (f64+ h u)))
+      (f64-vec (f64sqrt (f64+ p dt)) (f64sqrt p) (f64sqrt h) (f64sqrt u) (f64sqrt dt))))
 
   ;; Fails explicitly instead of reporting infinite or arbitrary dilution.
   (def- dop-result ((q f64-vec)) -> (r/Result f64-vec str)
-    (if (full-rank? q) (r/Ok (dop-sum q 0 0.0 0.0 0.0 0.0)) (r/Err "gnss: singular DOP geometry")))
+    (if (and (fx= (f64-vec-len q) 25) (full-rank-q? q))
+      (r/Ok (dop-sum q)) (r/Err "gnss: singular DOP geometry")))
 
   ;; Forms unweighted geometry from caller-supplied ENU directions.
-  (def- dop-rows ((u f64-vec) (i i64) (q !f64-vec)) -> f64-vec
-    (if (fx= i (f64-vec-len u)) q
+  (def- dop-rows ((u f64-vec) (i i64) (end i64) (q !f64-vec)) -> f64-vec
+    (if (fx>= i end) q
       (let ((x (lane u i)) (y (lane u (fx+ i 1))) (z (lane u (fx+ i 2))))
         (if (xyz? x y z)
           (let ((d (norm3 x y z)))
             (if (f64> d 1.0e-100)
-              (dop-rows u (fx+ i 3) (qr-row q (f64/ x d) (f64/ y d) (f64/ z d) 1.0 0.0))
+              (dop-rows u (fx+ i 3) end (qr-row q (f64/ x d) (f64/ y d) (f64/ z d) 1.0 0.0))
               (f64-vec-make 0 0.0)))
           (f64-vec-make 0 0.0)))))
 
@@ -256,21 +383,27 @@
     (if (and (f64-vecp raw) (ep/gnss-fits? lim 1 25))
       (let* (((u f64-vec) (narrow raw)) (n (f64-vec-len u)) (k (fx/ n 3)))
         (if (and (fx>= k 4) (fx= n (fx* k 3)) (ep/gnss-fits? lim k 3))
-          (dop-result (dop-rows u 0 (f64-vec-make 25 0.0))) (r/Err "gnss: invalid DOP epoch")))
+          (dop-result (dop-rows u 0 n (f64-vec-make 25 0.0))) (r/Err "gnss: invalid DOP epoch")))
       (r/Err "gnss: expected packed ENU directions and limits")))
 
-  ;; Streams Sagnac-corrected satellite lines of sight directly into local DOP geometry.
-  (def- sat-dop ((obs f64-vec) (i i64) (skip i64) (rx f64) (ry f64) (rz f64)
+  ;; Streams Sagnac-corrected satellite lines of sight directly into local DOP geometry with zero boxing.
+  (def- sat-dop ((obs f64-vec) (i i64) (end i64) (skip i64) (rx f64) (ry f64) (rz f64)
                  (sp f64) (cp f64) (sl f64) (cl f64) (q !f64-vec)) -> f64-vec
-    (cond ((fx= i (f64-vec-len obs)) q)
-          ((fx= i skip) (sat-dop obs (fx+ i 5) skip rx ry rz sp cp sl cl q))
-          (t (let ((sx (lane obs i)) (sy (lane obs (fx+ i 1))) (sz (lane obs (fx+ i 2))))
-               (bind (x y z d _) (flight-time sx sy sz rx ry rz (norm3 (f64- sx rx) (f64- sy ry) (f64- sz rz)) 5)
-                 (if (f64> d 1.0)
-                   (bind (e n u) (enu x y z sp cp sl cl)
-                     (sat-dop obs (fx+ i 5) skip rx ry rz sp cp sl cl
-                       (qr-row q (f64/ e d) (f64/ n d) (f64/ u d) 1.0 0.0)))
-                   (f64-vec-make 0 0.0)))))))
+    (cond ((fx>= i end) q)
+          ((fx= i skip) (sat-dop obs (fx+ i 5) end skip rx ry rz sp cp sl cl q))
+          (t (let* ((sx (lane obs i)) (sy (lane obs (fx+ i 1))) (sz (lane obs (fx+ i 2)))
+                    (dz (f64- sz rz)) (dz2 (sq dz))
+                    (d0 (f64sqrt (f64+ (f64+ (sq (f64- sx rx)) (sq (f64- sy ry))) dz2)))
+                    ((q1 !f64-vec) (flight-into sx sy rx ry dz2 d0 5 q))
+                    (x (lane q1 20)) (y (lane q1 21)) (d (lane q1 22)))
+               (if (f64> d 1.0)
+                 (let* ((r0 (f64+ (f64* cl x) (f64* sl y)))
+                        (e (f64- (f64* cl y) (f64* sl x)))
+                        (n (f64- (f64* cp dz) (f64* sp r0)))
+                        (u (f64+ (f64* sp dz) (f64* cp r0))))
+                   (sat-dop obs (fx+ i 5) end skip rx ry rz sp cp sl cl
+                     (qr-row q1 (f64/ e d) (f64/ n d) (f64/ u d) 1.0 0.0)))
+                 (f64-vec-make 0 0.0))))))
 
   ;; Computes local DOP at a WLS solution; omit one zero-based row or use -1 for none.
   (def (gnss-spp-dop a b) ((raw a) (rx f64) (ry f64) (rz f64) (omitted int) (lim b)) -> (r/Result f64-vec str)
@@ -281,7 +414,8 @@
             ((r/Err why) (r/Err why))
             ((r/Ok p)
              (let ((lat (lane p 0)) (lon (lane p 1)))
-               (dop-result (sat-dop obs 0 (fx* omitted 5) rx ry rz (m/sin lat) (m/cos lat) (m/sin lon) (m/cos lon)
+               (dop-result (sat-dop obs 0 (f64-vec-len obs) (fx* omitted 5) rx ry rz
+                                    (m/sin lat) (m/cos lat) (m/sin lon) (m/cos lon)
                                     (f64-vec-make 25 0.0))))))
           (r/Err "gnss: invalid positioning geometry epoch")))
       (r/Err "gnss: invalid DOP observations, omission, or limits"))))
