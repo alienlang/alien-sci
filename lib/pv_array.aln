@@ -2,6 +2,7 @@
 (module pv_array
   (import result :as r)
   (import ml.math_pure :as m)
+  (import quant_math :as q)
   (import pv_diode :as d)
   (export PvLimits PvString pv-limits pv-default-limits pv-desoto-translate pv-string
     pv-string-voltage pv-string-current pv-string-mpp pv-array-current pv-array-mpp)
@@ -15,16 +16,27 @@
   ;; A branch per substring: each drop is zero, a fixed forward drop, or -1 for no bypass.
   (struct PvString (cells (vec d/Sde)) (drops f64-vec))
 
-  ;; Internal cache of the bypass activation currents and operating-quadrant bracket.
-  (struct Prepared (string PvString) (knees f64-vec) (upper f64) (oc f64))
+  ;; Private 2-lane raw-f64 pair enabling IPA return SROA across diode and curve helpers.
+  (struct Pair2 (a f64) (b f64))
+
+  ;; Private 3-lane raw-f64 tuple for unboxed (v, dv, ok) and dyadic bisection state.
+  (struct Tri3 (a f64) (b f64) (c f64))
+
+  ;; Private 4-lane raw-f64 tuple for unboxed (v, dv, d2v, ok) analytic second-derivative curve evaluation.
+  (struct Quad4 (a f64) (b f64) (c f64) (d f64))
+
+  ;; Internal cache of bypass knees, quadrant bounds, deduplicated cell parameters, and original cell map.
+  ;; Each unique cell occupies 10 f64 lanes in udata: [il, i0, rs, g, a, ga, l0, li0, knee, drop].
+  (struct Prepared (string PvString) (knees f64-vec) (upper f64) (oc f64)
+    (ucount i64) (udata f64-vec) (umap i64-vec))
 
   ;; Ordered range comparisons cannot turn NaN into a valid input.
   (defmacro le (a b) `(let ((x# ,a) (y# ,b)) (or (f64< x# y#) (f64= x# y#))))
   ;; Reverses the ordered test for lower bounds.
   (defmacro ge (a b) `(le ,b ,a))
 
-  ;; Changes only the static type after the caller checks the actual representation.
-  (def- (narrow a b) ((x a)) -> b (let ((i 1)) (at (vec 0 x) i)))
+  ;; Zero-allocation static type narrowing after the caller checks the runtime representation.
+  (def- (narrow a b) ((x a)) -> b (let ((y (if (eq 0 1) 0 x))) y))
 
   ;; Takes the smaller bounded count without widening it back to a generic integer.
   (def- min2 ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
@@ -100,44 +112,190 @@
   ;; An unbypassed diode without a shunt has no finite state at or above IL + I0.
   (def- at-most ((x f64) (hi f64)) -> f64 (if (f64< x hi) x hi))
 
-  ;; Scans bypass knees and intersects the current bracket with every unclamped no-shunt domain.
-  (def- prepare-cells ((s PvString) (n i64) (j i64) (ks !f64-vec) (hi f64) (oc f64) (cap f64)) -> (r/Result Prepared str)
+  ;; Taylor series of exp(x)-1 for |x| < 0.01 bit-identical to pv_diode.
+  (def- expm1-poly ((x f64)) -> f64
+    (f64* x (f64+ 1.0 (f64* x (f64+ 0.5 (f64* x (f64+ 0.16666666666666666
+         (f64* x (f64+ 0.041666666666666664 (f64* x (f64+ 0.008333333333333333
+           (f64* x (f64+ 0.001388888888888889 (f64* x 0.0001984126984126984))))))))))))))
+
+  ;; Log-domain Wright-Omega Newton loop bit-identical to pv_diode.
+  (def- omega-steps ((y f64) (w f64) (n i64)) -> f64
+    (let* ((res (f64- (f64- y w) (m/log w)))
+           (v (f64+ w (f64* res (f64/ w (f64+ w 1.0))))))
+      (if (or (fx= n 0) (f64= v w)) v (omega-steps y v (fx- n 1)))))
+
+  ;; Log-domain Wright-Omega returning (w, log(w)) to skip redundant log(w) in exp-linear.
+  (def- omega-steps-log ((y f64) (w f64) (n i64)) -> Pair2
+    (let* ((lw (m/log (f64- w 0.0)))
+           (res (f64- (f64- y w) lw))
+           (v (f64+ w (f64* res (f64/ w (f64+ w 1.0))))))
+      (cond
+        ((f64= v w) (make-pair2 (f64- v 0.0) (f64- lw 0.0)))
+        ((fx= n 0) (make-pair2 (f64- v 0.0) (m/log (f64- v 0.0))))
+        (t (omega-steps-log y v (fx- n 1))))))
+
+  ;; Inverts x+exp(x+l)=b bit-identically to pv_diode/exp-linear.
+  (def- exp-linear ((b f64) (l f64)) -> f64
+    (let ((y (f64+ b l)))
+      (cond
+        ((f64> y 1.0) (let ((p (omega-steps-log y (f64- y (m/log y)) 7))) (f64- (pair2-b p) l)))
+        ((f64= y 1.0) (f64- b (omega-steps y (f64- y (m/log y)) 7)))
+        ((f64< y -38.0) (f64- b (m/exp y)))
+        (t (f64- b (omega-steps y (m/exp y) 7))))))
+
+  ;; Evaluates I0*exp(x) with precomputed log(I0) for overflow-free large x.
+  (def- diode-exp-u ((i0 f64) (li0 f64) (x f64)) -> f64
+    (if (f64> x 700.0) (let ((v (m/exp (f64+ li0 x)))) v) (f64* i0 (m/exp x))))
+
+  ;; Evaluates single-cell (V, dV/dI, ok=1.0|0.0) directly from packed precomputed udata[base..base+9].
+  (def- cell-vslope ((ud f64-vec) (base i64) (i f64) (right bool)) -> Tri3
+    (let ((knee (f64-vec-ref ud (fx+ base 8)))
+          (drop (f64-vec-ref ud (fx+ base 9))))
+      (cond
+        ((and (ge knee 0.0) (or (f64> i knee) (and right (f64= i knee))))
+         (make-tri3 (f64- 0.0 drop) 0.0 1.0))
+        ((not (le (abs-f i) 1e12))
+         (if (ge knee 0.0)
+           (make-tri3 (f64- 0.0 drop) (if (f64= i 0.0) 0.0 (f64/ -1.0 0.0)) 1.0)
+           (make-tri3 (f64/ -1.0 0.0) (f64/ -1.0 0.0) 0.0)))
+        (t
+         (let* ((il (f64-vec-ref ud base))
+                (i0 (f64-vec-ref ud (fx+ base 1)))
+                (rs (f64-vec-ref ud (fx+ base 2)))
+                (a (f64-vec-ref ud (fx+ base 4)))
+                (ga (f64-vec-ref ud (fx+ base 5)))
+                (l0 (f64-vec-ref ud (fx+ base 6)))
+                (li0 (f64-vec-ref ud (fx+ base 7)))
+                (d (f64- il i))
+                (x (if (f64= ga 0.0)
+                     (cond ((le d (f64- 0.0 i0)) (f64/ -1.0 0.0))
+                       ((f64< (abs-f d) (f64* 0.5 i0)) (let ((v (q/log1p (f64/ d i0)))) v))
+                       (t (f64- (m/log (f64+ d i0)) li0)))
+                     (let* ((x0 (exp-linear (f64/ (f64+ d i0) ga) l0)))
+                       (if (f64> x0 700.0)
+                         (let* ((e (m/exp (f64+ li0 x0))) (res (f64- (f64- d (f64- e i0)) (f64* ga x0))))
+                           (f64+ x0 (f64/ res (f64+ ga e))))
+                         (let* ((u (m/exp x0)) (loss (if (f64< (abs-f x0) 0.01) (expm1-poly x0) (f64- u 1.0)))
+                                (res (f64- (f64- d (f64* i0 loss)) (f64* ga x0))))
+                           (f64+ x0 (f64/ res (f64+ ga (f64* i0 u))))))))))
+           (if (not (finite? x))
+             (if (ge knee 0.0)
+               (make-tri3 (f64- 0.0 drop) (if (f64= i 0.0) 0.0 (f64/ -1.0 0.0)) 1.0)
+               (make-tri3 (f64/ -1.0 0.0) (f64/ -1.0 0.0) 0.0))
+             (let* ((v (f64- (f64* a x) (f64* rs i)))
+                    (dv (f64- (f64/ (f64- 0.0 a) (f64+ ga (diode-exp-u i0 li0 x))) rs)))
+               (cond
+                 ((and (finite? v) (finite? dv)) (make-tri3 v dv 1.0))
+                 ((ge knee 0.0)
+                  (make-tri3 (f64- 0.0 drop) (if (f64= i 0.0) 0.0 (f64/ -1.0 0.0)) 1.0))
+                 (t (make-tri3 (f64/ -1.0 0.0) (f64/ -1.0 0.0) 0.0))))))))))
+
+  ;; Searches recent unique groups using equal on Sde and f64= on bypass drop in O(1) bounded checks.
+  (def- find-unique ((cs (vec d/Sde)) (ds f64-vec) (ufirst &i64-vec) (cell d/Sde) (drop f64) (u i64) (lim i64)) -> i64
+    (if (fx= u lim) -1
+      (let ((k (i64-vec-ref ufirst u)))
+        (if (and (equal cell (at cs k)) (f64= drop (f64-vec-ref ds k)))
+          u (find-unique cs ds ufirst cell drop (fx+ u 1) lim)))))
+
+  ;; Writes 10 precomputed f64 fields for one unique (cell, drop) into udata at offset 10*u.
+  (def- store-unique ((ud !f64-vec) (u i64) (x f64-vec) (knee f64) (drop f64)) -> !f64-vec
+    (let* ((b (fx* u 10)) (il (f64-vec-ref x 0)) (i0 (f64-vec-ref x 1)) (rs (f64-vec-ref x 2))
+           (g (f64-vec-ref x 3)) (a (f64-vec-ref x 4)) (ga (f64* g a)) (li0 (m/log i0))
+           (l0 (if (f64= ga 0.0) li0 (f64- li0 (m/log ga)))))
+      (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set
+        (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set ud b il)
+          (fx+ b 1) i0) (fx+ b 2) rs) (fx+ b 3) g) (fx+ b 4) a)
+          (fx+ b 5) ga) (fx+ b 6) l0) (fx+ b 7) li0) (fx+ b 8) knee) (fx+ b 9) drop)))
+
+  ;; Scans cells once, deduplicating identical (cell, drop) groups while preserving exact oc sum order.
+  (def- prepare-cells ((s PvString) (n i64) (j i64) (ks !f64-vec) (hi f64) (oc f64) (cap f64)
+                       (uc i64) (ud !f64-vec) (umap !i64-vec) (ufirst !i64-vec)
+                       (uisc !f64-vec) (uvoc !f64-vec) (ucap !f64-vec)) -> (r/Result Prepared str)
     (if (fx= j n)
-      (if (finite? oc) (r/Ok (make-prepared s ks (at-most hi cap) oc)) (r/Err "pv: nonfinite string open circuit"))
-      (let* ((cell (at (pvstring-cells s) j)) (drop (f64-vec-ref (pvstring-drops s) j)))
-        (match (d/pv-sde-current cell 0.0)
-          ((r/Err e) (r/Err e))
-          ((r/Ok isc)
-            (match (d/pv-sde-voltage cell 0.0)
-              ((r/Err e) (r/Err e))
-              ((r/Ok voc)
-               (let ((h (if (f64> isc hi) isc hi)) (v (f64+ oc voc)))
-                 (if (f64< drop 0.0)
-                   (match (d/pv-sde-parameters cell)
-                     ((r/Err e) (r/Err e))
-                     ((r/Ok x)
-                      (let ((c (if (f64= (f64-vec-ref x 3) 0.0)
-                                 (at-most cap (f64+ (f64-vec-ref x 0) (f64-vec-ref x 1))) cap)))
-                        (prepare-cells s n (fx+ j 1) ks h v c))))
-                   (match (if (f64= drop 0.0) (r/Ok isc) (d/pv-sde-current cell (f64- 0.0 drop)))
-                     ((r/Err e) (r/Err e))
-                     ((r/Ok k) (prepare-cells s n (fx+ j 1) (f64-vec-set ks j (if (f64< k 0.0) 0.0 k)) h v cap))))))))))))
+      (if (finite? oc) (r/Ok (make-prepared s ks (at-most hi cap) oc uc ud umap))
+        (r/Err "pv: nonfinite string open circuit"))
+      (let* ((cs (pvstring-cells s)) (ds (pvstring-drops s))
+             (cell (at cs j)) (drop (f64-vec-ref ds j))
+             (hit (find-unique cs ds ufirst cell drop 0 (min2 uc 8))))
+        (if (fx>= hit 0)
+          (let* ((isc (f64-vec-ref uisc hit)) (voc (f64-vec-ref uvoc hit))
+                 (h (if (f64> isc hi) isc hi)) (v (f64+ oc voc))
+                 (c (at-most cap (f64-vec-ref ucap hit)))
+                 (kn (f64-vec-ref ud (fx+ (fx* hit 10) 8))))
+            (prepare-cells s n (fx+ j 1) (if (ge kn 0.0) (f64-vec-set ks j kn) ks) h v c
+              uc ud (i64-vec-set umap j hit) ufirst uisc uvoc ucap))
+          (match (d/pv-sde-current cell 0.0)
+            ((r/Err e) (r/Err e))
+            ((r/Ok isc)
+              (match (d/pv-sde-voltage cell 0.0)
+                ((r/Err e) (r/Err e))
+                ((r/Ok voc)
+                  (match (d/pv-sde-parameters cell)
+                    ((r/Err e) (r/Err e))
+                    ((r/Ok x)
+                     (let ((h (if (f64> isc hi) isc hi)) (v (f64+ oc voc)))
+                       (if (f64< drop 0.0)
+                         (let* ((cu (if (f64= (f64-vec-ref x 3) 0.0) (f64+ (f64-vec-ref x 0) (f64-vec-ref x 1)) 1e12))
+                                (c (at-most cap cu)))
+                           (prepare-cells s n (fx+ j 1) ks h v c
+                             (fx+ uc 1) (store-unique ud uc x -1.0 drop) (i64-vec-set umap j uc)
+                             (i64-vec-set ufirst uc j) (f64-vec-set uisc uc isc) (f64-vec-set uvoc uc voc)
+                             (f64-vec-set ucap uc cu)))
+                         (match (if (f64= drop 0.0) (r/Ok isc) (d/pv-sde-current cell (f64- 0.0 drop)))
+                           ((r/Err e) (r/Err e))
+                           ((r/Ok k)
+                            (let ((kn (if (f64< k 0.0) 0.0 k)))
+                              (prepare-cells s n (fx+ j 1) (f64-vec-set ks j kn) h v cap
+                                (fx+ uc 1) (store-unique ud uc x kn drop) (i64-vec-set umap j uc)
+                                (i64-vec-set ufirst uc j) (f64-vec-set uisc uc isc) (f64-vec-set uvoc uc voc)
+                                (f64-vec-set ucap uc 1e12)))))))))))))))))
 
   ;; Prepares bounded scratch for an already validated string.
   (def- prepare ((s PvString)) -> (r/Result Prepared str)
-    (let ((n (len (pvstring-cells s)))) (prepare-cells s n 0 (f64-vec-make n -1.0) 0.0 0.0 1e12)))
+    (let ((n (len (pvstring-cells s))))
+      (prepare-cells s n 0 (f64-vec-make n -1.0) 0.0 0.0 1e12
+        0 (f64-vec-make (fx* n 10) 0.0) (i64-vec-make n 0) (i64-vec-make n 0)
+        (f64-vec-make n 0.0) (f64-vec-make n 0.0) (f64-vec-make n 1e12))))
 
-  ;; Sums the exact piecewise voltage and its one-sided slope at a given current.
-  (def- curve ((s PvString) (k f64-vec) (i f64) (right bool) (j i64) (v f64) (dv f64)) -> (values f64 f64)
-    (if (fx= j (len k)) (values v dv)
-      (let ((knee (f64-vec-ref k j)) (drop (f64-vec-ref (pvstring-drops s) j)))
-        (if (and (ge knee 0.0) (or (f64> i knee) (and right (f64= i knee))))
-          (curve s k i right (fx+ j 1) (f64- v drop) dv)
-          (match (d/pv-sde-voltage-slope (at (pvstring-cells s) j) i)
-            ((r/Ok vd) (curve s k i right (fx+ j 1) (f64+ v (car vd)) (f64+ dv (cdr vd))))
-            ((r/Err _) (if (ge knee 0.0)
-                         (curve s k i right (fx+ j 1) (f64- v drop) (if (f64= i 0.0) dv (f64/ -1.0 0.0)))
-                         (values (f64/ -1.0 0.0) (f64/ -1.0 0.0)))))))))
+  ;; Sums cached 2-group (v, dv) values in exact original cell order j=0..n-1.
+  (def- sum-curve2 ((umap i64-vec) (j i64) (n i64) (v0 f64) (d0 f64) (v1 f64) (d1 f64) (v f64) (dv f64)) -> Pair2
+    (cond
+      ((fx= j n) (make-pair2 (f64- v 0.0) (f64- dv 0.0)))
+      ((fx= (i64-vec-ref umap j) 0)
+       (sum-curve2 umap (fx+ j 1) n v0 d0 v1 d1 (f64+ v v0) (f64+ dv d0)))
+      (t (sum-curve2 umap (fx+ j 1) n v0 d0 v1 d1 (f64+ v v1) (f64+ dv d1)))))
+
+  ;; Evaluates every unique cell once into flat scratch [v_u, dv_u]; returns empty on any fatal unbypassed failure.
+  (def- eval-uniques ((ud f64-vec) (u i64) (uc i64) (i f64) (right bool) (buf !f64-vec)) -> f64-vec
+    (if (fx= u uc) buf
+      (let ((res (cell-vslope ud (fx* u 10) i right)))
+        (if (f64= (tri3-c res) 0.0) (f64-vec-make 0 0.0)
+          (eval-uniques ud (fx+ u 1) uc i right
+            (f64-vec-set (f64-vec-set buf (fx* u 2) (tri3-a res)) (fx+ (fx* u 2) 1) (tri3-b res)))))))
+
+  ;; Sums unique-cell results in exact original cell order j=0..n-1.
+  (def- sum-uniques ((umap i64-vec) (buf f64-vec) (j i64) (n i64) (v f64) (dv f64)) -> Pair2
+    (if (fx= j n) (make-pair2 (f64- v 0.0) (f64- dv 0.0))
+      (let ((b (fx* (i64-vec-ref umap j) 2)))
+        (sum-uniques umap buf (fx+ j 1) n (f64+ v (f64-vec-ref buf b)) (f64+ dv (f64-vec-ref buf (fx+ b 1)))))))
+
+  ;; Sums the exact piecewise voltage and its one-sided slope at current i using deduplicated unique cells.
+  (def- curve ((p Prepared) (i f64) (right bool)) -> Pair2
+    (let* ((uc (prepared-ucount p)) (ud (prepared-udata p)) (umap (prepared-umap p)) (n (i64-vec-len umap)))
+      (cond
+        ((fx= uc 1)
+         (let ((r0 (cell-vslope ud 0 i right)))
+           (if (f64= (tri3-c r0) 0.0) (make-pair2 (f64/ -1.0 0.0) (f64/ -1.0 0.0))
+             (sum-curve2 umap 0 n (tri3-a r0) (tri3-b r0) 0.0 0.0 0.0 0.0))))
+        ((fx= uc 2)
+         (let ((r0 (cell-vslope ud 0 i right)) (r1 (cell-vslope ud 10 i right)))
+           (if (or (f64= (tri3-c r0) 0.0) (f64= (tri3-c r1) 0.0))
+             (make-pair2 (f64/ -1.0 0.0) (f64/ -1.0 0.0))
+             (sum-curve2 umap 0 n (tri3-a r0) (tri3-b r0) (tri3-a r1) (tri3-b r1) 0.0 0.0))))
+        (t
+         (let ((buf (eval-uniques ud 0 uc i right (f64-vec-make (fx* uc 2) 0.0))))
+           (if (fx= (f64-vec-len buf) 0) (make-pair2 (f64/ -1.0 0.0) (f64/ -1.0 0.0))
+             (sum-uniques umap buf 0 n 0.0 0.0)))))))
 
   ;; Validates a string before a direct electrical query or MPP setup.
   (def- (prepare-raw a b) ((raw a) (lim b)) -> (r/Result Prepared str)
@@ -150,14 +308,14 @@
       (match (prepare-raw raw limits)
         ((r/Err e) (r/Err e))
         ((r/Ok p)
-         (bind ((v f64) (_ f64)) (curve (prepared-string p) (prepared-knees p) i t 0 0.0 0.0)
+         (let ((v (pair2-a (curve p i t))))
            (if (finite? v) (r/Ok v) (r/Err "pv: no finite string voltage")))))))
 
   ;; Brackets the decreasing string curve with Newton steps, including flat bypass tails.
-  (def- bracket ((p Prepared) (v f64) (lo f64) (hi f64) (x f64) (steps i64)) -> (values f64 f64)
-    (if (or (fx= steps 0) (f64= x lo) (f64= x hi)) (values lo hi)
-      (bind ((vx f64) (dv f64)) (curve (prepared-string p) (prepared-knees p) x nil 0 0.0 0.0)
-        (if (and (f64= vx v) (f64< dv 0.0)) (values x x)
+  (def- bracket ((p Prepared) (v f64) (lo f64) (hi f64) (x f64) (steps i64)) -> Pair2
+    (if (or (fx= steps 0) (f64= x lo) (f64= x hi)) (make-pair2 (f64- lo 0.0) (f64- hi 0.0))
+      (let* ((cv (curve p x nil)) (vx (pair2-a cv)) (dv (pair2-b cv)))
+        (if (and (f64= vx v) (f64< dv 0.0)) (make-pair2 (f64- x 0.0) (f64- x 0.0))
           (let* ((l (if (f64> vx v) x lo)) (h (if (f64> vx v) hi x))
                  (half (f64+ l (f64* 0.5 (f64- h l)))) (nx (f64+ x (f64/ (f64- v vx) dv)))
                  (use (and (f64> nx l) (f64< nx h) (f64< (abs-f (f64- nx x)) (f64* 0.75 (f64- h l))))))
@@ -165,7 +323,7 @@
 
   ;; Returns the upper bracket endpoint as the inverted string current.
   (def- invert ((p Prepared) (v f64) (lo f64) (hi f64) (x f64) (steps i64)) -> f64
-    (bind ((_l f64) (h f64)) (bracket p v lo hi x steps) h))
+    (pair2-b (bracket p v lo hi x steps)))
 
   ;; A parallel input has ideal blocking: no negative current above its open circuit.
   (def- current ((p Prepared) (v f64)) -> f64
@@ -174,9 +332,9 @@
         (invert p v 0.0 hi (f64* hi 0.5) 100))))
 
   ;; Returns both current bracket endpoints so array slopes stay on the active side of a sub-ULP knee gap.
-  (def- current-ends ((p Prepared) (v f64)) -> (values f64 f64)
+  (def- current-ends ((p Prepared) (v f64)) -> Pair2
     (let ((hi (prepared-upper p)))
-      (if (or (ge v (prepared-oc p)) (f64= hi 0.0)) (values 0.0 0.0)
+      (if (or (ge v (prepared-oc p)) (f64= hi 0.0)) (make-pair2 0.0 0.0)
         (bracket p v 0.0 hi (f64* hi 0.5) 100))))
 
   ;; Returns the operating-quadrant string current, with ideal reverse blocking.
@@ -202,29 +360,138 @@
 
   ;; On an active set, V(I) is decreasing and concave, hence P(I) is strictly concave.
   (def- string-deriv ((p Prepared) (i f64) (right bool)) -> f64
-    (bind ((v f64) (dv f64)) (curve (prepared-string p) (prepared-knees p) i right 0 0.0 0.0)
+    (let* ((cv (curve p i right)) (v (pair2-a cv)) (dv (pair2-b cv)))
       (if (finite? v) (f64+ v (f64* i dv)) (f64/ -1.0 0.0))))
 
-  ;; Finds the single stationary point on a string active-set interval.
-  (def- string-root ((p Prepared) (lo f64) (hi f64) (steps i64)) -> f64
+  ;; Advances exact dyadic bisection state (lo, hi, steps) while midpoint stays outside (a, b).
+  (def- ff-bisect ((lo f64) (hi f64) (a f64) (b f64) (steps i64)) -> Tri3
+    (if (fx= steps 0) (make-tri3 (f64- lo 0.0) (f64- hi 0.0) 0.0)
+      (let ((mid (f64+ lo (f64* 0.5 (f64- hi lo)))))
+        (cond
+          ((or (f64= mid lo) (f64= mid hi)) (make-tri3 (f64- lo 0.0) (f64- hi 0.0) (f64 steps)))
+          ((not (f64> mid a)) (ff-bisect mid hi a b (fx- steps 1)))
+          ((not (f64< mid b)) (ff-bisect lo mid a b (fx- steps 1)))
+          (t (make-tri3 (f64- lo 0.0) (f64- hi 0.0) (f64 steps)))))))
+
+  ;; Evaluates single-cell (V, dV/dI, d2V/dI2, ok=1.0|0.0) using exact d2V/dI2 = -a*exp0/(ga+exp0)^3.
+  (def- cell-vslope2 ((ud f64-vec) (base i64) (i f64)) -> Quad4
+    (let ((knee (f64-vec-ref ud (fx+ base 8)))
+          (drop (f64-vec-ref ud (fx+ base 9))))
+      (cond
+        ((and (ge knee 0.0) (f64> i knee))
+         (make-quad4 (f64- 0.0 drop) 0.0 0.0 1.0))
+        ((not (le (abs-f i) 1e12))
+         (make-quad4 (f64/ -1.0 0.0) (f64/ -1.0 0.0) 0.0 0.0))
+        (t
+         (let* ((il (f64-vec-ref ud base)) (i0 (f64-vec-ref ud (fx+ base 1)))
+                (rs (f64-vec-ref ud (fx+ base 2))) (a (f64-vec-ref ud (fx+ base 4)))
+                (ga (f64-vec-ref ud (fx+ base 5))) (l0 (f64-vec-ref ud (fx+ base 6)))
+                (li0 (f64-vec-ref ud (fx+ base 7))) (d (f64- il i))
+                (x (if (f64= ga 0.0)
+                     (cond ((le d (f64- 0.0 i0)) (f64/ -1.0 0.0))
+                       ((f64< (abs-f d) (f64* 0.5 i0)) (let ((v (q/log1p (f64/ d i0)))) v))
+                       (t (f64- (m/log (f64+ d i0)) li0)))
+                     (let* ((x0 (exp-linear (f64/ (f64+ d i0) ga) l0)))
+                       (if (f64> x0 700.0)
+                         (let* ((e (m/exp (f64+ li0 x0))) (res (f64- (f64- d (f64- e i0)) (f64* ga x0))))
+                           (f64+ x0 (f64/ res (f64+ ga e))))
+                         (let* ((u (m/exp x0)) (loss (if (f64< (abs-f x0) 0.01) (expm1-poly x0) (f64- u 1.0)))
+                                (res (f64- (f64- d (f64* i0 loss)) (f64* ga x0))))
+                           (f64+ x0 (f64/ res (f64+ ga (f64* i0 u))))))))))
+           (if (not (finite? x))
+             (make-quad4 (f64/ -1.0 0.0) (f64/ -1.0 0.0) 0.0 0.0)
+             (let* ((exp0 (diode-exp-u i0 li0 x)) (den (f64+ ga exp0))
+                    (v (f64- (f64* a x) (f64* rs i)))
+                    (dv (f64- (f64/ (f64- 0.0 a) den) rs))
+                    (d2v (f64/ (f64* (f64- 0.0 a) exp0) (f64* den (f64* den den)))))
+               (if (and (finite? v) (finite? dv) (finite? d2v))
+                 (make-quad4 v dv d2v 1.0)
+                 (make-quad4 (f64/ -1.0 0.0) (f64/ -1.0 0.0) 0.0 0.0)))))))))
+
+  ;; Sums 2-group (v, dv, d2v) in original cell order for safeguarded Newton on string peaks.
+  (def- sum-curve2-d2 ((umap i64-vec) (j i64) (n i64) (v0 f64) (d0 f64) (q0 f64)
+                      (v1 f64) (d1 f64) (q1 f64) (v f64) (dv f64) (d2v f64)) -> Tri3
+    (cond
+      ((fx= j n) (make-tri3 (f64- v 0.0) (f64- dv 0.0) (f64- d2v 0.0)))
+      ((fx= (i64-vec-ref umap j) 0)
+       (sum-curve2-d2 umap (fx+ j 1) n v0 d0 q0 v1 d1 q1 (f64+ v v0) (f64+ dv d0) (f64+ d2v q0)))
+      (t
+       (sum-curve2-d2 umap (fx+ j 1) n v0 d0 q0 v1 d1 q1 (f64+ v v1) (f64+ dv d1) (f64+ d2v q1)))))
+
+  ;; Evaluates (P'(i), P''(i), ok) for 1- or 2-group strings (and general fallback) with zero extra exp/log calls.
+  (def- string-deriv2 ((p Prepared) (i f64)) -> Tri3
+    (let* ((uc (prepared-ucount p)) (ud (prepared-udata p)) (umap (prepared-umap p)) (n (i64-vec-len umap)))
+      (cond
+        ((fx= uc 1)
+         (let ((r0 (cell-vslope2 ud 0 i)))
+           (if (f64= (quad4-d r0) 0.0) (make-tri3 0.0 0.0 0.0)
+             (let* ((t0 (sum-curve2-d2 umap 0 n (quad4-a r0) (quad4-b r0) (quad4-c r0) 0.0 0.0 0.0 0.0 0.0 0.0))
+                    (v (tri3-a t0)) (dv (tri3-b t0)) (d2v (tri3-c t0)))
+               (make-tri3 (f64+ v (f64* i dv)) (f64+ (f64* 2.0 dv) (f64* i d2v)) 1.0)))))
+        ((fx= uc 2)
+         (let ((r0 (cell-vslope2 ud 0 i)) (r1 (cell-vslope2 ud 10 i)))
+           (if (or (f64= (quad4-d r0) 0.0) (f64= (quad4-d r1) 0.0)) (make-tri3 0.0 0.0 0.0)
+             (let* ((t0 (sum-curve2-d2 umap 0 n (quad4-a r0) (quad4-b r0) (quad4-c r0)
+                          (quad4-a r1) (quad4-b r1) (quad4-c r1) 0.0 0.0 0.0))
+                    (v (tri3-a t0)) (dv (tri3-b t0)) (d2v (tri3-c t0)))
+               (make-tri3 (f64+ v (f64* i dv)) (f64+ (f64* 2.0 dv) (f64* i d2v)) 1.0)))))
+        (t (make-tri3 0.0 0.0 0.0)))))
+
+  ;; Safeguarded analytic Newton on strictly concave P(I), returning tight certified bracket (l, h) inside (lo, hi).
+  (def- string-newton ((p Prepared) (l f64) (h f64) (x f64) (k i64)) -> Pair2
+    (if (or (fx= k 0) (not (f64< l h))) (make-pair2 (f64- l 0.0) (f64- h 0.0))
+      (let* ((gd (string-deriv2 p x)) (g (tri3-a gd)) (dg (tri3-b gd)) (ok (tri3-c gd)))
+        (if (or (f64= ok 0.0) (not (finite? g)) (not (finite? dg)) (not (f64< dg 0.0)))
+          (make-pair2 (f64- l 0.0) (f64- h 0.0))
+          (let* ((l1 (if (f64> g 0.0) x l))
+                 (h1 (if (f64< g 0.0) x h))
+                 (step (f64/ g dg)) (nx (f64- x step))
+                 (ax (abs-f x)) (ref (if (f64> ax 1.0) ax 1.0)))
+            (cond
+              ((f64= g 0.0) (make-pair2 (f64- l1 0.0) (f64- h1 0.0)))
+              ((le (abs-f step) (f64* 1e-13 ref))
+               (let* ((eps (f64* 1e-12 ref)) (ab (f64- nx eps)) (bb (f64+ nx eps))
+                      (l2 (if (and (f64> ab l1) (f64< ab h1) (f64> (string-deriv p ab nil) 0.0)) ab l1))
+                      (h2 (if (and (f64> bb l2) (f64< bb h1) (f64< (string-deriv p bb nil) 0.0)) bb h1)))
+                 (make-pair2 (f64- l2 0.0) (f64- h2 0.0))))
+              (t (let ((nxt (if (and (f64> nx l1) (f64< nx h1)) nx (f64+ l1 (f64* 0.5 (f64- h1 l1))))))
+                   (string-newton p l1 h1 nxt (fx- k 1))))))))))
+
+  ;; Exact bisection tail on a string active-set interval (bit-identical to original string-root).
+  (def- string-root-loop ((p Prepared) (lo f64) (hi f64) (steps i64)) -> f64
     (let ((x (f64+ lo (f64* 0.5 (f64- hi lo)))))
       (cond
         ((or (fx= steps 0) (f64= x lo) (f64= x hi))
-         (bind ((v f64) (_ f64)) (curve (prepared-string p) (prepared-knees p) x nil 0 0.0 0.0)
-           (if (finite? v) x lo)))
-        ((f64> (string-deriv p x nil) 0.0) (string-root p x hi (fx- steps 1)))
-        (t (string-root p lo x (fx- steps 1))))))
+         (if (finite? (pair2-a (curve p x nil))) x lo))
+        ((f64> (string-deriv p x nil) 0.0) (string-root-loop p x hi (fx- steps 1)))
+        (t (string-root-loop p lo x (fx- steps 1))))))
+
+  ;; Finds the single stationary point on a string active-set interval via analytic Newton + certified dyadic fast-forward.
+  (def- string-root ((p Prepared) (lo f64) (hi f64) (glo f64) (ghi f64) (steps i64)) -> f64
+    (let ((span (f64- hi lo)))
+      (if (or (not (f64> span 1e-12)) (not (finite? span)) (not (finite? glo)) (not (finite? ghi)))
+        (string-root-loop p lo hi steps)
+        (let* ((x0 (f64- hi (f64* 0.15 span)))
+               (nw (string-newton p lo hi x0 10)) (ab (pair2-a nw)) (bb (pair2-b nw)))
+          (if (and (ge ab lo) (le bb hi) (f64< ab bb))
+            (let* ((br (ff-bisect lo hi ab bb steps)) (rem (f64->int (tri3-c br))))
+              (string-root-loop p (tri3-a br) (tri3-b br) (if (fixnump rem) rem steps)))
+            (string-root-loop p lo hi steps))))))
 
   ;; At a bypass kink the power derivative jumps upwards, so no interior peak is missed.
   (def- string-peaks ((p Prepared) (lo f64) (sc f64) (best f64-vec) (peaks (list f64-vec)))
     -> (pair f64-vec (list f64-vec))
     (if (not (f64< lo sc)) (cons best (reverse peaks))
-      (let ((hi (next-knee (prepared-knees p) 0 lo sc)))
-        (if (and (f64> (string-deriv p lo t) 0.0) (f64< (string-deriv p hi nil) 0.0))
-          (let ((i (string-root p lo hi 82)))
-            (bind ((v f64) (_ f64)) (curve (prepared-string p) (prepared-knees p) i nil 0 0.0 0.0)
-              (let ((x (point v i)))
-                (string-peaks p hi sc (if (f64> (f64-vec-ref x 2) (f64-vec-ref best 2)) x best) (cons x peaks)))))
+      (let* ((hi (next-knee (prepared-knees p) 0 lo sc))
+             (glo (string-deriv p lo t)))
+        (if (f64> glo 0.0)
+          (let ((ghi (string-deriv p hi nil)))
+            (if (f64< ghi 0.0)
+              (let* ((i (string-root p lo hi glo ghi 82))
+                     (v (pair2-a (curve p i nil)))
+                     (x (point v i)))
+                (string-peaks p hi sc (if (f64> (f64-vec-ref x 2) (f64-vec-ref best 2)) x best) (cons x peaks)))
+              (string-peaks p hi sc best peaks)))
           (string-peaks p hi sc best peaks)))))
 
   ;; Identical cells cannot hit any bypass knee before their common short circuit.
@@ -297,22 +564,21 @@
             ((r/Err e) (r/Err e)) ((r/Ok ss) (ready ss nil)))))))
 
   ;; Combines ideal-blocked string currents and one-sided derivatives in parallel.
-  (def- parallel ((xs (list Prepared)) (v f64) (right bool) (i f64) (di f64)) -> (values f64 f64)
-    (if (null xs) (values i di)
+  (def- parallel ((xs (list Prepared)) (v f64) (right bool) (i f64) (di f64)) -> Pair2
+    (if (null xs) (make-pair2 (f64- i 0.0) (f64- di 0.0))
       (let* ((p (car xs)) (oc (prepared-oc p)))
         (if (or (f64> v oc) (f64= oc 0.0) (and right (f64= v oc))) (parallel (cdr xs) v right i di)
-          (bind ((lx f64) (ix f64)) (current-ends p v)
-            (let ((s (prepared-string p)) (k (prepared-knees p)))
-              ;; Increasing array voltage approaches a bypass knee from the lower-current side.
-              (bind ((_ f64) (dv f64)) (curve s k (if right lx ix) (not right) 0 0.0 0.0)
-                (parallel (cdr xs) v right (f64+ i ix) (f64+ di (if (f64< dv 0.0) (f64/ 1.0 dv) 0.0))))))))))
+          (let* ((ce (current-ends p v)) (lx (pair2-a ce)) (ix (pair2-b ce))
+                 ;; Increasing array voltage approaches a bypass knee from the lower-current side.
+                 (dv (pair2-b (curve p (if right lx ix) (not right)))))
+            (parallel (cdr xs) v right (f64+ i ix) (f64+ di (if (f64< dv 0.0) (f64/ 1.0 dv) 0.0))))))))
 
   ;; Evaluates the array I(V) by summing separately inverted unequal string curves.
   (def (pv-array-current a b) ((raw a) (v f64) (lim b)) -> (r/Result f64 str)
     (if (not (and (ge v 0.0) (le v 1e15))) (r/Err "pv: invalid array voltage")
       (match (array-ready raw lim nil)
         ((r/Err e) (r/Err e))
-        ((r/Ok xs) (bind ((i f64) (_ f64)) (parallel xs v t 0.0 0.0) (r/Ok i))))))
+        ((r/Ok xs) (r/Ok (pair2-a (parallel xs v t 0.0 0.0)))))))
 
   ;; Maps each positive bypass-breakpoint voltage into the array voltage domain.
   (def- voltage-knees ((p Prepared) (j i64) (acc (list f64))) -> (list f64)
@@ -320,7 +586,7 @@
       (if (fx= j (len ks)) acc
         (let ((k (f64-vec-ref ks j)))
           (if (f64> k 0.0)
-            (bind ((v f64) (_ f64)) (curve (prepared-string p) ks k t 0 0.0 0.0)
+            (let ((v (pair2-a (curve p k t))))
               (voltage-knees p (fx+ j 1) (if (f64> v 0.0) (cons v acc) acc)))
             (voltage-knees p (fx+ j 1) acc))))))
 
@@ -339,16 +605,16 @@
   (def- array-root ((xs (list Prepared)) (lo f64) (hi f64) (steps i64)) -> f64
     (let ((v (f64+ lo (f64* 0.5 (f64- hi lo)))))
       (if (or (fx= steps 0) (f64= v lo) (f64= v hi)) v
-        (bind ((i f64) (di f64)) (parallel xs v t 0.0 0.0)
+        (let* ((pr (parallel xs v t 0.0 0.0)) (i (pair2-a pr)) (di (pair2-b pr)))
           (if (f64> (f64+ i (f64* v di)) 0.0) (array-root xs v hi (fx- steps 1)) (array-root xs lo v (fx- steps 1)))))))
 
   ;; Maximizes on every closed active-set interval, including either endpoint.
   (def- array-peaks ((ps (list Prepared)) (ks (list f64)) (lo f64) (oc f64) (best f64-vec)) -> f64-vec
     (if (not (f64< lo oc)) best
-      (let* ((hi (next-voltage ks lo oc)) (v (array-root ps lo hi 74)))
-        (bind ((i f64) (_ f64)) (parallel ps v t 0.0 0.0)
-          (let ((p (point v i)))
-            (array-peaks ps ks hi oc (if (f64> (f64-vec-ref p 2) (f64-vec-ref best 2)) p best)))))))
+      (let* ((hi (next-voltage ks lo oc)) (v (array-root ps lo hi 74))
+             (i (pair2-a (parallel ps v t 0.0 0.0)))
+             (p (point v i)))
+        (array-peaks ps ks hi oc (if (f64> (f64-vec-ref p 2) (f64-vec-ref best 2)) p best)))))
 
   ;; Counts a homogeneous set of parallel strings, or returns zero for mismatch.
   (def- matching-strings ((ps (list Prepared)) (s PvString) (n i64)) -> i64
@@ -357,7 +623,7 @@
   ;; Computes the global summary for pieces shared by unequal strings.
   (def- array-report ((ps (list Prepared))) -> (r/Result f64-vec str)
     (bind ((oc f64) (ks (list f64))) (array-knots ps 0.0 nil)
-      (bind ((sc f64) (_ f64)) (parallel ps 0.0 t 0.0 0.0)
+      (let ((sc (pair2-a (parallel ps 0.0 t 0.0 0.0))))
         (checked-array (summary (array-peaks ps ks 0.0 oc (point 0.0 0.0)) oc sc)))))
 
   ;; Finds the global positive-quadrant MPP and both endpoints for parallel unequal strings.
