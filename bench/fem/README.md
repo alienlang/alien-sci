@@ -10,11 +10,9 @@ The runner requires `taskset`, `timeout`, `uptime`, a C compiler with sanitizer 
 
 All arms build the mesh and the linear system and run Jacobi PCG. Time is measured inside each process after one untimed warmup, including the grid, matrix and solve but excluding startup, compilation and checksum calculation. Arms rotate order between rounds and run on one pinned CPU. The C arm must pass ASan, UBSan and LSan before measurement.
 
-| Workload | Problem |
-|---|---|
-| `poisson` | Unit source on a 120×120 unit-square grid (28,800 triangles, 14,641 scalar DOFs), all four sides fixed to zero. |
-| `elastic` | Plane-stress cantilever on an 80×20 grid over `[0,8] × [-0.5,0.5]` (3,200 triangles, 3,402 displacement DOFs), left clamp and unit downward parabolic traction on the right. Includes cell stress recovery. |
-| `heat` | 50 consistent-mass Crank-Nicolson steps, `dt=0.001`, on a 60×60 unit-square grid. Zero source and boundary data, initial field `x(1-x)y(1-y)`. |
+- **`poisson`:** Unit source on a 120×120 unit-square grid (28,800 triangles, 14,641 scalar DOFs), all four sides fixed to zero.
+- **`elastic`:** Plane-stress cantilever on an 80×20 grid over `[0,8] × [-0.5,0.5]` (3,200 triangles, 3,402 displacement DOFs), left clamp and unit downward parabolic traction on the right. Includes cell stress recovery.
+- **`heat`:** 50 consistent-mass Crank-Nicolson steps, `dt=0.001`, on a 60×60 unit-square grid. Zero source and boundary data, initial field `x(1-x)y(1-y)`.
 
 Every arm uses the same diagonalized rectangular cells, P1 trial space, and zero-value symmetric elimination. The C, Rust and Go arms and Node exploit the structured grid to build CSR directly; NumPy uses vectorized fixed-width sparse rows. These references integrate the constant-coefficient P1 element forms analytically. Alien uses its general validated mesh and COO path with factored P1 diffusion quadrature and exact P1 mass and elastic stiffness. This is a comparison of complete implementations, not a language-only comparison of identical kernels.
 

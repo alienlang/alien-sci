@@ -7,19 +7,17 @@ exactly on every instance, and the timings compare implementations of one algori
 heuristics. Instances come from the deterministic generators of [`sat_gen`](../../lib/sat_gen.aln), so the
 repository holds no CNF fixtures.
 
-| File | Role |
-| --- | --- |
-| [`run.aln`](run.aln) | Benchmark runner: builds the entrants, certifies every answer, then times interleaved pinned rounds |
-| [`differential.aln`](differential.aln) | Soundness driver: compiler configurations, the C comparator, the legacy API and a baseline revision |
-| [`sat_alien.aln`](sat_alien.aln) | Alien entrant (`sat/sat-solve-flat`); `check` self-certifies, `drat PROOF` checks another solver's proof |
-| [`sat_legacy.aln`](sat_legacy.aln) | Legacy-API entrant (`sat-solve-opts`), buildable against older revisions of `lib/sat.aln` |
-| [`diff_cases.aln`](diff_cases.aln), [`diff_legacy.aln`](diff_legacy.aln) | Per-configuration case runners of the differential |
-| [`fuzz.aln`](fuzz.aln) | Hostile DIMACS/DRAT fuzzer |
-| [`cdcl.c`](cdcl.c), [`cdcl.rs`](cdcl.rs), [`cdcl.go`](cdcl.go), [`cdcl.js`](cdcl.js), [`cdcl.py`](cdcl.py) | CDCL comparators implementing the specification below |
-| [`dlx.c`](dlx.c), [`dlx.rs`](dlx.rs), [`dlx.go`](dlx.go), [`dlx.js`](dlx.js), [`dlx.py`](dlx.py) | Algorithm X comparators using the same packed links and column order |
-| [`dlx_alien.aln`](dlx_alien.aln) | Alien exact-cover entrant and shared fixture generator |
-| [`maxsat_alien.aln`](maxsat_alien.aln) | Alien weighted solver entrant with an exhaustive, untimed oracle |
-| [`results.json`](results.json) | Recorded times, exact transcript hashes, sanitizer checks, and run metadata |
+- **[`run.aln`](run.aln):** Benchmark runner: builds the entrants, certifies every answer, then times interleaved pinned rounds
+- **[`differential.aln`](differential.aln):** Soundness driver: compiler configurations, the C comparator, the legacy API and a baseline revision
+- **[`sat_alien.aln`](sat_alien.aln):** Alien entrant (`sat/sat-solve-flat`); `check` self-certifies, `drat PROOF` checks another solver's proof
+- **[`sat_legacy.aln`](sat_legacy.aln):** Legacy-API entrant (`sat-solve-opts`), buildable against older revisions of `lib/sat.aln`
+- **[`diff_cases.aln`](diff_cases.aln), [`diff_legacy.aln`](diff_legacy.aln):** Per-configuration case runners of the differential
+- **[`fuzz.aln`](fuzz.aln):** Hostile DIMACS/DRAT fuzzer
+- **[`cdcl.c`](cdcl.c), [`cdcl.rs`](cdcl.rs), [`cdcl.go`](cdcl.go), [`cdcl.js`](cdcl.js), [`cdcl.py`](cdcl.py):** CDCL comparators implementing the specification below
+- **[`dlx.c`](dlx.c), [`dlx.rs`](dlx.rs), [`dlx.go`](dlx.go), [`dlx.js`](dlx.js), [`dlx.py`](dlx.py):** Algorithm X comparators using the same packed links and column order
+- **[`dlx_alien.aln`](dlx_alien.aln):** Alien exact-cover entrant and shared fixture generator
+- **[`maxsat_alien.aln`](maxsat_alien.aln):** Alien weighted solver entrant with an exhaustive, untimed oracle
+- **[`results.json`](results.json):** Recorded times, exact transcript hashes, sanitizer checks, and run metadata
 
 ## Running
 
@@ -44,14 +42,24 @@ build suffixes) and uptime before and after the run.
 From [`results.json`](results.json), in milliseconds. CDCL sums the per-instance medians for 41 cases;
 DLX reports the median batch time for one 12-Queens count and 50 Sudoku counts.
 
-| Entrant | CDCL (ms) | DLX (ms) |
-| --- | ---: | ---: |
-| Alien | 173.50 | 187.86 |
-| C `-O3` | 98.99 | 96.97 |
-| Rust | 114.42 | 109.41 |
-| Go | 129.82 | 98.74 |
-| Node.js | 258.74 | 342.62 |
-| Python | 2,382.86 | 7,613.06 |
+- **Alien:**
+  - **CDCL (ms):** 173.50
+  - **DLX (ms):** 187.86
+- **C `-O3`:**
+  - **CDCL (ms):** 98.99
+  - **DLX (ms):** 96.97
+- **Rust:**
+  - **CDCL (ms):** 114.42
+  - **DLX (ms):** 109.41
+- **Go:**
+  - **CDCL (ms):** 129.82
+  - **DLX (ms):** 98.74
+- **Node.js:**
+  - **CDCL (ms):** 258.74
+  - **DLX (ms):** 342.62
+- **Python:**
+  - **CDCL (ms):** 2,382.86
+  - **DLX (ms):** 7,613.06
 
 All six entrants matched the CDCL and DLX answer transcripts. The Alien-only weighted MaxSAT batch took
 58.21 ms and matched all 30 exhaustive optima.
@@ -149,38 +157,304 @@ line with the counters and `parse_ns`/`solve_ns`, and for SAT one `v ... 0` mode
 are median solve milliseconds over 5 interleaved rounds (Python: one run, 120 s timeout). `Alien origin/main` is
 the previous engine through the legacy API: `unknown` means it stopped at its conflict, decision or work limits.
 
-| Instance | Result | Conflicts | Propagations | C -O3 | Go | Node.js | Python | Alien origin/main | Alien | Alien/C |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| rand3-n200-m852-s1 | UNSAT | 16,239 | 623,080 | 152.3 | 196.3 | 471.1 | 6,052.8 | unknown | 338.6 | 2.22x |
-| rand3-n200-m852-s2 | SAT | 6,733 | 262,232 | 58.4 | 81.2 | 210.3 | 2,246.6 | 95.0 | 121.9 | 2.09x |
-| rand3-n225-m959-s2 | UNSAT | 22,133 | 928,205 | 230.9 | 303.5 | 560.1 | 9,805.5 | unknown | 498.3 | 2.16x |
-| rand3-n225-m959-s3 | SAT | 12,044 | 500,743 | 123.9 | 163.8 | 328.6 | 4,898.2 | 120.0 | 268.8 | 2.17x |
-| rand3-n250-m1065-s3 | UNSAT | 47,474 | 2,099,657 | 628.8 | 810.5 | 1,296.0 | 27,197.1 | unknown | 1,341.6 | 2.13x |
-| rand3-n250-m1065-s4 | SAT | 73,901 | 3,180,813 | 1,093.0 | 1,439.6 | 1,871.0 | 51,407.5 | unknown | 2,351.9 | 2.15x |
-| php-7 | UNSAT | 3,844 | 48,424 | 41.2 | 57.3 | 164.9 | 1,600.8 | unknown | 100.7 | 2.44x |
-| php-8 | UNSAT | 23,032 | 296,256 | 382.8 | 492.0 | 710.1 | 15,840.9 | unknown | 875.8 | 2.29x |
-| php-9 | UNSAT | 124,337 | 1,620,302 | 3,343.6 | 4,323.3 | 5,344.3 | timeout | unknown | 7,681.0 | 2.30x |
-| tseitin-n30-s1 | UNSAT | 114,971 | 946,909 | 429.2 | 547.6 | 882.0 | 26,340.1 | unknown | 985.7 | 2.30x |
-| mchess-10 | UNSAT | 8,015 | 215,803 | 59.9 | 74.6 | 215.7 | 2,828.2 | 1,556.1 | 128.5 | 2.15x |
-| mchess-12 | UNSAT | 63,338 | 1,673,166 | 621.7 | 810.6 | 1,100.6 | 31,918.1 | unknown | 1,348.8 | 2.17x |
-| ramsey-3-4-n9 | UNSAT | 10,916 | 118,513 | 75.8 | 100.7 | 277.9 | 2,654.3 | unknown | 174.0 | 2.30x |
-| ramsey-4-4-n17 | SAT | 3,503 | 46,085 | 22.2 | 27.9 | 148.5 | 832.4 | 15.9 | 48.3 | 2.17x |
-| sudoku16-c50-s1 | SAT | 2 | 4,145 | 8.9 | 6.4 | 68.3 | 207.1 | unknown | 12.0 | 1.36x |
-| queens-32 | SAT | 130 | 5,779 | 2.5 | 3.6 | 76.8 | 170.1 | 35.6 | 8.0 | 3.15x |
-| queens-48 | SAT | 165 | 12,222 | 16.0 | 10.0 | 111.7 | 419.8 | unknown | 25.0 | 1.56x |
-| color3-n500-m1200-s1 | SAT | 13,807 | 3,203,928 | 407.5 | 477.0 | 833.6 | 21,887.3 | unknown | 787.8 | 1.93x |
-| color3-n600-m1440-s2 | SAT | 34,423 | 8,962,178 | 1,233.9 | 1,514.2 | 2,117.4 | 61,939.0 | unknown | 2,442.0 | 1.98x |
-| mulmiter-6 | UNSAT | 11,941 | 1,517,135 | 204.8 | 249.0 | 460.0 | 8,881.5 | unknown | 422.1 | 2.06x |
-| mulmiter-7 | UNSAT | 60,225 | 9,867,935 | 1,446.6 | 1,705.8 | 2,291.6 | 56,269.5 | unknown | 2,812.4 | 1.94x |
+- **rand3-n200-m852-s1:**
+  - **Result:** UNSAT
+  - **Conflicts:** 16,239
+  - **Propagations:** 623,080
+  - **C -O3:** 152.3
+  - **Go:** 196.3
+  - **Node.js:** 471.1
+  - **Python:** 6,052.8
+  - **Alien origin/main:** unknown
+  - **Alien:** 338.6
+  - **Alien/C:** 2.22x
+- **rand3-n200-m852-s2:**
+  - **Result:** SAT
+  - **Conflicts:** 6,733
+  - **Propagations:** 262,232
+  - **C -O3:** 58.4
+  - **Go:** 81.2
+  - **Node.js:** 210.3
+  - **Python:** 2,246.6
+  - **Alien origin/main:** 95.0
+  - **Alien:** 121.9
+  - **Alien/C:** 2.09x
+- **rand3-n225-m959-s2:**
+  - **Result:** UNSAT
+  - **Conflicts:** 22,133
+  - **Propagations:** 928,205
+  - **C -O3:** 230.9
+  - **Go:** 303.5
+  - **Node.js:** 560.1
+  - **Python:** 9,805.5
+  - **Alien origin/main:** unknown
+  - **Alien:** 498.3
+  - **Alien/C:** 2.16x
+- **rand3-n225-m959-s3:**
+  - **Result:** SAT
+  - **Conflicts:** 12,044
+  - **Propagations:** 500,743
+  - **C -O3:** 123.9
+  - **Go:** 163.8
+  - **Node.js:** 328.6
+  - **Python:** 4,898.2
+  - **Alien origin/main:** 120.0
+  - **Alien:** 268.8
+  - **Alien/C:** 2.17x
+- **rand3-n250-m1065-s3:**
+  - **Result:** UNSAT
+  - **Conflicts:** 47,474
+  - **Propagations:** 2,099,657
+  - **C -O3:** 628.8
+  - **Go:** 810.5
+  - **Node.js:** 1,296.0
+  - **Python:** 27,197.1
+  - **Alien origin/main:** unknown
+  - **Alien:** 1,341.6
+  - **Alien/C:** 2.13x
+- **rand3-n250-m1065-s4:**
+  - **Result:** SAT
+  - **Conflicts:** 73,901
+  - **Propagations:** 3,180,813
+  - **C -O3:** 1,093.0
+  - **Go:** 1,439.6
+  - **Node.js:** 1,871.0
+  - **Python:** 51,407.5
+  - **Alien origin/main:** unknown
+  - **Alien:** 2,351.9
+  - **Alien/C:** 2.15x
+- **php-7:**
+  - **Result:** UNSAT
+  - **Conflicts:** 3,844
+  - **Propagations:** 48,424
+  - **C -O3:** 41.2
+  - **Go:** 57.3
+  - **Node.js:** 164.9
+  - **Python:** 1,600.8
+  - **Alien origin/main:** unknown
+  - **Alien:** 100.7
+  - **Alien/C:** 2.44x
+- **php-8:**
+  - **Result:** UNSAT
+  - **Conflicts:** 23,032
+  - **Propagations:** 296,256
+  - **C -O3:** 382.8
+  - **Go:** 492.0
+  - **Node.js:** 710.1
+  - **Python:** 15,840.9
+  - **Alien origin/main:** unknown
+  - **Alien:** 875.8
+  - **Alien/C:** 2.29x
+- **php-9:**
+  - **Result:** UNSAT
+  - **Conflicts:** 124,337
+  - **Propagations:** 1,620,302
+  - **C -O3:** 3,343.6
+  - **Go:** 4,323.3
+  - **Node.js:** 5,344.3
+  - **Python:** timeout
+  - **Alien origin/main:** unknown
+  - **Alien:** 7,681.0
+  - **Alien/C:** 2.30x
+- **tseitin-n30-s1:**
+  - **Result:** UNSAT
+  - **Conflicts:** 114,971
+  - **Propagations:** 946,909
+  - **C -O3:** 429.2
+  - **Go:** 547.6
+  - **Node.js:** 882.0
+  - **Python:** 26,340.1
+  - **Alien origin/main:** unknown
+  - **Alien:** 985.7
+  - **Alien/C:** 2.30x
+- **mchess-10:**
+  - **Result:** UNSAT
+  - **Conflicts:** 8,015
+  - **Propagations:** 215,803
+  - **C -O3:** 59.9
+  - **Go:** 74.6
+  - **Node.js:** 215.7
+  - **Python:** 2,828.2
+  - **Alien origin/main:** 1,556.1
+  - **Alien:** 128.5
+  - **Alien/C:** 2.15x
+- **mchess-12:**
+  - **Result:** UNSAT
+  - **Conflicts:** 63,338
+  - **Propagations:** 1,673,166
+  - **C -O3:** 621.7
+  - **Go:** 810.6
+  - **Node.js:** 1,100.6
+  - **Python:** 31,918.1
+  - **Alien origin/main:** unknown
+  - **Alien:** 1,348.8
+  - **Alien/C:** 2.17x
+- **ramsey-3-4-n9:**
+  - **Result:** UNSAT
+  - **Conflicts:** 10,916
+  - **Propagations:** 118,513
+  - **C -O3:** 75.8
+  - **Go:** 100.7
+  - **Node.js:** 277.9
+  - **Python:** 2,654.3
+  - **Alien origin/main:** unknown
+  - **Alien:** 174.0
+  - **Alien/C:** 2.30x
+- **ramsey-4-4-n17:**
+  - **Result:** SAT
+  - **Conflicts:** 3,503
+  - **Propagations:** 46,085
+  - **C -O3:** 22.2
+  - **Go:** 27.9
+  - **Node.js:** 148.5
+  - **Python:** 832.4
+  - **Alien origin/main:** 15.9
+  - **Alien:** 48.3
+  - **Alien/C:** 2.17x
+- **sudoku16-c50-s1:**
+  - **Result:** SAT
+  - **Conflicts:** 2
+  - **Propagations:** 4,145
+  - **C -O3:** 8.9
+  - **Go:** 6.4
+  - **Node.js:** 68.3
+  - **Python:** 207.1
+  - **Alien origin/main:** unknown
+  - **Alien:** 12.0
+  - **Alien/C:** 1.36x
+- **queens-32:**
+  - **Result:** SAT
+  - **Conflicts:** 130
+  - **Propagations:** 5,779
+  - **C -O3:** 2.5
+  - **Go:** 3.6
+  - **Node.js:** 76.8
+  - **Python:** 170.1
+  - **Alien origin/main:** 35.6
+  - **Alien:** 8.0
+  - **Alien/C:** 3.15x
+- **queens-48:**
+  - **Result:** SAT
+  - **Conflicts:** 165
+  - **Propagations:** 12,222
+  - **C -O3:** 16.0
+  - **Go:** 10.0
+  - **Node.js:** 111.7
+  - **Python:** 419.8
+  - **Alien origin/main:** unknown
+  - **Alien:** 25.0
+  - **Alien/C:** 1.56x
+- **color3-n500-m1200-s1:**
+  - **Result:** SAT
+  - **Conflicts:** 13,807
+  - **Propagations:** 3,203,928
+  - **C -O3:** 407.5
+  - **Go:** 477.0
+  - **Node.js:** 833.6
+  - **Python:** 21,887.3
+  - **Alien origin/main:** unknown
+  - **Alien:** 787.8
+  - **Alien/C:** 1.93x
+- **color3-n600-m1440-s2:**
+  - **Result:** SAT
+  - **Conflicts:** 34,423
+  - **Propagations:** 8,962,178
+  - **C -O3:** 1,233.9
+  - **Go:** 1,514.2
+  - **Node.js:** 2,117.4
+  - **Python:** 61,939.0
+  - **Alien origin/main:** unknown
+  - **Alien:** 2,442.0
+  - **Alien/C:** 1.98x
+- **mulmiter-6:**
+  - **Result:** UNSAT
+  - **Conflicts:** 11,941
+  - **Propagations:** 1,517,135
+  - **C -O3:** 204.8
+  - **Go:** 249.0
+  - **Node.js:** 460.0
+  - **Python:** 8,881.5
+  - **Alien origin/main:** unknown
+  - **Alien:** 422.1
+  - **Alien/C:** 2.06x
+- **mulmiter-7:**
+  - **Result:** UNSAT
+  - **Conflicts:** 60,225
+  - **Propagations:** 9,867,935
+  - **C -O3:** 1,446.6
+  - **Go:** 1,705.8
+  - **Node.js:** 2,291.6
+  - **Python:** 56,269.5
+  - **Alien origin/main:** unknown
+  - **Alien:** 2,812.4
+  - **Alien/C:** 1.94x
 
-| Entrant | Done | Solve s | Wall s | CPU s | Peak RSS MiB | ALLOC MiB | Mprops/s | Kconflicts/s | Total vs C | Median vs C |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| C -O3 | 21/21 | 10.58 | 11.35 | 10.53 | 4.5 | n/a | 3.41 | 61.5 | 1.00x | 1.00x |
-| Go | 21/21 | 13.39 | 14.42 | 13.38 | 10.5 | n/a | 2.70 | 48.6 | 1.27x | 1.29x |
-| Node.js | 21/21 | 19.54 | 23.30 | 21.93 | 77.3 | n/a | 1.85 | 33.3 | 1.85x | 2.42x |
-| Python | 20/21 | 333.40 | 336.91 | 333.18 | 57.1 | n/a | 0.10 | 1.6 | 46.05x | 41.92x |
-| Alien origin/main | 5/21 | 1.82 | 2.29 | 2.03 | 28.8 | 30.4 | - | - | 6.83x | 1.62x |
-| Alien | 21/21 | 22.77 | 23.87 | 22.95 | 69.0 | 335.0 | 1.59 | 28.6 | 2.15x | 2.16x |
+- **C -O3:**
+  - **Done:** 21/21
+  - **Solve s:** 10.58
+  - **Wall s:** 11.35
+  - **CPU s:** 10.53
+  - **Peak RSS MiB:** 4.5
+  - **ALLOC MiB:** n/a
+  - **Mprops/s:** 3.41
+  - **Kconflicts/s:** 61.5
+  - **Total vs C:** 1.00x
+  - **Median vs C:** 1.00x
+- **Go:**
+  - **Done:** 21/21
+  - **Solve s:** 13.39
+  - **Wall s:** 14.42
+  - **CPU s:** 13.38
+  - **Peak RSS MiB:** 10.5
+  - **ALLOC MiB:** n/a
+  - **Mprops/s:** 2.70
+  - **Kconflicts/s:** 48.6
+  - **Total vs C:** 1.27x
+  - **Median vs C:** 1.29x
+- **Node.js:**
+  - **Done:** 21/21
+  - **Solve s:** 19.54
+  - **Wall s:** 23.30
+  - **CPU s:** 21.93
+  - **Peak RSS MiB:** 77.3
+  - **ALLOC MiB:** n/a
+  - **Mprops/s:** 1.85
+  - **Kconflicts/s:** 33.3
+  - **Total vs C:** 1.85x
+  - **Median vs C:** 2.42x
+- **Python:**
+  - **Done:** 20/21
+  - **Solve s:** 333.40
+  - **Wall s:** 336.91
+  - **CPU s:** 333.18
+  - **Peak RSS MiB:** 57.1
+  - **ALLOC MiB:** n/a
+  - **Mprops/s:** 0.10
+  - **Kconflicts/s:** 1.6
+  - **Total vs C:** 46.05x
+  - **Median vs C:** 41.92x
+- **Alien origin/main:**
+  - **Done:** 5/21
+  - **Solve s:** 1.82
+  - **Wall s:** 2.29
+  - **CPU s:** 2.03
+  - **Peak RSS MiB:** 28.8
+  - **ALLOC MiB:** 30.4
+  - **Mprops/s:** -
+  - **Kconflicts/s:** -
+  - **Total vs C:** 6.83x
+  - **Median vs C:** 1.62x
+- **Alien:**
+  - **Done:** 21/21
+  - **Solve s:** 22.77
+  - **Wall s:** 23.87
+  - **CPU s:** 22.95
+  - **Peak RSS MiB:** 69.0
+  - **ALLOC MiB:** 335.0
+  - **Mprops/s:** 1.59
+  - **Kconflicts/s:** 28.6
+  - **Total vs C:** 2.15x
+  - **Median vs C:** 2.16x
 
 Every row above was certified before timing (SAT models re-evaluated, UNSAT DRAT proofs replayed) and every
 timed entrant reported identical counters (the previous engine runs a different search, so it has no throughput
