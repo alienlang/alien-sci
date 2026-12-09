@@ -20,11 +20,33 @@ Optional environment overrides: `ALIEN_CC`, `ALIEN_SANITIZER_CC`, `ALIEN_RUSTC_B
 
 Recorded across 5 interleaved rotated rounds x 3 inner reps with CPU pinning (`taskset -c 2` for 1c, `taskset -c 8-15` for 8c; Go runs with `GOMAXPROCS=1` for 1c and `GOMAXPROCS=8` for 8c). The C baseline is additionally verified clean under `-fsanitize=address,undefined` (ASan + UBSan + LSan) across all four workloads.
 
-| Workload (median ms) | Alien (`-O2`) | C (`-O3 native`) | Rust (`-O3 native`) | Go (`v3`) | Node (V8) | Python/NumPy |
-|---|---|---|---|---|---|---|
-| `sv_qft18` (18q SV, 1c) | 60.60 | 19.15 | 23.69 | 25.11 | 35.00 | 109.20 |
-| `sv_qft18_8c` (18q SV, 8c) | 19.03 | 10.76 | 12.73 | 9.42 | n/a | n/a |
-| `stab_512` (512q CHP, 1c) | 10.42 | 3.28 | 3.65 | 5.00 | 8.38 | 98.12 |
-| `dm_noisy6` (6q noisy DM, 1c) | 8.68 | 2.95 | 4.60 | 5.70 | 7.40 | 48.45 |
+- **`sv_qft18` (18q SV, 1c):**
+  - **Alien (`-O2`):** 60.60
+  - **C (`-O3 native`):** 19.15
+  - **Rust (`-O3 native`):** 23.69
+  - **Go (`v3`):** 25.11
+  - **Node (V8):** 35.00
+  - **Python/NumPy:** 109.20
+- **`sv_qft18_8c` (18q SV, 8c):**
+  - **Alien (`-O2`):** 19.03
+  - **C (`-O3 native`):** 10.76
+  - **Rust (`-O3 native`):** 12.73
+  - **Go (`v3`):** 9.42
+  - **Node (V8):** n/a
+  - **Python/NumPy:** n/a
+- **`stab_512` (512q CHP, 1c):**
+  - **Alien (`-O2`):** 10.42
+  - **C (`-O3 native`):** 3.28
+  - **Rust (`-O3 native`):** 3.65
+  - **Go (`v3`):** 5.00
+  - **Node (V8):** 8.38
+  - **Python/NumPy:** 98.12
+- **`dm_noisy6` (6q noisy DM, 1c):**
+  - **Alien (`-O2`):** 8.68
+  - **C (`-O3 native`):** 2.95
+  - **Rust (`-O3 native`):** 4.60
+  - **Go (`v3`):** 5.70
+  - **Node (V8):** 7.40
+  - **Python/NumPy:** 48.45
 
 All 6 languages match on every quantized checksum (`QUANTUM_BENCH_OK`).

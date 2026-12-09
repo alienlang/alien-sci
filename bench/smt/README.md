@@ -8,11 +8,18 @@ PATH="$PWD/build:$PATH" ALIEN_SMT_CPU=0 ./bench/smt/run.aln
 
 Choose an idle logical CPU in your affinity mask in place of `0`. The runner uses `taskset`, `timeout`, `uptime`, and `sha256sum`. Tool overrides are `ALIEN_BIN`, `ALIEN_SMT_CC`, `ALIEN_SMT_SAN_CC`, `ALIEN_SMT_RUSTC`, `ALIEN_SMT_GO`, `ALIEN_SMT_NODE`, and `ALIEN_SMT_PYTHON`. Each arm is warmed once, then run in seven rotated rounds. Times are median process wall clock, including startup, input generation, and solving. The runner verifies every sample's exact SAT count and ordered decision checksum. It also runs all three C workloads under ASan, UBSan, and LSan outside timing.
 
-| Phase | Corpus | SAT | Ordered FNV-1a |
-|---|---|---:|---:|
-| `euf` | 50 instances, 400 terms each | 25 | 372840794 |
-| `lra` | 100 instances, 12 variables and 24 rows each | 50 | 2584034861 |
-| `combined` | 40 disjunctive scheduling instances | 31 | 1218699280 |
+- **`euf`:**
+  - **Corpus:** 50 instances, 400 terms each
+  - **SAT:** 25
+  - **Ordered FNV-1a:** 372840794
+- **`lra`:**
+  - **Corpus:** 100 instances, 12 variables and 24 rows each
+  - **SAT:** 50
+  - **Ordered FNV-1a:** 2584034861
+- **`combined`:**
+  - **Corpus:** 40 disjunctive scheduling instances
+  - **SAT:** 31
+  - **Ordered FNV-1a:** 1218699280
 
 ## Shared workloads and reference algorithms
 

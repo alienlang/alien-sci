@@ -8,12 +8,18 @@ PATH="$PWD/build:$PATH" ./bench/combopt/run.aln "$SCRATCH" "$CPU" 7
 
 The runner generates one fixture per workload and gives the same bytes to all five implementations. It pins each child to the same CPU, rotates the arm order, logs uptime, and checks the complete expected objective tuple on every run. The median is measured inside each process after reading and decoding the fixture. It includes solver workspace construction, validation and certificates where the implementation produces them. It excludes startup and fixture parsing; Node can still JIT inside the interval.
 
-| Workload | Input | Exact comparison |
-|---|---|---|
-| Dinic max flow | 5,000 vertices, 40,000 arcs; layered with parallel arcs | Maximum throughput |
-| Min-cost max flow | 1,000 vertices, 8,000 arcs; signed costs, no negative cycle | Maximum throughput and minimum cost |
-| Hungarian assignment | 500 × 500, signed integer costs | Minimum objective |
-| MILP | 20 binary programs: five each of set cover, facility location, multidimensional knapsack and bin packing | All 20 optimal objectives in fixture order |
+- **Dinic max flow:**
+  - **Input:** 5,000 vertices, 40,000 arcs; layered with parallel arcs
+  - **Exact comparison:** Maximum throughput
+- **Min-cost max flow:**
+  - **Input:** 1,000 vertices, 8,000 arcs; signed costs, no negative cycle
+  - **Exact comparison:** Maximum throughput and minimum cost
+- **Hungarian assignment:**
+  - **Input:** 500 × 500, signed integer costs
+  - **Exact comparison:** Minimum objective
+- **MILP:**
+  - **Input:** 20 binary programs: five each of set cover, facility location, multidimensional knapsack and bin packing
+  - **Exact comparison:** All 20 optimal objectives in fixture order
 
 The MILP references are intentionally specialized to binary variables. They use best-bound search and two-phase simplex but do not expose general MILP statuses or an incumbent certificate. The native solver also handles continuous coordinates and optional bounds. The flow benchmarks compare the unscaled Dinic and heap-based successive shortest path kernels, not initialization of a capacity-scaling run.
 
