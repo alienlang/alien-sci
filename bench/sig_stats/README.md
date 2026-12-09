@@ -8,11 +8,15 @@ PATH="$PWD/build:$PATH" ALIEN_BENCH_CPU=0 ./bench/sig_stats/run.aln
 
 The runner requires a C compiler, Rust, Go, Node, Python with NumPy, `taskset`, `uptime`, and the Alien tools. It discovers tools from `PATH`; `ALIEN_CC`, `ALIEN_SANITIZER_CC`, `ALIEN_RUSTC`, `ALIEN_GO`, `ALIEN_NODE_BIN`, `ALIEN_PYTHON_BIN`, and `ALIEN_BIN` can name specific binaries. It does not download code or modify the checkout. It skips with a diagnostic if a prerequisite is unavailable; an unavailable sanitizer toolchain is reported separately from a passed timing run.
 
-| Workload | Identical numerical specification | Pinned checksum |
-|---|---|---:|
-| Spectral | 7 length-1024 DPSS tapers at NW=4, followed by 127 complete length-1024 periodic Hann Welch frames, 50% overlap and constant detrending, from 65,536 samples | `1555104173` |
-| AR / analytic | Order-32 Burg and a Hilbert envelope on the same 65,536 signal samples | `1556180002` |
-| FastICA | Centering and SVD PCA whitening, deterministic DCT rows, exactly 25 symmetric `logcosh` iterations using polar decorrelation, then recovered sources and the original-coordinate unmixing matrix; 8,192 by 8 observations | `1664088` |
+- **Spectral:**
+  - **Identical numerical specification:** 7 length-1024 DPSS tapers at NW=4, followed by 127 complete length-1024 periodic Hann Welch frames, 50% overlap and constant detrending, from 65,536 samples
+  - **Pinned checksum:** `1555104173`
+- **AR / analytic:**
+  - **Identical numerical specification:** Order-32 Burg and a Hilbert envelope on the same 65,536 signal samples
+  - **Pinned checksum:** `1556180002`
+- **FastICA:**
+  - **Identical numerical specification:** Centering and SVD PCA whitening, deterministic DCT rows, exactly 25 symmetric `logcosh` iterations using polar decorrelation, then recovered sources and the original-coordinate unmixing matrix; 8,192 by 8 observations
+  - **Pinned checksum:** `1664088`
 
 Each arm generates the same input before timing. The timed interval includes workspace and plan setup, not compilation, fixture generation, process startup, output formatting, or checksum calculation. The runner pins all arms to one logical CPU, prints host load, and reports five-sample medians. V8 gets four untimed warm-up runs per process. C uses `-O3 -march=native -ffp-contract=off`; Rust uses `-C opt-level=3 -C target-cpu=native`; Go uses its normal optimizing build; Alien uses `-O2 --strict-types`; NumPy is restricted to one BLAS thread. C, Rust, and Go use fixed-size native arrays; Node and NumPy use typed managed arrays and Alien uses packed vectors. FFT planning, SIMD and SVD implementations differ: scalar native/Node use radix-2 FFT and one-sided Jacobi SVD; Alien uses its packed FFT kernels and thin QR/Jacobi SVD; NumPy uses its FFT and LAPACK. This compares implementations of the same estimator workloads, not the same instructions or allocation strategy.
 

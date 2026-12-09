@@ -22,11 +22,39 @@ Optional overrides: `ALIEN_BIN`, `ALIEN_CC` (defaults to `clang`, then `clang.pa
 
 Pinned CPUs `0` and `0-7`, 5 interleaved rotated rounds x best of 3 in-process iterations after warmup, on a 192-vCPU x86-64 host (load average 46.6 to 50.3). Compilers: `clang 23.1.3`, `rustc 1.99.1`, `go 1.27.3`, `Node v24.19.0`, `Python 3.12.16 / NumPy 2.5.5`. C baseline passed ASan+UBSan+LSan on all 3 workloads with zero leaks and zero undefined behavior. All values match [`results.json`](results.json) (median wall-clock time in milliseconds, lower is better):
 
-| Workload | Alien -O2 1c | C -O3 1c (`clang`) | Rust 1c | Go 1c | Node V8 | NumPy | Alien -O2 8c | C -O3 8c (`clang`) | Rust 8c | Go 8c |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| `sde4d` | 442.84 | 79.88 | 71.39 | 271.25 | 1340.15 | 1628.13 | 77.99 | 28.85 | 12.93 | 48.48 |
-| `ssa200` | 41.71 | 30.64 | 27.93 | 24.34 | 43.99 | 659.57 | n/a | n/a | n/a | n/a |
-| `oufpt` | 303.50 | 112.42 | 109.82 | 219.23 | 1040.33 | 1367.57 | 47.98 | 16.81 | 14.73 | 30.11 |
+- **`sde4d`:**
+  - **Alien -O2 1c:** 442.84
+  - **C -O3 1c (`clang`):** 79.88
+  - **Rust 1c:** 71.39
+  - **Go 1c:** 271.25
+  - **Node V8:** 1340.15
+  - **NumPy:** 1628.13
+  - **Alien -O2 8c:** 77.99
+  - **C -O3 8c (`clang`):** 28.85
+  - **Rust 8c:** 12.93
+  - **Go 8c:** 48.48
+- **`ssa200`:**
+  - **Alien -O2 1c:** 41.71
+  - **C -O3 1c (`clang`):** 30.64
+  - **Rust 1c:** 27.93
+  - **Go 1c:** 24.34
+  - **Node V8:** 43.99
+  - **NumPy:** 659.57
+  - **Alien -O2 8c:** n/a
+  - **C -O3 8c (`clang`):** n/a
+  - **Rust 8c:** n/a
+  - **Go 8c:** n/a
+- **`oufpt`:**
+  - **Alien -O2 1c:** 303.50
+  - **C -O3 1c (`clang`):** 112.42
+  - **Rust 1c:** 109.82
+  - **Go 1c:** 219.23
+  - **Node V8:** 1040.33
+  - **NumPy:** 1367.57
+  - **Alien -O2 8c:** 47.98
+  - **C -O3 8c (`clang`):** 16.81
+  - **Rust 8c:** 14.73
+  - **Go 8c:** 30.11
 
 - **Exact checksum parity**:
   - `sde4d`: `1051876:55509:1027890:1031738:86721:992269:250101:55174:250002:-220709:61244:-220569`

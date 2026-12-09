@@ -8,11 +8,9 @@ PATH="$PWD/build:$PATH" ALIEN_BENCH_CPU=0 ./bench/nlp_opt/run.aln --out-json ben
 
 Choose a quiet allowed logical CPU with `ALIEN_BENCH_CPU`. By default the runner does three timed rounds, rotating the arm order each round (`ALIEN_BENCH_ROUNDS` overrides the count). It records uptime before and after, and reports the median in-process time of the whole repetition loop. Timing excludes build, process startup, problem construction, checksum computation, and four untimed Node warmup passes. Set `ALIEN_PYTHON_BIN` to Python 3.9+ with NumPy and `ALIEN_NODE_BIN` to Node when the default interpreters are wrappers. `ALIEN_CC` defaults to Clang; `ALIEN_SANITIZER_CC` and `ALIEN_GCC` can locate a C compiler with ASan, UBSan, and LSan runtimes. Toolchain versions are recorded in `results.json`, with any build suffix after `+` removed. The script fails closed on a missing arm, a checksum mismatch, a non-repeatable iteration count, or a sanitizer diagnostic.
 
-| Workload | Problems and repetitions |
-|---|---|
-| `hs` | HS71, HS06, HS07, HS14, HS21, HS35, HS41, HS51 and HS63, each solved by SQP and by the interior-point method, 200 times |
-| `ctrl` | 32-variable minimum-energy control, both methods, 10 times |
-| `pack` | 24-variable packing of 12 unit-diameter circles, both methods, 10 times |
+- **`hs`:** HS71, HS06, HS07, HS14, HS21, HS35, HS41, HS51 and HS63, each solved by SQP and by the interior-point method, 200 times
+- **`ctrl`:** 32-variable minimum-energy control, both methods, 10 times
+- **`pack`:** 24-variable packing of 12 unit-diameter circles, both methods, 10 times
 
 - **Hock-Schittkowski suite**: standard formulations and starting points with exact first derivatives.
 - **Control**: states `x1..x16` and controls `u0..u15` with `x0 = 0`, step `h = 0.25` and Euler dynamics `x(k+1) = x(k) + h (u(k) - sin x(k))` as 16 equalities, plus the terminal equality `x16 = 2`. It minimizes `h * sum u(k)^2` subject to `-2 <= u(k) <= 2`; the optimum `f = 5.43691298` has one control at its upper bound.

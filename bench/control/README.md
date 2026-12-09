@@ -8,11 +8,9 @@ ALIEN_BENCH_CPU=0 ALIEN_BENCH_ROUNDS=7 ./bench/control/run.aln
 
 Choose a quiet CPU in your process's allowed mask. The runner logs `uptime`, pins each child to that CPU, sets numerical and Go thread limits to one, discards one warm-up round, and rotates the arm order for subsequent rounds. The reported medians are process wall times, including startup, fixture assembly, solving, and checksum. They exclude compiler time and the separate C sanitizer run. Use `ALIEN_CC`, `ALIEN_RUSTC`, `ALIEN_GO`, `ALIEN_NODE_BIN`, `ALIEN_PYTHON_BIN`, or `ALIEN_SANITIZER_CC` to select specific installed tools. Point Node and Python at their actual interpreters if the default executable is a site wrapper.
 
-| Workload | Problem and outputs |
-|---|---|
-| `dare` | 100 distinct 8-state, 3-input coupled discrete systems solved via Structure-Preserving Doubling (SDA) for DARE/DLQR synthesis. Fold all 2,400 optimal feedback gain entries rounded to `1e-6`. |
-| `mpc` | 400 receding-horizon steps of box-constrained linear MPC on the ZOH-discretized 4-state cart-pole inverted pendulum (horizon `N = 15`, active input bounds `|u| <= 4.5` and state bounds `|x| <= 0.6`, `|theta| <= 0.30`, half-bounded velocities, terminal cost `P_N` from DARE, periodic alternating disturbances every 40 steps). Fold `u0` and all 4 state components rounded to `1e-5` at every step. |
-| `bode` | Ten ZOH `c2d` [6/6] Pade matrix exponentials (`dt = 0.01..0.10`) plus a 1,000-frequency log-spaced (`0.1..1,000 rad/s`) 8-state 3x3 MIMO complex Bode sweep. Fold `Ad`, `Bd`, and all 9 complex transfer entries rounded to `1e-6`. |
+- **`dare`:** 100 distinct 8-state, 3-input coupled discrete systems solved via Structure-Preserving Doubling (SDA) for DARE/DLQR synthesis. Fold all 2,400 optimal feedback gain entries rounded to `1e-6`.
+- **`mpc`:** 400 receding-horizon steps of box-constrained linear MPC on the ZOH-discretized 4-state cart-pole inverted pendulum (horizon `N = 15`, active input bounds `|u| <= 4.5` and state bounds `|x| <= 0.6`, `|theta| <= 0.30`, half-bounded velocities, terminal cost `P_N` from DARE, periodic alternating disturbances every 40 steps). Fold `u0` and all 4 state components rounded to `1e-5` at every step.
+- **`bode`:** Ten ZOH `c2d` [6/6] Pade matrix exponentials (`dt = 0.01..0.10`) plus a 1,000-frequency log-spaced (`0.1..1,000 rad/s`) 8-state 3x3 MIMO complex Bode sweep. Fold `Ad`, `Bd`, and all 9 complex transfer entries rounded to `1e-6`.
 
 ## Matched Algorithm & Reference Results
 
@@ -22,8 +20,27 @@ C (`-O3 -march=native -ffp-contract=off`, verified under ASan+UBSan+LSan), Rust 
 
 Sample 7-round pinned medians on an x86-64 Linux host (single pinned CPU, direct Node/Python interpreters, `load average ~25` on 192 vCPUs):
 
-| Workload | Alien -O2 (ms) | C -O3 (ms) | Rust -O3 (ms) | Go (ms) | Node V8 (ms) | Python/NumPy (ms) | Checksum |
-|---|---:|---:|---:|---:|---:|---:|---|
-| `dare` | 14.36 | 5.13 | 6.98 | 9.48 | 72.03 | 117.52 | `64219031` |
-| `mpc` | 13.74 | 5.78 | 6.53 | 7.56 | 108.16 | 132.52 | `1998891979` |
-| `bode` | 8.75 | 4.81 | 4.59 | 5.35 | 88.16 | 108.43 | `1280334034` |
+- **`dare`:**
+  - **Alien -O2 (ms):** 14.36
+  - **C -O3 (ms):** 5.13
+  - **Rust -O3 (ms):** 6.98
+  - **Go (ms):** 9.48
+  - **Node V8 (ms):** 72.03
+  - **Python/NumPy (ms):** 117.52
+  - **Checksum:** `64219031`
+- **`mpc`:**
+  - **Alien -O2 (ms):** 13.74
+  - **C -O3 (ms):** 5.78
+  - **Rust -O3 (ms):** 6.53
+  - **Go (ms):** 7.56
+  - **Node V8 (ms):** 108.16
+  - **Python/NumPy (ms):** 132.52
+  - **Checksum:** `1998891979`
+- **`bode`:**
+  - **Alien -O2 (ms):** 8.75
+  - **C -O3 (ms):** 4.81
+  - **Rust -O3 (ms):** 4.59
+  - **Go (ms):** 5.35
+  - **Node V8 (ms):** 88.16
+  - **Python/NumPy (ms):** 108.43
+  - **Checksum:** `1280334034`
