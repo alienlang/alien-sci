@@ -8,12 +8,10 @@ PATH="$PWD/build:$PATH" ALIEN_BENCH_CPU=0 ./bench/stiff_ode/run.aln --out-json b
 
 Choose a quiet allowed logical CPU with `ALIEN_BENCH_CPU`. The runner rotates arm order for three timed rounds by default (`ALIEN_BENCH_ROUNDS` overrides it), records uptime before and after, and reports the median in-process solve time. It excludes build, process startup, checksum computation, solver input construction, and four Node warmup solves. Set `ALIEN_PYTHON_BIN` to Python 3.9+ with NumPy and `ALIEN_NODE_BIN` to Node when the default interpreters are wrappers. `ALIEN_CC` defaults to Clang; `ALIEN_SANITIZER_CC` and `ALIEN_GCC` can locate a C compiler with ASan, UBSan, and LSan runtimes. The script fails closed on a missing arm, checksum mismatch, or sanitizer diagnostic.
 
-| Workload | Method and inputs |
-|---|---|
-| `vdp` | Radau IIA 5, Van der Pol with µ=1000, `(2,0)`, `[0,3000]`, exact Jacobian |
-| `robertson` | Radau IIA 5, Robertson kinetics, `(1,0,0)`, `[0,1e7]`, finite-difference Jacobian |
-| `brusselator` | BDF 1–5, 128 two-species sites, `[0,20]`, two diagonals on each side, colored finite differences and compact pivoted band LU |
-| `akzo50` | Radau IIA 5, Akzo-Nobel with five differential and one algebraic equation, `[0,180]`, repeated 50 times from the same consistent state |
+- **`vdp`:** Radau IIA 5, Van der Pol with µ=1000, `(2,0)`, `[0,3000]`, exact Jacobian
+- **`robertson`:** Radau IIA 5, Robertson kinetics, `(1,0,0)`, `[0,1e7]`, finite-difference Jacobian
+- **`brusselator`:** BDF 1–5, 128 two-species sites, `[0,20]`, two diagonals on each side, colored finite differences and compact pivoted band LU
+- **`akzo50`:** Radau IIA 5, Akzo-Nobel with five differential and one algebraic equation, `[0,180]`, repeated 50 times from the same consistent state
 
 The Brusselator uses `A=1`, `B=3`, `D=0.02`, grid spacing `1/129`, and fixed endpoint concentrations `(1,3)`. Interior `u_i=1+1e-5(i+1)(128-i)` for `i=0..127`; `v_i=3`. Radau uses `rtol=1e-8`, `atol=1e-10`; BDF uses `2e-10` and `2e-12`. Finite differences scale the perturbation by the state magnitude and `atol`; the Akzo algebraic tolerance is mapped from state units through its Jacobian row. Radau uses the real/complex diagonalization, embedded estimator, and Gustafsson controller in every arm; BDF uses the same backward differences, order controller and pivot-fill rules. No SciPy or BLAS solve is timed. The C, Rust, Go and JavaScript kernels are generated into a temporary directory from the typed numerical code in [`baseline.py`](baseline.py) by [`emit_port.py`](emit_port.py), not wrappers around one compiled engine. The Python arm runs that code with NumPy storage; the Alien arm calls the library implementations. The ports specialize to the fixed workloads, while the Alien library also validates inputs and callbacks.
 

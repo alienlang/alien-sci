@@ -19,11 +19,30 @@ Head-to-head single-core pinned (`taskset -c`) comparison of pure Alien (`sparse
 
 Recorded on a 192-vCPU x86-64 EPYC host pinned to CPU 4 (`OPENBLAS_NUM_THREADS=1`, `OMP_NUM_THREADS=1`, `GOMAXPROCS=1`; host load average `39.25 -> 36.49` across 192 vCPUs). Table shows median **in-process compute time (ms)** (excluding process startup and `import numpy, scipy`):
 
-| Workload | Alien -O2 (ms) | C -O3 (ms) | Rust -O3 (ms) | Go (ms) | Node V8 (ms) | Python/SciPy (ms) | Quantized Checksum |
-|---|---:|---:|---:|---:|---:|---:|---|
-| `chol64` | 14.11 | 4.71 | 5.14 | 6.91 | 92.58 | 18.94 | `738756502` |
-| `eig10k` | 217.44 | 137.45 | 158.55 | 303.29 | 742.12 | 258.60 | `423189333` |
-| `svds2k` | 32.26 | 15.68 | 16.30 | 32.80 | 164.94 | 51.68 | `773046999` |
+- **`chol64`:**
+  - **Alien -O2 (ms):** 14.11
+  - **C -O3 (ms):** 4.71
+  - **Rust -O3 (ms):** 5.14
+  - **Go (ms):** 6.91
+  - **Node V8 (ms):** 92.58
+  - **Python/SciPy (ms):** 18.94
+  - **Quantized Checksum:** `738756502`
+- **`eig10k`:**
+  - **Alien -O2 (ms):** 217.44
+  - **C -O3 (ms):** 137.45
+  - **Rust -O3 (ms):** 158.55
+  - **Go (ms):** 303.29
+  - **Node V8 (ms):** 742.12
+  - **Python/SciPy (ms):** 258.60
+  - **Quantized Checksum:** `423189333`
+- **`svds2k`:**
+  - **Alien -O2 (ms):** 32.26
+  - **C -O3 (ms):** 15.68
+  - **Rust -O3 (ms):** 16.30
+  - **Go (ms):** 32.80
+  - **Node V8 (ms):** 164.94
+  - **Python/SciPy (ms):** 51.68
+  - **Quantized Checksum:** `773046999`
 
 Notes:
 - All 6 arms matched the exact quantized checksum on every workload and every round (`738756502`, `423189333`, `773046999`).

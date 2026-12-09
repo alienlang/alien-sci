@@ -8,11 +8,15 @@ After building the native tools, put `build/` on `PATH` and run from the reposit
 
 Choose an idle logical CPU in the process affinity mask. The runner uses the same CPU for every arm, rotates the first arm each round, records `uptime` before and after each round, and reports median microseconds. Each program measures wall-clock time inside the process, excluding tool startup, fixture generation, and final validation of the emitted benchmark checksum. Setup and allocations inside each kernel are included. All binaries are built in a fresh directory below the scratch parent.
 
-| Workload | Input | Pinned output `V:F:rounded_volume` |
-|---|---|---|
-| Incremental 3D hull | 20,000 uniform dyadic points, 32-bit LCG seed `1703019` | `135:266:7947787`, volume × 1,000,000 |
-| Indexed Marching Cubes | 64³ cells (65³ samples), signed distance to a 2 × 0.9 × 2 box minus a radius-0.65 sphere | `10082:20164:2586`, volume × 1,000 |
-| Garland-Heckbert QEM | Unit icosphere, 5,120 to 512 faces | `258:512:41`, volume × 10 |
+- **Incremental 3D hull:**
+  - **Input:** 20,000 uniform dyadic points, 32-bit LCG seed `1703019`
+  - **Pinned output `V:F:rounded_volume`:** `135:266:7947787`, volume × 1,000,000
+- **Indexed Marching Cubes:**
+  - **Input:** 64³ cells (65³ samples), signed distance to a 2 × 0.9 × 2 box minus a radius-0.65 sphere
+  - **Pinned output `V:F:rounded_volume`:** `10082:20164:2586`, volume × 1,000
+- **Garland-Heckbert QEM:**
+  - **Input:** Unit icosphere, 5,120 to 512 faces
+  - **Pinned output `V:F:rounded_volume`:** `258:512:41`, volume × 10
 
 Quantization is `floor(volume × scale + 0.5)`. The QEM bin is deliberately coarser: different tie orders on a symmetric sphere can produce different, equally valid contraction sequences. The counts and bins must match exactly; the check does not claim identical connectivity. The independent test suite measures actual volume error more tightly and verifies winding, topology and cross-target determinism.
 

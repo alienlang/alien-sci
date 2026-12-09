@@ -2,11 +2,9 @@
 
 Run `PATH="$PWD/build:$PATH" ./bench/cfd/run.aln` from the repository root after `make compiler tools`. The runner builds six independent language arms before timing, checks the C arm with AddressSanitizer, UndefinedBehaviorSanitizer and LeakSanitizer, pins the timed processes, rotates arm order across rounds, and prints medians and start/end uptime. Each process first warms the same workload once. `ALIEN_CFD_ROUNDS` accepts 3 through 30 (default 5), `ALIEN_CFD_CPU_1` defaults to `0`, and `ALIEN_CFD_CPU_8` defaults to `0-7`. Pick eight distinct, otherwise idle physical cores for the parallel measurement. The runner prints `[SKIP]` and stops if a comparison tool is missing. Optional path overrides are `ALIEN_BIN`, `ALIEN_CC`, `ALIEN_SANITIZER_CC`, `ALIEN_RUSTC`, `ALIEN_NODE_BIN` and `ALIEN_PYTHON_BIN`. Python requires separately installed NumPy.
 
-| Case | Work |
-|---|---|
-| Cylinder | 300 D2Q9 BGK updates of a 192×96 lattice, with a radius-12 half-way bounce-back obstacle, inlet speed 0.04, unit outlet density and relaxation time 0.62. The second Alien arm uses eight row bands. MLUPS counts the complete lattice, including masked sites. |
-| Cavity | 150 updates of a 64×64 MAC grid, with a unit square, unit lid speed, Re = 100, and dt = 0.002. This is an initial transient workload, not the steady Ghia comparison. |
-| Taylor-Green | 150 updates of a 64×64 periodic MAC grid with unit cell spacing, dt = 1, viscosity 0.07 and initial peak velocity 0.01. |
+- **Cylinder:** 300 D2Q9 BGK updates of a 192×96 lattice, with a radius-12 half-way bounce-back obstacle, inlet speed 0.04, unit outlet density and relaxation time 0.62. The second Alien arm uses eight row bands. MLUPS counts the complete lattice, including masked sites.
+- **Cavity:** 150 updates of a 64×64 MAC grid, with a unit square, unit lid speed, Re = 100, and dt = 0.002. This is an initial transient workload, not the steady Ghia comparison.
+- **Taylor-Green:** 150 updates of a 64×64 periodic MAC grid with unit cell spacing, dt = 1, viscosity 0.07 and initial peak velocity 0.01.
 
 The two MAC cases use the centered predictor and red-black SOR. The residual is checked in physical units. The C arm uses `-O3 -march=native -ffp-contract=off`; the Rust arm uses `-O -C target-cpu=native`; Go is built without cgo; Node uses typed arrays; NumPy uses plane operations and color-indexed pressure updates. The Alien arm uses `-O2`. Times cover setup and updates, not process startup or checksum reductions. The comparison arms also compute final energy as part of their solver call; the Alien arm computes final diagnostics after the timer.
 

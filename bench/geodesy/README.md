@@ -8,11 +8,15 @@ PATH="$PWD/build:$PATH" ALIEN_PYTHON_BIN=python3.12 ./bench/geodesy/run.aln --ro
 
 The runner requires Linux, taskset, Clang (or `CC`), Rust, Go, Node and CPython 3.12+. It downloads only the pinned, SHA-256-checked upstream artifacts in [`compare.py`](compare.py); use `--deps DIR` with those filenames for an offline run. Set `SAN_CC` to a C compiler with ASan, UBSan and LSan installed if the default `gcc` lacks the runtime. `--core N` pins all arms to the same allowed logical core. The runner writes [`results.json`](results.json) only after all six arms and all three sanitized C workloads agree.
 
-| Workload | Input | Outputs included in checksum |
-|---|---|---|
-| `inverse` | 50,000 WGS-84 inverse pairs, 6,250 near-antipodal | Distance, both azimuths, reduced length, both scales and segment area |
-| `utm` | 250,000 WGS-84 points, north and south, up to 30 degrees from the central meridian | Forward easting and northing, inverse latitude and longitude, convergence and scale in both directions |
-| `ecef` | 250,000 positions (deep interior to GEO altitude), plus a closed 10,000-vertex geodesic ring | Cartesian XYZ, inverse latitude, longitude and height, polygon area and perimeter |
+- **`inverse`:**
+  - **Input:** 50,000 WGS-84 inverse pairs, 6,250 near-antipodal
+  - **Outputs included in checksum:** Distance, both azimuths, reduced length, both scales and segment area
+- **`utm`:**
+  - **Input:** 250,000 WGS-84 points, north and south, up to 30 degrees from the central meridian
+  - **Outputs included in checksum:** Forward easting and northing, inverse latitude and longitude, convergence and scale in both directions
+- **`ecef`:**
+  - **Input:** 250,000 positions (deep interior to GEO altitude), plus a closed 10,000-vertex geodesic ring
+  - **Outputs included in checksum:** Cartesian XYZ, inverse latitude, longitude and height, polygon area and perimeter
 
 All arms process the same packed little-endian binary64 slices in the same order. Input generation, decoding, compiler startup and warmup are excluded from timing. Every arm warms on two disjoint 4,096-row prefixes; execution order rotates each round. Results are in-process elapsed times. Checksums are weighted sums quantized once after scanning, not bitwise cross-language equality or a substitute for the [independent numerical tests](../../tests/geodesy_test.aln).
 

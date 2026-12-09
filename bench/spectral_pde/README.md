@@ -8,11 +8,15 @@ PATH="$PWD/build:$PATH" ALIEN_SPDE_CPU=0 ./bench/spectral_pde/run.aln
 
 Use `ALIEN_SPDE_CPU` to select an available idle logical CPU. Set `ALIEN_SPDE_ROUNDS` to change the number of timed rounds (default 5, range 3–30). The runner requires `taskset`, a sanitizer-enabled C compiler, Rust, Go, Node, and Python with NumPy. Override commands with `ALIEN_BIN`, `ALIEN_CC`, `ALIEN_SANITIZER_CC`, `ALIEN_RUSTC`, `ALIEN_NODE_BIN`, and `ALIEN_PYTHON_BIN`. For Node and Python, point directly to the runtime executables rather than wrapper scripts.
 
-| Name | Workload | Check energy |
-|---|---|---|
-| `ns` | 150 ETDRK4 steps on a 128 × 128 grid, viscosity 0.01, dt 0.01, period 2π in both directions, two interacting vorticity modes | Kinetic energy |
-| `ks` | 400 ETDRK4 steps on a 1024-mode grid, dt 0.025, period 32 | Half the squared L2 norm |
-| `nls` | 400 Yoshida fourth-order split steps on a 2048-mode grid, dt 0.0125, period 80, two initially separated counterpropagating bright pulses | Hamiltonian |
+- **`ns`:**
+  - **Workload:** 150 ETDRK4 steps on a 128 × 128 grid, viscosity 0.01, dt 0.01, period 2π in both directions, two interacting vorticity modes
+  - **Check energy:** Kinetic energy
+- **`ks`:**
+  - **Workload:** 400 ETDRK4 steps on a 1024-mode grid, dt 0.025, period 32
+  - **Check energy:** Half the squared L2 norm
+- **`nls`:**
+  - **Workload:** 400 Yoshida fourth-order split steps on a 2048-mode grid, dt 0.0125, period 80, two initially separated counterpropagating bright pulses
+  - **Check energy:** Hamiltonian
 
 All arms integrate the same discrete equations and initial fields. Alien also applies one bounded roundoff correction to split-step mass after the last FFT. Both quadratic equations apply the strict 2/3 cutoff before the first step and after each nonlinear evaluation, and skip contour setup on discarded modes. The vorticity arms pack the two real derivatives of a field into a single complex inverse FFT. C, Rust, Go, and Node use standalone radix-2 complex FFTs with cache-tiled transposes, reusable scratch, and unit-stride butterflies on both axes. Direction-specific twiddles and stage strides are selected outside the butterfly loop. GCC uses `-O3 -march=native -fcx-limited-range` to inline finite complex arithmetic without dynamic NaN/Inf recovery. NumPy uses pocketfft and Alien uses the read-only `fft` API. The comparison includes each implementation's required setup, not just the steady-state inner loop.
 

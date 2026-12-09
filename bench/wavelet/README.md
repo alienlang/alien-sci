@@ -26,13 +26,41 @@ The harness pins single-core runs to one CPU (`taskset -c 2`) and 8-core runs to
 
 Measured with `rounds = 5`, `reps = 3`, pinned 1c (`CPU 2`) / 8c (`CPUs 8-15`), `uptime` load `36.41 -> 35.98` on 192 vCPUs. All five compiled/JIT arms (Alien, C, Rust, Go, Node) run the identical apples-to-apples algorithm on every workload (including the same band-pruned 32-step refreshed Gaussian recurrence and analytic-spectrum Radix-4 IFFT on `cwt_morlet`); Python uses vectorized NumPy/pocketfft. C arm under ASan + UBSan + LSan: **clean** on all 5 workloads.
 
-| Workload (median ms) | Alien `-O2` | C `-O3` | Rust | Go | Node V8 | Python/NumPy |
-|---|---|---|---|---|---|---|
-| `dwt1d` (1M, 6-lv `db4`) | **14.81** | 8.69 (0.59x) | 4.78 (0.32x) | 11.85 (0.80x) | 24.13 (1.63x) | 19.11 (1.29x) |
-| `cdf97_2d` (`1024x1024`, 1c) | **31.70** | 12.48 (0.39x) | 11.82 (0.37x) | 20.06 (0.63x) | 33.63 (1.06x) | 53.94 (1.70x) |
-| `cdf97_2d_8c` (`1024x1024`, 8c) | **26.03** | 11.56 (0.44x) | 12.07 (0.46x) | 13.22 (0.51x) | n/a | n/a |
-| `cwt_morlet` (64x16k, 1c) | **29.19** | 11.71 (0.40x) | 13.96 (0.48x) | 15.54 (0.53x) | 20.89 (0.72x) | 14.85 (0.51x) |
-| `cwt_morlet_8c` (64x16k, 8c) | **12.29** | 3.86 (0.31x) | 4.71 (0.38x) | 5.25 (0.43x) | n/a | n/a |
+- **`dwt1d` (1M, 6-lv `db4`):**
+  - **Alien `-O2`:** **14.81**
+  - **C `-O3`:** 8.69 (0.59x)
+  - **Rust:** 4.78 (0.32x)
+  - **Go:** 11.85 (0.80x)
+  - **Node V8:** 24.13 (1.63x)
+  - **Python/NumPy:** 19.11 (1.29x)
+- **`cdf97_2d` (`1024x1024`, 1c):**
+  - **Alien `-O2`:** **31.70**
+  - **C `-O3`:** 12.48 (0.39x)
+  - **Rust:** 11.82 (0.37x)
+  - **Go:** 20.06 (0.63x)
+  - **Node V8:** 33.63 (1.06x)
+  - **Python/NumPy:** 53.94 (1.70x)
+- **`cdf97_2d_8c` (`1024x1024`, 8c):**
+  - **Alien `-O2`:** **26.03**
+  - **C `-O3`:** 11.56 (0.44x)
+  - **Rust:** 12.07 (0.46x)
+  - **Go:** 13.22 (0.51x)
+  - **Node V8:** n/a
+  - **Python/NumPy:** n/a
+- **`cwt_morlet` (64x16k, 1c):**
+  - **Alien `-O2`:** **29.19**
+  - **C `-O3`:** 11.71 (0.40x)
+  - **Rust:** 13.96 (0.48x)
+  - **Go:** 15.54 (0.53x)
+  - **Node V8:** 20.89 (0.72x)
+  - **Python/NumPy:** 14.85 (0.51x)
+- **`cwt_morlet_8c` (64x16k, 8c):**
+  - **Alien `-O2`:** **12.29**
+  - **C `-O3`:** 3.86 (0.31x)
+  - **Rust:** 4.71 (0.38x)
+  - **Go:** 5.25 (0.43x)
+  - **Node V8:** n/a
+  - **Python/NumPy:** n/a
 
 Cross-language parity vs Alien (exact quantized checksums across all 6 arms):
 - `dwt1d`: `q = -43604`, max rel err `5.96e-17` (C/Rust/Go/Node), `6.56e-16` (Python/NumPy)
