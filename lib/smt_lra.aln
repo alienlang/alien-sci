@@ -1,5 +1,5 @@
 ;;; Exact bounded-variable dual simplex for conjunctions of affine upper bounds.
-;;; Uses an overflow-guarded 60-bit fixnum-rational flat tableau with exact BigInt fallback.
+;;; Uses an overflow-guarded 60-bit fixnum-rational flat tableau with unit-denominator mode and exact BigInt fallback.
 (module smt_lra
   (import result :as r)
   (import rational :as q)
@@ -12,8 +12,8 @@
   ;; Each row creates a slack with a single (possibly strict) upper bound.
   (struct Bound (terms (list Coeff)) (rhs q/Rat) (strict bool) (label int))
 
-  ;; Snapshots share all prepended bounds in O(1) without persistent-vector overhead.
-  (struct Lra (n i64) (limit i64) (count i64) (bounds (list Bound)))
+  ;; Snapshots share all prepended bounds in O(1) and track fast fixnum envelope (0=exact, 1=fast-rat, 2=fast-int).
+  (struct Lra (n i64) (limit i64) (count i64) (bounds (list Bound)) (fkind i64))
 
   ;; Concrete values are ordered by original coordinate; a core gives signed premise labels.
   (data LraAnswer (LraModel (values (vec q/Rat))) (LraConflict (premises (list int))))
@@ -33,14 +33,11 @@
   ;; Lightweight result of a single minimization feasibility trial.
   (struct Feas (ok bool) (pivots i64) (work i64))
 
-  ;; Offsets into the single flat !i64-vec fast-simplex arena.
-  ;; Header w[0..6]: 0=status(0=run,1=feas,2=infeas,3=pivlim,4=worklim,5=ovf), 1=pivots, 2=work,
-  ;; 3=leave, 4=nz_len, 5=tmp_n, 6=tmp_d.
-  (struct SimL (n i64) (m i64) (cols i64) (tab-n i64) (tab-d i64) (basic i64)
-    (ub-bn i64) (ub-bd i64) (ub-en i64) (vb-n i64) (vb-d i64) (ve-n i64) (ve-d i64) (nz i64))
-
   ;; Tests whether x lies in [-500000000, 500000000] so any two products and their sum stay inside 61-bit signed fixnums.
   (defmacro safe-fx? (x) `(let ((v# ,x)) (and (fx>= v# -500000000) (fx<= v# 500000000))))
+
+  ;; Decodes a zero-initialized denominator slot where 0 represents 1.
+  (defmacro den-val (w idx) `(let ((d# (at ,w ,idx))) (if (fx= d# 0) 1 d#)))
 
   ;; Narrows a validated tableau index without casting a wide value.
   (def- ix ((x int)) -> i64 (if (fixnump x) x 0))
@@ -48,7 +45,7 @@
   ;; Checks both dimensions before any storage is reserved.
   (def lra-new ((n int) (max-rows int)) -> (r/Result Lra str)
     (if (and (fixnump n) (fixnump max-rows) (<= 0 n) (<= n 16384) (<= 0 max-rows) (<= max-rows 16384))
-      (r/Ok (make-lra (fx+ n 0) (fx+ max-rows 0) 0 nil))
+      (r/Ok (make-lra (fx+ n 0) (fx+ max-rows 0) 0 nil 2))
       (r/Err "LRA: invalid dimensions")))
 
   ;; Saves the append-only row prefix without copying.
@@ -57,27 +54,53 @@
   ;; Selects the prior immutable row prefix.
   (def lra-pop ((checkpoint Lra)) -> Lra checkpoint)
 
-  ;; Bounds arithmetic intermediates while permitting integers much wider than machine words.
-  (def- small? ((x q/Rat)) -> bool
-    (and (> (q/rat-den x) 0)
-      (or (fixnump (q/rat-num x)) (not (q/idigits-over (q/rat-num x) 1233)))
-      (or (fixnump (q/rat-den x)) (not (q/idigits-over (q/rat-den x) 1233)))))
+  ;; Classifies a rational: 0 invalid/too wide, 1 exact-only small, 2 fast-rat (den > 1), 3 fast-int (den == 1).
+  (def- rat-kind ((x q/Rat)) -> i64
+    (let ((nu (q/rat-num x))
+          (de (q/rat-den x)))
+      (cond
+        ((and (fixnump nu) (fixnump de))
+         (let ((ni (ix nu)) (di (ix de)))
+           (cond
+             ((fx<= di 0) 0)
+             ((and (safe-fx? ni) (safe-fx? di)) (if (fx= di 1) 3 2))
+             (t 1))))
+        ((and (> de 0)
+           (or (fixnump nu) (not (q/idigits-over nu 1233)))
+           (or (fixnump de) (not (q/idigits-over de 1233))))
+         1)
+        (t 0))))
 
-  ;; Verifies strictly sorted IDs, coefficients, and the proper-list terminator in one pass.
-  (def- terms-ok? ((terms (list Coeff)) (prev i64) (n i64)) -> bool
-    (cond ((null terms) t) ((not (pairp terms)) nil)
+  ;; Bounds arithmetic intermediates while permitting integers much wider than machine words.
+  (def- small? ((x q/Rat)) -> bool (fx> (rat-kind x) 0))
+
+  ;; Verifies strictly sorted IDs, nonzero small coefficients, and proper terminator; returns min kind (0=bad, 1..3).
+  (def- terms-ok? ((terms (list Coeff)) (prev i64) (n i64) (acc i64)) -> i64
+    (cond
+      ((null terms) acc)
+      ((not (pairp terms)) 0)
       (t (let* ((x (car terms)) (i (coeff-var x)))
-           (and (fixnump i) (> i prev) (< i n) (small? (coeff-factor x))
-             (not (q/rat-zero-p (coeff-factor x))) (terms-ok? (cdr terms) (ix i) n))))))
+           (if (not (fixnump i)) 0
+             (let ((ii (ix i)))
+               (if (or (fx<= ii prev) (fx>= ii n)) 0
+                 (let* ((f (coeff-factor x)) (fk (rat-kind f)))
+                   (if (or (fx= fk 0) (let ((fn (q/rat-num f))) (and (fixnump fn) (fx= (ix fn) 0)))) 0
+                     (terms-ok? (cdr terms) ii n (if (fx< fk acc) fk acc)))))))))))
 
   ;; Registers sum(terms) <= rhs, or sum(terms) < rhs when strict is true.
   (def lra-add-bound ((x Lra) (terms (list Coeff)) (rhs q/Rat) (strict bool) (label int)) -> (r/Result Lra str)
     (let* ((m (fx+ (lra-count x) 1)) (n (lra-n x)))
       (cond
         ((or (fx> m (lra-limit x)) (fx> (fx* m (fx+ n m)) 262144)) (r/Err "LRA: tableau limit"))
-        ((not (and (fixnump label) (not (= label 0)) (small? rhs) (terms-ok? terms -1 n)))
-         (r/Err "LRA: invalid bound"))
-        (t (r/Ok (make-lra n (lra-limit x) m (cons (make-bound terms rhs strict label) (lra-bounds x))))))))
+        ((or (not (fixnump label)) (fx= (ix label) 0)) (r/Err "LRA: invalid bound"))
+        (t (let ((rk (rat-kind rhs)))
+             (if (fx= rk 0) (r/Err "LRA: invalid bound")
+               (let* ((cur (fx+ (lra-fkind x) 1))
+                      (acc (if (fx< rk cur) rk cur))
+                      (tk (terms-ok? terms -1 n acc)))
+                 (if (fx= tk 0) (r/Err "LRA: invalid bound")
+                   (r/Ok (make-lra n (lra-limit x) m (cons (make-bound terms rhs strict label) (lra-bounds x))
+                           (fx- tk 1)))))))))))
 
   ;; Copies reversed bound list into a chronological vector 0..m-1.
   (def- bounds-to-vec ((xs (list Bound)) (i i64) (out (!vec Bound))) -> (vec Bound)
@@ -90,7 +113,21 @@
         (bounds-to-vec (lra-bounds x) (fx- m 1) (vec-make m (car (lra-bounds x)))))))
 
   ;; ---------------------------------------------------------------------------
-  ;; Fast overflow-guarded 60-bit fixnum-rational flat simplex engine
+  ;; Unified overflow-guarded 60-bit fixnum flat simplex engine
+  ;; Arena layout in w (!i64-vec):
+  ;;   w[0..15] header: 0=status(0=run,1=feas,2=infeas,3=pivlim,4=worklim,5=ovf,6=need-frac),
+  ;;     1=pivots, 2=work, 3=leave, 4=nz_len, 5=tmp_n, 6=tmp_d,
+  ;;     7=sbn, 8=sbd, 9=sen, 10=sed, 11=fn/ninv_n, 12=fd/ninv_d,
+  ;;     13=lbase, 14=enter, 15=den_base(0 in unit-den mode, else offset of ubd/vbd/ved/tab_d).
+  ;;   bas[0..m)    at 16
+  ;;   ubn[0..m)    at 16 + m
+  ;;   uen[0..m)    at 16 + 2m
+  ;;   vbn[0..m)    at 16 + 3m
+  ;;   ven[0..m)    at 16 + 4m
+  ;;   tab_n[0..c)  at 16 + 5m          (c = m * cols, contiguous stride 1)
+  ;;   nz[0..cols)  at 16 + 5m + c
+  ;;   When w[15] = db > 0 (rational mode; 0 in any den slot means 1):
+  ;;     ubd[0..m) at db, vbd[0..m) at db+m, ved[0..m) at db+2m, tab_d[0..c) at db+3m.
   ;; ---------------------------------------------------------------------------
 
   ;; Nonnegative fixnum Euclid GCD.
@@ -99,20 +136,15 @@
   ;; Fixnum absolute value.
   (def- fx-abs ((x i64)) -> i64 (if (fx< x 0) (fx- 0 x) x))
 
-  ;; Tests whether a q/Rat fits safely inside the fast fixnum envelope.
-  (def- rat-fast? ((x q/Rat)) -> bool
-    (let ((n (q/rat-num x)) (d (q/rat-den x)))
-      (and (fixnump n) (fixnump d) (safe-fx? (ix n)) (safe-fx? (ix d)))))
-
   ;; Tests whether every coefficient in a term list fits the fast fixnum envelope.
   (def- terms-fast? ((ts (list Coeff))) -> bool
-    (or (null ts) (and (rat-fast? (coeff-factor (car ts))) (terms-fast? (cdr ts)))))
+    (or (null ts) (and (fx>= (rat-kind (coeff-factor (car ts))) 2) (terms-fast? (cdr ts)))))
 
-  ;; Tests whether all bounds fit the fast fixnum envelope and workspace cap.
+  ;; Tests whether all bounds fit the fast fixnum envelope (only used when Lra had an exact-only bound).
   (def- bounds-fast? ((bs (vec Bound)) (i i64) (m i64)) -> bool
     (cond ((fx>= i m) t)
       (t (let ((b (at bs i)))
-           (and (rat-fast? (bound-rhs b)) (terms-fast? (bound-terms b)) (bounds-fast? bs (fx+ i 1) m))))))
+           (and (fx>= (rat-kind (bound-rhs b)) 2) (terms-fast? (bound-terms b)) (bounds-fast? bs (fx+ i 1) m))))))
 
   ;; Writes canonical a/b into w[5..6] or sets w[0]=5 on overflow.
   (def- set-canon ((w !i64-vec) (num i64) (den i64)) -> !i64-vec
@@ -147,223 +179,255 @@
                 (num (fx* (fx/ a g1) (fx/ b g2))) (den (fx* (fx/ db g1) (fx/ da g2))))
            (if (and (safe-fx? num) (safe-fx? den)) (put (put w 5 num) 6 den) (put w 0 5))))))
 
-  ;; Computes cur + f * val into w[5..6] without allocating intermediate structs.
-  (def- fx-rfma ((w !i64-vec) (cn i64) (cd i64) (fn i64) (fd i64) (vn i64) (vd i64)) -> !i64-vec
-    (cond
-      ((or (fx= fn 0) (fx= vn 0)) (put (put w 5 cn) 6 cd))
-      ((and (fx= cd 1) (fx= fd 1) (fx= vd 1))
-       (let ((s (fx+ cn (fx* fn vn)))) (if (safe-fx? s) (put (put w 5 s) 6 1) (put w 0 5))))
-      (t
-       (let (((w1 !i64-vec) (fx-rmul w fn fd vn vd)))
-         (if (not (fx= (at w1 0) 0)) w1
-           (let ((pn (at w1 5)) (pd (at w1 6))) (fx-radd w1 cn cd pn pd)))))))
+  ;; Computes cur + (w[11]/w[12]) * (vn/vd) into w[5..6] using 5 register params.
+  (def- fx-rfma ((w !i64-vec) (cn i64) (cd i64) (vn i64) (vd i64)) -> !i64-vec
+    (let ((fn (at w 11)) (fd (at w 12)))
+      (cond
+        ((or (fx= fn 0) (fx= vn 0)) (put (put w 5 cn) 6 cd))
+        ((and (fx= cd 1) (fx= fd 1) (fx= vd 1))
+         (let ((s (fx+ cn (fx* fn vn)))) (if (safe-fx? s) (put (put w 5 s) 6 1) (put w 0 5))))
+        (t
+         (let (((w1 !i64-vec) (fx-rmul w fn fd vn vd)))
+           (if (not (fx= (at w1 0) 0)) w1
+             (let ((pn (at w1 5)) (pd (at w1 6))) (fx-radd w1 cn cd pn pd))))))))
 
-  ;; Compares lexicographic (bn/bd, en/ed) > (ubn/ubd, uen/1) in fixnums (all operands <= 5e8).
-  (def- fx-delta>? ((bn i64) (bd i64) (en i64) (ed i64) (ubn i64) (ubd i64) (uen i64)) -> bool
-    (let ((lhs (if (fx= ubd 1) bn (fx* bn ubd))) (rhs (if (fx= bd 1) ubn (fx* ubn bd))))
-      (or (fx> lhs rhs) (and (fx= lhs rhs) (fx> en (fx* uen ed))))))
-
-  ;; Fills slice [p..stop) of an !i64-vec with val using a BCE-friendly loop exit.
-  (def- fill-i64 ((w !i64-vec) (p i64) (stop i64) (val i64)) -> !i64-vec
-    (if (fx>= p stop) w (fill-i64 (put w p val) (fx+ p 1) stop val)))
-
-  ;; Seeds one bound's initial sparse terms into row r of the flat tableau.
-  (def- seed-row-terms ((sl SimL) (ts (list Coeff)) (rbase i64) (w !i64-vec)) -> !i64-vec
+  ;; Seeds one bound's initial sparse terms into row offset roff of tab_n (and tab_d when td > 0).
+  (def- seed-row-terms ((ts (list Coeff)) (tn i64) (td i64) (roff i64) (w !i64-vec)) -> !i64-vec
     (if (null ts) w
-      (let* ((c (car ts)) (col (ix (coeff-var c))) (f (coeff-factor c))
-             (off (fx+ rbase col)))
-        (seed-row-terms sl (cdr ts) rbase
-          (put (put w (fx+ (siml-tab-n sl) off) (ix (q/rat-num f)))
-            (fx+ (siml-tab-d sl) off) (ix (q/rat-den f)))))))
+      (let* ((c (car ts)) (off (fx+ roff (ix (coeff-var c)))) (f (coeff-factor c))
+             ((w1 !i64-vec) (put w (fx+ tn off) (ix (q/rat-num f)))))
+        (seed-row-terms (cdr ts) tn td roff
+          (if (fx> td 0) (put w1 (fx+ td off) (ix (q/rat-den f))) w1)))))
 
-  ;; Seeds all m rows, upper bounds, and initial identity slack basis into the flat arena.
-  (def- seed-fast ((sl SimL) (bs (vec Bound)) (r i64) (m i64) (w !i64-vec)) -> !i64-vec
+  ;; Seeds all m rows, upper bounds, and initial slack basis (0-initialized val and den=1 slots need no writes).
+  (def- seed-fast ((bs (vec Bound)) (r i64) (m i64) (n i64) (roff i64) (w !i64-vec)) -> !i64-vec
     (if (fx>= r m) w
-      (let* ((b (at bs r)) (rhs (bound-rhs b))
-             ((w1 !i64-vec) (put (put (put (put w (fx+ (siml-basic sl) r) (fx+ (siml-n sl) r))
-                                        (fx+ (siml-ub-bn sl) r) (ix (q/rat-num rhs)))
-                                   (fx+ (siml-ub-bd sl) r) (ix (q/rat-den rhs)))
-                              (fx+ (siml-ub-en sl) r) (if (bound-strict b) -1 0))))
-        (seed-fast sl bs (fx+ r 1) m (seed-row-terms sl (bound-terms b) (fx* r (siml-cols sl)) w1)))))
+      (let* ((b (at bs r)) (rhs (bound-rhs b)) (db (at w 15))
+             (tn (fx+ 16 (fx* 5 m))) (td (if (fx> db 0) (fx+ db (fx* 3 m)) 0))
+             ((w1 !i64-vec) (put (put (put w (fx+ 16 r) (fx+ n r)) (fx+ (fx+ 16 m) r) (ix (q/rat-num rhs)))
+                              (fx+ (fx+ 16 (fxshl m 1)) r) (if (bound-strict b) -1 0)))
+             ((w2 !i64-vec) (if (fx> db 0) (put w1 (fx+ db r) (ix (q/rat-den rhs))) w1)))
+        (seed-fast bs (fx+ r 1) m n (fx+ roff (fx+ n m)) (seed-row-terms (bound-terms b) tn td roff w2)))))
 
-  ;; Bland leaving rule: least violated basic variable ID among rows 0..m-1, using cached basic values.
-  (def- fast-leaving ((sl SimL) (w &i64-vec) (r i64) (m i64) (best i64) (bid i64)) -> i64
+  ;; Bland leaving rule: least violated basic variable ID among rows 0..m-1 (skips denominators in unit-den mode).
+  (def- fast-leaving ((w &i64-vec) (r i64) (m i64) (n i64) (best i64) (bid i64)) -> i64
     (if (fx>= r m) best
-      (let ((v (at w (fx+ (siml-basic sl) r))) (n (siml-n sl)))
-        (if (or (fx< v n) (fx>= v bid)) (fast-leaving sl w (fx+ r 1) m best bid)
-          (let ((si (fx- v n)))
-            (if (fx-delta>? (at w (fx+ (siml-vb-n sl) r)) (at w (fx+ (siml-vb-d sl) r))
-                  (at w (fx+ (siml-ve-n sl) r)) (at w (fx+ (siml-ve-d sl) r))
-                  (at w (fx+ (siml-ub-bn sl) si)) (at w (fx+ (siml-ub-bd sl) si))
-                  (at w (fx+ (siml-ub-en sl) si)))
-              (fast-leaving sl w (fx+ r 1) m r v)
-              (fast-leaving sl w (fx+ r 1) m best bid)))))))
+      (let ((v (at w (fx+ 16 r))))
+        (if (or (fx< v n) (fx>= v bid)) (fast-leaving w (fx+ r 1) m n best bid)
+          (let* ((si (fx- v n)) (db (at w 15))
+                 (bn (at w (fx+ (fx+ 16 (fx* 3 m)) r))) (ubn (at w (fx+ (fx+ 16 m) si)))
+                 (en (at w (fx+ (fx+ 16 (fxshl m 2)) r))) (uen (at w (fx+ (fx+ 16 (fxshl m 1)) si)))
+                 (viol
+                   (if (fx= db 0)
+                     (or (fx> bn ubn) (and (fx= bn ubn) (fx> en uen)))
+                     (let* ((ubd (den-val w (fx+ db si))) (bd (den-val w (fx+ (fx+ db m) r)))
+                            (lhs (if (fx= ubd 1) bn (fx* bn ubd))) (rhs (if (fx= bd 1) ubn (fx* ubn bd))))
+                       (or (fx> lhs rhs)
+                         (and (fx= lhs rhs) (fx> en (fx* uen (den-val w (fx+ (fx+ db (fxshl m 1)) r))))))))))
+            (if viol (fast-leaving w (fx+ r 1) m n r v) (fast-leaving w (fx+ r 1) m n best bid)))))))
 
-  ;; Bland entering rule: least column c in row leave with nonzero coeff eligible to decrease v_leave.
-  (def- fast-entering ((sl SimL) (w &i64-vec) (rbase i64) (c i64) (cols i64) (n i64)) -> i64
-    (if (fx>= c cols) -1
-      (let ((a (at w (fx+ (siml-tab-n sl) (fx+ rbase c)))))
+  ;; Bland entering rule on contiguous tab_n row (100% leaf, +1 stride).
+  (def- fast-entering ((w &i64-vec) (pos i64) (end i64) (c i64) (n i64)) -> i64
+    (if (fx>= pos end) -1
+      (let ((a (at w pos)))
         (if (and (not (fx= a 0)) (or (fx< c n) (fx> a 0))) c
-          (fast-entering sl w rbase (fx+ c 1) cols n)))))
+          (fast-entering w (fx+ pos 1) end (fx+ c 1) n)))))
 
-  ;; Scales pivot row leave by -inv, records v_leave -> inv, and packs nonzero columns into nz[0..nz_len).
-  (def- fast-scale-pivot ((sl SimL) (w !i64-vec) (rbase i64) (c i64) (cols i64) (vleave i64)
-                          (ninv-n i64) (ninv-d i64) (nz-len i64)) -> !i64-vec
+  ;; Packs nonzero columns of pivot row when -inv == +1 (leaf, +1 stride).
+  (def- fast-scale-id ((w !i64-vec) (lbase i64) (pos i64) (end i64) (nz-p i64) (nz0 i64)) -> !i64-vec
     (cond
-      ((fx>= c cols) (put w 4 nz-len))
-      ((fx= c vleave)
-       (fast-scale-pivot sl (put w (fx+ (siml-nz sl) nz-len) c) rbase (fx+ c 1) cols vleave ninv-n ninv-d (fx+ nz-len 1)))
+      ((fx>= pos end) (put w 4 (fx- nz-p nz0)))
+      ((fx= (at w pos) 0) (fast-scale-id w lbase (fx+ pos 1) end nz-p nz0))
       (t
-       (let* ((off (fx+ rbase c))
-              (an (at w (fx+ (siml-tab-n sl) off))))
-         (cond
-           ((fx= an 0)
-            (fast-scale-pivot sl w rbase (fx+ c 1) cols vleave ninv-n ninv-d nz-len))
-           ((and (fx= ninv-n 1) (fx= ninv-d 1))
-            (fast-scale-pivot sl (put w (fx+ (siml-nz sl) nz-len) c) rbase (fx+ c 1) cols vleave ninv-n ninv-d (fx+ nz-len 1)))
-           ((and (fx= ninv-n -1) (fx= ninv-d 1))
-            (fast-scale-pivot sl
-              (put (put w (fx+ (siml-tab-n sl) off) (fx- 0 an)) (fx+ (siml-nz sl) nz-len) c)
-              rbase (fx+ c 1) cols vleave ninv-n ninv-d (fx+ nz-len 1)))
-           (t (let* ((ad (at w (fx+ (siml-tab-d sl) off)))
-                     ((w1 !i64-vec) (fx-rmul w an ad ninv-n ninv-d)))
-                (if (not (fx= (at w1 0) 0)) w1
-                  (let ((rn (at w1 5)) (rd (at w1 6)))
-                    (fast-scale-pivot sl
-                      (put (put (put w1 (fx+ (siml-tab-n sl) off) rn) (fx+ (siml-tab-d sl) off) rd)
-                        (fx+ (siml-nz sl) nz-len) c)
-                      rbase (fx+ c 1) cols vleave ninv-n ninv-d (fx+ nz-len 1)))))))))))
+       (fast-scale-id (put w nz-p (fx- pos lbase)) lbase (fx+ pos 1) end (fx+ nz-p 1) nz0))))
 
-  ;; Eliminates the entering column across nonzero columns of pivot row lbase into row rbase.
-  (def- fast-elim-cols ((sl SimL) (w !i64-vec) (rbase i64) (lbase i64) (fn i64) (fd i64) (k i64) (nz-len i64)) -> !i64-vec
-    (if (fx>= k nz-len) w
-      (let* ((c (at w (fx+ (siml-nz sl) k))) (roff (fx+ rbase c)) (loff (fx+ lbase c))
-             (tn (siml-tab-n sl)) (td (siml-tab-d sl))
-             (cn (at w (fx+ tn roff))) (cd (at w (fx+ td roff)))
-             (ln (at w (fx+ tn loff))) (ld (at w (fx+ td loff))))
-        (if (and (fx= cd 1) (fx= fd 1) (fx= ld 1))
-          (let ((s (fx+ cn (fx* fn ln))))
-            (if (safe-fx? s)
-              (fast-elim-cols sl (put w (fx+ tn roff) s) rbase lbase fn fd (fx+ k 1) nz-len)
-              (put w 0 5)))
-          (let (((w1 !i64-vec) (fx-rfma w cn cd fn fd ln ld)))
+  ;; Negates non-vleave nonzero columns of pivot row when -inv == -1 and packs offsets into nz (leaf, +1 stride).
+  (def- fast-scale-neg ((w !i64-vec) (lbase i64) (pos i64) (end i64) (vpos i64) (nz-p i64)) -> !i64-vec
+    (cond
+      ((fx>= pos end) (put w 4 nz-p))
+      ((fx= pos vpos) (fast-scale-neg (put w nz-p (fx- pos lbase)) lbase (fx+ pos 1) end vpos (fx+ nz-p 1)))
+      (t (let ((an (at w pos)))
+           (if (fx= an 0)
+             (fast-scale-neg w lbase (fx+ pos 1) end vpos nz-p)
+             (fast-scale-neg (put (put w pos (fx- 0 an)) nz-p (fx- pos lbase))
+               lbase (fx+ pos 1) end vpos (fx+ nz-p 1)))))))
+
+  ;; Scales non-vleave nonzero columns of pivot row by w[11]/w[12] in rational mode and packs offsets into nz.
+  (def- fast-scale-gen ((w !i64-vec) (lbase i64) (pos i64) (end i64) (vpos i64) (nz-p i64)) -> !i64-vec
+    (cond
+      ((fx>= pos end) (put w 4 nz-p))
+      ((fx= pos vpos) (fast-scale-gen (put w nz-p (fx- pos lbase)) lbase (fx+ pos 1) end vpos (fx+ nz-p 1)))
+      (t (let ((an (at w pos)))
+           (if (fx= an 0)
+             (fast-scale-gen w lbase (fx+ pos 1) end vpos nz-p)
+             (let* ((td-off (fx- (fx+ (at w 15) (fx* 3 (at w 13))) (fx+ 16 (fx* 5 (at w 13)))))
+                    (ad (den-val w (fx+ pos td-off))) (in (at w 11)) (id (at w 12))
+                    ((w1 !i64-vec) (fx-rmul w an ad in id)))
+               (if (not (fx= (at w1 0) 0)) w1
+                 (let ((rn (at w1 5)) (rd (at w1 6)))
+                   (fast-scale-gen (put (put (put w1 pos rn) (fx+ pos td-off) rd) nz-p (fx- pos lbase))
+                     lbase (fx+ pos 1) end vpos (fx+ nz-p 1))))))))))
+
+  ;; Eliminates entering column across nonzero pivot columns in pure exact integers (100% leaf, 6 register params).
+  (def- fast-elim-int ((w !i64-vec) (rbase i64) (lbase i64) (fn i64) (nz-p i64) (nz-end i64)) -> !i64-vec
+    (if (fx>= nz-p nz-end) w
+      (let* ((c (at w nz-p)) (roff (fx+ rbase c))
+             (s (fx+ (at w roff) (fx* fn (at w (fx+ lbase c))))))
+        (if (safe-fx? s)
+          (fast-elim-int (put w roff s) rbase lbase fn (fx+ nz-p 1) nz-end)
+          (put w 0 5)))))
+
+  ;; Eliminates entering column across nonzero pivot columns in rational mode using factor w[11]/w[12].
+  (def- fast-elim-rat ((w !i64-vec) (rbase i64) (lbase i64) (td-off i64) (nz-p i64) (nz-end i64)) -> !i64-vec
+    (if (fx>= nz-p nz-end) w
+      (let* ((c (at w nz-p)) (roff (fx+ rbase c)) (loff (fx+ lbase c))
+             (cn (at w roff)) (cd (if (fx= cn 0) 1 (den-val w (fx+ roff td-off))))
+             (ln (at w loff)) (ld (den-val w (fx+ loff td-off)))
+             ((w1 !i64-vec) (fx-rfma w cn cd ln ld)))
+        (if (not (fx= (at w1 0) 0)) w1
+          (let ((rn (at w1 5)) (rd (at w1 6)))
+            (fast-elim-rat (put (put w1 roff rn) (fx+ roff td-off) rd)
+              rbase lbase td-off (fx+ nz-p 1) nz-end))))))
+
+  ;; Substitutes pivot row into every row mentioning enter in unit-denominator mode (6 register params).
+  (def- fast-sub-int ((w !i64-vec) (r i64) (m i64) (pos i64) (cols i64) (nz-end i64)) -> !i64-vec
+    (if (fx>= r m) w
+      (let ((fn (at w pos)))
+        (if (fx= fn 0)
+          (fast-sub-int w (fx+ r 1) m (fx+ pos cols) cols nz-end)
+          (let* ((vbn-i (fx+ (fx+ 16 (fx* 3 m)) r)) (ven-i (fx+ (fx+ 16 (fxshl m 2)) r))
+                 (nb (fx+ (at w vbn-i) (fx* fn (at w 7))))
+                 (ne (fx+ (at w ven-i) (fx* fn (at w 9)))))
+            (if (not (and (safe-fx? nb) (safe-fx? ne))) (put w 0 5)
+              (let* ((rbase (fx- pos (at w 14))) (lbase (at w 13))
+                     (nz0 (fx+ (fx+ 16 (fx* 5 m)) (fx* m cols)))
+                     ((w1 !i64-vec) (put (put (put w pos 0) vbn-i nb) ven-i ne))
+                     ((w2 !i64-vec) (fast-elim-int w1 rbase lbase fn nz0 nz-end)))
+                (if (not (fx= (at w2 0) 0)) w2
+                  (fast-sub-int w2 (fx+ r 1) m (fx+ pos cols) cols nz-end)))))))))
+
+  ;; Substitutes pivot row into every row mentioning enter in rational mode (6 register params).
+  (def- fast-sub-rat ((w !i64-vec) (r i64) (m i64) (pos i64) (cols i64) (nz-end i64)) -> !i64-vec
+    (if (fx>= r m) w
+      (let ((fn (at w pos)))
+        (if (fx= fn 0)
+          (fast-sub-rat w (fx+ r 1) m (fx+ pos cols) cols nz-end)
+          (let* ((db (at w 15)) (tn (fx+ 16 (fx* 5 m))) (td-off (fx- (fx+ db (fx* 3 m)) tn))
+                 (fd (den-val w (fx+ pos td-off)))
+                 (vbn-i (fx+ (fx+ 16 (fx* 3 m)) r)) (vbd-i (fx+ (fx+ db m) r))
+                 (vbn (at w vbn-i)) (vbd (den-val w vbd-i)) (sbn (at w 7)) (sbd (at w 8))
+                 ((w0 !i64-vec) (put (put (put w pos 0) 11 fn) 12 fd))
+                 ((w1 !i64-vec) (fx-rfma w0 vbn vbd sbn sbd)))
             (if (not (fx= (at w1 0) 0)) w1
-              (let ((rn (at w1 5)) (rd (at w1 6)))
-                (fast-elim-cols sl (put (put w1 (fx+ tn roff) rn) (fx+ td roff) rd)
-                  rbase lbase fn fd (fx+ k 1) nz-len))))))))
+              (let* ((nbn (at w1 5)) (nbd (at w1 6))
+                     (ven-i (fx+ (fx+ 16 (fxshl m 2)) r)) (ved-i (fx+ (fx+ db (fxshl m 1)) r))
+                     (ven (at w1 ven-i)) (ved (den-val w1 ved-i)) (sen (at w1 9)) (sed (at w1 10))
+                     ((w2 !i64-vec) (fx-rfma w1 ven ved sen sed)))
+                (if (not (fx= (at w2 0) 0)) w2
+                  (let* ((nen (at w2 5)) (ned (at w2 6))
+                         (rbase (fx- pos (at w2 14))) (lbase (at w2 13))
+                         (nz0 (fx+ tn (fx* m cols)))
+                         ((w3 !i64-vec) (put (put (put (put w2 vbn-i nbn) vbd-i nbd) ven-i nen) ved-i ned))
+                         ((w4 !i64-vec) (fast-elim-rat w3 rbase lbase td-off nz0 nz-end)))
+                    (if (not (fx= (at w4 0) 0)) w4
+                      (fast-sub-rat w4 (fx+ r 1) m (fx+ pos cols) cols nz-end)))))))))))
 
-  ;; Substitutes the pivot row into every other row r != leave that mentions enter, updating val[r] incrementally.
-  (def- fast-sub-rows ((sl SimL) (w !i64-vec) (leave i64) (enter i64) (lbase i64) (nz-len i64)
-                       (sbn i64) (sbd i64) (sen i64) (sed i64) (r i64) (m i64)) -> !i64-vec
-    (cond
-      ((or (fx>= r m) (not (fx= (at w 0) 0))) w)
-      ((fx= r leave)
-       (fast-sub-rows sl w leave enter lbase nz-len sbn sbd sen sed (fx+ r 1) m))
-      (t
-       (let* ((rbase (fx* r (siml-cols sl))) (eoff (fx+ rbase enter))
-              (fn (at w (fx+ (siml-tab-n sl) eoff))))
-         (if (fx= fn 0) (fast-sub-rows sl w leave enter lbase nz-len sbn sbd sen sed (fx+ r 1) m)
-           (let* ((fd (at w (fx+ (siml-tab-d sl) eoff)))
-                  ((w0 !i64-vec) (put (put w (fx+ (siml-tab-n sl) eoff) 0) (fx+ (siml-tab-d sl) eoff) 1))
-                  (vbn (at w0 (fx+ (siml-vb-n sl) r))) (vbd (at w0 (fx+ (siml-vb-d sl) r)))
-                  ((w1 !i64-vec) (fx-rfma w0 vbn vbd fn fd sbn sbd)))
-             (if (not (fx= (at w1 0) 0)) w1
-               (let* ((nbn (at w1 5)) (nbd (at w1 6))
-                      (ven (at w1 (fx+ (siml-ve-n sl) r))) (ved (at w1 (fx+ (siml-ve-d sl) r)))
-                      ((w2 !i64-vec) (fx-rfma w1 ven ved fn fd sen sed)))
-                 (if (not (fx= (at w2 0) 0)) w2
-                   (let* ((nen (at w2 5)) (ned (at w2 6))
-                          ((w3 !i64-vec) (put (put (put (put w2 (fx+ (siml-vb-n sl) r) nbn)
-                                                     (fx+ (siml-vb-d sl) r) nbd)
-                                                (fx+ (siml-ve-n sl) r) nen) (fx+ (siml-ve-d sl) r) ned))
-                          ((w4 !i64-vec) (fast-elim-cols sl w3 rbase lbase fn fd 0 nz-len)))
-                     (fast-sub-rows sl w4 leave enter lbase nz-len sbn sbd sen sed (fx+ r 1) m)))))))))))
+  ;; Commits rational pivot row update, scales row, and substitutes into remaining rows.
+  (def- pivot-rat-finish ((w !i64-vec) (n i64) (m i64) (leave i64) (enter i64)
+                           (nbn i64) (nbd i64) (nen i64) (ned i64) (inv-n i64) (inv-d i64)) -> !i64-vec
+    (let* ((cols (fx+ n m)) (tn (fx+ 16 (fx* 5 m))) (lbase (fx+ tn (fx* leave cols)))
+           (db (at w 15)) (td-off (fx- (fx+ db (fx* 3 m)) tn))
+           (vleave (at w (fx+ 16 leave))) (poff (fx+ lbase enter)) (vpos (fx+ lbase vleave))
+           (nz0 (fx+ tn (fx* m cols)))
+           ((w1 !i64-vec) (put (put (put (put (put w (fx+ 16 leave) enter)
+                                          (fx+ (fx+ 16 (fx* 3 m)) leave) nbn) (fx+ (fx+ db m) leave) nbd)
+                                 (fx+ (fx+ 16 (fxshl m 2)) leave) nen) (fx+ (fx+ db (fxshl m 1)) leave) ned))
+           ((w2 !i64-vec) (put (put (put (put (put (put (put w1 poff 0) vpos inv-n) (fx+ vpos td-off) inv-d)
+                                            11 (fx- 0 inv-n)) 12 inv-d) 13 m) 14 enter))
+           ((w3 !i64-vec) (fast-scale-gen w2 lbase lbase (fx+ lbase cols) vpos nz0)))
+      (if (not (fx= (at w3 0) 0)) w3
+        (let ((nz-end (at w3 4)))
+          (fast-sub-rat (put w3 13 lbase) 0 m (fx+ tn enter) cols nz-end)))))
 
-  ;; Executes one fast fixnum pivot (leave, enter), updating both tableau rows and cached basic values.
-  (def- fast-pivot ((sl SimL) (w !i64-vec) (leave i64) (enter i64)) -> !i64-vec
-    (let* ((n (siml-n sl)) (cols (siml-cols sl)) (lbase (fx* leave cols))
-           (vleave (at w (fx+ (siml-basic sl) leave))) (si (fx- vleave n))
-           (poff (fx+ lbase enter)) (pn (at w (fx+ (siml-tab-n sl) poff))) (pd (at w (fx+ (siml-tab-d sl) poff)))
+  ;; Executes one rational-mode pivot (leave, enter) when w[15] > 0.
+  (def- fast-pivot-rat ((w !i64-vec) (n i64) (m i64) (leave i64) (enter i64)) -> !i64-vec
+    (let* ((cols (fx+ n m)) (tn (fx+ 16 (fx* 5 m))) (db (at w 15))
+           (lbase (fx+ tn (fx* leave cols))) (poff (fx+ lbase enter))
+           (pn (at w poff)) (pd (den-val w (fx+ poff (fx- (fx+ db (fx* 3 m)) tn))))
            (inv-n (if (fx< pn 0) (fx- 0 pd) pd)) (inv-d (if (fx< pn 0) (fx- 0 pn) pn))
-           (ubn (at w (fx+ (siml-ub-bn sl) si))) (ubd (at w (fx+ (siml-ub-bd sl) si)))
-           (uen (at w (fx+ (siml-ub-en sl) si)))
-           (vbn (at w (fx+ (siml-vb-n sl) leave))) (vbd (at w (fx+ (siml-vb-d sl) leave)))
-           (ven (at w (fx+ (siml-ve-n sl) leave))) (ved (at w (fx+ (siml-ve-d sl) leave)))
+           (vleave (at w (fx+ 16 leave))) (si (fx- vleave n))
+           (ubn (at w (fx+ (fx+ 16 m) si))) (ubd (den-val w (fx+ db si)))
+           (uen (at w (fx+ (fx+ 16 (fxshl m 1)) si)))
+           (vbn (at w (fx+ (fx+ 16 (fx* 3 m)) leave))) (vbd (den-val w (fx+ (fx+ db m) leave)))
+           (ven (at w (fx+ (fx+ 16 (fxshl m 2)) leave))) (ved (den-val w (fx+ (fx+ db (fxshl m 1)) leave)))
            ((w1 !i64-vec) (fx-radd w ubn ubd (fx- 0 vbn) vbd)))
       (if (not (fx= (at w1 0) 0)) w1
-        (let* ((dbn (at w1 5)) (dbd (at w1 6))
-               ((w2 !i64-vec) (fx-rmul w1 inv-n inv-d dbn dbd)))
+        (let* ((dbn (at w1 5)) (dbd (at w1 6)) ((w2 !i64-vec) (fx-rmul w1 inv-n inv-d dbn dbd)))
           (if (not (fx= (at w2 0) 0)) w2
             (let* ((sbn (at w2 5)) (sbd (at w2 6))
-                   ((w3 !i64-vec) (fx-radd w2 uen 1 (fx- 0 ven) ved)))
+                   ((w3 !i64-vec) (fx-radd (put (put w2 7 sbn) 8 sbd) uen 1 (fx- 0 ven) ved)))
               (if (not (fx= (at w3 0) 0)) w3
-                (let* ((den (at w3 5)) (ded (at w3 6))
-                       ((w4 !i64-vec) (fx-rmul w3 inv-n inv-d den ded)))
+                (let* ((den (at w3 5)) (ded (at w3 6)) ((w4 !i64-vec) (fx-rmul w3 inv-n inv-d den ded)))
                   (if (not (fx= (at w4 0) 0)) w4
-                    (let* ((sen (at w4 5)) (sed (at w4 6))
-                           (ebn (if (fx< enter n) 0 (at w4 (fx+ (siml-ub-bn sl) (fx- enter n)))))
-                           (ebd (if (fx< enter n) 1 (at w4 (fx+ (siml-ub-bd sl) (fx- enter n)))))
-                           (een (if (fx< enter n) 0 (at w4 (fx+ (siml-ub-en sl) (fx- enter n)))))
-                           ((w5 !i64-vec) (fx-radd w4 ebn ebd sbn sbd)))
+                    (let* ((sen (at w4 5)) (sed (at w4 6)) (ei (fx- enter n))
+                           (ebn (if (fx< enter n) 0 (at w4 (fx+ (fx+ 16 m) ei))))
+                           (ebd (if (fx< enter n) 1 (den-val w4 (fx+ db ei))))
+                           (een (if (fx< enter n) 0 (at w4 (fx+ (fx+ 16 (fxshl m 1)) ei))))
+                           ((w5 !i64-vec) (fx-radd (put (put w4 9 sen) 10 sed) ebn ebd sbn sbd)))
                       (if (not (fx= (at w5 0) 0)) w5
-                        (let* ((nbn (at w5 5)) (nbd (at w5 6))
-                               ((w6 !i64-vec) (fx-radd w5 een 1 sen sed)))
+                        (let* ((nbn (at w5 5)) (nbd (at w5 6)) ((w6 !i64-vec) (fx-radd w5 een 1 sen sed)))
                           (if (not (fx= (at w6 0) 0)) w6
-                            (let* ((nen (at w6 5)) (ned (at w6 6))
-                                   (voff (fx+ lbase vleave))
-                                   ((w7 !i64-vec)
-                                    (put (put (put (put (put w6 (fx+ (siml-basic sl) leave) enter)
-                                                     (fx+ (siml-vb-n sl) leave) nbn) (fx+ (siml-vb-d sl) leave) nbd)
-                                           (fx+ (siml-ve-n sl) leave) nen) (fx+ (siml-ve-d sl) leave) ned))
-                                   ((w8 !i64-vec)
-                                    (put (put (put (put w7 (fx+ (siml-tab-n sl) poff) 0) (fx+ (siml-tab-d sl) poff) 1)
-                                           (fx+ (siml-tab-n sl) voff) inv-n) (fx+ (siml-tab-d sl) voff) inv-d))
-                                   ((w9 !i64-vec) (fast-scale-pivot sl w8 lbase 0 cols vleave (fx- 0 inv-n) inv-d 0)))
-                              (if (not (fx= (at w9 0) 0)) w9
-                                (let ((nz-len (at w9 4)))
-                                  (fast-sub-rows sl w9 leave enter lbase nz-len sbn sbd sen sed 0 (siml-m sl))))))))))))))))))
+                            (let ((nen (at w6 5)) (ned (at w6 6)))
+                              (pivot-rat-finish w6 n m leave enter nbn nbd nen ned inv-n inv-d)))))))))))))))
 
-  ;; Main fast simplex loop: Bland selection and incremental cached-value pivoting.
-  (def- fast-loop ((sl SimL) (w !i64-vec)) -> !i64-vec
+  ;; Executes one pivot: pure integer when w[15]==0 and |pn|==1 (sets w[0]=6 to promote to rational mode), else rational.
+  (def- fast-pivot ((w !i64-vec) (n i64) (m i64) (leave i64) (enter i64)) -> !i64-vec
+    (if (fx> (at w 15) 0)
+      (fast-pivot-rat w n m leave enter)
+      (let* ((cols (fx+ n m)) (tn (fx+ 16 (fx* 5 m))) (lbase (fx+ tn (fx* leave cols)))
+             (poff (fx+ lbase enter)) (pn (at w poff)))
+        (if (not (or (fx= pn 1) (fx= pn -1))) (put w 0 6)
+          (let* ((vleave (at w (fx+ 16 leave))) (si (fx- vleave n))
+                 (vbn-i (fx+ (fx+ 16 (fx* 3 m)) leave)) (ven-i (fx+ (fx+ 16 (fxshl m 2)) leave))
+                 (dbn (fx- (at w (fx+ (fx+ 16 m) si)) (at w vbn-i)))
+                 (den (fx- (at w (fx+ (fx+ 16 (fxshl m 1)) si)) (at w ven-i)))
+                 (sbn (if (fx< pn 0) (fx- 0 dbn) dbn)) (sen (if (fx< pn 0) (fx- 0 den) den))
+                 (ei (fx- enter n))
+                 (nbn (fx+ (if (fx< enter n) 0 (at w (fx+ (fx+ 16 m) ei))) sbn))
+                 (nen (fx+ (if (fx< enter n) 0 (at w (fx+ (fx+ 16 (fxshl m 1)) ei))) sen)))
+            (if (not (and (safe-fx? sbn) (safe-fx? sen) (safe-fx? nbn) (safe-fx? nen))) (put w 0 5)
+              (let* ((vpos (fx+ lbase vleave)) (nz0 (fx+ tn (fx* m cols)))
+                     ((w1 !i64-vec) (put (put (put (put (put w (fx+ 16 leave) enter) vbn-i nbn) ven-i nen) 7 sbn) 9 sen))
+                     ((w2 !i64-vec) (put (put (put (put w1 13 lbase) 14 enter) poff 0) vpos pn))
+                     ((w3 !i64-vec)
+                      (if (fx< pn 0)
+                        (fast-scale-id w2 lbase lbase (fx+ lbase cols) nz0 nz0)
+                        (fast-scale-neg w2 lbase lbase (fx+ lbase cols) vpos nz0)))
+                     (nz-end (if (fx< pn 0) (fx+ nz0 (at w3 4)) (at w3 4))))
+                (fast-sub-int w3 0 m (fx+ tn enter) cols nz-end))))))))
+
+  ;; Main fast simplex loop shared by unit-denominator and rational modes.
+  (def- fast-loop ((w !i64-vec) (n i64) (m i64) (cols i64) (cost i64)) -> !i64-vec
     (if (not (fx= (at w 0) 0)) w
-      (let* ((n (siml-n sl)) (m (siml-m sl)) (cols (siml-cols sl))
-             (cost (fx+ 1 (fx* m cols))) (work (at w 2)))
+      (let ((work (at w 2)))
         (if (fx< work cost) (put w 0 4)
-          (let ((leave (fast-leaving sl w 0 m -1 cols)) (left (fx- work cost)))
+          (let ((leave (fast-leaving w 0 m n -1 cols)) (left (fx- work cost)))
             (if (fx< leave 0) (put (put w 0 1) 2 left)
-              (let ((enter (fast-entering sl w (fx* leave cols) 0 cols n)))
+              (let* ((lbase (fx+ (fx+ 16 (fx* 5 m)) (fx* leave cols)))
+                     (enter (fast-entering w lbase (fx+ lbase cols) 0 n)))
                 (cond
                   ((fx< enter 0) (put (put (put w 0 2) 2 left) 3 leave))
                   ((fx= (at w 1) 0) (put (put w 0 3) 2 left))
                   (t (let* ((piv (fx- (at w 1) 1))
-                            ((w1 !i64-vec) (fast-pivot sl (put (put w 1 piv) 2 left) leave enter)))
-                       (fast-loop sl w1)))))))))))
+                            ((w1 !i64-vec) (fast-pivot (put (put w 1 piv) 2 left) n m leave enter)))
+                       (fast-loop w1 n m cols cost)))))))))))
 
-  ;; Extracts the exact Farkas conflict bounds from a failing row in ascending column order.
-  (def- fast-conflict ((sl SimL) (w &i64-vec) (bs (vec Bound)) (lbase i64) (c i64) (cols i64)
+  ;; Extracts exact Farkas conflict bounds from a failing row in ascending column order.
+  (def- fast-conflict ((w &i64-vec) (bs (vec Bound)) (pos i64) (c i64) (cols i64) (n i64)
                        (out (list Bound))) -> (list Bound)
     (if (fx>= c cols) out
-      (let ((a (at w (fx+ (siml-tab-n sl) (fx+ lbase c)))))
-        (fast-conflict sl w bs lbase (fx+ c 1) cols
-          (if (fx= a 0) out (cons (at bs (fx- c (siml-n sl))) out))))))
-
-  ;; Computes the safe concrete epsilon d <= 1 directly from cached basic slack values.
-  (def- fast-epsilon ((sl SimL) (w &i64-vec) (r i64) (m i64) (d q/Rat)) -> (r/Result q/Rat str)
-    (if (fx>= r m) (r/Ok d)
-      (let ((v (at w (fx+ (siml-basic sl) r))) (n (siml-n sl)))
-        (if (fx< v n) (fast-epsilon sl w (fx+ r 1) m d)
-          (let* ((si (fx- v n))
-                 (ven (at w (fx+ (siml-ve-n sl) r))) (ved (at w (fx+ (siml-ve-d sl) r)))
-                 (uen (at w (fx+ (siml-ub-en sl) si)))
-                 (rise-n (fx- ven (fx* uen ved))))
-            (if (fx<= rise-n 0) (fast-epsilon sl w (fx+ r 1) m d)
-              (let* ((ubn (at w (fx+ (siml-ub-bn sl) si))) (ubd (at w (fx+ (siml-ub-bd sl) si)))
-                     (vbn (at w (fx+ (siml-vb-n sl) r))) (vbd (at w (fx+ (siml-vb-d sl) r)))
-                     (num (q/rat-sub (make-rat-fast ubn ubd) (make-rat-fast vbn vbd)))
-                     (den (q/rat-mul (q/rat-from-int 2) (make-rat-fast rise-n ved))))
-                (match (q/rat-div num den)
-                  ((r/Err why) (r/Err why))
-                  ((r/Ok lim) (fast-epsilon sl w (fx+ r 1) m (q/rat-min d lim)))))))))))
+      (fast-conflict w bs (fx+ pos 1) (fx+ c 1) cols n
+        (if (fx= (at w pos) 0) out (cons (at bs (fx- c n)) out)))))
 
   ;; Constructs a canonical q/Rat from already-validated fixnum num/den (den > 0).
   (def- make-rat-fast ((num i64) (den i64)) -> q/Rat
@@ -372,30 +436,78 @@
       ((fx= den 1) (q/rat-from-int num))
       (t (match (q/rat-make num den) ((r/Ok x) x) ((r/Err _) (q/rat-zero))))))
 
-  ;; Populates concrete original coordinates 0..n-1 from cached basic values and concrete epsilon d.
-  (def- fast-concrete ((sl SimL) (w &i64-vec) (d q/Rat) (r i64) (m i64) (out (!vec q/Rat))) -> (!vec q/Rat)
-    (if (fx>= r m) out
-      (let ((v (at w (fx+ (siml-basic sl) r))))
-        (if (fx>= v (siml-n sl)) (fast-concrete sl w d (fx+ r 1) m out)
-          (let* ((base (make-rat-fast (at w (fx+ (siml-vb-n sl) r)) (at w (fx+ (siml-vb-d sl) r))))
-                 (eps (make-rat-fast (at w (fx+ (siml-ve-n sl) r)) (at w (fx+ (siml-ve-d sl) r))))
-                 (val (q/rat-add base (q/rat-mul eps d))))
-            (fast-concrete sl w d (fx+ r 1) m (put out v val)))))))
+  ;; Exact q/Rat epsilon over any feasible fast arena (handles both unit-den and rational modes).
+  (def- fast-epsilon-rat ((w &i64-vec) (r i64) (m i64) (n i64) (d q/Rat)) -> (r/Result q/Rat str)
+    (if (fx>= r m) (r/Ok d)
+      (let ((v (at w (fx+ 16 r))))
+        (if (fx< v n) (fast-epsilon-rat w (fx+ r 1) m n d)
+          (let* ((si (fx- v n)) (db (at w 15))
+                 (ven (at w (fx+ (fx+ 16 (fxshl m 2)) r))) (uen (at w (fx+ (fx+ 16 (fxshl m 1)) si)))
+                 (ved (if (fx= db 0) 1 (den-val w (fx+ (fx+ db (fxshl m 1)) r))))
+                 (rise-n (fx- ven (fx* uen ved))))
+            (if (fx<= rise-n 0) (fast-epsilon-rat w (fx+ r 1) m n d)
+              (let* ((ubn (at w (fx+ (fx+ 16 m) si))) (vbn (at w (fx+ (fx+ 16 (fx* 3 m)) r)))
+                     (ubd (if (fx= db 0) 1 (den-val w (fx+ db si))))
+                     (vbd (if (fx= db 0) 1 (den-val w (fx+ (fx+ db m) r))))
+                     (num (q/rat-sub (make-rat-fast ubn ubd) (make-rat-fast vbn vbd)))
+                     (den (q/rat-mul (q/rat-from-int 2) (make-rat-fast rise-n ved))))
+                (match (q/rat-div num den)
+                  ((r/Err why) (r/Err why))
+                  ((r/Ok lim) (fast-epsilon-rat w (fx+ r 1) m n (q/rat-min d lim)))))))))))
 
-  ;; Allocates the flat fast-simplex arena and runs to Feasible, Infeasible, limit, or overflow fallback.
-  (def- run-fast ((bs (vec Bound)) (n i64) (m i64) (pivots i64) (work i64)) -> (pair SimL i64-vec)
-    (let* ((cols (fx+ n m)) (cells (fx* m cols))
-           (tn 8) (td (fx+ tn cells)) (bas (fx+ td cells))
-           (ubn (fx+ bas m)) (ubd (fx+ ubn m)) (uen (fx+ ubd m))
-           (vbn (fx+ uen m)) (vbd (fx+ vbn m)) (ven (fx+ vbd m)) (ved (fx+ ven m))
-           (nz (fx+ ved m)) (tot (fx+ nz cols))
-           (sl (make-siml n m cols tn td bas ubn ubd uen vbn vbd ven ved nz))
-           ((w0 !i64-vec) (put (put (i64-vec-make tot 0) 1 pivots) 2 work))
-           ((w1 !i64-vec) (fill-i64 w0 td (fx+ td cells) 1))
-           ((w2 !i64-vec) (fill-i64 w1 vbd (fx+ vbd m) 1))
-           ((w3 !i64-vec) (fill-i64 w2 ved (fx+ ved m) 1))
-           ((w4 !i64-vec) (seed-fast sl bs 0 m w3)))
-      (cons sl (fast-loop sl w4))))
+  ;; Exact fixnum epsilon for unit-denominator mode, writing d = w[5]/w[6] (w[0]=0) or w[0]=5 on 5e8 overflow.
+  (def- fast-epsilon-i ((w !i64-vec) (r i64) (m i64) (n i64) (dn i64) (dd i64)) -> !i64-vec
+    (if (fx>= r m)
+      (put (put (put w 0 0) 5 dn) 6 dd)
+      (let ((v (at w (fx+ 16 r))))
+        (if (fx< v n)
+          (fast-epsilon-i w (fx+ r 1) m n dn dd)
+          (let* ((si (fx- v n))
+                 (rise (fx- (at w (fx+ (fx+ 16 (fxshl m 2)) r)) (at w (fx+ (fx+ 16 (fxshl m 1)) si)))))
+            (if (fx<= rise 0)
+              (fast-epsilon-i w (fx+ r 1) m n dn dd)
+              (let* ((nn (fx- (at w (fx+ (fx+ 16 m) si)) (at w (fx+ (fx+ 16 (fx* 3 m)) r))))
+                     (r2 (fxshl rise 1))
+                     (g (fx-gcd nn r2))
+                     (ln (fx/ nn g))
+                     (ld (fx/ r2 g)))
+                (cond
+                  ((not (and (safe-fx? ln) (safe-fx? ld))) (put w 0 5))
+                  ((fx< (fx* ln dd) (fx* dn ld))
+                   (fast-epsilon-i w (fx+ r 1) m n ln ld))
+                  (t (fast-epsilon-i w (fx+ r 1) m n dn dd))))))))))
+
+  ;; Populates concrete coordinates 0..n-1 from a feasible fast arena (uses fast fixnum combine when db==0 & dd>0).
+  (def- fast-concrete ((w &i64-vec) (d q/Rat) (dn i64) (dd i64) (r i64) (m i64) (n i64)
+                       (out (!vec q/Rat))) -> (!vec q/Rat)
+    (if (fx>= r m) out
+      (let ((v (at w (fx+ 16 r))))
+        (if (fx>= v n) (fast-concrete w d dn dd (fx+ r 1) m n out)
+          (let* ((db (at w 15)) (vbn (at w (fx+ (fx+ 16 (fx* 3 m)) r)))
+                 (ven (at w (fx+ (fx+ 16 (fxshl m 2)) r)))
+                 (val
+                   (cond
+                     ((and (fx= db 0) (fx= ven 0)) (q/rat-from-int vbn))
+                     ((and (fx= db 0) (fx> dd 0))
+                      (let* ((g (fx-gcd (fx-abs ven) dd)) (sd (fx/ dd g))
+                             (num (fx+ (fx* vbn sd) (fx* (fx/ ven g) dn))))
+                        (if (and (safe-fx? num) (safe-fx? sd)) (make-rat-fast num sd)
+                          (q/rat-add (q/rat-from-int vbn) (q/rat-mul (q/rat-from-int ven) d)))))
+                     (t (let* ((vbd (if (fx= db 0) 1 (den-val w (fx+ (fx+ db m) r))))
+                               (base (make-rat-fast vbn vbd)))
+                          (if (fx= ven 0) base
+                            (let ((ved (if (fx= db 0) 1 (den-val w (fx+ (fx+ db (fxshl m 1)) r)))))
+                              (q/rat-add base (q/rat-mul (make-rat-fast ven ved) d)))))))))
+            (fast-concrete w d dn dd (fx+ r 1) m n (put out v val)))))))
+
+  ;; Allocates the unified fast arena (compact unit-den when int-only?, else with trailing denominators) and runs.
+  (def- run-fast ((bs (vec Bound)) (n i64) (m i64) (pivots i64) (work i64) (int-only? bool)) -> !i64-vec
+    (let* ((cols (fx+ n m)) (cells (fx* m cols)) (base-tot (fx+ (fx+ 16 (fx* 5 m)) (fx+ cells cols)))
+           (db (if int-only? 0 base-tot))
+           (tot (if int-only? base-tot (fx+ base-tot (fx+ (fx* 3 m) cells))))
+           ((w0 !i64-vec) (put (put (put (i64-vec-make tot 0) 1 pivots) 2 work) 15 db))
+           ((w1 !i64-vec) (seed-fast bs 0 m n 0 w0)))
+      (fast-loop w1 n m cols (fx+ 1 cells))))
 
   ;; ---------------------------------------------------------------------------
   ;; Exact BigInt q/Rat fallback simplex (for huge rationals or large tableaux)
@@ -552,18 +664,19 @@
                ((v1 (!vec Bound)) (fill-bound-list keep 0 (vec-make sz seed))))
           (fill-bound-list rest klen v1)))))
 
-  ;; Runs one feasibility trial, using the fast fixnum tableau when eligible and falling back seamlessly.
-  (def- check-feas ((bs (vec Bound)) (n i64) (pivots i64) (work i64)) -> (r/Result Feas str)
+  ;; Runs one feasibility trial, promoting seamlessly from unit-den -> rational -> exact BigInt.
+  (def- check-feas ((bs (vec Bound)) (n i64) (pivots i64) (work i64) (fkind i64)) -> (r/Result Feas str)
     (let ((m (len bs)))
       (cond
         ((fx= m 0) (r/Ok (make-feas t pivots (fx- work 1))))
-        ((and (fx<= (fx* m (fx+ n m)) 65536) (bounds-fast? bs 0 m))
-         (let* ((res (run-fast bs n m pivots work)) (w (cdr res)) (st (at w 0)))
+        ((and (fx<= (fx* m (fx+ n m)) 65536) (or (fx>= fkind 1) (bounds-fast? bs 0 m)))
+         (let* ((w (run-fast bs n m pivots work (fx= fkind 2))) (st (at w 0)))
            (cond
              ((fx= st 1) (r/Ok (make-feas t (at w 1) (at w 2))))
              ((fx= st 2) (r/Ok (make-feas nil (at w 1) (at w 2))))
              ((fx= st 3) (r/Err "LRA: pivot limit"))
              ((fx= st 4) (r/Err "LRA: tableau work limit"))
+             ((and (fx= fkind 2) (fx= st 6)) (check-feas bs n pivots work 1))
              (t (match (simplex bs n (initial-table bs n 0 m (vec-make m (make-row 0 nil))) pivots work)
                   ((r/Err why) (r/Err why))
                   ((r/Ok tr) (r/Ok (make-feas (match (attempt-answer tr) ((Feasible _) t) ((Infeasible _) nil))
@@ -575,25 +688,25 @@
 
   ;; Monotonic deletion yields a subset-minimal set, sharing the original pivot and work budgets.
   (def- minimize ((n i64) (keep (list Bound)) (todo (list Bound)) (pivots i64) (work i64)
-                   (out (list int))) -> (r/Result (pair LraAnswer int) str)
+                   (fkind i64) (out (list int))) -> (r/Result (pair LraAnswer int) str)
     (if (null todo) (r/Ok (cons (LraConflict out) pivots))
       (let ((bs (trial-bounds keep (cdr todo))))
-        (match (check-feas bs n pivots work)
+        (match (check-feas bs n pivots work fkind)
           ((r/Err why) (r/Err why))
           ((r/Ok tr)
            (if (not (feas-ok tr))
-             (minimize n keep (cdr todo) (feas-pivots tr) (feas-work tr) out)
-             (minimize n (cons (car todo) keep) (cdr todo) (feas-pivots tr) (feas-work tr)
+             (minimize n keep (cdr todo) (feas-pivots tr) (feas-work tr) fkind out)
+             (minimize n (cons (car todo) keep) (cdr todo) (feas-pivots tr) (feas-work tr) fkind
                (cons (bound-label (car todo)) out))))))))
 
   ;; Runs the exact BigInt fallback from scratch and extracts either a model or minimal core.
-  (def- check-exact ((bs (vec Bound)) (n i64) (m i64) (pivots i64) (work i64)) -> (r/Result (pair LraAnswer int) str)
+  (def- check-exact ((bs (vec Bound)) (n i64) (m i64) (pivots i64) (work i64) (fkind i64)) -> (r/Result (pair LraAnswer int) str)
     (let ((init (if (fx= m 0) (vec) (initial-table bs n 0 m (vec-make m (make-row 0 nil))))))
       (match (simplex bs n init pivots work)
         ((r/Err why) (r/Err why))
         ((r/Ok trial)
          (match (attempt-answer trial)
-           ((Infeasible core) (minimize n nil core (attempt-pivots trial) (attempt-work trial) nil))
+           ((Infeasible core) (minimize n nil core (attempt-pivots trial) (attempt-work trial) fkind nil))
            ((Feasible table)
             (match (basic-values bs n table 0 (map))
               ((r/Err why) (r/Err why))
@@ -603,28 +716,40 @@
                  ((r/Ok d) (r/Ok (cons (LraModel (concrete vs d 0 (vec-make n (q/rat-zero))))
                                    (attempt-pivots trial)))))))))))))
 
+  ;; Runs the unified fast simplex engine in unit-den (fkind=2) or rational (fkind=1) mode with automatic promotion.
+  (def- check-fast ((bs (vec Bound)) (n i64) (m i64) (piv i64) (fkind i64)) -> (r/Result (pair LraAnswer int) str)
+    (let* (((w !i64-vec) (run-fast bs n m piv 32000000 (fx= fkind 2))) (st (at w 0)) (rem (at w 1)) (wrk (at w 2)))
+      (cond
+        ((fx= st 1)
+         (if (fx= fkind 2)
+           (let (((w2 !i64-vec) (fast-epsilon-i w 0 m n 1 1)))
+             (if (fx= (at w2 0) 0)
+               (let* ((dn (at w2 5)) (dd (at w2 6)) (d (make-rat-fast dn dd)))
+                 (r/Ok (cons (LraModel (fast-concrete w2 d dn dd 0 m n (vec-make n (q/rat-zero)))) rem)))
+               (match (fast-epsilon-rat w2 0 m n (q/rat-one))
+                 ((r/Err why) (r/Err why))
+                 ((r/Ok d) (r/Ok (cons (LraModel (fast-concrete w2 d 0 0 0 m n (vec-make n (q/rat-zero)))) rem))))))
+           (match (fast-epsilon-rat w 0 m n (q/rat-one))
+             ((r/Err why) (r/Err why))
+             ((r/Ok d) (r/Ok (cons (LraModel (fast-concrete w d 0 0 0 m n (vec-make n (q/rat-zero)))) rem))))))
+        ((fx= st 2)
+         (let* ((lv (at w 3)) (v (at w (fx+ 16 lv))) (cols (fx+ n m))
+                (lbase (fx+ (fx+ 16 (fx* 5 m)) (fx* lv cols)))
+                (core (fast-conflict w bs lbase 0 cols n (list (at bs (fx- v n))))))
+           (minimize n nil core rem wrk fkind nil)))
+        ((fx= st 3) (r/Err "LRA: pivot limit"))
+        ((fx= st 4) (r/Err "LRA: tableau work limit"))
+        ((and (fx= fkind 2) (fx= st 6)) (check-fast bs n m piv 1))
+        (t (check-exact bs n m piv 32000000 fkind)))))
+
   ;; Returns both a checked answer and the unused pivot quota so refinements can share a budget.
   (def lra-check-budget ((x Lra) (max-pivots int)) -> (r/Result (pair LraAnswer int) str)
     (if (not (and (fixnump max-pivots) (<= 0 max-pivots) (<= max-pivots 33554432))) (r/Err "LRA: invalid pivot limit")
-      (let* ((n (lra-n x)) (m (lra-count x)) (bs (snapshot-bounds x)) (piv (fx+ max-pivots 0)))
+      (let* ((n (lra-n x)) (m (lra-count x)) (bs (snapshot-bounds x)) (piv (fx+ max-pivots 0)) (fk (lra-fkind x)))
         (cond
           ((fx= m 0) (r/Ok (cons (LraModel (vec-make n (q/rat-zero))) piv)))
-          ((and (fx<= (fx* m (fx+ n m)) 65536) (bounds-fast? bs 0 m))
-           (let* ((res (run-fast bs n m piv 32000000)) (sl (car res)) (w (cdr res)) (st (at w 0)))
-             (cond
-               ((fx= st 1)
-                (match (fast-epsilon sl w 0 m (q/rat-one))
-                  ((r/Err why) (r/Err why))
-                  ((r/Ok d) (r/Ok (cons (LraModel (fast-concrete sl w d 0 m (vec-make n (q/rat-zero)))) (at w 1))))))
-               ((fx= st 2)
-                (let* ((lv (at w 3)) (v (at w (fx+ (siml-basic sl) lv)))
-                       (core (fast-conflict sl w bs (fx* lv (siml-cols sl)) 0 (siml-cols sl)
-                               (list (at bs (fx- v n))))))
-                  (minimize n nil core (at w 1) (at w 2) nil)))
-               ((fx= st 3) (r/Err "LRA: pivot limit"))
-               ((fx= st 4) (r/Err "LRA: tableau work limit"))
-               (t (check-exact bs n m piv 32000000)))))
-          (t (check-exact bs n m piv 32000000))))))
+          ((and (fx>= fk 1) (fx<= (fx* m (fx+ n m)) 65536)) (check-fast bs n m piv fk))
+          (t (check-exact bs n m piv 32000000 fk))))))
 
   ;; Checks a bound snapshot, ignoring the unused pivot quota.
   (def lra-check ((x Lra) (max-pivots int)) -> (r/Result LraAnswer str)
