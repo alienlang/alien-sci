@@ -4,18 +4,21 @@
   (import result :as r)
   (import gopt_core :as g)
   (import ml.math_pure :as m)
-  (import prop :as p)
-  (import sdp_core :as s)
 
   ;; Constants for one population size, including active normalized rank weights.
   (struct Rates (weights f64-vec) (mu i64) (me f64) (cs f64) (ds f64) (cc f64) (c1 f64) (cm f64) (chi f64))
 
   ;; All per-run options have already been checked before this record is constructed.
   (struct Problem (obj g/GoptObjective) (lo f64-vec) (hi f64-vec) (span f64-vec) (n i64) (tol f64)
-                  (penalty bool) (cap i64) (eig-lim s/SdpLimits))
+                  (penalty bool) (cap i64))
 
   ;; Result of one restart run carrying the incumbent, evaluation count, RNG state, and stop reason.
   (struct RunOut (best-x f64-vec) (best-v f64) (used i64) (rhi i64) (rlo i64) (why sym))
+
+  ;; Generation metadata passed alongside affine workspaces through CPS eigendecomposition (zero per-gen matrix allocs).
+  (struct GenMeta (pr Problem) (rt Rates) (lam i64) (left i64) (used i64) (restart bool)
+    (rhi i64) (rlo i64) (best-x f64-vec) (best-v f64) (sigma f64) (time i64) (age i64)
+    (rescale bool) (u1 f64) (u2 f64))
 
   ;; Inline finite predicate avoiding cross-module f64 boxing on hot loops.
   (defmacro c-finite? (x)
@@ -23,9 +26,13 @@
        (and (or (f64< -1.7976931348623157e308 cf--x) (f64= -1.7976931348623157e308 cf--x))
             (or (f64< cf--x 1.7976931348623157e308) (f64= cf--x 1.7976931348623157e308)))))
 
-  ;; Inline unboxed f64 absolute value.
+  ;; Fast exact x / 3 for 0 <= x <= 43690 without idiv (43691 / 2^17 = 1/3 + 2.5e-6).
+  (defmacro div3 (x) `(fxshr (fx* ,x 43691) 17))
+
+  ;; Inline branchless unboxed f64 absolute value (lowers to subsd + maxsd, zero sign mispredictions).
   (defmacro c-abs (x)
-    `(let ((ca--x ,x)) (if (f64< ca--x 0.0) (f64- 0.0 ca--x) ca--x)))
+    `(let* ((ca--x ,x) (ca--nx (f64- 0.0 ca--x)))
+       (if (f64> ca--x ca--nx) ca--x ca--nx)))
 
   ;; Inline overflow-safe hypotenuse sqrt(a^2 + b^2) keeping TQL2 free of cross-module calls.
   (defmacro c-hypot (a b)
@@ -50,7 +57,7 @@
             (sm--p1 (fx* (fxand sm--h1 1073741823) 484763065))
             (sm--p2 (fx* sm--l1 492903860))
             (sm--p3 (fx+ (fxshl (fx* (fxand sm--l1 31) 23) 29)
-                         (fxshl (fxand (fx+ (fx* (fxshr sm--h1 30) 9) (fxshl (fxand sm--h1 3) 2)) 15) 30)))
+                         (fxshl (fx+ (fx* (fxshr sm--h1 30) 9) (fxshl (fxand sm--h1 3) 2)) 30)))
             (sm--l2 (fxand sm--p0 1073741823))
             (sm--h2 (fxand (fx+ (fx+ (fxshr sm--p0 30) sm--p1) (fx+ sm--p2 sm--p3)) 17179869183))
             (sm--h3 (fxxor sm--h2 (fxshr sm--h2 27)))
@@ -58,8 +65,8 @@
             (sm--q0 (fx* sm--l3 321982955))
             (sm--q1 (fx* (fxand sm--h3 1073741823) 321982955))
             (sm--q2 (fx* sm--l3 323036908))
-            (sm--q3 (fx+ (fxshl (fx* (fxand sm--l3 31) 18) 29)
-                         (fxshl (fxand (fx+ (fx* (fxshr sm--h3 30) 11) (fx* (fxand sm--h3 15) 12)) 15) 30)))
+            (sm--q3 (fxshl (fx+ (fx* (fxand sm--l3 15) 9)
+                                (fx+ (fx* (fxshr sm--h3 30) 11) (fx* (fxand sm--h3 3) 12))) 30))
             (sm--l4 (fxand sm--q0 1073741823))
             (sm--h4 (fxand (fx+ (fx+ (fxshr sm--q0 30) sm--q1) (fx+ sm--q2 sm--q3)) 17179869183))
             (sm--h5 (fxxor sm--h4 (fxshr sm--h4 31)))
@@ -138,9 +145,9 @@
         mu me cs ds cc c1 cm chi)))
 
   ;; ---------------------------------------------------------------------------
-  ;; Single-buffer L1-resident symmetric eigensolver (TRED2 + Implicit QL)
-  ;; ew layout: [0..nn) zmat, [nn..2*nn) qt, [2*nn..+n) d, [+n..+2n) e,
-  ;;            [+2n..+3n) hs, [+3n..+4n) cs, [+4n..+5n) sn, [+5n] status (0=ok, 1=fail).
+  ;; Separate-buffer AVX2 symmetric eigensolver (TRED2 + Implicit QL)
+  ;; All workspaces have length <= max(n*n, 5*n + 1) <= cap (no external fallback needed).
+  ;; tr layout (n >= 2): [0..n) d, [n..2n) e, [2n..3n) hs, [3n..4n) cs, [4n..5n) sn, [5n] breakdown.
   ;; ---------------------------------------------------------------------------
 
   ;; Scans v[0..end) returning max |v[i]|, or NaN immediately on any non-finite lane.
@@ -151,24 +158,18 @@
           (let ((ax (c-abs x)))
             (vec-max-abs-finite v (fx+ i 1) end (if (f64> ax acc) ax acc)))))))
 
-  ;; Copies n f64 lanes from src[src-off..] to dst[dst-off..] with single-IV BCE.
-  (def- copy-f64 ((src &f64-vec) (src-off i64) (dst !f64-vec) (dst-off i64) (i i64) (n i64)) -> !f64-vec
+  ;; Copies n f64 lanes from src[src-off..] to dst[dst-off..] with single-IV BCE and AVX2.
+  (def- copy-f64 ((dst !f64-vec) (dst-off i64) (src &f64-vec) (src-off i64) (i i64) (n i64)) -> !f64-vec
     (if (fx>= i n) dst
-      (copy-f64 src src-off (f64-vec-set dst (fx+ dst-off i) (f64-vec-ref src (fx+ src-off i)))
-        dst-off (fx+ i 1) n)))
+      (copy-f64 (f64-vec-set dst (fx+ dst-off i) (f64-vec-ref src (fx+ src-off i)))
+        dst-off src src-off (fx+ i 1) n)))
 
-  ;; Copies src[0..nn) into dst[0..nn) scaled by two exact powers of two s1 * s2.
-  (def- copy-f64-scaled ((src &f64-vec) (dst !f64-vec) (i i64) (nn i64) (s1 f64) (s2 f64)) -> !f64-vec
+  ;; Copies src[0..nn) into dst[0..nn) scaled by two exact powers of two s1 * s2 (AVX2).
+  (def- copy-f64-scaled ((dst !f64-vec) (src &f64-vec) (i i64) (nn i64) (s1 f64) (s2 f64)) -> !f64-vec
     (if (fx>= i nn) dst
-      (copy-f64-scaled src (f64-vec-set dst i (f64* (f64* (f64-vec-ref src i) s1) s2)) (fx+ i 1) nn s1 s2)))
+      (copy-f64-scaled (f64-vec-set dst i (f64* (f64* (f64-vec-ref src i) s1) s2)) src (fx+ i 1) nn s1 s2)))
 
-  ;; Scales dst[off..off+n) in place by two exact powers of two s1 * s2.
-  (def- scale-f64-slice ((dst !f64-vec) (off i64) (i i64) (n i64) (s1 f64) (s2 f64)) -> !f64-vec
-    (if (fx>= i n) dst
-      (let* ((idx (fx+ off i)) (v (f64-vec-ref dst idx)))
-        (scale-f64-slice (f64-vec-set dst idx (f64* (f64* v s1) s2)) off (fx+ i 1) n s1 s2))))
-
-  ;; Fills dst[off..off+n) with val in place (single-IV BCE).
+  ;; Fills dst[off..off+n) with val in place (single-IV BCE + AVX2).
   (def- fill-f64 ((dst !f64-vec) (off i64) (i i64) (n i64) (val f64)) -> !f64-vec
     (if (fx>= i n) dst (fill-f64 (f64-vec-set dst (fx+ off i) val) off (fx+ i 1) n val)))
 
@@ -193,351 +194,480 @@
          u1 (f64* u2 1.8446744073709552e19)))
       (t (values f1 f2 u1 u2))))
 
-  ;; Computes L1 norm of ew[base..base+end) (single-IV BCE).
-  (def- row-l1 ((ew &f64-vec) (base i64) (k i64) (end i64) (acc f64)) -> f64
+  ;; Computes L1 norm of z[base..base+end) (single-IV BCE + branchless maxsd abs).
+  (def- row-l1 ((z &f64-vec) (base i64) (k i64) (end i64) (acc f64)) -> f64
     (if (fx>= k end) acc
-      (row-l1 ew base (fx+ k 1) end (f64+ acc (c-abs (f64-vec-ref ew (fx+ base k)))))))
+      (row-l1 z base (fx+ k 1) end (f64+ acc (c-abs (f64-vec-ref z (fx+ base k)))))))
 
-  ;; Divides ew[base..base+end) by sc in place (single-IV BCE).
-  (def- row-div ((ew !f64-vec) (base i64) (k i64) (end i64) (sc f64)) -> !f64-vec
-    (if (fx>= k end) ew
-      (let* ((idx (fx+ base k)) (v (f64-vec-ref ew idx)))
-        (row-div (f64-vec-set ew idx (f64/ v sc)) base (fx+ k 1) end sc))))
+  ;; Divides z[base..base+end) by sc in place (single-IV BCE + AVX2).
+  (def- row-div ((z !f64-vec) (base i64) (k i64) (end i64) (sc f64)) -> !f64-vec
+    (if (fx>= k end) z
+      (let* ((idx (fx+ base k)) (v (f64-vec-ref z idx)))
+        (row-div (f64-vec-set z idx (f64/ v sc)) base (fx+ k 1) end sc))))
 
-  ;; Sums squares of ew[base..base+end) (single-IV BCE).
-  (def- row-ss ((ew &f64-vec) (base i64) (k i64) (end i64) (ss f64)) -> f64
+  ;; Sums squares of z[base..base+end) (single-IV BCE).
+  (def- row-ss ((z &f64-vec) (base i64) (k i64) (end i64) (ss f64)) -> f64
     (if (fx>= k end) ss
-      (let ((v (f64-vec-ref ew (fx+ base k))))
-        (row-ss ew base (fx+ k 1) end (f64+ ss (f64* v v))))))
+      (let ((v (f64-vec-ref z (fx+ base k))))
+        (row-ss z base (fx+ k 1) end (f64+ ss (f64* v v))))))
 
-  ;; Single-IV inner symmetric lower-triangle matvec inside ew: e[eoff+k] += z[jbase+k]*uj.
-  (def- tred2-mv-inner ((ew !f64-vec) (eoff i64) (jbase i64) (ibase i64) (uj f64) (k i64) (j i64) (s f64)) -> !f64-vec
+  ;; Unit-stride dot(a[aoff..aoff+n), b[0..n)) starting at acc (single-IV BCE).
+  (def- row-dot-plain ((a &f64-vec) (aoff i64) (b &f64-vec) (j i64) (n i64) (acc f64)) -> f64
+    (if (fx>= j n) acc
+      (row-dot-plain a aoff b (fx+ j 1) n (f64+ acc (f64* (f64-vec-ref a (fx+ aoff j)) (f64-vec-ref b j))))))
+
+  ;; Unit-stride single axpy dst[doff+i] += s0 * src[b0+i] (single-IV BCE + AVX2).
+  (def- axpy1-slice ((dst !f64-vec) (doff i64) (src &f64-vec) (b0 i64) (i i64) (n i64) (s0 f64)) -> !f64-vec
+    (if (fx>= i n) dst
+      (let* ((di (fx+ doff i)) (v (f64-vec-ref dst di)))
+        (axpy1-slice (f64-vec-set dst di (f64+ v (f64* s0 (f64-vec-ref src (fx+ b0 i)))))
+          doff src b0 (fx+ i 1) n s0))))
+
+  ;; Updates dst[jbase+k] -= fac * src[ibase+k] across pointer-disjoint buffers (single-IV BCE + AVX2).
+  (def- qt-row-axpy ((dst !f64-vec) (src &f64-vec) (jbase i64) (ibase i64) (k i64) (end i64) (fac f64)) -> !f64-vec
+    (if (fx>= k end) dst
+      (let* ((idx (fx+ jbase k)) (v (f64- (f64-vec-ref dst idx) (f64* fac (f64-vec-ref src (fx+ ibase k))))))
+        (qt-row-axpy (f64-vec-set dst idx v) src jbase ibase (fx+ k 1) end fac))))
+
+  ;; Fused lower-triangle symmetric matvec on separate (tr, z, u): tr[eoff+k] += z[jbase+k]*uj, s += z[jbase+k]*u[k].
+  (def- tred2-mv-inner ((tr !f64-vec) (z &f64-vec) (u &f64-vec) (eoff i64) (jbase i64)
+                        (uj f64) (k i64) (j i64) (s f64)) -> !f64-vec
     (if (fx>= k j)
-      (let* ((idx (fx+ eoff j)) (ej (f64-vec-ref ew idx))) (f64-vec-set ew idx (f64+ ej s)))
-      (let* ((ajk (f64-vec-ref ew (fx+ jbase k)))
-             (uk (f64-vec-ref ew (fx+ ibase k)))
+      (let* ((idx (fx+ eoff j)) (ej (f64-vec-ref tr idx))) (f64-vec-set tr idx (f64+ ej s)))
+      (let* ((ajk (f64-vec-ref z (fx+ jbase k)))
+             (uk (f64-vec-ref u k))
              (ek-idx (fx+ eoff k))
-             (ek (f64-vec-ref ew ek-idx)))
-        (tred2-mv-inner (f64-vec-set ew ek-idx (f64+ ek (f64* ajk uj)))
-          eoff jbase ibase uj (fx+ k 1) j (f64+ s (f64* ajk uk))))))
+             (ek (f64-vec-ref tr ek-idx)))
+        (tred2-mv-inner (f64-vec-set tr ek-idx (f64+ ek (f64* ajk uj)))
+          z u eoff jbase uj (fx+ k 1) j (f64+ s (f64* ajk uk))))))
 
-  ;; Outer loop computing ew[eoff..eoff+end) = A * u inside ew.
-  (def- tred2-mv-outer ((ew !f64-vec) (eoff i64) (n i64) (ibase i64) (j i64) (end i64)) -> !f64-vec
-    (if (fx>= j end) ew
+  ;; Outer loop computing tr[n..n+end) = A * u.
+  (def- tred2-mv-outer ((tr !f64-vec) (z &f64-vec) (u &f64-vec) (n i64) (j i64) (end i64)) -> !f64-vec
+    (if (fx>= j end) tr
       (let* ((jbase (fx* j n))
-             (uj (f64-vec-ref ew (fx+ ibase j)))
-             (s0 (f64* (f64-vec-ref ew (fx+ jbase j)) uj)))
-        (tred2-mv-outer (tred2-mv-inner ew eoff jbase ibase uj 0 j s0) eoff n ibase (fx+ j 1) end))))
+             (uj (f64-vec-ref u j))
+             (s0 (f64* (f64-vec-ref z (fx+ jbase j)) uj)))
+        (tred2-mv-outer (tred2-mv-inner tr z u n jbase uj 0 j s0) z u n (fx+ j 1) end))))
 
-  ;; Scales ew[eoff..eoff+end) by inv-h in place (single-IV BCE).
-  (def- tred2-scale-p ((ew !f64-vec) (eoff i64) (k i64) (end i64) (inv-h f64)) -> !f64-vec
-    (if (fx>= k end) ew
-      (let* ((idx (fx+ eoff k)) (v (f64-vec-ref ew idx)))
-        (tred2-scale-p (f64-vec-set ew idx (f64* v inv-h)) eoff (fx+ k 1) end inv-h))))
+  ;; Scales tr[eoff..eoff+end) by inv-h in place (single-IV BCE + AVX2).
+  (def- tred2-scale-p ((tr !f64-vec) (eoff i64) (k i64) (end i64) (inv-h f64)) -> !f64-vec
+    (if (fx>= k end) tr
+      (let* ((idx (fx+ eoff k)) (v (f64-vec-ref tr idx)))
+        (tred2-scale-p (f64-vec-set tr idx (f64* v inv-h)) eoff (fx+ k 1) end inv-h))))
 
-  ;; Computes dot(ew[ibase..], ew[eoff..]) for k in [0, end) (single-IV BCE).
-  (def- tred2-dot-up ((ew &f64-vec) (ibase i64) (eoff i64) (k i64) (end i64) (acc f64)) -> f64
-    (if (fx>= k end) acc
-      (tred2-dot-up ew ibase eoff (fx+ k 1) end
-        (f64+ acc (f64* (f64-vec-ref ew (fx+ ibase k)) (f64-vec-ref ew (fx+ eoff k)))))))
-
-  ;; Forms ew[eoff+k] -= hh * ew[ibase+k] in place (single-IV BCE).
-  (def- tred2-shift-q ((ew !f64-vec) (ibase i64) (eoff i64) (k i64) (end i64) (hh f64)) -> !f64-vec
-    (if (fx>= k end) ew
-      (let* ((idx (fx+ eoff k)) (ek (f64-vec-ref ew idx)))
-        (tred2-shift-q (f64-vec-set ew idx (f64- ek (f64* hh (f64-vec-ref ew (fx+ ibase k)))))
-          ibase eoff (fx+ k 1) end hh))))
-
-  ;; Single-IV rank-2 update on row j inside ew: z[jbase+k] -= fj*e[eoff+k] + gj*z[ibase+k].
-  (def- tred2-r2-inner ((ew !f64-vec) (eoff i64) (jbase i64) (ibase i64) (fj f64) (gj f64) (k i64) (end i64)) -> !f64-vec
-    (if (fx>= k end) ew
+  ;; Pointer-disjoint rank-2 update on row j: z[jbase+k] -= fj*tr[n+k] + gj*u[k] (AVX2 256-bit!).
+  (def- tred2-r2-inner ((z !f64-vec) (tr &f64-vec) (u &f64-vec) (eoff i64) (jbase i64)
+                        (k i64) (end i64) (fj f64) (gj f64)) -> !f64-vec
+    (if (fx>= k end) z
       (let* ((idx (fx+ jbase k))
-             (v (f64- (f64-vec-ref ew idx) (f64+ (f64* fj (f64-vec-ref ew (fx+ eoff k)))
-                                                (f64* gj (f64-vec-ref ew (fx+ ibase k)))))))
-        (tred2-r2-inner (f64-vec-set ew idx v) eoff jbase ibase fj gj (fx+ k 1) end))))
+             (v (f64- (f64-vec-ref z idx) (f64+ (f64* fj (f64-vec-ref tr (fx+ eoff k)))
+                                               (f64* gj (f64-vec-ref u k))))))
+        (tred2-r2-inner (f64-vec-set z idx v) tr u eoff jbase (fx+ k 1) end fj gj))))
 
-  ;; Applies symmetric rank-2 update across lower triangle rows j = 0..end-1 inside ew.
-  (def- tred2-r2-outer ((ew !f64-vec) (eoff i64) (n i64) (ibase i64) (j i64) (end i64)) -> !f64-vec
-    (if (fx>= j end) ew
-      (let ((fj (f64-vec-ref ew (fx+ ibase j))) (gj (f64-vec-ref ew (fx+ eoff j))))
-        (tred2-r2-outer (tred2-r2-inner ew eoff (fx* j n) ibase fj gj 0 (fx+ j 1)) eoff n ibase (fx+ j 1) end))))
+  ;; Applies symmetric rank-2 update across lower triangle rows j = 0..end-1.
+  (def- tred2-r2-outer ((z !f64-vec) (tr &f64-vec) (u &f64-vec) (n i64) (j i64) (end i64)) -> !f64-vec
+    (if (fx>= j end) z
+      (let ((fj (f64-vec-ref u j)) (gj (f64-vec-ref tr (fx+ n j))))
+        (tred2-r2-outer (tred2-r2-inner z tr u n (fx* j n) 0 (fx+ j 1) fj gj) tr u n (fx+ j 1) end))))
 
-  ;; Extracts diagonal d[doff+k] = z[k*(n+1)] inside ew (single-IV BCE).
-  (def- tred2-extract-d ((ew !f64-vec) (doff i64) (n i64) (k i64)) -> !f64-vec
-    (if (fx>= k n) ew
-      (let ((v (f64-vec-ref ew (fx* k (fx+ n 1)))))
-        (tred2-extract-d (f64-vec-set ew (fx+ doff k) v) doff n (fx+ k 1)))))
+  ;; Extracts diagonal tr[k] = z[k*(n+1)] (single-IV BCE).
+  (def- tred2-extract-d ((tr !f64-vec) (z &f64-vec) (n i64) (k i64)) -> !f64-vec
+    (if (fx>= k n) tr
+      (tred2-extract-d (f64-vec-set tr k (f64-vec-ref z (fx* k (fx+ n 1)))) z n (fx+ k 1))))
 
-  ;; Shifts subdiagonal e[eoff+k] = e[eoff+k+1] and zeroes e[eoff+n-1] inside ew.
-  (def- tred2-shift-e ((ew !f64-vec) (eoff i64) (k i64) (n1 i64)) -> !f64-vec
-    (if (fx>= k n1) (f64-vec-set ew (fx+ eoff n1) 0.0)
-      (let ((v (f64-vec-ref ew (fx+ (fx+ eoff k) 1))))
-        (tred2-shift-e (f64-vec-set ew (fx+ eoff k) v) eoff (fx+ k 1) n1))))
+  ;; Shifts subdiagonal tr[n+k] = tr[n+k+1] and zeroes tr[n+n-1].
+  (def- tred2-shift-e ((tr !f64-vec) (eoff i64) (k i64) (n1 i64)) -> !f64-vec
+    (if (fx>= k n1) (f64-vec-set tr (fx+ eoff n1) 0.0)
+      (let ((v (f64-vec-ref tr (fx+ (fx+ eoff k) 1))))
+        (tred2-shift-e (f64-vec-set tr (fx+ eoff k) v) eoff (fx+ k 1) n1))))
 
-  ;; Updates qt[jbase+k] -= fac * z[ibase+k] inside ew (single-IV BCE).
-  (def- qt-row-axpy ((ew !f64-vec) (jbase i64) (ibase i64) (k i64) (end i64) (fac f64)) -> !f64-vec
-    (if (fx>= k end) ew
-      (let* ((idx (fx+ jbase k)) (v (f64- (f64-vec-ref ew idx) (f64* fac (f64-vec-ref ew (fx+ ibase k))))))
-        (qt-row-axpy (f64-vec-set ew idx v) jbase ibase (fx+ k 1) end fac))))
+  ;; 3-row Householder AVX2 update on 3-modulo Q^T buffers (q0, q1, q2) at shared offset b0 (avx2=13!).
+  (def- hh-axpy3 ((q0 !f64-vec) (q1 !f64-vec) (q2 !f64-vec) (u !f64-vec)
+                  (f0 f64) (f1 f64) (f2 f64) (b0 i64) (k i64) (end i64)
+                  (z !f64-vec) (tr !f64-vec) (meta i64) (gm GenMeta)
+                  (mean !f64-vec) (cov !f64-vec) (pc !f64-vec) (ps !f64-vec) (qt-buf !f64-vec) (ymat !f64-vec)) -> RunOut
+    (if (fx>= k end)
+      (qt-apply-rows q0 q1 q2 u z tr (fxand meta 511) end (fx+ (fxshr meta 9) 3) gm mean cov pc ps qt-buf ymat)
+      (let* ((p (fx+ b0 k)) (uk (f64-vec-ref u k))
+             (v0 (f64- (f64-vec-ref q0 p) (f64* f0 uk)))
+             (v1 (f64- (f64-vec-ref q1 p) (f64* f1 uk)))
+             (v2 (f64- (f64-vec-ref q2 p) (f64* f2 uk))))
+        (hh-axpy3 (f64-vec-set q0 p v0) (f64-vec-set q1 p v1) (f64-vec-set q2 p v2)
+          u f0 f1 f2 b0 (fx+ k 1) end z tr meta gm mean cov pc ps qt-buf ymat))))
 
-  ;; Applies Householder reflector i to two rows j0 and j1 of Q^T simultaneously (halves z reads & BCE prologues).
-  (def- qt-axpy2 ((ew !f64-vec) (jb0 i64) (jb1 i64) (ibase i64) (k i64) (end i64) (fac0 f64) (fac1 f64)) -> !f64-vec
-    (if (fx>= k end) ew
-      (let* ((zk (f64-vec-ref ew (fx+ ibase k)))
-             (p0 (fx+ jb0 k)) (p1 (fx+ jb1 k))
-             (v0 (f64- (f64-vec-ref ew p0) (f64* fac0 zk)))
-             (v1 (f64- (f64-vec-ref ew p1) (f64* fac1 zk))))
-        (qt-axpy2 (f64-vec-set (f64-vec-set ew p0 v0) p1 v1) jb0 jb1 ibase (fx+ k 1) end fac0 fac1))))
-
-  ;; Applies Householder reflector i to rows j = 0..i-1 of Q^T inside ew (2 rows at a time).
-  (def- qt-apply-rows ((ew !f64-vec) (qoff i64) (n i64) (ibase i64) (i i64) (j i64) (inv-h f64)) -> !f64-vec
-    (cond
-      ((fx>= j i) ew)
-      ((fx<= (fx+ j 2) i)
-       (let* ((jb0 (fx+ qoff (fx* j n))) (jb1 (fx+ jb0 n))
-              (fac0 (f64* (tred2-dot-up ew jb0 ibase 0 i 0.0) inv-h))
-              (fac1 (f64* (tred2-dot-up ew jb1 ibase 0 i 0.0) inv-h)))
-         (qt-apply-rows (qt-axpy2 ew jb0 jb1 ibase 0 i fac0 fac1) qoff n ibase i (fx+ j 2) inv-h)))
-      (t
-       (let* ((jbase (fx+ qoff (fx* j n)))
-              (fac (f64* (tred2-dot-up ew jbase ibase 0 i 0.0) inv-h)))
-         (qt-apply-rows (qt-row-axpy ew jbase ibase 0 i fac) qoff n ibase i (fx+ j 1) inv-h)))))
-
-  ;; Accumulates Q^T = P_1 * ... * P_{n-1} inside ew[nn..2*nn).
-  (def- tred2-build-qt ((ew !f64-vec) (qoff i64) (hsoff i64) (n i64) (i i64)) -> !f64-vec
-    (if (fx>= i n) ew
-      (let ((h (f64-vec-ref ew (fx+ hsoff i))))
-        (if (f64= h 0.0)
-          (tred2-build-qt ew qoff hsoff n (fx+ i 1))
-          (tred2-build-qt (qt-apply-rows ew qoff n (fx* i n) i 0 (f64/ 1.0 h)) qoff hsoff n (fx+ i 1))))))
-
-  ;; Applies 3 consecutive Givens rotations on rows (b0..b0+3n) across k = 0..n-1 (unit-stride #505 BCE!).
-  ;; 4 GPRs + 6 XMMs -> zero TLS spills, zero f64 boxing, 3x fewer BCE prologues, 33% less qt traffic.
-  (def- qt-rot3-rows ((ew !f64-vec) (b0 i64) (k i64) (n i64)
-                      (c0 f64) (s0 f64) (c1 f64) (s1 f64) (c2 f64) (s2 f64)) -> !f64-vec
-    (if (fx>= k n) ew
-      (let* ((p0 (fx+ b0 k)) (p1 (fx+ p0 n)) (p2 (fx+ p1 n)) (p3 (fx+ p2 n))
-             (q0 (f64-vec-ref ew p0)) (q1 (f64-vec-ref ew p1))
-             (q2 (f64-vec-ref ew p2)) (q3 (f64-vec-ref ew p3))
-             (o3 (f64+ (f64* s0 q2) (f64* c0 q3)))
-             (t2 (f64- (f64* c0 q2) (f64* s0 q3)))
-             (o2 (f64+ (f64* s1 q1) (f64* c1 t2)))
-             (t1 (f64- (f64* c1 q1) (f64* s1 t2)))
-             (o1 (f64+ (f64* s2 q0) (f64* c2 t1)))
-             (o0 (f64- (f64* c2 q0) (f64* s2 t1)))
-             ((ew1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set ew p3 o3) p2 o2) p1 o1) p0 o0)))
-        (qt-rot3-rows ew1 b0 (fx+ k 1) n c0 s0 c1 s1 c2 s2))))
-
-  ;; Applies 1 Givens rotation on rows (b0, b0+n) across k = 0..n-1 (unit-stride #505 BCE, 4 GPR + 2 XMM).
-  (def- qt-rot1-row ((ew !f64-vec) (b0 i64) (k i64) (n i64) (nc f64) (ns f64)) -> !f64-vec
-    (if (fx>= k n) ew
-      (let* ((p0 (fx+ b0 k)) (p1 (fx+ p0 n))
-             (q0 (f64-vec-ref ew p0)) (q1 (f64-vec-ref ew p1))
-             ((ew1 !f64-vec) (f64-vec-set (f64-vec-set ew p0 (f64- (f64* nc q0) (f64* ns q1)))
-                               p1 (f64+ (f64* ns q0) (f64* nc q1)))))
-        (qt-rot1-row ew1 b0 (fx+ k 1) n nc ns))))
-
-  ;; Applies recorded Givens chain t = 0..tlen-1 in 3-rotation unit-stride row batches then 1-row tail.
-  (def- qt-apply-chain ((ew !f64-vec) (qoff i64) (csoff i64) (start i64) (t0 i64) (tlen i64) (n i64)) -> !f64-vec
-    (let ((snoff (fx+ csoff n)))
+  ;; Applies Householder reflector u to rows j = 0..i-1 of 3-modulo Q^T in 3-row AVX2 batches.
+  (def- qt-apply-rows ((q0 !f64-vec) (q1 !f64-vec) (q2 !f64-vec) (u !f64-vec)
+                      (z !f64-vec) (tr !f64-vec) (n i64) (i i64) (j i64) (gm GenMeta)
+                      (mean !f64-vec) (cov !f64-vec) (pc !f64-vec) (ps !f64-vec) (qt-buf !f64-vec) (ymat !f64-vec)) -> RunOut
+    (let ((inv-h (f64/ 1.0 (f64-vec-ref tr (fx+ (fxshl n 1) i))))
+          (b (fx* (div3 j) n)))
       (cond
-        ((fx>= t0 tlen) ew)
-        ((fx<= (fx+ t0 3) tlen)
-         (let ((c0 (f64-vec-ref ew (fx+ csoff t0))) (s0 (f64-vec-ref ew (fx+ snoff t0)))
-               (c1 (f64-vec-ref ew (fx+ (fx+ csoff t0) 1))) (s1 (f64-vec-ref ew (fx+ (fx+ snoff t0) 1)))
-               (c2 (f64-vec-ref ew (fx+ (fx+ csoff t0) 2))) (s2 (f64-vec-ref ew (fx+ (fx+ snoff t0) 2)))
-               (b0 (fx+ qoff (fx* (fx- (fx- start t0) 2) n))))
-           (qt-apply-chain (qt-rot3-rows ew b0 0 n c0 s0 c1 s1 c2 s2)
-             qoff csoff start (fx+ t0 3) tlen n)))
+        ((fx>= j i) (tred2-build-qt q0 q1 q2 z tr u n (fx+ i 1) gm mean cov pc ps qt-buf ymat))
+        ((fx<= (fx+ j 3) i)
+         (let ((f0 (f64* (row-dot-plain q0 b u 0 i 0.0) inv-h))
+               (f1 (f64* (row-dot-plain q1 b u 0 i 0.0) inv-h))
+               (f2 (f64* (row-dot-plain q2 b u 0 i 0.0) inv-h)))
+           (hh-axpy3 q0 q1 q2 u f0 f1 f2 b 0 i z tr (fxor n (fxshl j 9)) gm mean cov pc ps qt-buf ymat)))
+        ((fx= (fx+ j 1) i)
+         (let* ((f0 (f64* (row-dot-plain q0 b u 0 i 0.0) inv-h))
+                ((q0a !f64-vec) (qt-row-axpy q0 u b 0 0 i f0)))
+           (tred2-build-qt q0a q1 q2 z tr u n (fx+ i 1) gm mean cov pc ps qt-buf ymat)))
         (t
-         (let ((nc (f64-vec-ref ew (fx+ csoff t0))) (ns (f64-vec-ref ew (fx+ snoff t0)))
-               (b0 (fx+ qoff (fx* (fx- start t0) n))))
-           (qt-apply-chain (qt-rot1-row ew b0 0 n nc ns)
-             qoff csoff start (fx+ t0 1) tlen n))))))
+         (let* ((f0 (f64* (row-dot-plain q0 b u 0 i 0.0) inv-h))
+                (f1 (f64* (row-dot-plain q1 b u 0 i 0.0) inv-h))
+                ((q0a !f64-vec) (qt-row-axpy q0 u b 0 0 i f0))
+                ((q1a !f64-vec) (qt-row-axpy q1 u b 0 0 i f1)))
+           (tred2-build-qt q0a q1a q2 z tr u n (fx+ i 1) gm mean cov pc ps qt-buf ymat))))))
 
-  ;; Finds smallest m >= l where subdiagonal ew[eoff+m] deflates relative to |d[m]| + |d[m+1]|.
-  (def- tql2-split ((ew &f64-vec) (doff i64) (eoff i64) (m i64) (n1 i64)) -> i64
+  ;; Accumulates Q^T = P_1 * ... * P_{n-1} into 3-modulo row buffers (q0, q1, q2), then enters tql2-outer.
+  (def- tred2-build-qt ((q0 !f64-vec) (q1 !f64-vec) (q2 !f64-vec) (z !f64-vec)
+                       (tr !f64-vec) (u !f64-vec) (n i64) (i i64) (gm GenMeta)
+                       (mean !f64-vec) (cov !f64-vec) (pc !f64-vec) (ps !f64-vec) (qt-buf !f64-vec) (ymat !f64-vec)) -> RunOut
+    (if (fx>= i n)
+      (tql2-outer q0 q1 q2 tr n 0 0 gm z mean cov pc ps qt-buf ymat)
+      (let ((h (f64-vec-ref tr (fx+ (fxshl n 1) i))))
+        (if (f64= h 0.0)
+          (tred2-build-qt q0 q1 q2 z tr u n (fx+ i 1) gm mean cov pc ps qt-buf ymat)
+          (let (((u1 !f64-vec) (copy-f64 u 0 z (fx* i n) 0 i)))
+            (qt-apply-rows q0 q1 q2 u1 z tr n i 0 gm mean cov pc ps qt-buf ymat))))))
+
+  ;; Initializes identity matrix across 3-modulo row buffers (q0, q1, q2), then builds Q^T.
+  (def- init-eye-3buf ((q0 !f64-vec) (q1 !f64-vec) (q2 !f64-vec) (z !f64-vec)
+                       (tr !f64-vec) (u !f64-vec) (n i64) (i i64) (gm GenMeta)
+                       (mean !f64-vec) (cov !f64-vec) (pc !f64-vec) (ps !f64-vec) (qt-buf !f64-vec) (ymat !f64-vec)) -> RunOut
+    (if (fx>= i n)
+      (tred2-build-qt q0 q1 q2 z tr u n 2 gm mean cov pc ps qt-buf ymat)
+      (let* ((q (div3 i))
+             (rem (fx- i (fx* q 3)))
+             (idx (fx+ (fx* q n) i)))
+        (cond
+          ((fx= rem 0) (init-eye-3buf (f64-vec-set q0 idx 1.0) q1 q2 z tr u n (fx+ i 1) gm mean cov pc ps qt-buf ymat))
+          ((fx= rem 1) (init-eye-3buf q0 (f64-vec-set q1 idx 1.0) q2 z tr u n (fx+ i 1) gm mean cov pc ps qt-buf ymat))
+          (t           (init-eye-3buf q0 q1 (f64-vec-set q2 idx 1.0) z tr u n (fx+ i 1) gm mean cov pc ps qt-buf ymat))))))
+
+  ;; In-place 2-rotation AVX2 kernel for residues 0 (ba, ba, ba) and 1 (ba, ba, ba+n) on 3-modulo Q^T (avx2=18!).
+  (def- rot2-aab ((qa !f64-vec) (qb !f64-vec) (qc !f64-vec)
+                  (c0 f64) (s0 f64) (c1 f64) (s1 f64)
+                  (ba i64) (bc i64) (k i64) (n i64) (tr !f64-vec) (meta i64)
+                  (gm GenMeta) (z !f64-vec)
+                  (mean !f64-vec) (cov !f64-vec) (pc !f64-vec) (ps !f64-vec) (qt-buf !f64-vec) (ymat !f64-vec)) -> RunOut
+    (if (fx>= k n)
+      (let ((base (fx+ (fxand meta 17592186044415) 2)))
+        (if (fx= (fxshr meta 44) 0)
+          (qt-chain-go qa qb qc tr n base gm z mean cov pc ps qt-buf ymat)
+          (qt-chain-go qc qa qb tr n base gm z mean cov pc ps qt-buf ymat)))
+      (let* ((pa (fx+ ba k)) (pcx (fx+ bc k))
+             (q0 (f64-vec-ref qa pa)) (q1 (f64-vec-ref qb pa)) (q2 (f64-vec-ref qc pcx))
+             (o2 (f64+ (f64* s0 q1) (f64* c0 q2)))
+             (t1 (f64- (f64* c0 q1) (f64* s0 q2)))
+             (o1 (f64+ (f64* s1 q0) (f64* c1 t1)))
+             (o0 (f64- (f64* c1 q0) (f64* s1 t1))))
+        (rot2-aab (f64-vec-set qa pa o0) (f64-vec-set qb pa o1) (f64-vec-set qc pcx o2)
+          c0 s0 c1 s1 ba bc (fx+ k 1) n tr meta gm z mean cov pc ps qt-buf ymat))))
+
+  ;; In-place 2-rotation AVX2 kernel for residue 2 (ba, ba+n, ba+n) on 3-modulo Q^T (avx2=18!).
+  (def- rot2-abb ((qa !f64-vec) (qb !f64-vec) (qc !f64-vec)
+                  (c0 f64) (s0 f64) (c1 f64) (s1 f64)
+                  (ba i64) (bb i64) (k i64) (n i64) (tr !f64-vec) (meta i64)
+                  (gm GenMeta) (z !f64-vec)
+                  (mean !f64-vec) (cov !f64-vec) (pc !f64-vec) (ps !f64-vec) (qt-buf !f64-vec) (ymat !f64-vec)) -> RunOut
+    (if (fx>= k n)
+      (qt-chain-go qb qc qa tr n (fx+ (fxand meta 17592186044415) 2) gm z mean cov pc ps qt-buf ymat)
+      (let* ((pa (fx+ ba k)) (pb (fx+ bb k))
+             (q0 (f64-vec-ref qa pa)) (q1 (f64-vec-ref qb pb)) (q2 (f64-vec-ref qc pb))
+             (o2 (f64+ (f64* s0 q1) (f64* c0 q2)))
+             (t1 (f64- (f64* c0 q1) (f64* s0 q2)))
+             (o1 (f64+ (f64* s1 q0) (f64* c1 t1)))
+             (o0 (f64- (f64* c1 q0) (f64* s1 t1))))
+        (rot2-abb (f64-vec-set qa pa o0) (f64-vec-set qb pb o1) (f64-vec-set qc pb o2)
+          c0 s0 c1 s1 ba bb (fx+ k 1) n tr meta gm z mean cov pc ps qt-buf ymat))))
+
+  ;; In-place 1-rotation AVX2 tail kernel on 2 distinct rows of 3-modulo Q^T (avx2=10!).
+  (def- rot1-2off ((qa !f64-vec) (qb !f64-vec) (nc f64) (ns f64)
+                   (b0 i64) (b1 i64) (k i64) (n i64) (qc !f64-vec) (tr !f64-vec) (meta i64)
+                   (gm GenMeta) (z !f64-vec)
+                   (mean !f64-vec) (cov !f64-vec) (pc !f64-vec) (ps !f64-vec) (qt-buf !f64-vec) (ymat !f64-vec)) -> RunOut
+    (if (fx>= k n)
+      (let ((p (fxshr meta 44)) (base (fx+ (fxand meta 17592186044415) 1)))
+        (cond
+          ((fx= p 0) (qt-chain-go qa qb qc tr n base gm z mean cov pc ps qt-buf ymat))
+          ((fx= p 1) (qt-chain-go qc qa qb tr n base gm z mean cov pc ps qt-buf ymat))
+          (t         (qt-chain-go qb qc qa tr n base gm z mean cov pc ps qt-buf ymat))))
+      (let* ((p0 (fx+ b0 k)) (p1 (fx+ b1 k))
+             (q0 (f64-vec-ref qa p0)) (q1 (f64-vec-ref qb p1))
+             (o0 (f64- (f64* nc q0) (f64* ns q1)))
+             (o1 (f64+ (f64* ns q0) (f64* nc q1))))
+        (rot1-2off (f64-vec-set qa p0 o0) (f64-vec-set qb p1 o1) nc ns b0 b1 (fx+ k 1) n qc tr meta gm z
+          mean cov pc ps qt-buf ymat))))
+
+  ;; Dispatches recorded Givens chain across 3-modulo Q^T in 2-rotation AVX2 batches + 1-row tail (zero copies!).
+  ;; meta = start<<18 | atlen<<9 | t0 | l<<27 | iter<<36 (44 bits) plus perm<<44 on call.
+  (def- qt-chain-go ((q0 !f64-vec) (q1 !f64-vec) (q2 !f64-vec) (tr !f64-vec) (n i64) (meta i64)
+                     (gm GenMeta) (z !f64-vec)
+                     (mean !f64-vec) (cov !f64-vec) (pc !f64-vec) (ps !f64-vec) (qt-buf !f64-vec) (ymat !f64-vec)) -> RunOut
+    (let ((t0 (fxand meta 511))
+          (atlen (fxand (fxshr meta 9) 511))
+          (start (fxand (fxshr meta 18) 511)))
+      (cond
+        ((fx>= t0 atlen)
+         (let ((l (fxand (fxshr meta 27) 511))
+               (iter (fxand (fxshr meta 36) 255)))
+           (tql2-outer q0 q1 q2 tr n l (fx+ iter 1) gm z mean cov pc ps qt-buf ymat)))
+        ((fx<= (fx+ t0 2) atlen)
+         (let* ((csoff (fx* 3 n)) (snoff (fxshl n 2))
+                (c0 (f64-vec-ref tr (fx+ csoff t0))) (s0 (f64-vec-ref tr (fx+ snoff t0)))
+                (c1 (f64-vec-ref tr (fx+ (fx+ csoff t0) 1))) (s1 (f64-vec-ref tr (fx+ (fx+ snoff t0) 1)))
+                (r (fx- (fx- start t0) 1))
+                (rq (div3 r))
+                (rem (fx- r (fx* rq 3)))
+                (ba (fx* rq n))
+                (bb (fx+ ba n)))
+           (cond
+             ((fx= rem 0) (rot2-aab q0 q1 q2 c0 s0 c1 s1 ba ba 0 n tr meta gm z mean cov pc ps qt-buf ymat))
+             ((fx= rem 1) (rot2-aab q1 q2 q0 c0 s0 c1 s1 ba bb 0 n tr (fxor meta (fxshl 1 44)) gm z mean cov pc ps qt-buf ymat))
+             (t           (rot2-abb q2 q0 q1 c0 s0 c1 s1 ba bb 0 n tr (fxor meta (fxshl 2 44)) gm z mean cov pc ps qt-buf ymat)))))
+        (t
+         (let* ((nc (f64-vec-ref tr (fx+ (fx* 3 n) t0)))
+                (ns (f64-vec-ref tr (fx+ (fxshl n 2) t0)))
+                (r (fx- start t0))
+                (rq (div3 r))
+                (rem (fx- r (fx* rq 3)))
+                (ba (fx* rq n))
+                (bb (fx+ ba n)))
+           (cond
+             ((fx= rem 0) (rot1-2off q0 q1 nc ns ba ba 0 n q2 tr meta gm z mean cov pc ps qt-buf ymat))
+             ((fx= rem 1) (rot1-2off q1 q2 nc ns ba ba 0 n q0 tr (fxor meta (fxshl 1 44)) gm z mean cov pc ps qt-buf ymat))
+             (t           (rot1-2off q2 q0 nc ns ba bb 0 n q1 tr (fxor meta (fxshl 2 44)) gm z mean cov pc ps qt-buf ymat))))))))
+
+  ;; Finds smallest m >= l where subdiagonal tr[n+m] deflates relative to |d[m]| + |d[m+1]| (branchless c-abs).
+  (def- tql2-split ((tr &f64-vec) (m i64) (n i64) (n1 i64)) -> i64
     (if (fx>= m n1) n1
-      (let ((dd (f64+ (c-abs (f64-vec-ref ew (fx+ doff m))) (c-abs (f64-vec-ref ew (fx+ (fx+ doff m) 1)))))
-            (em (c-abs (f64-vec-ref ew (fx+ eoff m)))))
+      (let ((dd (f64+ (c-abs (f64-vec-ref tr m)) (c-abs (f64-vec-ref tr (fx+ m 1)))))
+            (em (c-abs (f64-vec-ref tr (fx+ n m)))))
         (if (or (not (f64> em 1.0e-300)) (not (f64> em (f64* 2.220446049250313e-16 dd))))
-          m (tql2-split ew doff eoff (fx+ m 1) n1)))))
+          m (tql2-split tr (fx+ m 1) n n1)))))
 
-  ;; Tridiagonal bulge chase keeping all 4 f64s unboxed in xmm0..xmm3 and d[i+1] carried in xmm4,
-  ;; using exact c-hypot and f/r / g/r for 100% bit-exact parity with sdp_core, then qt-apply-chain.
-  (def- tql2-chase ((ew !f64-vec) (doff i64) (n i64) (t0 i64) (start i64) (tlen i64)
+  ;; Tridiagonal bulge chase keeping all 10 parameters (5 GPR + 5 XMM) unboxed in registers,
+  ;; using branchless c-abs inside c-hypot and exact f/r, g/r for 100% bit-exact parity.
+  (def- tql2-chase ((tr !f64-vec) (n i64) (t0 i64) (start i64) (tlen i64)
                     (s f64) (c f64) (p f64) (g f64) (di1 f64)) -> !f64-vec
-    (let* ((eoff (fx+ doff n)) (csoff (fx+ doff (fx* 3 n)))
-           (l (fx- (fx+ start 1) tlen)) (m (fx+ start 1)))
+    (let* ((csoff (fx* 3 n)) (l (fx- (fx+ start 1) tlen)) (m (fx+ start 1)))
       (if (fx>= t0 tlen)
-        (let* (((ew1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set ew (fx+ doff l) (f64- di1 p))
-                                              (fx+ eoff l) g) (fx+ eoff m) 0.0)))
-          (qt-apply-chain ew1 (fxshr doff 1) csoff start 0 tlen n))
+        (f64-vec-set (f64-vec-set (f64-vec-set tr l (f64- di1 p)) (fx+ n l) g) (fx+ n m) 0.0)
         (let* ((i (fx- start t0)) (i1 (fx+ i 1))
-               (ei (f64-vec-ref ew (fx+ eoff i)))
+               (ei (f64-vec-ref tr (fx+ n i)))
                (f (f64* s ei)) (b (f64* c ei))
                (r (c-hypot f g))
-               ((ew1 !f64-vec) (f64-vec-set ew (fx+ eoff i1) r)))
+               ((tr1 !f64-vec) (f64-vec-set tr (fx+ n i1) r)))
           (if (f64= r 0.0)
-            (let (((ew2 !f64-vec) (f64-vec-set (f64-vec-set ew1 (fx+ doff i1) (f64- di1 p)) (fx+ eoff m) 0.0)))
-              (qt-apply-chain ew2 (fxshr doff 1) csoff start 0 t0 n))
+            (f64-vec-set (f64-vec-set (f64-vec-set tr1 i1 (f64- di1 p)) (fx+ n m) 0.0) (fx* 5 n) (f64 t0))
             (let* ((ns (f64/ f r)) (nc (f64/ g r))
                    (g1 (f64- di1 p))
-                   (di (f64-vec-ref ew1 (fx+ doff i)))
+                   (di (f64-vec-ref tr1 i))
                    (r2 (f64+ (f64* (f64- di g1) ns) (f64* 2.0 (f64* nc b))))
                    (np (f64* ns r2))
                    (ng (f64- (f64* nc r2) b))
-                   ((ew2 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set ew1 (fx+ doff i1) (f64+ g1 np))
+                   ((tr2 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set tr1 i1 (f64+ g1 np))
                                                   (fx+ csoff t0) nc) (fx+ (fx+ csoff n) t0) ns)))
-              (tql2-chase ew2 doff n (fx+ t0 1) start tlen ns nc np ng di)))))))
+              (tql2-chase tr2 n (fx+ t0 1) start tlen ns nc np ng di)))))))
 
-  ;; Outer Wilkinson-shift implicit QL loop inside single workspace ew (zero allocations, 5 GPR args!).
-  (def- tql2-outer ((ew !f64-vec) (nn i64) (n i64) (l i64) (iter i64)) -> !f64-vec
-    (let* ((doff (fxshl nn 1)) (eoff (fx+ doff n)))
-      (if (fx>= l n)
-        (sort-eig-ew ew nn n 0)
-        (let ((m (tql2-split ew doff eoff l (fx- n 1))))
-          (cond
-            ((fx= m l) (tql2-outer ew nn n (fx+ l 1) 0))
-            ((fx>= iter 80) (f64-vec-set ew (fx+ doff (fx* 5 n)) 1.0))
-            (t
-             (let* ((dl (f64-vec-ref ew (fx+ doff l)))
-                    (dl1 (f64-vec-ref ew (fx+ (fx+ doff l) 1)))
-                    (el (f64-vec-ref ew (fx+ eoff l)))
-                    (dm (f64-vec-ref ew (fx+ doff m)))
-                    (g0 (f64/ (f64- dl1 dl) (f64* 2.0 el)))
-                    (r0 (c-hypot g0 1.0))
-                    (sr (if (f64< g0 0.0) (f64- 0.0 r0) r0))
-                    (g (f64+ (f64- dm dl) (f64/ el (f64+ g0 sr))))
-                    ((ew1 !f64-vec) (tql2-chase ew doff n 0 (fx- m 1) (fx- m l) 1.0 1.0 0.0 g dm)))
-               (tql2-outer ew1 nn n l (fx+ iter 1)))))))))
-
-  ;; Finds index in [j..n) holding the minimum eigenvalue inside ew[doff..].
-  (def- find-min-eig ((ew &f64-vec) (doff i64) (j i64) (n i64) (best-i i64) (best-v f64)) -> i64
+  ;; Finds index in [j..n) holding the minimum eigenvalue inside tr[0..n).
+  (def- find-min-eig ((tr &f64-vec) (j i64) (n i64) (best-i i64) (best-v f64)) -> i64
     (if (fx>= j n) best-i
-      (let ((v (f64-vec-ref ew (fx+ doff j))))
-        (if (f64< v best-v) (find-min-eig ew doff (fx+ j 1) n j v) (find-min-eig ew doff (fx+ j 1) n best-i best-v)))))
+      (let ((v (f64-vec-ref tr j)))
+        (if (f64< v best-v) (find-min-eig tr (fx+ j 1) n j v) (find-min-eig tr (fx+ j 1) n best-i best-v)))))
 
-  ;; Swaps rows b0 and b1 of flat row-major qt inside ew (single-IV BCE).
-  (def- swap-qt-rows ((ew !f64-vec) (b0 i64) (b1 i64) (k i64) (n i64)) -> !f64-vec
-    (if (fx>= k n) ew
-      (let* ((p0 (fx+ b0 k)) (p1 (fx+ b1 k))
-             (v0 (f64-vec-ref ew p0)) (v1 (f64-vec-ref ew p1)))
-        (swap-qt-rows (f64-vec-set (f64-vec-set ew p0 v1) p1 v0) b0 b1 (fx+ k 1) n))))
+  ;; Initializes identity permutation perm[0..n) for zero-swap eigenvector gather.
+  (def- fill-id-perm ((perm !i32-vec) (i i64) (n i64)) -> !i32-vec
+    (if (fx>= i n) perm (fill-id-perm (i32-vec-set perm i i) (fx+ i 1) n)))
 
-  ;; Sorts eigenvalues ascending in place together with their eigenvector rows inside ew.
-  (def- sort-eig-ew ((ew !f64-vec) (nn i64) (n i64) (i i64)) -> !f64-vec
-    (if (fx>= i (fx- n 1)) ew
-      (let* ((doff (fxshl nn 1))
-             (k (find-min-eig ew doff (fx+ i 1) n i (f64-vec-ref ew (fx+ doff i)))))
+  ;; Rescales tr[0..n) by (u1, u2) in place after extreme-scale eigendecomposition (zero allocations).
+  (def- scale-f64-in ((dst !f64-vec) (i i64) (n i64) (u1 f64) (u2 f64)) -> !f64-vec
+    (if (fx>= i n) dst
+      (scale-f64-in (f64-vec-set dst i (f64* (f64* (f64-vec-ref dst i) u1) u2)) (fx+ i 1) n u1 u2)))
+
+  ;; Sorts eigenvalues tr[0..n) ascending in place with perm[0..n), then chains eig-finish (zero O(n^2) allocs).
+  (def- sort-eig-perm ((q0 !f64-vec) (q1 !f64-vec) (q2 !f64-vec) (tr !f64-vec) (perm !i32-vec)
+                       (n i64) (i i64) (gm GenMeta) (z !f64-vec)
+                       (mean !f64-vec) (cov !f64-vec) (pc !f64-vec) (ps !f64-vec) (qt-buf !f64-vec) (ymat !f64-vec)) -> RunOut
+    (if (fx>= i (fx- n 1))
+      (let (((tr1 !f64-vec) (if (genmeta-rescale gm)
+                              (scale-f64-in tr 0 n (genmeta-u1 gm) (genmeta-u2 gm))
+                              tr)))
+        (eig-finish q0 q1 q2 tr1 perm n gm z mean cov pc ps qt-buf ymat))
+      (let ((k (find-min-eig tr (fx+ i 1) n i (f64-vec-ref tr i))))
         (if (fx= k i)
-          (sort-eig-ew ew nn n (fx+ i 1))
-          (let* ((vi (f64-vec-ref ew (fx+ doff i))) (vk (f64-vec-ref ew (fx+ doff k)))
-                 ((ew1 !f64-vec) (f64-vec-set (f64-vec-set ew (fx+ doff i) vk) (fx+ doff k) vi))
-                 ((ew2 !f64-vec) (swap-qt-rows ew1 (fx+ nn (fx* i n)) (fx+ nn (fx* k n)) 0 n)))
-            (sort-eig-ew ew2 nn n (fx+ i 1)))))))
+          (sort-eig-perm q0 q1 q2 tr perm n (fx+ i 1) gm z mean cov pc ps qt-buf ymat)
+          (let* ((vi (f64-vec-ref tr i)) (vk (f64-vec-ref tr k))
+                 (pi (i32-vec-ref perm i)) (pk (i32-vec-ref perm k))
+                 ((tr1 !f64-vec) (f64-vec-set (f64-vec-set tr i vk) k vi))
+                 ((pm1 !i32-vec) (i32-vec-set (i32-vec-set perm i pk) k pi)))
+            (sort-eig-perm q0 q1 q2 tr1 pm1 n (fx+ i 1) gm z mean cov pc ps qt-buf ymat))))))
 
-  ;; Householder tridiagonalization inside single workspace ew, then calls tql2-outer.
-  (def- tred2-ew ((ew !f64-vec) (nn i64) (n i64) (i i64)) -> !f64-vec
-    (let* ((doff (fxshl nn 1)) (eoff (fx+ doff n)) (hsoff (fx+ eoff n)))
-      (if (fx<= i 1)
-        (let* (((ew1 !f64-vec) (if (fx= i 1)
-                                 (let ((zn (f64-vec-ref ew n)))
-                                   (f64-vec-set (f64-vec-set ew (fx+ eoff 1) zn) (fx+ hsoff 1) 0.0))
-                                 ew))
-               ((ew2 !f64-vec) (tred2-extract-d ew1 doff n 0))
-               ((ew3 !f64-vec) (tred2-shift-e ew2 eoff 0 (fx- n 1)))
-               ((ew4 !f64-vec) (set-eye-diag (fill-f64 ew3 nn 0 nn 0.0) nn n 0))
-               ((ew5 !f64-vec) (tred2-build-qt ew4 nn hsoff n 2)))
-          (tql2-outer ew5 nn n 0 0))
-        (let* ((ibase (fx* i n)) (l (fx- i 1))
-               (sc (row-l1 ew ibase 0 i 0.0)))
-          (if (not (f64> sc 1.0e-300))
-            (tred2-ew (f64-vec-set (f64-vec-set ew (fx+ eoff i) 0.0) (fx+ hsoff i) 0.0) nn n (fx- i 1))
-            (let* (((ew1 !f64-vec) (row-div ew ibase 0 i sc))
-                   (h0 (row-ss ew1 ibase 0 i 0.0))
-                   (f (f64-vec-ref ew1 (fx+ ibase l)))
-                   (g (if (f64< f 0.0) (f64sqrt h0) (f64- 0.0 (f64sqrt h0))))
-                   (h (f64- h0 (f64* f g)))
-                   ((ew2 !f64-vec) (f64-vec-set ew1 (fx+ ibase l) (f64- f g)))
-                   ((ew3 !f64-vec) (f64-vec-set (fill-f64 ew2 eoff 0 i 0.0) (fx+ eoff i) (f64* sc g)))
-                   ((ew4 !f64-vec) (tred2-mv-outer ew3 eoff n ibase 0 i))
-                   ((ew5 !f64-vec) (tred2-scale-p ew4 eoff 0 i (f64/ 1.0 h)))
-                   (hh (f64/ (tred2-dot-up ew5 ibase eoff 0 i 0.0) (f64* 2.0 h)))
-                   ((ew6 !f64-vec) (tred2-shift-q ew5 ibase eoff 0 i hh))
-                   ((ew7 !f64-vec) (tred2-r2-outer ew6 eoff n ibase 0 i)))
-              (tred2-ew (f64-vec-set ew7 (fx+ hsoff i) h) nn n (fx- i 1))))))))
+  ;; Gathers sorted eigenvector rows from 3-modulo (q0, q1, q2) into pre-allocated flat qt via AVX2 copy-f64.
+  (def- gather-qt ((qt !f64-vec) (q0 &f64-vec) (q1 &f64-vec) (q2 &f64-vec)
+                   (perm &i32-vec) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) qt
+      (let* ((r (i32-vec-ref perm i))
+             (rq (div3 r))
+             (rem (fx- r (fx* rq 3)))
+             (soff (fx* rq n))
+             (doff (fx* i n))
+             ((qt1 !f64-vec)
+              (cond
+                ((fx= rem 0) (copy-f64 qt doff q0 soff 0 n))
+                ((fx= rem 1) (copy-f64 qt doff q1 soff 0 n))
+                (t           (copy-f64 qt doff q2 soff 0 n)))))
+        (gather-qt qt1 q0 q1 q2 perm (fx+ i 1) n))))
 
-  ;; Runs complete in-place eigendecomposition of cov inside single buffer ew, writing status to ew[2*nn+5*n].
-  (def- eig-sym-ew! ((cov &f64-vec) (n i64) (ew !f64-vec)) -> !f64-vec
-    (let* ((nn (fx* n n)) (doff (fxshl nn 1)) (stat (fx+ doff (fx* 5 n))) (zslot (fx+ stat 1)))
-      (if (fx= n 1)
-        (let ((c00 (f64-vec-ref cov 0)))
-          (f64-vec-set (f64-vec-set (f64-vec-set ew nn 1.0) doff c00) stat (if (c-finite? c00) 0.0 1.0)))
-        (let ((amax (vec-max-abs-finite cov 0 nn 0.0)))
-          (cond
-            ((or (not (c-finite? amax)) (f64= amax 0.0)) (f64-vec-set ew stat 1.0))
-            ((and (not (f64< amax 1.0e-60)) (not (f64> amax 1.0e60)))
-             (tred2-ew (f64-vec-set (f64-vec-set (copy-f64 cov 0 ew 0 0 nn) stat 0.0) zslot -1.0) nn n (fx- n 1)))
-            (t
-             (bind ((f1 f64) (f2 f64) (u1 f64) (u2 f64)) (scale-factors-up amax 1.0 1.0 1.0 1.0)
-               (let (((ew1 !f64-vec) (tred2-ew (f64-vec-set (f64-vec-set (copy-f64-scaled cov ew 0 nn f1 f2) stat 0.0)
-                                                 zslot -1.0)
-                                       nn n (fx- n 1))))
-                 (if (f64= (f64-vec-ref ew1 stat) 0.0)
-                   (scale-f64-slice ew1 doff 0 n u1 u2)
-                   ew1)))))))))
+  ;; Outer Wilkinson-shift implicit QL loop over pre-allocated 3-modulo (q0, q1, q2) and tr (zero O(n^2) allocs).
+  (def- tql2-outer ((q0 !f64-vec) (q1 !f64-vec) (q2 !f64-vec) (tr !f64-vec)
+                    (n i64) (l i64) (iter i64) (gm GenMeta) (z !f64-vec)
+                    (mean !f64-vec) (cov !f64-vec) (pc !f64-vec) (ps !f64-vec) (qt-buf !f64-vec) (ymat !f64-vec)) -> RunOut
+    (if (fx>= l n)
+      (sort-eig-perm q0 q1 q2 tr (fill-id-perm (i32-vec-make n 0) 0 n) n 0 gm z mean cov pc ps qt-buf ymat)
+      (let ((m (tql2-split tr l n (fx- n 1))))
+        (cond
+          ((fx= m l) (tql2-outer q0 q1 q2 tr n (fx+ l 1) 0 gm z mean cov pc ps qt-buf ymat))
+          ((fx>= iter 80)
+           (make-runout (genmeta-best-x gm) (genmeta-best-v gm) (genmeta-used gm)
+             (genmeta-rhi gm) (genmeta-rlo gm) 'covariance))
+          (t
+           (let* ((dl (f64-vec-ref tr l))
+                  (dl1 (f64-vec-ref tr (fx+ l 1)))
+                  (el (f64-vec-ref tr (fx+ n l)))
+                  (dm (f64-vec-ref tr m))
+                  (g0 (f64/ (f64- dl1 dl) (f64* 2.0 el)))
+                  (r0 (c-hypot g0 1.0))
+                  (sr (if (f64< g0 0.0) (f64- 0.0 r0) r0))
+                  (g (f64+ (f64- dm dl) (f64/ el (f64+ g0 sr))))
+                  (start (fx- m 1))
+                  (tlen (fx- m l))
+                  ((tr1 !f64-vec) (tql2-chase tr n 0 start tlen 1.0 1.0 0.0 g dm))
+                  (brk (f64-vec-ref tr1 (fx* 5 n))))
+             (if (f64< brk 0.0)
+               (let ((meta (fxor (fxshl iter 36) (fxor (fxshl l 27) (fxor (fxshl start 18) (fxshl tlen 9))))))
+                 (qt-chain-go q0 q1 q2 tr1 n meta gm z mean cov pc ps qt-buf ymat))
+               (let* ((at0 (int brk))
+                      (atlen (if (fixnump at0) at0 0))
+                      ((tr2 !f64-vec) (f64-vec-set tr1 (fx* 5 n) -1.0)))
+                 (if (fx<= atlen 0)
+                   (tql2-outer q0 q1 q2 tr2 n l (fx+ iter 1) gm z mean cov pc ps qt-buf ymat)
+                   (let ((meta (fxor (fxshl iter 36) (fxor (fxshl l 27) (fxor (fxshl start 18) (fxshl atlen 9))))))
+                     (qt-chain-go q0 q1 q2 tr2 n meta gm z mean cov pc ps qt-buf ymat)))))))))))
+
+  ;; Householder tridiagonalization in place on pre-allocated (z, tr, u), then 3-modulo Q^T build and QL.
+  (def- tred2-reduce ((z !f64-vec) (tr !f64-vec) (u !f64-vec) (nn i64) (n i64) (i i64)
+                      (q0 !f64-vec) (q1 !f64-vec) (q2 !f64-vec) (gm GenMeta)
+                      (mean !f64-vec) (cov !f64-vec) (pc !f64-vec) (ps !f64-vec) (qt-buf !f64-vec) (ymat !f64-vec)) -> RunOut
+    (if (fx<= i 1)
+      (let* (((tr1 !f64-vec) (if (fx= i 1)
+                               (let ((zn (f64-vec-ref z n)))
+                                 (f64-vec-set (f64-vec-set tr (fx+ n 1) zn) (fx+ (fxshl n 1) 1) 0.0))
+                               tr))
+             ((tr2 !f64-vec) (tred2-extract-d tr1 z n 0))
+             ((tr3 !f64-vec) (tred2-shift-e tr2 n 0 (fx- n 1)))
+             (l0 (f64-vec-len q0)) (l1 (f64-vec-len q1)) (l2 (f64-vec-len q2))
+             ((q0z !f64-vec) (fill-f64 q0 0 0 l0 0.0))
+             ((q1z !f64-vec) (fill-f64 q1 0 0 l1 0.0))
+             ((q2z !f64-vec) (fill-f64 q2 0 0 l2 0.0)))
+        (init-eye-3buf q0z q1z q2z z tr3 u n 0 gm mean cov pc ps qt-buf ymat))
+      (let* ((ibase (fx* i n)) (l (fx- i 1))
+             (sc (row-l1 z ibase 0 i 0.0)))
+        (if (not (f64> sc 1.0e-300))
+          (tred2-reduce z (f64-vec-set (f64-vec-set tr (fx+ n i) 0.0) (fx+ (fxshl n 1) i) 0.0) u nn n (fx- i 1)
+            q0 q1 q2 gm mean cov pc ps qt-buf ymat)
+          (let* (((z1 !f64-vec) (row-div z ibase 0 i sc))
+                 (h0 (row-ss z1 ibase 0 i 0.0))
+                 (f (f64-vec-ref z1 (fx+ ibase l)))
+                 (g (if (f64< f 0.0) (f64sqrt h0) (f64- 0.0 (f64sqrt h0))))
+                 (h (f64- h0 (f64* f g)))
+                 ((z2v !f64-vec) (f64-vec-set z1 (fx+ ibase l) (f64- f g)))
+                 ((u1 !f64-vec) (copy-f64 u 0 z2v ibase 0 i))
+                 ((tr1 !f64-vec) (f64-vec-set (fill-f64 tr n 0 i 0.0) (fx+ n i) (f64* sc g)))
+                 ((tr2 !f64-vec) (tred2-mv-outer tr1 z2v u1 n 0 i))
+                 ((tr3 !f64-vec) (tred2-scale-p tr2 n 0 i (f64/ 1.0 h)))
+                 (hh (f64/ (row-dot-plain tr3 n u1 0 i 0.0) (f64* 2.0 h)))
+                 ((tr4 !f64-vec) (qt-row-axpy tr3 u1 n 0 0 i hh))
+                 ((z3 !f64-vec) (tred2-r2-outer z2v tr4 u1 n 0 i)))
+            (tred2-reduce z3 (f64-vec-set tr4 (fx+ (fxshl n 1) i) h) u1 nn n (fx- i 1)
+              q0 q1 q2 gm mean cov pc ps qt-buf ymat))))))
+
+  ;; Checks spectrum condition and tolerance, gathers sorted Q^T, and tail-calls pop-loop reusing all O(n^2) workspaces.
+  (def- eig-finish ((q0 !f64-vec) (q1 !f64-vec) (q2 !f64-vec) (tr !f64-vec) (perm !i32-vec)
+                    (n i64) (gm GenMeta) (ez !f64-vec)
+                    (mean !f64-vec) (cov !f64-vec) (pc !f64-vec) (ps !f64-vec) (qt-buf !f64-vec) (ymat !f64-vec)) -> RunOut
+    (let ((small (f64-vec-ref tr 0))
+          (large (f64-vec-ref tr (fx- n 1)))
+          (pr (genmeta-pr gm)) (sigma (genmeta-sigma gm)) (time (genmeta-time gm)) (lam (genmeta-lam gm)))
+      (cond
+        ((or (not (c-finite? small)) (not (c-finite? large))
+             (not (f64> small 0.0)) (f64> (f64/ large small) 1.0e14))
+         (make-runout (genmeta-best-x gm) (genmeta-best-v gm) (genmeta-used gm)
+           (genmeta-rhi gm) (genmeta-rlo gm) 'covariance))
+        ((and (fx> time 0) (not (f64> (f64* (f64sqrt large) sigma) (problem-tol pr))))
+         (make-runout (genmeta-best-x gm) (genmeta-best-v gm) (genmeta-used gm)
+           (genmeta-rhi gm) (genmeta-rlo gm) 'tolerance))
+        (t
+         (let* (((qt1 !f64-vec) (gather-qt qt-buf q0 q1 q2 perm 0 n))
+                ((sd0 !f64-vec) (sqrt-eigs-into (f64-vec-make n 0.0) tr 0 n))
+                ((sd1 !f64-vec) (fill-signed-eigs (f64-vec-make n 0.0) qt1 sd0 n 0)))
+           (pop-loop pr (genmeta-rt gm) lam (genmeta-left gm) (genmeta-used gm) (genmeta-restart gm)
+             0 0 (genmeta-rhi gm) (genmeta-rlo gm) (genmeta-best-x gm) (genmeta-best-v gm)
+             sigma time (genmeta-age gm) nil
+             mean cov pc ps qt1 sd0 sd1 ymat (f64-vec-make n 0.0) (f64-vec-make n 0.0) (f64-vec-make n 0.0)
+             (f64-vec-make lam 0.0) (f64-vec-make lam 0.0) (f64-vec-make lam 0.0) (f64-vec-make lam 0.0)
+             (i32-vec-make lam 0) ez q0 q1 q2 tr))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 4-way Batched Linear Algebra & CMA-ES Population / Update Kernels (#505 BCE)
   ;; ---------------------------------------------------------------------------
 
-  ;; Converts positive eigenvalues at ew[doff..doff+n) into standard deviations in place.
-  (def- sqrt-eigs-ew ((ew !f64-vec) (doff i64) (i i64) (n i64)) -> !f64-vec
-    (if (fx>= i n) ew
-      (let* ((idx (fx+ doff i)) (v (f64-vec-ref ew idx)))
-        (sqrt-eigs-ew (f64-vec-set ew idx (f64sqrt v)) doff (fx+ i 1) n))))
+  ;; Converts positive eigenvalues d[0..n) into standard deviations into dst[0..n) (AVX2).
+  (def- sqrt-eigs-into ((dst !f64-vec) (d &f64-vec) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) dst
+      (sqrt-eigs-into (f64-vec-set dst i (f64sqrt (f64-vec-ref d i))) d (fx+ i 1) n)))
 
-  ;; Picks earliest largest-magnitude entry along eigenvector row j of qt in ew (caches best-abs to avoid double abs!).
-  (def- row-sign-pivot ((ew &f64-vec) (base i64) (i i64) (n i64) (v f64) (vabs f64)) -> f64
+  ;; Picks earliest largest-magnitude entry along eigenvector row j of qt (branchless c-abs).
+  (def- row-sign-pivot ((qt &f64-vec) (base i64) (i i64) (n i64) (v f64) (vabs f64)) -> f64
     (if (fx>= i n) v
-      (let* ((x (f64-vec-ref ew (fx+ base i))) (ax (c-abs x)))
+      (let* ((x (f64-vec-ref qt (fx+ base i))) (ax (c-abs x)))
         (if (f64> ax vabs)
-          (row-sign-pivot ew base (fx+ i 1) n x ax)
-          (row-sign-pivot ew base (fx+ i 1) n v vabs)))))
+          (row-sign-pivot qt base (fx+ i 1) n x ax)
+          (row-sign-pivot qt base (fx+ i 1) n v vabs)))))
 
-  ;; Orients sampling standard deviations canonically along each row of qt in ew -> signed-d.
-  (def- fill-signed-eigs ((ew &f64-vec) (nn i64) (n i64) (j i64) (out !f64-vec)) -> !f64-vec
+  ;; Orients sampling standard deviations canonically along each row of qt -> signed-d.
+  (def- fill-signed-eigs ((out !f64-vec) (qt &f64-vec) (sd &f64-vec) (n i64) (j i64)) -> !f64-vec
     (if (fx>= j n) out
-      (let* ((x (f64-vec-ref ew (fx+ (fxshl nn 1) j)))
-             (piv (row-sign-pivot ew (fx+ nn (fx* j n)) 0 n 0.0 -1.0)))
-        (fill-signed-eigs ew nn n (fx+ j 1) (f64-vec-set out j (if (f64< piv 0.0) (f64- 0.0 x) x))))))
+      (let* ((x (f64-vec-ref sd j))
+             (piv (row-sign-pivot qt (fx* j n) 0 n 0.0 -1.0)))
+        (fill-signed-eigs (f64-vec-set out j (if (f64< piv 0.0) (f64- 0.0 x) x)) qt sd n (fx+ j 1)))))
 
-  ;; Zero-TLS 4-row contiguous axpy-init for qt^T * v (ONLY 6 GPRs + 4 XMMs -> zero TLS spills + SSE2 mulpd!).
-  (def- qt-axpy4-init ((dst !f64-vec) (doff i64) (ew &f64-vec) (b0 i64) (i i64) (n i64)
+  ;; Zero-TLS 4-row contiguous axpy-init for qt^T * v (ONLY 6 GPRs + 4 XMMs -> AVX2 256-bit!).
+  (def- qt-axpy4-init ((dst !f64-vec) (doff i64) (qt &f64-vec) (b0 i64) (i i64) (n i64)
                        (s0 f64) (s1 f64) (s2 f64) (s3 f64)) -> !f64-vec
     (if (fx>= i n) dst
       (let* ((p0 (fx+ b0 i)) (p1 (fx+ p0 n)) (p2 (fx+ p1 n)) (p3 (fx+ p2 n))
-             (a0 (f64* s0 (f64-vec-ref ew p0)))
-             (a1 (f64+ a0 (f64* s1 (f64-vec-ref ew p1))))
-             (a2 (f64+ a1 (f64* s2 (f64-vec-ref ew p2))))
-             (a3 (f64+ a2 (f64* s3 (f64-vec-ref ew p3)))))
-        (qt-axpy4-init (f64-vec-set dst (fx+ doff i) a3) doff ew b0 (fx+ i 1) n s0 s1 s2 s3))))
+             (a0 (f64* s0 (f64-vec-ref qt p0)))
+             (a1 (f64+ a0 (f64* s1 (f64-vec-ref qt p1))))
+             (a2 (f64+ a1 (f64* s2 (f64-vec-ref qt p2))))
+             (a3 (f64+ a2 (f64* s3 (f64-vec-ref qt p3)))))
+        (qt-axpy4-init (f64-vec-set dst (fx+ doff i) a3) doff qt b0 (fx+ i 1) n s0 s1 s2 s3))))
 
-  ;; Zero-TLS 4-row contiguous axpy-add for qt^T * v (ONLY 6 GPRs + 4 XMMs -> zero TLS spills + SSE2 mulpd!).
-  (def- qt-axpy4-add ((dst !f64-vec) (doff i64) (ew &f64-vec) (b0 i64) (i i64) (n i64)
+  ;; Zero-TLS 4-row contiguous axpy-add for qt^T * v (ONLY 6 GPRs + 4 XMMs -> AVX2 256-bit!).
+  (def- qt-axpy4-add ((dst !f64-vec) (doff i64) (qt &f64-vec) (b0 i64) (i i64) (n i64)
                       (s0 f64) (s1 f64) (s2 f64) (s3 f64)) -> !f64-vec
     (if (fx>= i n) dst
       (let* ((di (fx+ doff i))
              (p0 (fx+ b0 i)) (p1 (fx+ p0 n)) (p2 (fx+ p1 n)) (p3 (fx+ p2 n))
-             (a0 (f64+ (f64-vec-ref dst di) (f64* s0 (f64-vec-ref ew p0))))
-             (a1 (f64+ a0 (f64* s1 (f64-vec-ref ew p1))))
-             (a2 (f64+ a1 (f64* s2 (f64-vec-ref ew p2))))
-             (a3 (f64+ a2 (f64* s3 (f64-vec-ref ew p3)))))
-        (qt-axpy4-add (f64-vec-set dst di a3) doff ew b0 (fx+ i 1) n s0 s1 s2 s3))))
+             (a0 (f64+ (f64-vec-ref dst di) (f64* s0 (f64-vec-ref qt p0))))
+             (a1 (f64+ a0 (f64* s1 (f64-vec-ref qt p1))))
+             (a2 (f64+ a1 (f64* s2 (f64-vec-ref qt p2))))
+             (a3 (f64+ a2 (f64* s3 (f64-vec-ref qt p3)))))
+        (qt-axpy4-add (f64-vec-set dst di a3) doff qt b0 (fx+ i 1) n s0 s1 s2 s3))))
 
-  ;; Fills zbuf[0..n) with Box-Muller standard normals in place (0 allocations, bit-exact with prop).
-  (def- fill-normals ((rhi i64) (rlo i64) (i i64) (n i64) (zbuf !f64-vec)) -> !f64-vec
+  ;; Fills zbuf[0..n) with Box-Muller standard normals in place (zbuf param 0, 0 allocations, bit-exact).
+  (def- fill-normals ((zbuf !f64-vec) (rhi i64) (rlo i64) (i i64) (n i64)) -> !f64-vec
     (if (fx>= i n) zbuf
       (let* ((lo1 (fx+ rlo 1061846037))
              (h1 (fxand (fx+ (fx+ rhi 10617743077) (fxshr lo1 30)) 17179869183))
@@ -552,27 +682,20 @@
              (a (f64* rad (m/cos phase)))
              ((z1 !f64-vec) (f64-vec-set zbuf i a)))
         (if (fx>= (fx+ i 1) n) z1
-          (fill-normals h2 l2 (fx+ i 2) n (f64-vec-set z1 (fx+ i 1) (f64* rad (m/sin phase))))))))
+          (fill-normals (f64-vec-set z1 (fx+ i 1) (f64* rad (m/sin phase))) h2 l2 (fx+ i 2) n)))))
 
   ;; Computes exact fixed-order squared L2 norm of v[0..n) (single-IV BCE).
   (def- norm2 ((v &f64-vec) (i i64) (n i64) (acc f64)) -> f64
     (if (fx>= i n) acc
       (let ((q (f64-vec-ref v i))) (norm2 v (fx+ i 1) n (f64+ acc (f64* q q))))))
 
-  ;; Scales zbuf[j] *= signed-d[j] in place (single-IV BCE + SSE2).
+  ;; Scales zbuf[j] *= signed-d[j] in place (single-IV BCE + AVX2).
   (def- mul-vec-in ((zbuf !f64-vec) (sd &f64-vec) (j i64) (n i64)) -> !f64-vec
     (if (fx>= j n) zbuf
       (let ((v (f64-vec-ref zbuf j)))
         (mul-vec-in (f64-vec-set zbuf j (f64* v (f64-vec-ref sd j))) sd (fx+ j 1) n))))
 
-  ;; Unit-stride single axpy dst[doff+i] += s0 * src[b0+i] (single-IV BCE + SSE2).
-  (def- axpy1-slice ((dst !f64-vec) (doff i64) (src &f64-vec) (b0 i64) (i i64) (n i64) (s0 f64)) -> !f64-vec
-    (if (fx>= i n) dst
-      (let* ((di (fx+ doff i)) (v (f64-vec-ref dst di)))
-        (axpy1-slice (f64-vec-set dst di (f64+ v (f64* s0 (f64-vec-ref src (fx+ b0 i)))))
-          doff src b0 (fx+ i 1) n s0))))
-
-  ;; 4-way batched unit-stride axpy dst[doff+i] += (((s0*q0) + s1*q1) + s2*q2) + s3*q3 (4x fewer BCE prologues!).
+  ;; 4-way batched unit-stride axpy dst[doff+i] += (((s0*q0) + s1*q1) + s2*q2) + s3*q3 (AVX2 256-bit!).
   (def- axpy4-add ((dst !f64-vec) (doff i64) (src &f64-vec) (b0 i64) (b1 i64) (b2 i64) (b3 i64)
                    (i i64) (n i64) (s0 f64) (s1 f64) (s2 f64) (s3 f64)) -> !f64-vec
     (if (fx>= i n) dst
@@ -583,7 +706,7 @@
              (a3 (f64+ a2 (f64* s3 (f64-vec-ref src (fx+ b3 i))))))
         (axpy4-add (f64-vec-set dst di a3) doff src b0 b1 b2 b3 (fx+ i 1) n s0 s1 s2 s3))))
 
-  ;; 4-way batched initial combination dst[doff+i] = (((s0*q0) + s1*q1) + s2*q2) + s3*q3 (no zero-fill needed!).
+  ;; 4-way batched initial combination dst[doff+i] = (((s0*q0) + s1*q1) + s2*q2) + s3*q3 (AVX2 256-bit!).
   (def- axpy4-init ((dst !f64-vec) (doff i64) (src &f64-vec) (b0 i64) (b1 i64) (b2 i64) (b3 i64)
                     (i i64) (n i64) (s0 f64) (s1 f64) (s2 f64) (s3 f64)) -> !f64-vec
     (if (fx>= i n) dst
@@ -593,47 +716,32 @@
              (a3 (f64+ a2 (f64* s3 (f64-vec-ref src (fx+ b3 i))))))
         (axpy4-init (f64-vec-set dst (fx+ doff i) a3) doff src b0 b1 b2 b3 (fx+ i 1) n s0 s1 s2 s3))))
 
-  ;; Computes dst[doff..doff+n) = qt^T * v (qt at ew[qoff..]) via zero-TLS 4-row batched axpys (exact j-order!).
-  (def- qt-t-mul-loop ((ew &f64-vec) (qoff i64) (v &f64-vec) (j i64) (n i64) (dst !f64-vec) (doff i64)) -> !f64-vec
+  ;; Computes dst[doff..doff+n) = qt^T * v via zero-TLS 4-row batched axpys (exact j-order!).
+  (def- qt-t-mul-loop ((qt &f64-vec) (v &f64-vec) (j i64) (n i64) (dst !f64-vec) (doff i64)) -> !f64-vec
     (cond
       ((fx>= j n) dst)
       ((fx<= (fx+ j 4) n)
-       (let* ((b0 (fx+ qoff (fx* j n)))
+       (let* ((b0 (fx* j n))
               (s0 (f64-vec-ref v j)) (s1 (f64-vec-ref v (fx+ j 1)))
               (s2 (f64-vec-ref v (fx+ j 2))) (s3 (f64-vec-ref v (fx+ j 3)))
               ((d1 !f64-vec)
                (if (fx= j 0)
-                 (qt-axpy4-init dst doff ew b0 0 n s0 s1 s2 s3)
-                 (qt-axpy4-add dst doff ew b0 0 n s0 s1 s2 s3))))
-         (qt-t-mul-loop ew qoff v (fx+ j 4) n d1 doff)))
+                 (qt-axpy4-init dst doff qt b0 0 n s0 s1 s2 s3)
+                 (qt-axpy4-add dst doff qt b0 0 n s0 s1 s2 s3))))
+         (qt-t-mul-loop qt v (fx+ j 4) n d1 doff)))
       (t
-       (let* ((b0 (fx+ qoff (fx* j n))) (s0 (f64-vec-ref v j))
+       (let* ((b0 (fx* j n)) (s0 (f64-vec-ref v j))
               ((d0 !f64-vec) (if (fx= j 0) (fill-f64 dst doff 0 n 0.0) dst)))
-         (qt-t-mul-loop ew qoff v (fx+ j 1) n (axpy1-slice d0 doff ew b0 0 n s0) doff)))))
+         (qt-t-mul-loop qt v (fx+ j 1) n (axpy1-slice d0 doff qt b0 0 n s0) doff)))))
 
-  ;; Unit-stride dot(ew[aoff..], b[0..n)) (single-IV BCE).
-  (def- row-dot-plain ((ew &f64-vec) (aoff i64) (b &f64-vec) (j i64) (n i64) (acc f64)) -> f64
-    (if (fx>= j n) acc
-      (row-dot-plain ew aoff b (fx+ j 1) n (f64+ acc (f64* (f64-vec-ref ew (fx+ aoff j)) (f64-vec-ref b j))))))
-
-  ;; Orients sampling standard deviations canonically along each row of separate qt (tight-cap fallback).
-  (def- fill-signed-eigs-sep ((qt f64-vec) (d f64-vec) (n i64) (j i64) (out !f64-vec)) -> !f64-vec
-    (if (fx>= j n) out
-      (let* ((x (f64-vec-ref d j))
-             (piv (row-sign-pivot qt (fx* j n) 0 n 0.0 -1.0)))
-        (fill-signed-eigs-sep qt d n (fx+ j 1) (f64-vec-set out j (if (f64< piv 0.0) (f64- 0.0 x) x))))))
-
-  ;; Whitens ymean into zbuf from separate qt (len n*n) and d (len n) (tight-cap fallback).
-  (def- whiten-coords-sep ((qt f64-vec) (d f64-vec) (ym &f64-vec) (i i64) (n i64) (zbuf !f64-vec)) -> !f64-vec
+  ;; Whitens ymean into zbuf: zbuf[i] = dot(qt[i,:], ymean) / eig_sqrt[i].
+  (def- whiten-coords ((zbuf !f64-vec) (qt &f64-vec) (sd &f64-vec) (ym &f64-vec) (i i64) (n i64)) -> !f64-vec
     (if (fx>= i n) zbuf
-      (let ((v (f64/ (row-dot-plain qt (fx* i n) ym 0 n 0.0) (f64-vec-ref d i))))
-        (whiten-coords-sep qt d ym (fx+ i 1) n (f64-vec-set zbuf i v)))))
+      (let ((v (f64/ (row-dot-plain qt (fx* i n) ym 0 n 0.0) (f64-vec-ref sd i))))
+        (whiten-coords (f64-vec-set zbuf i v) qt sd ym (fx+ i 1) n))))
 
-  ;; Whitens ymean into zbuf: zbuf[i] = dot(qt[i,:], ymean) / eig[i].
-  (def- whiten-coords ((ew &f64-vec) (nn i64) (ym &f64-vec) (i i64) (n i64) (zbuf !f64-vec)) -> !f64-vec
-    (if (fx>= i n) zbuf
-      (let ((v (f64/ (row-dot-plain ew (fx+ nn (fx* i n)) ym 0 n 0.0) (f64-vec-ref ew (fx+ (fxshl nn 1) i)))))
-        (whiten-coords ew nn ym (fx+ i 1) n (f64-vec-set zbuf i v)))))
+  ;; Evaluates the objective callback and unboxes its f64 result once for pop-loop.
+  (def- eval-obj ((obj g/GoptObjective) (x f64-vec)) -> f64 (funcall obj x))
 
   ;; Builds repaired trial x[0..n) = clip(mean[i] + sigma * ymat[yoff+i], lo[i], hi[i]) (single-IV BCE).
   (def- build-trial-clip ((lo f64-vec) (hi f64-vec) (mean &f64-vec) (sigma f64) (ymat &f64-vec) (yoff i64)
@@ -778,53 +886,48 @@
              (v (f64+ (f64+ (f64* decay old) pct) pmt)))
         (cov-finish-row (f64-vec-set cov idx v) pc tmp ibase (fx+ j 1) n decay c1 pci cm))))
 
-  ;; Updates all rows i = 0..n-1 of cov in exact HEAD~1 evaluation order reusing white as row scratch, then chains iterate-gen.
+  ;; Updates all rows i = 0..n-1 of cov in exact evaluation order reusing white as row scratch, then chains iterate-gen.
   (def- cov-update-and-next ((pr Problem) (rt Rates) (lam i64) (left i64) (used i64) (restart bool)
                              (rhi i64) (rlo i64) (best-x f64-vec) (best-v f64)
                              (nsig f64) (ntime i64) (age i64) (i i64) (decay f64) (c1 f64) (cm f64)
-                             (mean !f64-vec) (cov !f64-vec) (pc !f64-vec) (ps !f64-vec) (ew !f64-vec)
-                             (signed-d !f64-vec) (ymat !f64-vec) (ymean !f64-vec) (zbuf !f64-vec)
-                             (white !f64-vec) (z2 !f64-vec) (scores !f64-vec) (ranks !f64-vec)
-                             (aw !f64-vec) (order !i32-vec)) -> RunOut
+                             (mean !f64-vec) (cov !f64-vec) (pc !f64-vec) (ps !f64-vec) (qt-buf !f64-vec)
+                             (ymat !f64-vec) (white !f64-vec) (aw !f64-vec) (order !i32-vec)
+                             (ez !f64-vec) (eq0 !f64-vec) (eq1 !f64-vec) (eq2 !f64-vec) (etr !f64-vec)) -> RunOut
     (let ((n (problem-n pr)))
       (if (fx>= i n)
         (iterate-gen pr rt lam left used restart rhi rlo best-x best-v nsig ntime age
-          mean cov pc ps ew signed-d ymat ymean zbuf white z2 scores ranks aw order)
+          mean cov pc ps qt-buf ymat ez eq0 eq1 eq2 etr)
         (let* (((wh1 !f64-vec) (cov-row-outer white ymat order aw i 0 lam n))
                ((cov1 !f64-vec) (cov-finish-row cov pc wh1 (fx* i n) 0 n decay c1 (f64-vec-ref pc i) cm)))
           (cov-update-and-next pr rt lam left used restart rhi rlo best-x best-v nsig ntime age
-            (fx+ i 1) decay c1 cm mean cov1 pc ps ew signed-d ymat ymean zbuf wh1 z2 scores ranks aw order)))))
+            (fx+ i 1) decay c1 cm mean cov1 pc ps qt-buf ymat wh1 aw order ez eq0 eq1 eq2 etr)))))
 
   ;; Evaluates one complete population k = 0..lam-1 in place, then enters path & covariance update.
   (def- pop-loop ((pr Problem) (rt Rates) (lam i64) (left i64) (used i64) (restart bool)
                   (k i64) (valid i64) (rhi i64) (rlo i64) (best-x f64-vec) (best-v f64)
                   (sigma f64) (time i64) (age i64) (improved bool)
-                  (use-ew bool) (qt-fb f64-vec) (d-fb f64-vec)
-                  (mean !f64-vec) (cov !f64-vec) (pc !f64-vec) (ps !f64-vec) (ew !f64-vec)
+                  (mean !f64-vec) (cov !f64-vec) (pc !f64-vec) (ps !f64-vec) (qt-buf !f64-vec) (sd-buf !f64-vec)
                   (signed-d !f64-vec) (ymat !f64-vec) (ymean !f64-vec) (zbuf !f64-vec)
                   (white !f64-vec) (z2 !f64-vec) (scores !f64-vec) (ranks !f64-vec)
-                  (aw !f64-vec) (order !i32-vec)) -> RunOut
+                  (aw !f64-vec) (order !i32-vec)
+                  (ez !f64-vec) (eq0 !f64-vec) (eq1 !f64-vec) (eq2 !f64-vec) (etr !f64-vec)) -> RunOut
     (if (fx>= k lam)
       (let ((nage (if improved 0 (fx+ age 1))))
         (if (fx< valid (rates-mu rt))
           (if (and (fx> valid 0) (fx< nage 12))
             (iterate-gen pr rt lam (fx- left lam) (fx+ used lam) restart rhi rlo best-x best-v
-              (f64* 0.5 sigma) time nage
-              mean cov pc ps ew signed-d ymat ymean zbuf white z2 scores ranks aw order)
+              (f64* 0.5 sigma) time nage mean cov pc ps qt-buf ymat ez eq0 eq1 eq2 etr)
             (make-runout best-x best-v (fx+ used lam) rhi rlo 'invalid-population))
           (update-and-next pr rt lam (fx- left lam) (fx+ used lam) restart rhi rlo best-x best-v
-            sigma time nage use-ew qt-fb d-fb
-            mean cov pc ps ew signed-d ymat ymean zbuf white z2 scores ranks aw order)))
-      (let* ((n (problem-n pr)) (nn (fx* n n)) (koff (fx* k n))
-             ((zb1 !f64-vec) (fill-normals rhi rlo 0 n zbuf))
+            sigma time nage
+            mean cov pc ps qt-buf sd-buf ymat ymean zbuf white z2 scores aw order ez eq0 eq1 eq2 etr)))
+      (let* ((n (problem-n pr)) (koff (fx* k n))
+             ((zb1 !f64-vec) (fill-normals zbuf rhi rlo 0 n))
              (z2k (norm2 zb1 0 n 0.0))
              ((zb2 !f64-vec) (mul-vec-in zb1 signed-d 0 n))
-             ((ym1 !f64-vec)
-              (if use-ew
-                (qt-t-mul-loop ew nn zb2 0 n ymat koff)
-                (qt-t-mul-loop qt-fb 0 zb2 0 n ymat koff)))
+             ((ym1 !f64-vec) (qt-t-mul-loop qt-buf zb2 0 n ymat koff))
              (x (build-trial-clip (problem-lo pr) (problem-hi pr) mean sigma ym1 koff 0 n (f64-vec-make n 0.0)))
-             (raw-v (funcall (problem-obj pr) x))
+             (raw-v (eval-obj (problem-obj pr) x))
              (ok (c-finite? raw-v))
              (v (if ok raw-v (f64/ 1.0 0.0)))
              (pen (if (and ok (problem-penalty pr))
@@ -844,28 +947,21 @@
         (bind ((h1 i64) (l1 i64)) (sm64-skip rhi rlo (fxand (fx+ n 1) -2))
           (pop-loop pr rt lam left used restart (fx+ k 1) (if ok (fx+ valid 1) valid) h1 l1
             (if better x best-x) (if better v best-v) sigma time age (or improved better)
-            use-ew qt-fb d-fb
-            mean cov pc ps ew signed-d ym1 ymean zb2 white z2-1 sc1 rk1 aw ord1)))))
+            mean cov pc ps qt-buf sd-buf signed-d ym1 ymean zb2 white z2-1 sc1 rk1 aw ord1
+            ez eq0 eq1 eq2 etr)))))
 
   ;; Advances ps, pc, cov, mean, and sigma in place, then loops to the next generation.
   (def- update-and-next ((pr Problem) (rt Rates) (lam i64) (left i64) (used i64) (restart bool)
                          (rhi i64) (rlo i64) (best-x f64-vec) (best-v f64)
                          (sigma f64) (time i64) (age i64)
-                         (use-ew bool) (qt-fb f64-vec) (d-fb f64-vec)
-                         (mean !f64-vec) (cov !f64-vec) (pc !f64-vec) (ps !f64-vec) (ew !f64-vec)
-                         (signed-d !f64-vec) (ymat !f64-vec) (ymean !f64-vec) (zbuf !f64-vec)
-                         (white !f64-vec) (z2 !f64-vec) (scores !f64-vec) (ranks !f64-vec)
-                         (aw !f64-vec) (order !i32-vec)) -> RunOut
-    (let* ((n (problem-n pr)) (nn (fx* n n))
+                         (mean !f64-vec) (cov !f64-vec) (pc !f64-vec) (ps !f64-vec) (qt-buf !f64-vec) (sd-buf !f64-vec)
+                         (ymat !f64-vec) (ymean !f64-vec) (zbuf !f64-vec)
+                         (white !f64-vec) (z2 !f64-vec) (scores !f64-vec) (aw !f64-vec) (order !i32-vec)
+                         (ez !f64-vec) (eq0 !f64-vec) (eq1 !f64-vec) (eq2 !f64-vec) (etr !f64-vec)) -> RunOut
+    (let* ((n (problem-n pr))
            ((ym1 !f64-vec) (recombine-mu ymat order (rates-weights rt) 0 (rates-mu rt) n ymean))
-           ((zb1 !f64-vec)
-            (if use-ew
-              (whiten-coords ew nn ym1 0 n zbuf)
-              (whiten-coords-sep qt-fb d-fb ym1 0 n zbuf)))
-           ((wh1 !f64-vec)
-            (if use-ew
-              (qt-t-mul-loop ew nn zb1 0 n white 0)
-              (qt-t-mul-loop qt-fb 0 zb1 0 n white 0)))
+           ((zb1 !f64-vec) (whiten-coords zbuf qt-buf sd-buf ym1 0 n))
+           ((wh1 !f64-vec) (qt-t-mul-loop qt-buf zb1 0 n white 0))
            (cs (rates-cs rt)) (cc (rates-cc rt)) (pcd (f64- 1.0 cc)) (psd (f64- 1.0 cs))
            ((ps1 !f64-vec) (advance-in ps wh1 psd (f64sqrt (f64* (f64* cs (f64- 2.0 cs)) (rates-me rt))) 0 n))
            (ratio (f64/ (f64sqrt (norm2 ps1 0 n 0.0)) (rates-chi rt)))
@@ -883,90 +979,58 @@
            ((mean1 !f64-vec) (update-mean-in mean ym1 (problem-lo pr) (problem-hi pr) sigma 0 n))
            (nsig (f64* sigma (m/exp (f64* (f64/ cs (rates-ds rt)) (f64- ratio 1.0))))))
       (cov-update-and-next pr rt lam left used restart rhi rlo best-x best-v nsig ntime age 0 decay c1 cm
-        mean1 cov pc1 ps1 ew signed-d ymat ym1 zb1 wh1 z2 scores ranks aw1 order)))
+        mean1 cov pc1 ps1 qt-buf ymat wh1 aw1 order ez eq0 eq1 eq2 etr)))
 
-  ;; Fallback helper transposing sdp-sym-eig vectors (n*n <= cap) into an n*n-lane buffer without exceeding cap.
-  (def- copy-transpose-into ((src f64-vec) (dst !f64-vec) (doff i64) (n i64) (i i64) (j i64)) -> f64-vec
-    (cond
-      ((fx>= i n) dst)
-      ((fx>= j n) (copy-transpose-into src dst doff n (fx+ i 1) 0))
-      (t (copy-transpose-into src
-           (f64-vec-set dst (fx+ doff (fx+ (fx* j n) i)) (f64-vec-ref src (fx+ (fx* i n) j)))
-           doff n i (fx+ j 1)))))
-
-  ;; Converts eigenvalue vector of length n into standard deviations (tight-cap fallback, <= n lanes).
-  (def- sqrt-eigs-new ((src f64-vec) (i i64) (n i64) (dst !f64-vec)) -> f64-vec
-    (if (fx>= i n) dst
-      (sqrt-eigs-new src (fx+ i 1) n (f64-vec-set dst i (f64sqrt (f64-vec-ref src i))))))
-
-  ;; Generation outer loop: checks budget/scale/stall, runs 1-buffer eig-sym-ew! when ew fits cap else cap-safe sdp-sym-eig.
+  ;; Generation outer loop: checks budget/scale/stall, runs cap-safe zero-O(n^2)-churn CPS AVX2 eigendecomposition.
   (def- iterate-gen ((pr Problem) (rt Rates) (lam i64) (left i64) (used i64) (restart bool)
                      (rhi i64) (rlo i64) (best-x f64-vec) (best-v f64)
                      (sigma f64) (time i64) (age i64)
-                     (mean !f64-vec) (cov !f64-vec) (pc !f64-vec) (ps !f64-vec) (ew !f64-vec)
-                     (signed-d !f64-vec) (ymat !f64-vec) (ymean !f64-vec) (zbuf !f64-vec)
-                     (white !f64-vec) (z2 !f64-vec) (scores !f64-vec) (ranks !f64-vec)
-                     (aw !f64-vec) (order !i32-vec)) -> RunOut
-    (let* ((n (problem-n pr)) (nn (fx* n n)) (doff (fxshl nn 1)) (stat (fx+ doff (fx* 5 n))))
+                     (mean !f64-vec) (cov !f64-vec) (pc !f64-vec) (ps !f64-vec) (qt-buf !f64-vec) (ymat !f64-vec)
+                     (ez !f64-vec) (eq0 !f64-vec) (eq1 !f64-vec) (eq2 !f64-vec) (etr !f64-vec)) -> RunOut
+    (let ((n (problem-n pr)))
       (cond
         ((fx< left lam) (make-runout best-x best-v used rhi rlo 'budget))
         ((or (not (c-finite? sigma)) (not (f64> sigma 0.0))) (make-runout best-x best-v used rhi rlo 'scale))
         ((and restart (fx>= age (fx+ 80 (fx* 15 n)))) (make-runout best-x best-v used rhi rlo 'stalled))
-        ((fx> (f64-vec-len ew) (fx+ stat 1))
-         (let* (((ew1 !f64-vec) (eig-sym-ew! cov n ew))
-                (ok (f64= (f64-vec-ref ew1 stat) 0.0)))
-           (if (not ok)
+        ((fx= n 1)
+         (let ((c00 (f64-vec-ref cov 0)))
+           (if (not (c-finite? c00))
              (make-runout best-x best-v used rhi rlo 'covariance)
-             (let ((small (f64-vec-ref ew1 doff))
-                   (large (f64-vec-ref ew1 (fx+ doff (fx- n 1)))))
-               (cond
-                 ((or (not (c-finite? small)) (not (c-finite? large))
-                      (not (f64> small 0.0)) (f64> (f64/ large small) 1.0e14))
-                  (make-runout best-x best-v used rhi rlo 'covariance))
-                 ((and (fx> time 0) (not (f64> (f64* (f64sqrt large) sigma) (problem-tol pr))))
-                  (make-runout best-x best-v used rhi rlo 'tolerance))
-                 (t
-                  (let* (((ew2 !f64-vec) (sqrt-eigs-ew ew1 doff 0 n))
-                         ((sd1 !f64-vec) (fill-signed-eigs ew2 nn n 0 signed-d)))
-                    (pop-loop pr rt lam left used restart 0 0 rhi rlo best-x best-v sigma time age nil
-                      t (problem-lo pr) (problem-lo pr)
-                      mean cov pc ps ew2 sd1 ymat ymean zbuf white z2 scores ranks aw order))))))))
+             (let ((gm (make-genmeta pr rt lam left used restart rhi rlo best-x best-v sigma time age nil 1.0 1.0)))
+               (eig-finish (f64-vec-set eq0 0 1.0) eq1 eq2 (f64-vec-set etr 0 c00) (i32-vec-make 1 0)
+                 1 gm ez mean cov pc ps qt-buf ymat)))))
         (t
-         (let ((cov-copy (copy-f64 cov 0 (f64-vec-make nn 0.0) 0 0 nn)))
-           (match (s/sdp-sym-eig cov-copy n (problem-eig-lim pr))
-             ((r/Err _) (make-runout best-x best-v used rhi rlo 'covariance))
-             ((r/Ok eg)
-              (let* ((vals (s/sdpeig-values eg))
-                     (small (f64-vec-ref vals 0))
-                     (large (f64-vec-ref vals (fx- n 1))))
-                (cond
-                  ((or (not (c-finite? small)) (not (c-finite? large))
-                       (not (f64> small 0.0)) (f64> (f64/ large small) 1.0e14))
-                   (make-runout best-x best-v used rhi rlo 'covariance))
-                  ((and (fx> time 0) (not (f64> (f64* (f64sqrt large) sigma) (problem-tol pr))))
-                   (make-runout best-x best-v used rhi rlo 'tolerance))
-                  (t
-                   (let* ((qt-fb (copy-transpose-into (s/sdpeig-vectors eg) (f64-vec-make nn 0.0) 0 n 0 0))
-                          (d-fb (sqrt-eigs-new vals 0 n (f64-vec-make n 0.0)))
-                          ((sd1 !f64-vec) (fill-signed-eigs-sep qt-fb d-fb n 0 signed-d)))
-                     (pop-loop pr rt lam left used restart 0 0 rhi rlo best-x best-v sigma time age nil
-                       nil qt-fb d-fb
-                       mean cov pc ps ew sd1 ymat ymean zbuf white z2 scores ranks aw order))))))))))))
+         (let* ((nn (fx* n n))
+                (amax (vec-max-abs-finite cov 0 nn 0.0)))
+           (cond
+             ((or (not (c-finite? amax)) (f64= amax 0.0))
+              (make-runout best-x best-v used rhi rlo 'covariance))
+             ((and (not (f64< amax 1.0e-60)) (not (f64> amax 1.0e60)))
+              (let (((z0 !f64-vec) (copy-f64 ez 0 cov 0 0 nn))
+                    ((tr0 !f64-vec) (f64-vec-set (fill-f64 etr 0 0 (fx* 5 n) 0.0) (fx* 5 n) -1.0))
+                    (gm (make-genmeta pr rt lam left used restart rhi rlo best-x best-v sigma time age nil 1.0 1.0)))
+                (tred2-reduce z0 tr0 (f64-vec-make n 0.0) nn n (fx- n 1) eq0 eq1 eq2 gm mean cov pc ps qt-buf ymat)))
+             (t
+              (bind ((f1 f64) (f2 f64) (u1 f64) (u2 f64)) (scale-factors-up amax 1.0 1.0 1.0 1.0)
+                (let (((z0 !f64-vec) (copy-f64-scaled ez cov 0 nn f1 f2))
+                      ((tr0 !f64-vec) (f64-vec-set (fill-f64 etr 0 0 (fx* 5 n) 0.0) (fx* 5 n) -1.0))
+                      (gm (make-genmeta pr rt lam left used restart rhi rlo best-x best-v sigma time age t u1 u2)))
+                  (tred2-reduce z0 tr0 (f64-vec-make n 0.0) nn n (fx- n 1) eq0 eq1 eq2 gm mean cov pc ps qt-buf ymat))))))))))
 
-  ;; Launches one fresh CMA-ES run with pre-allocated zero-churn workspaces.
+  ;; Launches one fresh CMA-ES run with pre-allocated zero-O(n^2)-churn workspaces (each <= cap).
   (def- run-fresh ((pr Problem) (x0 f64-vec) (sigma f64) (rt Rates) (lam i64) (left i64) (used i64)
                    (restart bool) (rhi i64) (rlo i64) (best-x f64-vec) (best-v f64)) -> RunOut
     (let* ((n (problem-n pr)) (nn (fx* n n))
-           (ew-need (fx+ (fx+ (fxshl nn 1) (fx* 5 n)) 2))
-           (ew-len (if (fx<= ew-need (problem-cap pr)) ew-need 1))
-           ((mean !f64-vec) (copy-f64 x0 0 (f64-vec-make n 0.0) 0 0 n))
+           (l0 (fx* (fx/ (fx+ n 2) 3) n))
+           (l1 (if (fx> n 1) (fx* (fx/ (fx+ n 1) 3) n) 1))
+           (l2 (let ((r2 (fx/ n 3))) (if (fx> r2 0) (fx* r2 n) 1)))
+           (ltr (if (fx> n 1) (fx+ (fx* 5 n) 1) 1))
+           ((mean !f64-vec) (copy-f64 (f64-vec-make n 0.0) 0 x0 0 0 n))
            ((cov !f64-vec) (set-eye-diag (f64-vec-make nn 0.0) 0 n 0)))
       (iterate-gen pr rt lam left used restart rhi rlo best-x best-v sigma 0 0
-        mean cov (f64-vec-make n 0.0) (f64-vec-make n 0.0)
-        (f64-vec-make ew-len 0.0) (f64-vec-make n 0.0)
-        (f64-vec-make (fx* lam n) 0.0) (f64-vec-make n 0.0) (f64-vec-make n 0.0) (f64-vec-make n 0.0)
-        (f64-vec-make lam 0.0) (f64-vec-make lam 0.0) (f64-vec-make lam 0.0)
-        (f64-vec-make lam 0.0) (i32-vec-make lam 0))))
+        mean cov (f64-vec-make n 0.0) (f64-vec-make n 0.0) (f64-vec-make nn 0.0) (f64-vec-make (fx* lam n) 0.0)
+        (f64-vec-make nn 0.0) (f64-vec-make l0 0.0) (f64-vec-make l1 0.0) (f64-vec-make l2 0.0)
+        (f64-vec-make ltr 0.0))))
 
   ;; Translation of a uniform restart center consumes a fixed number of random words.
   (def- fill-center ((rhi i64) (rlo i64) (i i64) (n i64) (x !f64-vec)) -> f64-vec
@@ -1051,16 +1115,13 @@
            (r/Err "gopt: invalid CMA-ES input")
            (let ((lam (lambda0 n)))
              (if (fx> lam (fx/ cap n)) (r/Err "gopt: CMA population exceeds lane cap")
-               (match (s/sdp-limits n 1 cap 80)
-                 ((r/Err e) (r/Err e))
-                 ((r/Ok lim1)
-                  (let* ((span (fill-span lo hi 0 n (f64-vec-make n 0.0)))
-                         (pr (make-problem obj lo hi span n tol (eq repair 'penalty) cap lim1))
-                         (v0 (let ((q (funcall obj mean))) (if (c-finite? q) q (f64/ 1.0 0.0))))
-                         (r0 (p/rng-from-seed seed))
-                         (r0hi (fxor (fxshl (p/proprng-hi r0) 2) (fxshr (p/proprng-lo r0) 30)))
-                         (r0lo (fxand (p/proprng-lo r0) 1073741823))
-                         (run (run-fresh pr mean sigma (rates n lam active) lam (fx- max-evals 1) 1
-                                (not (eq restart 'none)) r0hi r0lo mean v0))
-                         (used (runout-used run)))
-                    (restarts pr lam lam active sigma restart max-restarts cap max-evals used 0 used run))))))))))))
+               (let* ((span (fill-span lo hi 0 n (f64-vec-make n 0.0)))
+                      (pr (make-problem obj lo hi span n tol (eq repair 'penalty) cap))
+                      (v0 (let ((q (eval-obj obj mean))) (if (c-finite? q) q (f64/ 1.0 0.0))))
+                      (s64 (fx+ seed 0))
+                      (r0hi (fxand (fxshr s64 30) 17179869183))
+                      (r0lo (fxand s64 1073741823))
+                      (run (run-fresh pr mean sigma (rates n lam active) lam (fx- max-evals 1) 1
+                             (not (eq restart 'none)) r0hi r0lo mean v0))
+                      (used (runout-used run)))
+                 (restarts pr lam lam active sigma restart max-restarts cap max-evals used 0 used run))))))))))
