@@ -10,11 +10,12 @@
 ;;; shadow rays, giving soft shadows) plus cosine-weighted bounces, rough metal reflection, dielectric
 ;;; refraction with Schlick Fresnel and total internal reflection, one-sided emissive area lights and Russian
 ;;; roulette after 3 bounces. Emission is counted on camera and pure specular chains only (direct light after a
-;;; diffuse bounce comes from next-event estimation), so caustics are not rendered and there are no fireflies. Each sample draws counter-based random numbers (an integer hash of the seed, pixel,
-;;; sample and dimension), so a pixel never depends on another pixel or on scheduling: render-rgba-par splits rows
-;;; into bands over `pmap-vec` and produces exactly the bytes of the serial render-rgba. Only + - * / sqrt are used
-;;; in the per-pixel math (no libm), with ACES filmic tone mapping and gamma 2.0, so images are bit-identical across
-;;; optimization levels, heap sizes and targets.
+;;; diffuse bounce comes from next-event estimation), so caustics are not rendered and there are no fireflies. Each
+;;; sample draws counter-based random numbers (an integer hash of the seed, pixel, sample and dimension), so a pixel
+;;; never depends on another pixel or on scheduling: render-rgba-par splits rows into bands over `pmap-vec` and
+;;; produces exactly the bytes of the serial render-rgba. Only + - * / sqrt are used in the per-pixel math (no libm),
+;;; with ACES filmic tone mapping and gamma 2.0, so images are bit-identical across optimization levels, heap sizes
+;;; and targets.
 
 (module raytrace
   (export rt-hash32 rt-rand rt-sample-seed tonemap-byte render-rows render-rgba render-rgba-par
@@ -52,53 +53,41 @@
     (hash32 (fx+ (fx+ (fx* pix 2654435761) (fx* s 2246822519)) seed)))
 
   ;; ---------------------------------------------------------------------------
-  ;; Scratch lanes (beyond the bvh query lanes 0..12)
-  ;; 0..5 ray origin/dir, 6 tmin (constant 0.0, set once), 7 tmax, 8..12 bvh internals,
-  ;; 16..18 throughput, 19..21 path radiance, 32 alive flag (constant 1.0 except on rare metal absorption),
-  ;; 41 light area, 42 eps, 43..45 background, 46 exposure, 47 per-sample radiance clamp.
+  ;; Compact 24-lane scratch + immutable RenderCtx (every hot helper <= 8 f64 params: zero per-ray boxing)
+  ;; Lanes 0..5 ray origin/dir, 6 tmin (constant 0.0), 7 tmax, 8..12 bvh internals,
+  ;; 16..18 throughput, 19..21 path radiance, 22 alive flag (constant 1.0 except on rare metal absorption).
   ;; ---------------------------------------------------------------------------
 
-  ;; Number of lanes of a render scratch vector.
-  (def- scratch-size () -> i64 48)
-
-  ;; Unpacked read-only scene references carried once per band across rows, pixels and paths.
+  ;; Unpacked read-only scene references and scalar constants carried once per band (immutable l.load.imm).
   (struct RenderCtx
     (bvh bvh/Bvh) (tv f64-vec) (tmat i32-vec) (mats f64-vec) (lights f64-vec) (cdf f64-vec) (cam f64-vec)
-    (nl i64) (w i64) (h i64) (spp i64) (maxd i64) (seed i64))
+    (nl i64) (w i64) (h i64) (spp i64) (maxd i64) (seed i64)
+    (fw f64) (fh f64) (light-area f64) (eps f64) (bg-r f64) (bg-g f64) (bg-b f64) (exposure f64) (clamp f64))
 
-  ;; Packs scene references once per render-rows band so inner loops do not unpack Scene/RenderOpts per sample.
+  ;; Packs scene references and constants once per render-rows band so inner loops use hoistable immutable loads.
   (def- make-render-ctx ((sc rs/Scene)) -> RenderCtx
-    (let* ((b (rs/scene-bvh sc)) (o (rs/scene-opts sc)) (cdf (rs/scene-light-cdf sc)))
+    (let* ((b (rs/scene-bvh sc)) (o (rs/scene-opts sc)) (cdf (rs/scene-light-cdf sc))
+           (w (rs/renderopts-width o)) (h (rs/renderopts-height o)))
       (make-renderctx b (bvh/bvh-tri-verts b) (rs/scene-tri-mat sc) (rs/scene-mats sc) (rs/scene-lights sc) cdf
-        (rs/scene-camera sc) (f64-vec-len cdf) (rs/renderopts-width o) (rs/renderopts-height o)
-        (rs/renderopts-spp o) (rs/renderopts-max-depth o) (rs/renderopts-seed o))))
+        (rs/scene-camera sc) (f64-vec-len cdf) w h (rs/renderopts-spp o) (rs/renderopts-max-depth o)
+        (rs/renderopts-seed o) (f64 w) (f64 h) (rs/scene-light-area sc) (rs/scene-eps sc)
+        (rs/renderopts-bg-r o) (rs/renderopts-bg-g o) (rs/renderopts-bg-b o)
+        (rs/renderopts-exposure o) (rs/renderopts-clamp o))))
 
   ;; Writes 3 lanes at o.
   (defmacro set3 (st o x y z)
     `(f64-vec-set (f64-vec-set (f64-vec-set ,st ,o ,x) (fx+ ,o 1) ,y) (fx+ ,o 2) ,z))
 
-  ;; Writes ray origin, direction and tmax = +inf (lane 6 tmin is constant 0.0 from new-scratch).
-  (defmacro set-ray-inf (st ox oy oz dx dy dz)
-    `(f64-vec-set (set3 (set3 ,st 0 ,ox ,oy ,oz) 3 ,dx ,dy ,dz) 7 (f64/ 1.0 0.0)))
+  ;; Writes ray origin, direction and tmax = +inf (6 f64 params: unboxed, compact code).
+  (def- set-ray-inf ((st !f64-vec) (ox f64) (oy f64) (oz f64) (dx f64) (dy f64) (dz f64)) -> !f64-vec
+    (f64-vec-set (set3 (set3 st 0 ox oy oz) 3 dx dy dz) 7 (f64/ 1.0 0.0)))
 
-  ;; Writes ray origin, direction and explicit tmax (lane 6 tmin is constant 0.0 from new-scratch).
-  (defmacro set-ray-max (st ox oy oz dx dy dz tmax)
-    `(f64-vec-set (set3 (set3 ,st 0 ,ox ,oy ,oz) 3 ,dx ,dy ,dz) 7 ,tmax))
-
-  ;; Fresh render scratch vector carrying scene constants, constant tmin = 0.0 (lane 6) and alive = 1.0 (lane 32).
-  (def- new-scratch ((sc rs/Scene)) -> !f64-vec
-    (let ((o (rs/scene-opts sc)))
-      (f64-vec-set
-        (f64-vec-set
-          (f64-vec-set
-            (set3 (f64-vec-set (f64-vec-set (f64-vec-make (scratch-size) 0.0) 41 (rs/scene-light-area sc)) 42 (rs/scene-eps sc))
-                  43 (rs/renderopts-bg-r o) (rs/renderopts-bg-g o) (rs/renderopts-bg-b o))
-            46 (rs/renderopts-exposure o))
-          47 (rs/renderopts-clamp o))
-        32 1.0)))
+  ;; Writes ray origin, direction and explicit tmax (7 f64 params: unboxed, compact code).
+  (def- set-ray-max ((st !f64-vec) (ox f64) (oy f64) (oz f64) (dx f64) (dy f64) (dz f64) (tmax f64)) -> !f64-vec
+    (f64-vec-set (set3 (set3 st 0 ox oy oz) 3 dx dy dz) 7 tmax))
 
   ;; ---------------------------------------------------------------------------
-  ;; Surface interactions (hit point and normal travel in unboxed XMM registers)
+  ;; Surface interactions (hit point and normal travel in unboxed XMM registers, <= 8 f64 params)
   ;; ---------------------------------------------------------------------------
 
   ;; Adds (fr, fg, fb) times the throughput to the path radiance.
@@ -121,14 +110,13 @@
              ((fx= nl# 2) (if (f64> (f64-vec-ref ,cdf 0) t#) 0 1))
              (t (pick-light ,cdf 0 nl# t#)))))
 
-  ;; Next-event estimation at a Lambertian hit: receives hit point and oriented normal in XMM registers,
-  ;; computes unit direction and cosines once, and writes only 7 ray lanes on shadow cast.
+  ;; Next-event estimation at a Lambertian hit (6 f64 params: zero boxing; reads la/eps from immutable RenderCtx).
   (def- direct-light ((ctx RenderCtx) (st !f64-vec) (ss i64) (base i64) (mi i64)
                       (px f64) (py f64) (pz f64) (nx f64) (ny f64) (nz f64)) -> !f64-vec
-    (let* ((cdf (renderctx-cdf ctx)) (lights (renderctx-lights ctx))
-           (j (pick-light-fast cdf (renderctx-nl ctx) (f64* (rnd ss (fx+ base 2)) (f64-vec-ref st 41))))
+    (let* ((cdf (renderctx-cdf ctx)) (lights (renderctx-lights ctx)) (la (renderctx-light-area ctx))
+           (j (pick-light-fast cdf (renderctx-nl ctx) (f64* (rnd ss (fx+ base 2)) la)))
            (su (f64sqrt (rnd ss (fx+ base 3)))) (u2 (rnd ss (fx+ base 4)))
-           (ba (f64* su (f64- 1.0 u2))) (bb (f64* su u2)) (o (fx* j 16))
+           (ba (f64* su (f64- 1.0 u2))) (bb (f64* su u2)) (o (fxshl j 4))
            (qx (f64+ (f64+ (f64-vec-ref lights o) (f64* ba (f64-vec-ref lights (fx+ o 3)))) (f64* bb (f64-vec-ref lights (fx+ o 6)))))
            (qy (f64+ (f64+ (f64-vec-ref lights (fx+ o 1)) (f64* ba (f64-vec-ref lights (fx+ o 4)))) (f64* bb (f64-vec-ref lights (fx+ o 7)))))
            (qz (f64+ (f64+ (f64-vec-ref lights (fx+ o 2)) (f64* ba (f64-vec-ref lights (fx+ o 5)))) (f64* bb (f64-vec-ref lights (fx+ o 8)))))
@@ -139,106 +127,106 @@
            (cs (f64+ (f64+ (f64* nx ux) (f64* ny uy)) (f64* nz uz)))
            (cl (f64- 0.0 (f64+ (f64+ (f64* (f64-vec-ref lights (fx+ o 9)) ux) (f64* (f64-vec-ref lights (fx+ o 10)) uy))
                                (f64* (f64-vec-ref lights (fx+ o 11)) uz))))
-           (eps (f64-vec-ref st 42)))
+           (eps (renderctx-eps ctx)))
       (if (not (and (f64> cs 0.0) (f64> cl 0.0) (f64> dist (f64* 4.0 eps)))) st
         (let* ((ox (f64+ px (f64* nx eps))) (oy (f64+ py (f64* ny eps))) (oz (f64+ pz (f64* nz eps)))
                ((s1 !f64-vec) (bvh/bvh-occluded-scratch (renderctx-bvh ctx)
                                 (set-ray-max st ox oy oz ux uy uz (f64- dist (f64* 2.0 eps))))))
           (if (f64= (f64-vec-ref s1 11) 1.0) s1
             (let* ((mats (renderctx-mats ctx))
-                   (g (f64* (f64* (f64/ (f64* cs cl) d2) (f64-vec-ref s1 41)) 0.3183098861837907))
+                   (g (f64* (f64* (f64/ (f64* cs cl) d2) la) 0.3183098861837907))
                    (am (fx* mi 9)))
               (add-radiance s1 (f64* (f64* (f64-vec-ref mats (fx+ am 1)) (f64-vec-ref lights (fx+ o 13))) g)
                             (f64* (f64* (f64-vec-ref mats (fx+ am 2)) (f64-vec-ref lights (fx+ o 14))) g)
                             (f64* (f64* (f64-vec-ref mats (fx+ am 3)) (f64-vec-ref lights (fx+ o 15))) g))))))))
 
-  ;; Cold rejection loop for unit-disk sampling (attempts i = 1..15; attempt 0 hits 78.5% of the time inline).
-  (def- disk-attempt-go ((st !f64-vec) (mats f64-vec) (ss i64) (base i64) (mi i64) (i i64)
+  ;; Cold rejection loop for unit-disk sampling (6 f64 params: zero boxing).
+  (def- disk-attempt-go ((ctx RenderCtx) (st !f64-vec) (ss i64) (base i64) (mi i64) (i i64)
                          (px f64) (py f64) (pz f64) (nx f64) (ny f64) (nz f64)) -> !f64-vec
-    (if (fx>= i 16) (lambert-dir st mats mi px py pz nx ny nz 0.0 0.0)
-      (let* ((d0 (fx+ base (fx* 2 i)))
+    (if (fx>= i 16) (lambert-dir ctx st mi px py pz nx ny nz 0.0 0.0)
+      (let* ((d0 (fx+ base (fxshl i 1)))
              (x (f64- (f64* 2.0 (rnd ss d0)) 1.0)) (y (f64- (f64* 2.0 (rnd ss (fx+ d0 1))) 1.0)))
         (if (f64< (f64+ (f64* x x) (f64* y y)) 1.0)
-          (lambert-dir st mats mi px py pz nx ny nz x y)
-          (disk-attempt-go st mats ss base mi (fx+ i 1) px py pz nx ny nz)))))
+          (lambert-dir ctx st mi px py pz nx ny nz x y)
+          (disk-attempt-go ctx st ss base mi (fx+ i 1) px py pz nx ny nz)))))
 
   ;; Lifts disk point (x, y) to z = sqrt(max(0, 1 - x^2 - y^2)), maps through Duff's ONB around (nx, ny, nz),
-  ;; and writes only the 7 bounce ray lanes and 3 throughput lanes (<= 8 f64 params: zero boxing).
-  (def- lambert-dir ((st !f64-vec) (mats f64-vec) (mi i64)
+  ;; and writes only the 7 bounce ray lanes and 3 throughput lanes (8 f64 params: zero boxing).
+  (def- lambert-dir ((ctx RenderCtx) (st !f64-vec) (mi i64)
                      (px f64) (py f64) (pz f64) (nx f64) (ny f64) (nz f64) (x f64) (y f64)) -> !f64-vec
     (let* ((zz (f64- (f64- 1.0 (f64* x x)) (f64* y y)))
-           (z (f64+ 0.0 (f64sqrt (f64* zz (f64 (if (f64> zz 0.0) 1 0))))))
+           (z (f64+ 0.0 (f64sqrt (if (f64> zz 0.0) zz 0.0))))
            (sg (f64 (if (f64< nz 0.0) -1 1))) (a (f64/ -1.0 (f64+ sg nz))) (bq (f64* (f64* nx ny) a))
            (t1x (f64+ 1.0 (f64* (f64* (f64* sg nx) nx) a))) (t1y (f64* sg bq)) (t1z (f64* (f64- 0.0 sg) nx))
            (t2x bq) (t2y (f64+ sg (f64* (f64* ny ny) a))) (t2z (f64- 0.0 ny))
            (dx (f64+ (f64+ (f64* x t1x) (f64* y t2x)) (f64* z nx)))
            (dy (f64+ (f64+ (f64* x t1y) (f64* y t2y)) (f64* z ny)))
            (dz (f64+ (f64+ (f64* x t1z) (f64* y t2z)) (f64* z nz)))
-           (eps (f64-vec-ref st 42)) (am (fx* mi 9))
+           (eps (renderctx-eps ctx)) (mats (renderctx-mats ctx)) (am (fx* mi 9))
            (ox (f64+ px (f64* nx eps))) (oy (f64+ py (f64* ny eps))) (oz (f64+ pz (f64* nz eps)))
            (tr (f64* (f64-vec-ref st 16) (f64-vec-ref mats (fx+ am 1))))
            (tg (f64* (f64-vec-ref st 17) (f64-vec-ref mats (fx+ am 2))))
            (tb (f64* (f64-vec-ref st 18) (f64-vec-ref mats (fx+ am 3)))))
       (set3 (set-ray-inf st ox oy oz dx dy dz) 16 tr tg tb)))
 
-  ;; Lambertian bounce: next-event estimation, then attempt 0 of disk sampling inline (78.5% hit rate).
+  ;; Lambertian bounce: next-event estimation, then attempt 0 of disk sampling inline (6 f64 params: zero boxing).
   (def- lambert-bounce ((ctx RenderCtx) (st !f64-vec) (ss i64) (base i64) (mi i64)
                         (px f64) (py f64) (pz f64) (nx f64) (ny f64) (nz f64)) -> !f64-vec
     (let* (((s1 !f64-vec) (if (fx> (renderctx-nl ctx) 0) (direct-light ctx st ss base mi px py pz nx ny nz) st))
            (b5 (fx+ base 5))
            (x0 (f64- (f64* 2.0 (rnd ss b5)) 1.0)) (y0 (f64- (f64* 2.0 (rnd ss (fx+ b5 1))) 1.0)))
       (if (f64< (f64+ (f64* x0 x0) (f64* y0 y0)) 1.0)
-        (lambert-dir s1 (renderctx-mats ctx) mi px py pz nx ny nz x0 y0)
-        (disk-attempt-go s1 (renderctx-mats ctx) ss b5 mi 1 px py pz nx ny nz))))
+        (lambert-dir ctx s1 mi px py pz nx ny nz x0 y0)
+        (disk-attempt-go ctx s1 ss b5 mi 1 px py pz nx ny nz))))
 
-  ;; Applies metal reflection r = d - 2(d.n)n + rough * q inline (keeps <= 6 f64 params on ball-attempt-go: zero boxing).
-  (defmacro metal-finish-m (st mats mi px py pz nx ny nz qx qy qz)
+  ;; Applies metal reflection r = d - 2(d.n)n + rough * q inline (keeps <= 6 f64 params on ball-attempt-go).
+  (defmacro metal-finish-m (ctx st mi px py pz nx ny nz qx qy qz)
     `(let* ((dx# (f64-vec-ref ,st 3)) (dy# (f64-vec-ref ,st 4)) (dz# (f64-vec-ref ,st 5))
             (dn# (f64* 2.0 (f64+ (f64+ (f64* dx# ,nx) (f64* dy# ,ny)) (f64* dz# ,nz))))
-            (am# (fx* ,mi 9)) (rough# (f64-vec-ref ,mats (fx+ am# 4)))
+            (mats# (renderctx-mats ,ctx)) (am# (fx* ,mi 9)) (rough# (f64-vec-ref mats# (fx+ am# 4)))
             (rx# (f64+ (f64- dx# (f64* dn# ,nx)) (f64* rough# ,qx)))
             (ry# (f64+ (f64- dy# (f64* dn# ,ny)) (f64* rough# ,qy)))
             (rz# (f64+ (f64- dz# (f64* dn# ,nz)) (f64* rough# ,qz)))
             (l# (f64sqrt (f64+ (f64+ (f64* rx# rx#) (f64* ry# ry#)) (f64* rz# rz#)))))
-       (if (not (f64> l# 0.0)) (f64-vec-set ,st 32 0.0)
+       (if (not (f64> l# 0.0)) (f64-vec-set ,st 22 0.0)
          (let* ((inv# (f64/ 1.0 l#)) (ux# (f64* rx# inv#)) (uy# (f64* ry# inv#)) (uz# (f64* rz# inv#)))
            (if (not (f64> (f64+ (f64+ (f64* ux# ,nx) (f64* uy# ,ny)) (f64* uz# ,nz)) 0.0))
-             (f64-vec-set ,st 32 0.0)
-             (let ((eps# (f64-vec-ref ,st 42))
-                   (tr# (f64* (f64-vec-ref ,st 16) (f64-vec-ref ,mats (fx+ am# 1))))
-                   (tg# (f64* (f64-vec-ref ,st 17) (f64-vec-ref ,mats (fx+ am# 2))))
-                   (tb# (f64* (f64-vec-ref ,st 18) (f64-vec-ref ,mats (fx+ am# 3)))))
+             (f64-vec-set ,st 22 0.0)
+             (let ((eps# (renderctx-eps ,ctx))
+                   (tr# (f64* (f64-vec-ref ,st 16) (f64-vec-ref mats# (fx+ am# 1))))
+                   (tg# (f64* (f64-vec-ref ,st 17) (f64-vec-ref mats# (fx+ am# 2))))
+                   (tb# (f64* (f64-vec-ref ,st 18) (f64-vec-ref mats# (fx+ am# 3)))))
                (set3 (set-ray-inf ,st (f64+ ,px (f64* ,nx eps#)) (f64+ ,py (f64* ,ny eps#)) (f64+ ,pz (f64* ,nz eps#))
                                   ux# uy# uz#)
                      16 tr# tg# tb#)))))))
 
-  ;; Rejection-samples the open unit ball (up to 16 attempts) and completes the metal reflection inline (6 f64 params: zero boxing).
-  (def- ball-attempt-go ((st !f64-vec) (mats f64-vec) (ss i64) (base i64) (mi i64) (i i64)
+  ;; Rejection-samples the open unit ball (up to 16 attempts) and completes metal reflection (6 f64 params: zero boxing).
+  (def- ball-attempt-go ((ctx RenderCtx) (st !f64-vec) (ss i64) (base i64) (mi i64) (i i64)
                          (px f64) (py f64) (pz f64) (nx f64) (ny f64) (nz f64)) -> !f64-vec
-    (if (fx>= i 16) (metal-finish-m st mats mi px py pz nx ny nz 0.0 0.0 0.0)
+    (if (fx>= i 16) (metal-finish-m ctx st mi px py pz nx ny nz 0.0 0.0 0.0)
       (let* ((d0 (fx+ base (fx* 3 i)))
              (x (f64- (f64* 2.0 (rnd ss d0)) 1.0))
              (y (f64- (f64* 2.0 (rnd ss (fx+ d0 1))) 1.0))
              (z (f64- (f64* 2.0 (rnd ss (fx+ d0 2))) 1.0)))
         (if (f64< (f64+ (f64+ (f64* x x) (f64* y y)) (f64* z z)) 1.0)
-          (metal-finish-m st mats mi px py pz nx ny nz x y z)
-          (ball-attempt-go st mats ss base mi (fx+ i 1) px py pz nx ny nz)))))
+          (metal-finish-m ctx st mi px py pz nx ny nz x y z)
+          (ball-attempt-go ctx st ss base mi (fx+ i 1) px py pz nx ny nz)))))
 
-  ;; Dielectric bounce receiving hit point, oriented normal and front flag directly in registers.
-  (def- dielectric-bounce ((st !f64-vec) (mats f64-vec) (ss i64) (base i64) (mi i64) (front bool)
+  ;; Dielectric bounce receiving hit point, oriented normal and front flag in registers (6 f64 params: zero boxing).
+  (def- dielectric-bounce ((ctx RenderCtx) (st !f64-vec) (ss i64) (base i64) (mi i64) (front bool)
                            (px f64) (py f64) (pz f64) (nx f64) (ny f64) (nz f64)) -> !f64-vec
     (let* ((dx (f64-vec-ref st 3)) (dy (f64-vec-ref st 4)) (dz (f64-vec-ref st 5))
-           (am (fx* mi 9)) (ior (f64-vec-ref mats (fx+ am 5)))
+           (mats (renderctx-mats ctx)) (am (fx* mi 9)) (ior (f64-vec-ref mats (fx+ am 5)))
            (fr (f64 (if front 1 0)))
            (eta (f64+ (f64* fr (f64/ 1.0 ior)) (f64* (f64- 1.0 fr) ior)))
            (c0 (f64- 0.0 (f64+ (f64+ (f64* dx nx) (f64* dy ny)) (f64* dz nz))))
-           (c (f64- c0 (f64* (f64 (if (f64> c0 1.0) 1 0)) (f64- c0 1.0))))
+           (c (if (f64< c0 1.0) c0 1.0))
            (sin2 (f64- 1.0 (f64* c c)))
            (r0a (f64/ (f64- 1.0 ior) (f64+ 1.0 ior))) (r0 (f64* r0a r0a))
            (m (f64- 1.0 c)) (m5 (f64* (f64* (f64* (f64* m m) m) m) m))
            (schlick (f64+ r0 (f64* (f64- 1.0 r0) m5)))
            (reflect (or (f64> (f64* (f64* eta eta) sin2) 1.0) (f64< (rnd ss (fx+ base 2)) schlick)))
-           (eps (f64-vec-ref st 42)) (sgn (f64* eps (f64 (if reflect 1 -1))))
+           (eps (renderctx-eps ctx)) (sgn (f64* eps (f64 (if reflect 1 -1))))
            (ox (f64+ px (f64* nx sgn))) (oy (f64+ py (f64* ny sgn))) (oz (f64+ pz (f64* nz sgn)))
            (tr (f64* (f64-vec-ref st 16) (f64-vec-ref mats (fx+ am 1))))
            (tg (f64* (f64-vec-ref st 17) (f64-vec-ref mats (fx+ am 2))))
@@ -248,39 +236,28 @@
           (set3 (set-ray-inf st ox oy oz (f64- dx (f64* d2 nx)) (f64- dy (f64* d2 ny)) (f64- dz (f64* d2 nz))) 16 tr tg tb))
         (let* ((rx (f64* eta (f64+ dx (f64* c nx)))) (ry (f64* eta (f64+ dy (f64* c ny)))) (rz (f64* eta (f64+ dz (f64* c nz))))
                (k0 (f64- 1.0 (f64+ (f64+ (f64* rx rx) (f64* ry ry)) (f64* rz rz))))
-               (k (f64- 0.0 (f64sqrt (f64* k0 (f64 (if (f64< k0 0.0) -1 1)))))))
+               (nk0 (f64- 0.0 k0))
+               (k (f64- 0.0 (f64sqrt (if (f64> k0 nk0) k0 nk0)))))
           (set3 (set-ray-inf st ox oy oz (f64+ rx (f64* k nx)) (f64+ ry (f64* k ny)) (f64+ rz (f64* k nz))) 16 tr tg tb)))))
 
-  ;; Russian roulette survival step (tail-calls path-loop on survival, returns st directly on termination; zero st[32] write).
-  (def- roulette-go ((ctx RenderCtx) (st !f64-vec) (ss i64) (base i64) (depth i64) (maxd i64) (spec bool) (p f64)) -> !f64-vec
-    (if (not (f64< (rnd ss (fx+ base 63)) p)) st
-      (let ((tr (f64/ (f64-vec-ref st 16) p)) (tg (f64/ (f64-vec-ref st 17) p)) (tb (f64/ (f64-vec-ref st 18) p)))
-        (path-loop ctx (set3 st 16 tr tg tb) ss (fx+ depth 1) maxd spec))))
-
-  ;; Clamps throughput max to [0.05, 0.95] via tail calls so p stays unboxed.
-  (def- roulette-p ((ctx RenderCtx) (st !f64-vec) (ss i64) (base i64) (depth i64) (maxd i64) (spec bool) (m f64)) -> !f64-vec
-    (cond ((f64> m 0.95) (roulette-go ctx st ss base depth maxd spec 0.95))
-          ((f64< m 0.05) (roulette-go ctx st ss base depth maxd spec 0.05))
-          (t (roulette-go ctx st ss base depth maxd spec m))))
-
-  ;; Applies Russian roulette from depth 3 and continues path-loop when alive.
+  ;; Applies Russian roulette from depth 3 and continues path-loop when alive (branchless fmin/fmax, zero boxing).
   (def- path-continue ((ctx RenderCtx) (st !f64-vec) (ss i64) (base i64) (depth i64) (maxd i64) (spec bool)) -> !f64-vec
     (if (fx< depth 3)
       (path-loop ctx st ss (fx+ depth 1) maxd spec)
-      (let ((tr (f64-vec-ref st 16))
-            (tg (f64-vec-ref st 17))
-            (tb (f64-vec-ref st 18)))
-        (cond
-          ((f64> tr tg)
-           (if (f64> tr tb) (roulette-p ctx st ss base depth maxd spec tr) (roulette-p ctx st ss base depth maxd spec tb)))
-          ((f64> tg tb) (roulette-p ctx st ss base depth maxd spec tg))
-          (t (roulette-p ctx st ss base depth maxd spec tb))))))
+      (let* ((tr (f64-vec-ref st 16)) (tg (f64-vec-ref st 17)) (tb (f64-vec-ref st 18))
+             (m0 (if (f64> tr tg) tr tg))
+             (m (if (f64> m0 tb) m0 tb))
+             (p0 (if (f64< m 0.95) m 0.95))
+             (p (if (f64> p0 0.05) p0 0.05)))
+        (if (not (f64< (rnd ss (fx+ base 63)) p))
+          st
+          (path-loop ctx (set3 st 16 (f64/ tr p) (f64/ tg p) (f64/ tb p)) ss (fx+ depth 1) maxd spec)))))
 
-  ;; Dispatches shading for an oriented hit (px, py, pz, nx, ny, nz, front) directly from XMM registers (zero set-hit stores).
+  ;; Dispatches shading for an oriented hit directly from XMM registers (6 f64 params: zero boxing).
   (def- shade-hit ((ctx RenderCtx) (st !f64-vec) (ss i64) (depth i64) (maxd i64) (spec bool) (k i64) (front bool)
                    (px f64) (py f64) (pz f64) (nx f64) (ny f64) (nz f64)) -> !f64-vec
     (let* ((mats (renderctx-mats ctx)) (mi (i32-vec-ref (renderctx-tmat ctx) k))
-           (am (fx* mi 9)) (kind (f64-vec-ref mats am)) (base (fx* depth 64)))
+           (am (fx* mi 9)) (kind (f64-vec-ref mats am)) (base (fxshl depth 6)))
       (cond
         ((f64= kind 3.0)
          (if (and spec front)
@@ -290,12 +267,12 @@
          (let (((s3 !f64-vec) (lambert-bounce ctx st ss base mi px py pz nx ny nz)))
            (path-continue ctx s3 ss base depth maxd nil)))
         ((f64= kind 1.0)
-         (let (((s3 !f64-vec) (ball-attempt-go st mats ss (fx+ base 5) mi 0 px py pz nx ny nz)))
-           (if (f64= (f64-vec-ref s3 32) 1.0)
+         (let (((s3 !f64-vec) (ball-attempt-go ctx st ss (fx+ base 5) mi 0 px py pz nx ny nz)))
+           (if (f64= (f64-vec-ref s3 22) 1.0)
              (path-continue ctx s3 ss base depth maxd spec)
-             (f64-vec-set s3 32 1.0))))
+             (f64-vec-set s3 22 1.0))))
         (t
-         (let (((s3 !f64-vec) (dielectric-bounce st mats ss base mi front px py pz nx ny nz)))
+         (let (((s3 !f64-vec) (dielectric-bounce ctx st ss base mi front px py pz nx ny nz)))
            (path-continue ctx s3 ss base depth maxd spec))))))
 
   ;; Cold path of path-loop hit normal computation for subnormal, huge, zero or non-finite triangle cross products.
@@ -318,15 +295,13 @@
   ;; Path and pixel loops
   ;; ---------------------------------------------------------------------------
 
-  ;; One path from the ray in lanes 0..7 at depth: traces, computes hit point and unit normal directly in XMM
-  ;; registers (zero set-hit stores, zero mc/norm3 call on hot path), shades and loops until termination.
+  ;; One path from the ray in lanes 0..7 at depth: traces, computes hit point and unit normal in XMM registers.
   (def- path-loop ((ctx RenderCtx) (st !f64-vec) (ss i64) (depth i64) (maxd i64) (spec bool)) -> !f64-vec
     (if (fx>= depth maxd) st
       (let* (((s1 !f64-vec) (bvh/bvh-trace-scratch (renderctx-bvh ctx) st))
              (k (f64->int (f64-vec-ref s1 12))))
         (if (fx< k 0)
-          (let ((br (f64-vec-ref s1 43)) (bg (f64-vec-ref s1 44)) (bb (f64-vec-ref s1 45)))
-            (add-radiance s1 br bg bb))
+          (add-radiance s1 (renderctx-bg-r ctx) (renderctx-bg-g ctx) (renderctx-bg-b ctx))
           (let* ((tv (renderctx-tv ctx)) (thit (f64-vec-ref s1 11)) (o (fx* k 9))
                  (dx (f64-vec-ref s1 3)) (dy (f64-vec-ref s1 4)) (dz (f64-vec-ref s1 5))
                  (px (f64+ (f64-vec-ref s1 0) (f64* thit dx)))
@@ -360,11 +335,11 @@
           (set3 (set3 (set-ray-inf st ox oy oz (f64* sx si) (f64* sy si) (f64* sz si)) 16 1.0 1.0 1.0) 19 0.0 0.0 0.0))
         (set3 (set3 (set-ray-inf st ox oy oz 0.0 0.0 0.0) 16 1.0 1.0 1.0) 19 0.0 0.0 0.0))))
 
-  ;; Writes the jittered camera ray of sample seed ss for pixel (x, y) into lanes 0..5, 7 and resets throughput/radiance
-  ;; (13 writes instead of 16; zero mc/norm3 call on the hot path).
-  (def- camera-ray ((st !f64-vec) (cam f64-vec) (x i64) (y i64) (w i64) (h i64) (ss i64)) -> !f64-vec
-    (let* ((fu (f64/ (f64+ (f64 x) (rnd ss 0)) (f64 w)))
-           (fv (f64/ (f64- (f64 (fx- h y)) (rnd ss 1)) (f64 h)))
+  ;; Writes the jittered camera ray of sample seed ss for pixel (x, y) and resets throughput/radiance.
+  (def- camera-ray ((ctx RenderCtx) (st !f64-vec) (x i64) (y i64) (ss i64)) -> !f64-vec
+    (let* ((cam (renderctx-cam ctx))
+           (fu (f64/ (f64+ (f64 x) (rnd ss 0)) (renderctx-fw ctx)))
+           (fv (f64/ (f64- (f64 (fx- (renderctx-h ctx) y)) (rnd ss 1)) (renderctx-fh ctx)))
            (ox (f64-vec-ref cam 0)) (oy (f64-vec-ref cam 1)) (oz (f64-vec-ref cam 2))
            (dx (f64+ (f64+ (f64-vec-ref cam 3) (f64* fu (f64-vec-ref cam 6))) (f64* fv (f64-vec-ref cam 9))))
            (dy (f64+ (f64+ (f64-vec-ref cam 4) (f64* fu (f64-vec-ref cam 7))) (f64* fv (f64-vec-ref cam 10))))
@@ -375,29 +350,10 @@
           (set3 (set3 (set-ray-inf st ox oy oz (f64* dx inv) (f64* dy inv) (f64* dz inv)) 16 1.0 1.0 1.0) 19 0.0 0.0 0.0))
         (camera-ray-cold st ox oy oz dx dy dz))))
 
-  ;; Tail-chained channel clamps (NaN/zero/negative safe, zero f64 boxing, zero st writes).
-  (def- sample-acc-b ((ctx RenderCtx) (st !f64-vec) (sb !strbuf) (x i64) (y i64) (y1 i64)
-                      (inv f64) (s i64) (pr f64) (pg f64) (pb f64)) -> !strbuf
-    (let ((v (f64-vec-ref st 21)) (cl (f64-vec-ref st 47)))
-      (cond ((not (f64> v 0.0)) (sample-loop ctx st sb x y y1 inv s pr pg pb))
-            ((f64> v cl) (sample-loop ctx st sb x y y1 inv s pr pg (f64+ pb cl)))
-            (t (sample-loop ctx st sb x y y1 inv s pr pg (f64+ pb v))))))
-
-  ;; Clamps green channel of path radiance into pg without boxing.
-  (def- sample-acc-g ((ctx RenderCtx) (st !f64-vec) (sb !strbuf) (x i64) (y i64) (y1 i64)
-                      (inv f64) (s i64) (pr f64) (pg f64) (pb f64)) -> !strbuf
-    (let ((v (f64-vec-ref st 20)) (cl (f64-vec-ref st 47)))
-      (cond ((not (f64> v 0.0)) (sample-acc-b ctx st sb x y y1 inv s pr pg pb))
-            ((f64> v cl) (sample-acc-b ctx st sb x y y1 inv s pr (f64+ pg cl) pb))
-            (t (sample-acc-b ctx st sb x y y1 inv s pr (f64+ pg v) pb)))))
-
-  ;; Clamps red channel of path radiance into pr without boxing.
-  (def- sample-acc-r ((ctx RenderCtx) (st !f64-vec) (sb !strbuf) (x i64) (y i64) (y1 i64)
-                      (inv f64) (s i64) (pr f64) (pg f64) (pb f64)) -> !strbuf
-    (let ((v (f64-vec-ref st 19)) (cl (f64-vec-ref st 47)))
-      (cond ((not (f64> v 0.0)) (sample-acc-g ctx st sb x y y1 inv s pr pg pb))
-            ((f64> v cl) (sample-acc-g ctx st sb x y y1 inv s (f64+ pr cl) pg pb))
-            (t (sample-acc-g ctx st sb x y y1 inv s (f64+ pr v) pg pb)))))
+  ;; NaN/negative-safe branchless sample channel clamp into [0, cl] (2-way fmax/fmin: zero f64 boxing).
+  (defmacro clamp-chan (v cl)
+    `(let* ((v# ,v) (cl# ,cl) (v1# (if (f64> v# 0.0) v# 0.0)))
+       (if (f64< v1# cl#) v1# cl#)))
 
   ;; Unboxed private ACES filmic tone mapper (zero f64 boxing on clamping).
   (def- tonemap-byte-raw ((c f64) (exposure f64)) -> i64
@@ -414,28 +370,29 @@
   ;; round to nearest; NaN and negative inputs map to 0.
   (def tonemap-byte ((c f64) (exposure f64)) -> i64 (tonemap-byte-raw c exposure))
 
-  ;; Emits one tone-mapped RGBA pixel into sb and advances band-loop (kept separate so sample-loop stays compact in I-cache).
+  ;; Emits one tone-mapped RGBA pixel into sb and advances band-loop (4 f64 params: zero boxing).
   (def- emit-pixel ((ctx RenderCtx) (st !f64-vec) (sb !strbuf) (x i64) (y i64) (y1 i64)
                     (inv f64) (pr f64) (pg f64) (pb f64)) -> !strbuf
-    (let* ((ex (f64-vec-ref st 46))
+    (let* ((ex (renderctx-exposure ctx))
            (r (tonemap-byte-raw (f64* pr inv) ex))
            (g (tonemap-byte-raw (f64* pg inv) ex))
            (bl (tonemap-byte-raw (f64* pb inv) ex)))
       (band-loop ctx st (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sb r) g) bl) 255)
         (fx+ x 1) y y1 inv)))
 
-  ;; Renders samples [s, spp) of pixel (x, y) accumulating (pr, pg, pb) in XMM registers (zero st[22..24] writes,
-  ;; zero add-clamped calls), then tail-calls emit-pixel.
+  ;; Self-tail loop rendering samples [s, spp) of pixel (x, y) with inline clamping (4 f64 params: zero boxing).
   (def- sample-loop ((ctx RenderCtx) (st !f64-vec) (sb !strbuf) (x i64) (y i64) (y1 i64)
                      (inv f64) (s i64) (pr f64) (pg f64) (pb f64)) -> !strbuf
     (if (fx>= s (renderctx-spp ctx))
       (emit-pixel ctx st sb x y y1 inv pr pg pb)
-      (let* ((w (renderctx-w ctx)) (h (renderctx-h ctx))
-             (ss (rt-sample-seed (renderctx-seed ctx) (fx+ (fx* y w) x) s))
-             ((s1 !f64-vec) (path-loop ctx (camera-ray st (renderctx-cam ctx) x y w h ss) ss 0 (renderctx-maxd ctx) t)))
-        (sample-acc-r ctx s1 sb x y y1 inv (fx+ s 1) pr pg pb))))
+      (let* ((ss (rt-sample-seed (renderctx-seed ctx) (fx+ (fx* y (renderctx-w ctx)) x) s))
+             ((s1 !f64-vec) (path-loop ctx (camera-ray ctx st x y ss) ss 0 (renderctx-maxd ctx) t))
+             (cl (renderctx-clamp ctx))
+             (vr (f64-vec-ref s1 19)) (vg (f64-vec-ref s1 20)) (vb (f64-vec-ref s1 21)))
+        (sample-loop ctx s1 sb x y y1 inv (fx+ s 1)
+          (f64+ pr (clamp-chan vr cl)) (f64+ pg (clamp-chan vg cl)) (f64+ pb (clamp-chan vb cl))))))
 
-  ;; Renders all pixels of rows [y, y1) reusing one scratch vector st across the entire band (zero per-row allocation).
+  ;; Renders all pixels of rows [y, y1) reusing one 24-lane scratch vector st across the entire band.
   (def- band-loop ((ctx RenderCtx) (st !f64-vec) (sb !strbuf) (x i64) (y i64) (y1 i64) (inv f64)) -> !strbuf
     (cond
       ((fx>= y y1) sb)
@@ -447,7 +404,8 @@
     (let* ((ctx (make-render-ctx sc)) (h (renderctx-h ctx)) (w (renderctx-w ctx))
            (a (cond ((fx< y0 0) 0) ((fx> y0 h) h) (t y0))) (e (cond ((fx< y1 a) a) ((fx> y1 h) h) (t y1)))
            (inv (f64/ 1.0 (f64 (renderctx-spp ctx)))))
-      (strbuf-to-str (band-loop ctx (new-scratch sc) (strbuf-new (fx+ 16 (fx* (fx* 4 w) (fx- e a)))) 0 a e inv))))
+      (strbuf-to-str (band-loop ctx (f64-vec-set (f64-vec-make 24 0.0) 22 1.0)
+                       (strbuf-new (fx+ 16 (fx* (fx* 4 w) (fx- e a)))) 0 a e inv))))
 
   ;; Serial render: RGBA bytes of the whole image.
   (def render-rgba ((sc rs/Scene)) -> str
