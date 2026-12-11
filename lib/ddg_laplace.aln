@@ -11,8 +11,10 @@
           ddgoperators-boundary ddgoperators-edges ddgoperators-mean-edge
           DdgCurvature ddgcurvature-gaussian ddgcurvature-mean ddgcurvature-mean-normal
           ddgcurvature-kappa1 ddgcurvature-kappa2 ddgcurvature-operators
-          DdgMeshCache ddg-build-cache ddg-assemble-cached ddg-mass-shift-dinv ddg-mass-shift-trusted
+          DdgMeshCache ddg-build-cache ddg-assemble-cached ddg-mcf-cached
+          ddg-mass-shift-dinv ddg-mass-shift-trusted
           ddg-solve-dinv ddg-solve-dirichlet-trusted ddg-connected-trusted?
+          DdgHeatPlan ddg-heat-diffuse ddg-heat-poisson
           ddg-cotan-laplacian ddg-cotan-stiffness ddg-uniform-laplacian ddg-uv-operators ddg-curvatures ddg-connected?
           ddg-solve ddg-solve-dirichlet ddg-mass-shift ddg-fem-energy)
 
@@ -30,21 +32,26 @@
   ;; Edge mates, boundary neighbors, boundary count, and canonical sorted CSR sparsity of a manifold mesh.
   (struct Topology (mates i32-vec) (boundary i32-vec) (boundary-count i64) (indptr i32-vec) (indices i32-vec))
 
-  ;; Reusable topology, triangle list, vertex count, and precomputed CSR write slots for fixed connectivity.
-  (struct DdgMeshCache (top Topology) (edge-slots i32-vec) (diag-slots i32-vec) (tris i32-vec) (n i64))
+  ;; Reusable topology, CSR write slots, precomputed degree runs, triangle list, and vertex count for fixed connectivity.
+  (struct DdgMeshCache (top Topology) (edge-slots i32-vec) (diag-slots i32-vec) (runs i32-vec) (tris i32-vec) (n i64))
+
+  ;; Opaque validated stiffness + precomputed degree-run plan shared across heat diffusion and Poisson solves.
+  ;; Holds only stiffness (not full DdgOperators) so mass and boundary die before the Poisson solve under GC64K.
+  (struct DdgHeatPlan (stiffness sp/CsrMatrix) (runs i32-vec))
 
   ;; A symmetrically constrained linear system, its adjusted load, and precomputed Jacobi inverse diagonal.
   (struct System (matrix sp/CsrMatrix) (rhs f64-vec) (dinv f64-vec) (dinv-ok bool))
-
-  ;; Loop-invariant topology arrays packed into one struct to eliminate TLS spills in fan-walk-fill.
-  (struct FanCtx (tris i32-vec) (mates i32-vec) (heads i32-vec) (counts i32-vec) (ptr i32-vec) (n i64))
 
   ;; Loop-invariant context shared across zero-alloc degree-run PCG iterations to keep register arguments minimal.
   (struct PcgCtx (runs i32-vec) (nruns i64) (ptr i32-vec) (ind i32-vec) (dat f64-vec)
     (b f64-vec) (dinv f64-vec) (n i64) (bn f64) (thresh f64) (maxit i64))
 
-  ;; Loop-invariant arrays shared across curvature-rows iterations to eliminate TLS spills in the hot vertex loop.
-  (struct CurvCtx (ptr i32-vec) (col i32-vec) (val f64-vec) (m f64-vec) (kf f64-vec) (p f64-vec))
+  ;; Loop-invariant centroid frame for one MCF step (keeps McfCtx compact).
+  (struct McfFrame (ax f64) (ay f64) (az f64) (ox f64) (oy f64) (oz f64) (cx f64) (cy f64) (cz f64))
+
+  ;; Loop-invariant metadata shared across zero-alloc multi-step cached mean-curvature flow.
+  (struct McfCtx (cache DdgMeshCache) (alpha f64) (beta f64) (it i64) (left i64)
+    (axis i64) (bn f64) (thresh f64) (fr McfFrame))
 
   ;; Inline IEEE-754 finiteness check without a public call.
   (defmacro finite-m (x) `(let ((_fx ,x)) (f64= (f64- _fx _fx) 0.0)))
@@ -63,39 +70,41 @@
     `(let* ((_nx ,x) (_ny ,y) (_nz ,z) (_ns (f64+ (f64+ (f64* _nx _nx) (f64* _ny _ny)) (f64* _nz _nz))))
        (if (and (f64< _ns 1e300) (f64> _ns 1e-300)) (f64sqrt _ns) (mesh/norm3 _nx _ny _nz))))
 
-  ;; Inline Meyer mixed area contribution for one triangle corner.
-  (defmacro mixed-area-m (area2 dhere dother1 dother2 len1 len2 cot1 cot2)
-    `(cond ((f64< ,dhere 0.0) (f64* ,area2 0.25))
-           ((or (f64< ,dother1 0.0) (f64< ,dother2 0.0)) (f64* ,area2 0.125))
-           (t (f64+ (f64* (f64* ,len1 0.125) ,cot1) (f64* (f64* ,len2 0.125) ,cot2)))))
+  ;; Computes all 3 Meyer mixed corner areas (ma mb mc0) with one acute/obtuse branch (3 muls acute, 2 muls obtuse).
+  (defmacro mixed-areas3-m (area da db dc ab bc ca qa qb qc body)
+    `(bind ((ma f64) (mb f64) (mc0 f64))
+         (if (or (f64< ,da 0.0) (f64< ,db 0.0) (f64< ,dc 0.0))
+           (let ((_a4 (f64* ,area 0.25)) (_a8 (f64* ,area 0.125)))
+             (values (if (f64< ,da 0.0) _a4 _a8) (if (f64< ,db 0.0) _a4 _a8) (if (f64< ,dc 0.0) _a4 _a8)))
+           (let ((_ta (f64* (f64* ,bc 0.125) ,qa)) (_tb (f64* (f64* ,ca 0.125) ,qb)) (_tc (f64* (f64* ,ab 0.125) ,qc)))
+             (values (f64+ _tc _tb) (f64+ _ta _tc) (f64+ _tb _ta))))
+       ,body))
 
   ;; Inline Euclidean norm matching sparse_iter norm-of without allocating on normal-range vectors.
   (defmacro norm-of-m (v)
     `(let ((_nss (f64-vec-dot ,v ,v)))
        (if (and (finite-m _nss) (f64> _nss 1.0e-280)) (f64sqrt _nss) (sc/vec-norm2 (f64-vec-scale ,v 1.0)))))
 
-  ;; Inline next halfedge in the same triangle without call overhead.
-  (defmacro next-h-m (h) `(let ((_nh ,h)) (if (fx= (fxmod _nh 3) 2) (fx- _nh 2) (fx+ _nh 1))))
-
-  ;; Inline previous halfedge in the same triangle without call overhead.
-  (defmacro prev-h-m (h) `(let ((_ph ,h)) (if (fx= (fxmod _ph 3) 0) (fx+ _ph 2) (fx- _ph 1))))
-
   ;; Inline other endpoint of halfedge h (with pre-extracted r = h mod 3) incident on vertex v, zero division by 3.
   (defmacro other-end-hr-m (tris v h r)
     `(let* ((_oh ,h) (_oa (i32-vec-ref ,tris _oh))) (if (fx= _oa ,v) (i32-vec-ref ,tris (next-hr-m _oh ,r)) _oa)))
 
-  ;; Fast inline lookup of target in sorted idx[lo..hi) for degree <= 7; returns -1 if not found (rare deg > 7).
-  (defmacro find-slot7-m (idx lo hi target)
-    `(let ((_lo ,lo) (_hi ,hi) (_t ,target))
-       (if (fx> (fx- _hi _lo) 7) -1
-         (cond
-           ((fx= (i32-vec-ref ,idx _lo) _t) _lo)
-           ((fx= (i32-vec-ref ,idx (fx+ _lo 1)) _t) (fx+ _lo 1))
-           ((fx= (i32-vec-ref ,idx (fx+ _lo 2)) _t) (fx+ _lo 2))
-           ((fx= (i32-vec-ref ,idx (fx+ _lo 3)) _t) (fx+ _lo 3))
-           ((fx= (i32-vec-ref ,idx (fx+ _lo 4)) _t) (fx+ _lo 4))
-           ((fx= (i32-vec-ref ,idx (fx+ _lo 5)) _t) (fx+ _lo 5))
-           (t (fx+ _lo 6))))))
+  ;; 2-load inline binary search in sorted unique idx[lo..hi) of length 6 or 7 given preloaded midpoint m3 = idx[lo+3].
+  (defmacro bsearch67-m (idx lo m3 target)
+    `(let ((_t ,target))
+       (cond ((fx= _t ,m3) (fx+ ,lo 3))
+             ((fx< _t ,m3)
+              (let ((_m1 (i32-vec-ref ,idx (fx+ ,lo 1))))
+                (if (fx< _t _m1) ,lo (if (fx= _t _m1) (fx+ ,lo 1) (fx+ ,lo 2)))))
+             (t
+              (let ((_m5 (i32-vec-ref ,idx (fx+ ,lo 5))))
+                (if (fx< _t _m5) (fx+ ,lo 4) (if (fx= _t _m5) (fx+ ,lo 5) (fx+ ,lo 6))))))))
+
+  ;; Fast 2-load binary search of target in sorted idx[lo..hi) when 6 <= hi-lo <= 7; returns -1 otherwise.
+  (defmacro find-one7-m (idx lo hi target)
+    `(let* ((_lo ,lo) (_d (fx- ,hi _lo)))
+       (if (or (fx< _d 6) (fx> _d 7)) -1
+         (bsearch67-m ,idx _lo (i32-vec-ref ,idx (fx+ _lo 3)) ,target))))
 
   ;; Fast unboxed corner angle from positive doubled area and finite dot product (compact, zero I-cache bloat).
   (def- corner-angle-fast ((area f64) (dot f64)) -> f64
@@ -103,15 +112,13 @@
           ((f64> dot 0.0) (atan-pos (f64/ area dot)))
           (t (f64- 3.141592653589793 (atan-pos (f64/ area (f64- 0.0 dot)))))))
 
-  ;; Inline single-edge CSR weight update: exact store on first visit (preserves -0.0), add on second visit.
-  (defmacro csr-edge-put-m (dat slot w first-p)
-    `(let* ((_sl ,slot) (_w ,w) (_val (if ,first-p _w (f64+ (f64-vec-ref ,dat _sl) _w))))
-       (f64-vec-set ,dat _sl _val)))
+  ;; Scans a borrowed f64-vec for finiteness when the SIMD sum overflows or yields NaN.
+  (def- finite-scan ((v &f64-vec) (i i64) (n i64)) -> bool
+    (if (fx>= i n) t (and (finite-m (f64-vec-ref v i)) (finite-scan v (fx+ i 1) n))))
 
   ;; Fast SIMD finiteness check using f64-vec-sum fast path, falling back to lane scan on overflow/non-finite.
-  (def- finite-vec? ((v f64-vec)) -> bool
-    (let ((s (f64-vec-sum v)))
-      (if (finite-m s) t (mesh/f64-vec-all-finite? v))))
+  (def- finite-vec? ((v &f64-vec)) -> bool
+    (if (finite-m (f64-vec-sum v)) t (finite-scan v 0 (f64-vec-len v))))
 
   ;; Limits cover ordinary surface workloads without allowing unchecked arbitrary-size temporary buffers.
   (def ddg-default-limits () -> DdgLimits (make-ddglimits 524288 1048576 10000))
@@ -123,84 +130,70 @@
            (fx> v 0) (fx<= v 11184810) (fx> f 0) (fx<= f 5592405)
            (fx<= (fx+ v (fx* 6 f)) 33554432) (fx> it 0) (fx<= it 33554432))))
 
-  ;; Checks all geometry indices before forming packed offsets or dereferencing a vertex.
-  (def- indices-valid? ((tris i32-vec) (n i64) (h i64) (nt i64)) -> bool
+  ;; Checks all geometry indices before forming packed offsets or dereferencing a vertex (nm1 = n - 1 >= 0).
+  (def- indices-valid? ((tris i32-vec) (nm1 i64) (h i64) (nt i64)) -> bool
     (if (fx>= h nt) t
       (let ((a (i32-vec-ref tris h)) (b (i32-vec-ref tris (fx+ h 1))) (c (i32-vec-ref tris (fx+ h 2))))
-        (and (fx>= a 0) (fx< a n) (fx>= b 0) (fx< b n) (fx>= c 0) (fx< c n)
-             (not (or (fx= a b) (fx= b c) (fx= c a))) (indices-valid? tris n (fx+ h 3) nt)))))
+        (if (or (fx< (fxor (fxor a (fx- nm1 a)) (fxor (fxor b (fx- nm1 b)) (fxor c (fx- nm1 c)))) 0)
+                (fx= a b) (fx= b c) (fx= c a))
+          nil
+          (indices-valid? tris nm1 (fx+ h 3) nt)))))
 
-  ;; Next halfedge in the same triangle.
-  (def- next-h ((h i64)) -> i64 (if (fx= (fxmod h 3) 2) (fx- h 2) (fx+ h 1)))
-
-  ;; Previous halfedge in the same triangle.
-  (def- prev-h ((h i64)) -> i64 (if (fx= (fxmod h 3) 0) (fx+ h 2) (fx- h 1)))
-
-  ;; Buckets all three halfedges of each triangle by smaller endpoint, packing (h << 2) | r to avoid fxmod in pair-edges.
-  (def- edge-buckets ((tris i32-vec) (h i64) (nt i64) (head !i32-vec) (links !i32-vec)) -> (values i32-vec i32-vec)
-    (if (fx>= h nt) (values head links)
-      (let* ((h1p (fx+ h 1)) (h2p (fx+ h 2))
+  ;; Buckets all three halfedges into combined hl[0..n-1] (heads) and hl[n..n+corners-1] (links), packing (h<<2)|r.
+  (def- edge-buckets ((hl !i32-vec) (tris i32-vec) (n i64) (h i64) (nt i64)) -> i32-vec
+    (if (fx>= h nt) hl
+      (let* ((h1p (fx+ h 1)) (h2p (fx+ h 2)) (lh (fx+ n h))
              (a (i32-vec-ref tris h)) (b (i32-vec-ref tris h1p)) (c (i32-vec-ref tris h2p))
-             (v0 (if (fx< a b) a b)) (o0 (i32-vec-ref head v0))
-             ((h1 !i32-vec) (i32-vec-set head v0 (fxshl h 2)))
+             (v0 (if (fx< a b) a b)) (o0 (i32-vec-ref hl v0))
+             ((h1 !i32-vec) (i32-vec-set hl v0 (fxshl h 2)))
              (v1 (if (fx< b c) b c)) (o1 (i32-vec-ref h1 v1))
              ((h2 !i32-vec) (i32-vec-set h1 v1 (fx+ (fxshl h1p 2) 1)))
              (v2 (if (fx< c a) c a)) (o2 (i32-vec-ref h2 v2))
-             ((h3 !i32-vec) (i32-vec-set h2 v2 (fx+ (fxshl h2p 2) 2)))
-             ((l3 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set links h o0) h1p o1) h2p o2)))
-        (edge-buckets tris (fx+ h 3) nt h3 l3))))
+             ((h3 !i32-vec) (i32-vec-set h2 v2 (fx+ (fxshl h2p 2) 2))))
+        (edge-buckets (i32-vec-set (i32-vec-set (i32-vec-set h3 lh o0) (fx+ lh 1) o1) (fx+ lh 2) o2)
+                      tris n (fx+ h 3) nt))))
 
-  ;; Pairs unordered edges with interleaved (stamp, hp) in seen (one cache line/vertex) and stores packed (h << 2) | r
-  ;; directly into mates so fan-walk-fill runs with zero divisions by 3.
-  (def- pair-edges ((tris i32-vec) (head i32-vec) (links i32-vec) (n i64) (v i64) (hp i64)
-                    (seen !i32-vec) (mates !i32-vec)) -> (res/Result i32-vec str)
-    (cond
-      ((fx>= v n) (res/Ok mates))
-      ((fx< hp 0)
-       (let ((nv (fx+ v 1)))
-         (pair-edges tris head links n nv (if (fx< nv n) (i32-vec-ref head nv) -1) seen mates)))
-      (t
-       (let* ((h (fxshr hp 2)) (r (fxand hp 3))
-              (a (i32-vec-ref tris h)) (b (i32-vec-ref tris (next-hr-m h r)))
-              (hi (if (fx> a b) a b)) (so (fx+ hi hi)) (nxt (i32-vec-ref links h)))
-         (if (not (fx= (i32-vec-ref seen so) v))
-           (pair-edges tris head links n v nxt (i32-vec-set (i32-vec-set seen so v) (fx+ so 1) hp) mates)
-           (let* ((prevp (i32-vec-ref seen (fx+ so 1))) (prev (fxshr prevp 2)) (pr (fxand prevp 3)))
-             (cond
-               ((fx>= (i32-vec-ref mates prev) 0) (res/Err "ddg: non-manifold edge"))
-               ((fx= (i32-vec-ref tris (prev-hr-m prev pr)) (i32-vec-ref tris (prev-hr-m h r)))
-                (res/Err "ddg: duplicate face"))
-               (t (pair-edges tris head links n v nxt seen (i32-vec-set (i32-vec-set mates prev hp) h prevp))))))))))
+  ;; Resets interleaved (head=-1, count=0) array in place so topology reuses pair-edges's seen buffer with zero alloc.
+  (def- reset-hc! ((hc !i32-vec) (i i64) (lim i64)) -> !i32-vec
+    (if (fx>= i lim) hc
+      (reset-hc! (i32-vec-set (i32-vec-set hc i -1) (fx+ i 1) 0) (fx+ i 2) lim)))
 
-  ;; Counts corners at each vertex per triangle without fxmod, storing packed (h << 2) | r in heads (zero /3 in fans).
-  (def- fan-heads ((tris i32-vec) (mates i32-vec) (h i64) (nt i64) (heads !i32-vec) (counts !i32-vec))
-      -> (values i32-vec i32-vec)
-    (if (fx>= h nt) (values heads counts)
-      (let* ((h1 (fx+ h 1)) (h2 (fx+ h 2))
-             (hp0 (fxshl h 2)) (hp1 (fx+ (fxshl h1 2) 1)) (hp2 (fx+ (fxshl h2 2) 2))
-             (a (i32-vec-ref tris h)) (b (i32-vec-ref tris h1)) (c (i32-vec-ref tris h2))
+  ;; Cold boundary-triangle handler for fan-heads (keeps hot interior fan-heads compact and shrinks Wasm32 by ~10 KB).
+  (def- fan-heads-bdry ((hc !i32-vec) (tris i32-vec) (mates i32-vec) (h i64) (nt i64)
+                        (a2 i64) (b2 i64) (c2 i64) (hp0 i64) (m0 i64) (m1 i64) (m2 i64)) -> i32-vec
+    (let* ((hp1 (fx+ hp0 5)) (hp2 (fx+ hp0 10))
+           (ea (cond ((fx< m0 0) (fx- -2 hp0)) ((fx< m2 0) (fx- -2 hp2)) ((fx= (i32-vec-ref hc a2) -1) hp0) (t -1)))
+           ((hc1 !i32-vec) (if (fx= ea -1) hc (i32-vec-set hc a2 ea)))
+           (eb (cond ((fx< m1 0) (fx- -2 hp1)) ((fx< m0 0) (fx- -2 hp0)) ((fx= (i32-vec-ref hc1 b2) -1) hp1) (t -1)))
+           ((hc2 !i32-vec) (if (fx= eb -1) hc1 (i32-vec-set hc1 b2 eb)))
+           (ec (cond ((fx< m2 0) (fx- -2 hp2)) ((fx< m1 0) (fx- -2 hp1)) ((fx= (i32-vec-ref hc2 c2) -1) hp2) (t -1)))
+           ((hc3 !i32-vec) (if (fx= ec -1) hc2 (i32-vec-set hc2 c2 ec))))
+      (fan-heads hc3 tris mates (fx+ h 3) nt)))
+
+  ;; Counts incident corners and records start halfedge per vertex in interleaved hc[2v..2v+1].
+  ;; Fast path skips boundary checks and delegates boundary triangles to fan-heads-bdry for minimal code size.
+  (def- fan-heads ((hc !i32-vec) (tris i32-vec) (mates i32-vec) (h i64) (nt i64)) -> i32-vec
+    (if (fx>= h nt) hc
+      (let* ((h1 (fx+ h 1)) (h2 (fx+ h 2)) (hp0 (fxshl h 2))
+             (a2 (fxshl (i32-vec-ref tris h) 1)) (b2 (fxshl (i32-vec-ref tris h1) 1)) (c2 (fxshl (i32-vec-ref tris h2) 1))
              (m0 (i32-vec-ref mates h)) (m1 (i32-vec-ref mates h1)) (m2 (i32-vec-ref mates h2))
-             (ea (cond ((fx< m0 0) hp0) ((fx< m2 0) hp2) (t -1)))
-             ((hd1 !i32-vec) (cond ((fx>= ea 0) (i32-vec-set heads a (fx- -2 ea)))
-                                   ((fx= (i32-vec-ref heads a) -1) (i32-vec-set heads a hp0)) (t heads)))
-             ((ct1 !i32-vec) (i32-vec-set counts a (fx+ (i32-vec-ref counts a) 1)))
-             (eb (cond ((fx< m1 0) hp1) ((fx< m0 0) hp0) (t -1)))
-             ((hd2 !i32-vec) (cond ((fx>= eb 0) (i32-vec-set hd1 b (fx- -2 eb)))
-                                   ((fx= (i32-vec-ref hd1 b) -1) (i32-vec-set hd1 b hp1)) (t hd1)))
-             ((ct2 !i32-vec) (i32-vec-set ct1 b (fx+ (i32-vec-ref ct1 b) 1)))
-             (ec (cond ((fx< m2 0) hp2) ((fx< m1 0) hp1) (t -1)))
-             ((hd3 !i32-vec) (cond ((fx>= ec 0) (i32-vec-set hd2 c (fx- -2 ec)))
-                                   ((fx= (i32-vec-ref hd2 c) -1) (i32-vec-set hd2 c hp2)) (t hd2)))
-             ((ct3 !i32-vec) (i32-vec-set ct2 c (fx+ (i32-vec-ref ct2 c) 1))))
-        (fan-heads tris mates (fx+ h 3) nt hd3 ct3))))
+             ((hc1 !i32-vec) (i32-vec-set hc (fx+ a2 1) (fx+ (i32-vec-ref hc (fx+ a2 1)) 1)))
+             ((hc2 !i32-vec) (i32-vec-set hc1 (fx+ b2 1) (fx+ (i32-vec-ref hc1 (fx+ b2 1)) 1)))
+             ((hc3 !i32-vec) (i32-vec-set hc2 (fx+ c2 1) (fx+ (i32-vec-ref hc2 (fx+ c2 1)) 1))))
+        (if (fx< (fxor (fxor m0 m1) m2) 0)
+          (fan-heads-bdry hc3 tris mates h nt a2 b2 c2 hp0 m0 m1 m2)
+          (let* (((hc4 !i32-vec) (if (fx= (i32-vec-ref hc3 a2) -1) (i32-vec-set hc3 a2 hp0) hc3))
+                 ((hc5 !i32-vec) (if (fx= (i32-vec-ref hc4 b2) -1) (i32-vec-set hc4 b2 (fx+ hp0 5)) hc4))
+                 ((hc6 !i32-vec) (if (fx= (i32-vec-ref hc5 c2) -1) (i32-vec-set hc5 c2 (fx+ hp0 10)) hc5)))
+            (fan-heads hc6 tris mates (fx+ h 3) nt))))))
 
-  ;; Prefix-sums exact CSR row counts (count + 2 on boundary, count + 1 interior) into indptr[0..n].
-  (def- build-indptr ((heads i32-vec) (counts i32-vec) (i i64) (n i64) (off i64) (ptr !i32-vec)) -> (res/Result i32-vec str)
+  ;; Prefix-sums exact CSR row counts from interleaved hc[2i..2i+1] (count+2 boundary, count+1 interior) into indptr.
+  (def- build-indptr ((hc i32-vec) (i i64) (n i64) (off i64) (ptr !i32-vec)) -> (res/Result i32-vec str)
     (if (fx>= i n) (res/Ok (i32-vec-set ptr n off))
-      (let ((cnt (i32-vec-ref counts i)))
+      (let* ((o (fx+ i i)) (cnt (i32-vec-ref hc (fx+ o 1))))
         (if (fx= cnt 0) (res/Err "ddg: isolated vertex")
-          (let ((deg (fx+ cnt (if (fx< (i32-vec-ref heads i) -1) 2 1))))
-            (build-indptr heads counts (fx+ i 1) n (fx+ off deg) (i32-vec-set ptr i off)))))))
+          (let ((deg (fx+ cnt (if (fx< (i32-vec-ref hc o) -1) 2 1))))
+            (build-indptr hc (fx+ i 1) n (fx+ off deg) (i32-vec-set ptr i off)))))))
 
   ;; Inserts one column value into sorted prefix indices[lo..k) in place for fallback rows of arbitrary degree.
   (def- insert-col ((idx !i32-vec) (lo i64) (k i64) (val i64)) -> !i32-vec
@@ -260,128 +253,157 @@
           ((fx<= d 1) (sort-csr-rows! ptr (fx+ i 1) n idx))
           (t (sort-csr-rows! ptr (fx+ i 1) n (sort-row-gen! idx lo (fx+ lo 1) hi)))))))
 
-  ;; Walks one vertex link using packed (h << 2) | r in mates and startp with zero divisions by 3.
-  (def- fan-walk-fill ((fc FanCtx) (tris i32-vec) (mates i32-vec) (v i64) (startp i64) (entryp i64)
-                       (remaining i64) (border bool) (k i64) (nb i64) (bdry !i32-vec) (idx !i32-vec)) -> (res/Result Topology str)
-    (let* ((entry (fxshr entryp 2)) (r (fxand entryp 3))
-           (h0 (fx- entry r))
+  ;; Advances walk-all-fans to vertex nv (or finishes and sorts CSR rows when nv >= n), eliminating duplicate branches.
+  (def- walk-next-v ((tris i32-vec) (mates i32-vec) (hc i32-vec) (ptr i32-vec) (n i64)
+                     (nv i64) (nb i64) (bdry !i32-vec) (idx !i32-vec)) -> (res/Result Topology str)
+    (if (fx>= nv n) (res/Ok (make-topology mates bdry nb ptr (sort-csr-rows! ptr 0 n idx)))
+      (let* ((no (fx+ nv nv)) (nh (i32-vec-ref hc no)) (ncnt (i32-vec-ref hc (fx+ no 1)))
+             (lo (i32-vec-ref ptr nv)) ((idx2 !i32-vec) (i32-vec-set idx lo nv)))
+        (if (fx< nh -1)
+          (let* ((nsp (fx- -2 nh))
+                 ((idx3 !i32-vec) (i32-vec-set idx2 (fx+ lo 1) (other-end-hr-m tris nv (fxshr nsp 2) (fxand nsp 3)))))
+            (walk-all-fans tris mates hc ptr n nv nh nsp ncnt (fx+ lo 2) nb bdry idx3))
+          (walk-all-fans tris mates hc ptr n nv nh nh ncnt (fx+ lo 1) nb bdry idx2)))))
+
+  ;; Walks every vertex link in one loop with direct array params (zero struct tag checks, loop-pwf hoisted on idx).
+  ;; Encodes border flag in h0 (< -1 => border with startp = -2 - h0; >= 0 => interior with startp = h0).
+  (def- walk-all-fans ((tris i32-vec) (mates i32-vec) (hc i32-vec) (ptr i32-vec) (n i64)
+                       (v i64) (h0 i64) (entryp i64) (rem i64) (k i64) (nb i64)
+                       (bdry !i32-vec) (idx !i32-vec)) -> (res/Result Topology str)
+    (let* ((entry (fxshr entryp 2)) (r (fxand entryp 3)) (b0 (fx- entry r))
            (at-start (fx= (i32-vec-ref tris entry) v))
-           (exit
-             (cond
-               (at-start (if (fx= r 0) (fx+ h0 2) (fx- entry 1)))
-               ((fx= r 2) h0)
-               (t (fx+ entry 1))))
+           (exit (cond (at-start (if (fx= r 0) (fx+ b0 2) (fx- entry 1))) ((fx= r 2) b0) (t (fx+ entry 1))))
            (nbr (if at-start (i32-vec-ref tris exit)
-                  (i32-vec-ref tris (if (fx= r 0) (fx+ h0 2) (if (fx= r 1) h0 (fx+ h0 1))))))
+                  (i32-vec-ref tris (if (fx= r 0) (fx+ b0 2) (if (fx= r 1) b0 (fx+ b0 1))))))
            ((idx1 !i32-vec) (i32-vec-set idx k nbr))
            (nextp (i32-vec-ref mates exit)))
       (cond
         ((fx< nextp 0)
-         (if (and border (fx= remaining 1))
-           (let* ((o (fx* v 2))
-                  ((b1 !i32-vec) (i32-vec-set bdry o (other-end-hr-m tris v (fxshr startp 2) (fxand startp 3))))
-                  ((b2 !i32-vec) (i32-vec-set b1 (fx+ o 1) nbr)))
-             (check-fans fc tris mates (fx+ v 1) (fx+ nb 1) b2 idx1))
-           (res/Err "ddg: non-manifold vertex fan")))
-        ((fx= nextp startp)
-         (if (and (not border) (fx= remaining 1))
-           (check-fans fc tris mates (fx+ v 1) nb bdry idx1)
-           (res/Err "ddg: non-manifold vertex fan")))
-        ((fx<= remaining 1) (res/Err "ddg: non-manifold vertex fan"))
-        (t (fan-walk-fill fc tris mates v startp nextp (fx- remaining 1) border (fx+ k 1) nb bdry idx1)))))
+         (if (not (and (fx< h0 -1) (fx= rem 1))) (res/Err "ddg: non-manifold vertex fan")
+           (let* ((sp0 (fx- -2 h0)) (o (fx+ v v))
+                  ((b2 !i32-vec) (i32-vec-set (i32-vec-set bdry o (other-end-hr-m tris v (fxshr sp0 2) (fxand sp0 3)))
+                                              (fx+ o 1) nbr)))
+             (walk-next-v tris mates hc ptr n (fx+ v 1) (fx+ nb 1) b2 idx1))))
+        ((fx= nextp h0)
+         (if (not (fx= rem 1)) (res/Err "ddg: non-manifold vertex fan")
+           (let ((nv (fx+ v 1)))
+             (if (fx>= nv n) (res/Ok (make-topology mates bdry nb ptr (sort-csr-rows! ptr 0 n idx1)))
+               (let* ((no (fx+ nv nv)) (nh (i32-vec-ref hc no)) (ncnt (i32-vec-ref hc (fx+ no 1)))
+                      (lo (i32-vec-ref ptr nv)) ((idx2 !i32-vec) (i32-vec-set idx1 lo nv)))
+                 (if (fx< nh -1)
+                   (let* ((nsp (fx- -2 nh))
+                          ((idx3 !i32-vec) (i32-vec-set idx2 (fx+ lo 1) (other-end-hr-m tris nv (fxshr nsp 2) (fxand nsp 3)))))
+                     (walk-all-fans tris mates hc ptr n nv nh nsp ncnt (fx+ lo 2) nb bdry idx3))
+                   (walk-all-fans tris mates hc ptr n nv nh nh ncnt (fx+ lo 1) nb bdry idx2)))))))
+        ((fx<= rem 1) (res/Err "ddg: non-manifold vertex fan"))
+        (t (walk-all-fans tris mates hc ptr n v h0 nextp (fx- rem 1) (fx+ k 1) nb bdry idx1)))))
 
-  ;; Verifies every vertex fan with zero divisions by 3, appends CSR column indices, then sorts all rows.
-  (def- check-fans ((fc FanCtx) (tris i32-vec) (mates i32-vec) (v i64) (nb i64) (bdry !i32-vec) (idx !i32-vec))
-      -> (res/Result Topology str)
-    (let ((n (fanctx-n fc)) (ptr (fanctx-ptr fc)))
-      (if (fx>= v n) (res/Ok (make-topology mates bdry nb ptr (sort-csr-rows! ptr 0 n idx)))
-        (let* ((h (i32-vec-ref (fanctx-heads fc) v)) (border (fx< h -1)) (startp (if border (fx- -2 h) h))
-               (count (i32-vec-ref (fanctx-counts fc) v)) (lo (i32-vec-ref ptr v))
-               ((idx1 !i32-vec) (i32-vec-set idx lo v)))
-          (if border
-            (let (((idx2 !i32-vec) (i32-vec-set idx1 (fx+ lo 1)
-                                     (other-end-hr-m tris v (fxshr startp 2) (fxand startp 3)))))
-              (fan-walk-fill fc tris mates v startp startp count t (fx+ lo 2) nb bdry idx2))
-            (fan-walk-fill fc tris mates v startp startp count nil (fx+ lo 1) nb bdry idx1))))))
+  ;; Continues topology construction after pair-edges, reusing the dead seen buffer as interleaved hc (zero extra alloc).
+  (def- topology-after-pair ((tris i32-vec) (n i64) (seen !i32-vec) (mates i32-vec)) -> (res/Result Topology str)
+    (let* ((corners (i32-vec-len tris))
+           (hc (fan-heads (reset-hc! seen 0 (fx+ n n)) tris mates 0 corners)))
+      (match (build-indptr hc 0 n 0 (i32-vec-make (fx+ n 1) 0))
+        ((res/Err err) (res/Err err))
+        ((res/Ok ptr)
+         (let ((nnz (i32-vec-ref ptr n)))
+           (walk-next-v tris mates hc ptr n 0 0 (i32-vec-make (fx* n 2) -1) (i32-vec-make nnz 0)))))))
+
+  ;; Cold error trampoline for pair-edges so the hot pairing loop stays a 100% call-free leaf function.
+  (def- pair-err ((code i64)) -> (res/Result Topology str)
+    (if (fx= code 0) (res/Err "ddg: non-manifold edge") (res/Err "ddg: duplicate face")))
+
+  ;; Pairs unordered edges with 6 direct register params (hl holds heads[0..n) and links[n..n+corners)),
+  ;; enabling loop-pwf on both seen and mates with zero bit-packing and zero struct tag checks.
+  (def- pair-edges ((tris i32-vec) (hl i32-vec) (v i64) (hp i64)
+                    (seen !i32-vec) (mates !i32-vec)) -> (res/Result Topology str)
+    (let ((n (fx- (i32-vec-len hl) (i32-vec-len tris))))
+      (cond
+        ((fx>= v n) (topology-after-pair tris n seen mates))
+        ((fx< hp 0)
+         (let ((nv (fx+ v 1)))
+           (pair-edges tris hl nv (if (fx< nv n) (i32-vec-ref hl nv) -1) seen mates)))
+        (t
+         (let* ((h (fxshr hp 2)) (r (fxand hp 3))
+                (a (i32-vec-ref tris h)) (b (i32-vec-ref tris (next-hr-m h r)))
+                (hi (if (fx> a b) a b)) (so (fx+ hi hi)) (nxt (i32-vec-ref hl (fx+ n h))))
+           (if (not (fx= (i32-vec-ref seen so) v))
+             (pair-edges tris hl v nxt (i32-vec-set (i32-vec-set seen so v) (fx+ so 1) hp) mates)
+             (let* ((prevp (i32-vec-ref seen (fx+ so 1))) (prev (fxshr prevp 2)) (pr (fxand prevp 3)))
+               (cond
+                 ((fx>= (i32-vec-ref mates prev) 0) (pair-err 0))
+                 ((fx= (i32-vec-ref tris (prev-hr-m prev pr)) (i32-vec-ref tris (prev-hr-m h r))) (pair-err 1))
+                 (t (pair-edges tris hl v nxt seen (i32-vec-set (i32-vec-set mates prev hp) h prevp)))))))))))
 
   ;; Builds edge incidence, validates all vertex links, and constructs canonical CSR sparsity in O(V + F).
   (def- topology ((tris i32-vec) (n i64)) -> (res/Result Topology str)
-    (let ((corners (i32-vec-len tris)))
-      (bind ((heads i32-vec) (links i32-vec))
-          (edge-buckets tris 0 corners (i32-vec-make n -1) (i32-vec-make corners -1))
-        (match (pair-edges tris heads links n 0 (i32-vec-ref heads 0)
-                           (i32-vec-make (fx* 2 n) -1) (i32-vec-make corners -1))
-          ((res/Err err) (res/Err err))
-          ((res/Ok mates)
-           (bind ((fheads i32-vec) (fcounts i32-vec))
-               (fan-heads tris mates 0 corners (i32-vec-make n -1) (i32-vec-make n 0))
-             (match (build-indptr fheads fcounts 0 n 0 (i32-vec-make (fx+ n 1) 0))
-               ((res/Err err) (res/Err err))
-               ((res/Ok ptr)
-                (let ((nnz (i32-vec-ref ptr n))
-                      (fc (make-fanctx tris mates fheads fcounts ptr n)))
-                  (check-fans fc tris mates 0 0 (i32-vec-make (fx* n 2) -1) (i32-vec-make nnz 0)))))))))))
+    (let* ((corners (i32-vec-len tris))
+           (hl (edge-buckets (i32-vec-make (fx+ n corners) -1) tris n 0 corners)))
+      (pair-edges tris hl 0 (i32-vec-ref hl 0) (i32-vec-make (fx* 2 n) -1) (i32-vec-make corners -1))))
 
   ;; Binary/linear lookup of sorted column target inside indices[lo..hi) (average 6 entries in one cache line).
   (def- find-slot ((idx i32-vec) (lo i64) (hi i64) (target i64)) -> i64
-    (if (fx<= (fx- hi lo) 16)
-      (find-slot-lin idx lo target)
-      (find-slot-bin idx lo hi target)))
+    (if (fx<= (fx- hi lo) 16) (find-slot-lin idx lo target) (find-slot-opt idx lo hi target)))
 
   ;; Linear scan for typical low-degree mesh rows (<= 16 entries, 3 steps average in L1).
   (def- find-slot-lin ((idx i32-vec) (k i64) (target i64)) -> i64
     (if (fx= (i32-vec-ref idx k) target) k (find-slot-lin idx (fx+ k 1) target)))
 
-  ;; Binary search fallback for high-valence hub vertices (> 16 neighbors).
-  (def- find-slot-bin ((idx i32-vec) (lo i64) (hi i64) (target i64)) -> i64
-    (let* ((mid (fxshr (fx+ lo hi) 1)) (v (i32-vec-ref idx mid)))
-      (cond ((fx= v target) mid) ((fx< v target) (find-slot-bin idx (fx+ mid 1) hi target))
-            (t (find-slot-bin idx lo mid target)))))
-
-  ;; Inline Estrin fdlibm atan polynomial (3-step latency, zero function calls).
+  ;; Inline Estrin fdlibm atan polynomial (3-step latency, minimal live XMM footprint, exact bit-for-bit order).
   (defmacro atan-poly-m (t0)
-    `(let* ((_t ,t0) (_z (f64* _t _t)) (_w (f64* _z _z)) (_w2 (f64* _w _w)) (_w4 (f64* _w2 _w2))
+    `(let* ((_t ,t0) (_z (f64* _t _t)) (_w (f64* _z _z)) (_w2 (f64* _w _w))
             (_p01 (f64+ 3.33333333333329318027e-01 (f64* _w 1.42857142725034663711e-01)))
             (_p23 (f64+ 9.09088713343650656196e-02 (f64* _w 6.66107313738753120669e-02)))
+            (_p03 (f64+ _p01 (f64* _w2 _p23)))
+            (_w4 (f64* _w2 _w2))
             (_p45 (f64+ 4.97687799461593236017e-02 (f64* _w 1.62858201153657823623e-02)))
-            (_s1 (f64* _z (f64+ (f64+ _p01 (f64* _w2 _p23)) (f64* _w4 _p45))))
+            (_s1 (f64* _z (f64+ _p03 (f64* _w4 _p45))))
             (_q01 (f64+ -1.99999999998764832476e-01 (f64* _w -1.11111104054623557880e-01)))
             (_q23 (f64+ -7.69187620504482999495e-02 (f64* _w -5.83357013379057348645e-02)))
-            (_s2 (f64* _w (f64+ (f64+ _q01 (f64* _w2 _q23)) (f64* _w4 -3.65315727442169155270e-02)))))
+            (_q03 (f64+ _q01 (f64* _w2 _q23)))
+            (_s2 (f64* _w (f64+ _q03 (f64* _w4 -3.65315727442169155270e-02)))))
        (f64* _t (f64+ _s1 _s2))))
 
-  ;; Inline unboxed fdlibm atan for positive finite arguments with shared Estrin polynomial (zero calls -> enables leaf PWF).
-  (defmacro atan-pos-m (x)
+  ;; Inline fdlibm atan for 0 <= x < 2.4375 shared by atan-pos and angle-from-cot.
+  (defmacro atan-lt24-m (x)
     `(let* ((_x ,x)
             (_t (cond ((f64< _x 0.4375) _x)
                       ((f64< _x 0.6875) (f64/ (f64- (f64* 2.0 _x) 1.0) (f64+ 2.0 _x)))
                       ((f64< _x 1.1875) (f64/ (f64- _x 1.0) (f64+ _x 1.0)))
-                      ((f64< _x 2.4375) (f64/ (f64- _x 1.5) (f64+ 1.0 (f64* 1.5 _x))))
-                      (t (f64/ -1.0 _x))))
+                      (t (f64/ (f64- _x 1.5) (f64+ 1.0 (f64* 1.5 _x))))))
             (_p (atan-poly-m _t)))
        (cond ((f64< _x 0.4375) (f64- _x _p))
              ((f64< _x 0.6875) (f64- 4.63647609000806093515e-01 (f64- (f64- _p 2.26987774529616870924e-17) _t)))
              ((f64< _x 1.1875) (f64- 7.85398163397448278999e-01 (f64- (f64- _p 3.06161699786838301793e-17) _t)))
-             ((f64< _x 2.4375) (f64- 9.82793723247329054082e-01 (f64- (f64- _p 1.39033110312309984516e-17) _t)))
-             ((f64< _x 7.378697629483821e+19) (f64- 1.57079632679489655800e+00 (f64- (f64- _p 6.12323399573676603587e-17) _t)))
-             (t 1.5707963267948966))))
+             (t (f64- 9.82793723247329054082e-01 (f64- (f64- _p 1.39033110312309984516e-17) _t))))))
 
-  ;; Unboxed fdlibm atan for positive finite arguments reusing the shared single-polynomial macro.
-  (def- atan-pos ((x f64)) -> f64 (atan-pos-m x))
+  ;; Unboxed fdlibm atan for positive finite arguments reusing the shared Estrin polynomial.
+  (def- atan-pos ((x f64)) -> f64
+    (cond ((f64< x 2.4375) (atan-lt24-m x))
+          ((f64< x 7.378697629483821e+19)
+           (let* ((t0 (f64/ -1.0 x)) (p (atan-poly-m t0)))
+             (f64- 1.57079632679489655800e+00 (f64- (f64- p 6.12323399573676603587e-17) t0))))
+          (t 1.5707963267948966)))
 
-  ;; Inline corner angle atan2(area, dot) = pi/2 - atan(cot) from cotangent q with zero calls (bit-exact to angle-from-cot).
-  (defmacro angle-from-cot-m (q)
-    `(let ((_q ,q))
-       (cond
-         ((f64< _q 0.0)
-          (let ((_aq (f64- 0.0 _q)))
-            (if (f64< _aq 2.0) (f64+ 1.5707963267948966 (atan-pos-m _aq))
-              (f64- 3.141592653589793 (atan-pos-m (f64/ 1.0 _aq))))))
-         ((f64< _q 2.0) (f64- 1.5707963267948966 (atan-pos-m _q)))
-         (t (atan-pos-m (f64/ 1.0 _q))))))
+  ;; Inline fdlibm atan for 0 <= x < 1.1875 (3 arms only; drops 1.5 arm & 3 constants for hot acute curvature loop).
+  (defmacro atan-pos-lt118-m (x)
+    `(let* ((_x ,x)
+            (_t (cond ((f64< _x 0.4375) _x)
+                      ((f64< _x 0.6875) (f64/ (f64- (f64* 2.0 _x) 1.0) (f64+ 2.0 _x)))
+                      (t (f64/ (f64- _x 1.0) (f64+ _x 1.0)))))
+            (_p (atan-poly-m _t)))
+       (cond ((f64< _x 0.4375) (f64- _x _p))
+             ((f64< _x 0.6875) (f64- 4.63647609000806093515e-01 (f64- (f64- _p 2.26987774529616870924e-17) _t)))
+             (t (f64- 7.85398163397448278999e-01 (f64- (f64- _p 3.06161699786838301793e-17) _t))))))
 
-  ;; Computes corner angle atan2(area, dot) = pi/2 - atan(cot) directly from cotangent q = dot/area (cold fallback).
-  (def- angle-from-cot ((q f64)) -> f64 (angle-from-cot-m q))
+  ;; Computes corner angle atan2(area, dot) = pi/2 - atan(cot) in one unboxed call for cold fallbacks.
+  (def- angle-from-cot ((q f64)) -> f64
+    (let* ((aq (if (f64< q 0.0) (f64- 0.0 q) q))
+           (a (atan-lt24-m (if (f64< aq 2.0) aq (f64/ 1.0 aq)))))
+      (cond
+        ((f64< q 0.0)
+         (if (f64< aq 2.0) (f64+ 1.5707963267948966 a) (f64- 3.141592653589793 a)))
+        ((f64< aq 2.0) (f64- 1.5707963267948966 a))
+        (t a))))
 
   ;; Scalar magnitude for adaptive per-face and RHS scaling checks.
   (def- absf ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
@@ -415,41 +437,24 @@
     (if (fx>= i n) out
       (scale-vec-pow2 v e (fx+ i 1) n (f64-vec-set out i (mul-pow2 (f64-vec-ref v i) e)))))
 
-  ;; Fast 6-param finalizer for cached flow assembly (diag-slots present, want-mass=t, want-angle=nil).
-  (def- finish-lanes-cached! ((stats f64-vec) (diag-slots i32-vec) (i i64) (n i64)
-                              (mass !f64-vec) (dat !f64-vec)) -> (res/Result (pair f64-vec f64-vec) str)
-    (if (fx>= i n) (res/Ok (cons mass dat))
-      (let* ((o (fx+ (fx+ i i) i)) (m (f64-vec-ref stats o)) (d (f64-vec-ref stats (fx+ o 2))))
+  ;; Validates assembled cached mass and stiffness diagonals in dat[ds[i]], returning max vertex mass.
+  (def- check-cached-md ((dat &f64-vec) (mass &f64-vec) (ds i32-vec) (i i64) (n i64) (mmax f64)) -> (res/Result f64 str)
+    (if (fx>= i n) (if (finite-vec? dat) (res/Ok mmax) (res/Err "sparse: COO duplicate sum overflows"))
+      (let ((m (f64-vec-ref mass i)) (d (f64-vec-ref dat (i32-vec-ref ds i))))
         (cond
           ((not (and (f64> d 0.0) (finite-m d))) (res/Err "ddg: non-positive or non-finite stiffness diagonal"))
           ((not (and (f64> m 0.0) (finite-m m))) (res/Err "ddg: non-positive or non-finite vertex area"))
-          (t (finish-lanes-cached! stats diag-slots (fx+ i 1) n
-               (f64-vec-set mass i m) (f64-vec-set dat (i32-vec-ref diag-slots i) d)))))))
+          (t (check-cached-md dat mass ds (fx+ i 1) n (if (f64> m mmax) m mmax)))))))
 
-  ;; Fast 8-param finalizer for curvature assembly (want-mass=t, want-angle=t, inline find-slot7-m).
-  (def- finish-lanes-curv! ((stats f64-vec) (bdry i32-vec) (ptr i32-vec) (idx i32-vec) (i i64) (n i64)
-                            (mass !f64-vec) (defects !f64-vec) (dat !f64-vec)) -> (res/Result (vec f64-vec) str)
-    (if (fx>= i n) (res/Ok (vec mass defects dat))
-      (let* ((o (fx+ (fx+ i i) i)) (m (f64-vec-ref stats o)) (d (f64-vec-ref stats (fx+ o 2)))
-             (k (f64- (if (fx< (i32-vec-ref bdry (fx+ i i)) 0) 6.283185307179586 3.141592653589793)
-                      (f64-vec-ref stats (fx+ o 1)))))
-        (cond
-          ((not (and (f64> d 0.0) (finite-m d))) (res/Err "ddg: non-positive or non-finite stiffness diagonal"))
-          ((not (and (f64> m 0.0) (finite-m m) (finite-m k))) (res/Err "ddg: non-positive or non-finite vertex area"))
-          (t
-           (let* ((lo (i32-vec-ref ptr i)) (hi (i32-vec-ref ptr (fx+ i 1)))
-                  (ds0 (find-slot7-m idx lo hi i))
-                  (ds (if (fx>= ds0 0) ds0 (find-slot idx lo hi i))))
-             (finish-lanes-curv! stats bdry ptr idx (fx+ i 1) n
-               (f64-vec-set mass i m) (f64-vec-set defects i k) (f64-vec-set dat ds d))))))))
+  ;; Copies validated vertex masses from stats[3i] into a fresh packed vector after dat is finalized.
+  (def- extract-mass! ((mass !f64-vec) (stats f64-vec) (i i64) (n i64)) -> f64-vec
+    (if (fx>= i n) mass
+      (extract-mass! (f64-vec-set mass i (f64-vec-ref stats (fx+ (fx+ i i) i))) stats (fx+ i 1) n)))
 
-  ;; Extracts positive finite mass, optional Gaussian defect, and writes diagonal directly into CSR data.
-  ;; When want-mass is nil (UV assembly), vertex areas are skipped so scale-invariant stiffness works at any scale.
-  (def- finish-vertex-lanes ((stats f64-vec) (bdry i32-vec) (ptr i32-vec) (idx i32-vec) (diag-slots i32-vec)
-                             (i i64) (n i64) (want-angle bool) (want-mass bool)
-                             (mass !f64-vec) (defects !f64-vec) (dat !f64-vec))
-      -> (res/Result (vec f64-vec) str)
-    (if (fx>= i n) (res/Ok (vec mass defects dat))
+  ;; Validates stats and writes diagonal entries into dat for curvature/stiffness assembly (zero alloc while dat is mutable).
+  (def- write-diag-scan! ((dat !f64-vec) (stats f64-vec) (bdry i32-vec) (ptr i32-vec) (idx i32-vec)
+                          (i i64) (n i64) (want-angle bool) (want-mass bool)) -> (res/Result f64-vec str)
+    (if (fx>= i n) (res/Ok dat)
       (let* ((o (fx+ (fx+ i i) i)) (m (f64-vec-ref stats o)) (d (f64-vec-ref stats (fx+ o 2)))
              (k (if want-angle
                   (f64- (if (fx< (i32-vec-ref bdry (fx+ i i)) 0) 6.283185307179586 3.141592653589793)
@@ -460,62 +465,44 @@
            (res/Err "ddg: non-positive or non-finite vertex area"))
           ((and (not want-mass) (not (finite-m k))) (res/Err "ddg: non-positive or non-finite vertex area"))
           (t
-           (let ((ds (if (fx> (i32-vec-len diag-slots) 0) (i32-vec-ref diag-slots i)
-                       (let* ((lo (i32-vec-ref ptr i)) (hi (i32-vec-ref ptr (fx+ i 1)))
-                              (ds0 (find-slot7-m idx lo hi i)))
-                         (if (fx>= ds0 0) ds0 (find-slot idx lo hi i))))))
-             (finish-vertex-lanes stats bdry ptr idx diag-slots (fx+ i 1) n want-angle want-mass
-                                  (if want-mass (f64-vec-set mass i m) mass)
-                                  (if want-angle (f64-vec-set defects i k) defects)
-                                  (f64-vec-set dat ds d))))))))
+           (let* ((lo (i32-vec-ref ptr i)) (hi (i32-vec-ref ptr (fx+ i 1)))
+                  (ds0 (find-one7-m idx lo hi i))
+                  (ds (if (fx>= ds0 0) ds0 (find-slot idx lo hi i))))
+             (write-diag-scan! (f64-vec-set dat ds d) stats bdry ptr idx (fx+ i 1) n want-angle want-mass)))))))
 
-  ;; Finalizes canonical CSR stiffness and public operator vectors without running csr-from-coo or csr-validate.
-  (def- finish-operators ((top Topology) (stats f64-vec) (diag-slots i32-vec) (n i64) (want-angle bool) (want-mass bool)
-                          (dat !f64-vec) (edge-length f64)) -> (res/Result DdgOperators str)
-    (let* ((b (topology-boundary top))
-           (ptr (topology-indptr top))
-           (idx (topology-indices top))
+  ;; Copies validated masses and computes Gaussian defects from stats after dat is finalized (zero LOS promotion risk).
+  (def- extract-mass-defects! ((mass !f64-vec) (defects !f64-vec) (stats f64-vec) (bdry i32-vec) (i i64) (n i64))
+      -> (values f64-vec f64-vec)
+    (if (fx>= i n) (values mass defects)
+      (let* ((o (fx+ (fx+ i i) i)) (m (f64-vec-ref stats o))
+             (k (f64- (if (fx< (i32-vec-ref bdry (fx+ i i)) 0) 6.283185307179586 3.141592653589793)
+                      (f64-vec-ref stats (fx+ o 1)))))
+        (extract-mass-defects! (f64-vec-set mass i m) (f64-vec-set defects i k) stats bdry (fx+ i 1) n))))
+
+  ;; Finalizes canonical CSR stiffness and public operator vectors, writing dat diagonals before any new allocations.
+  (def- finish-operators ((top Topology) (stats f64-vec) (n i64)
+                          (want-angle bool) (want-mass bool) (dat !f64-vec) (edge-length f64)) -> (res/Result DdgOperators str)
+    (let* ((b (topology-boundary top)) (ptr (topology-indptr top)) (idx (topology-indices top))
            (ne (fx/ (fx+ (i32-vec-len (topology-mates top)) (topology-boundary-count top)) 2))
            (mean (f64/ edge-length (f64 ne))))
-      (cond
-        ((and want-mass (or (not (finite-m mean)) (not (f64> mean 0.0))))
-         (res/Err "ddg: invalid mean edge length"))
-        ((and want-mass (not want-angle) (fx> (i32-vec-len diag-slots) 0))
-         (match (finish-lanes-cached! stats diag-slots 0 n (f64-vec-make n 0.0) dat)
-           ((res/Err err) (res/Err err))
-           ((res/Ok md)
-            (let ((dvec (cdr md)))
-              (if (finite-vec? dvec)
-                (res/Ok (make-ddgoperators (sp/make-csrmatrix n n ptr idx dvec)
-                                           (car md) (f64-vec-make 0 0.0) b ne mean))
-                (res/Err "sparse: COO duplicate sum overflows"))))))
-        ((and want-mass want-angle (fx= (i32-vec-len diag-slots) 0))
-         (match (finish-lanes-curv! stats b ptr idx 0 n (f64-vec-make n 0.0) (f64-vec-make n 0.0) dat)
-           ((res/Err err) (res/Err err))
-           ((res/Ok lanes)
-            (let ((dvec (vec-ref lanes 2)))
-              (if (finite-vec? dvec)
-                (res/Ok (make-ddgoperators (sp/make-csrmatrix n n ptr idx dvec)
-                                           (vec-ref lanes 0) (vec-ref lanes 1) b ne mean))
-                (res/Err "sparse: COO duplicate sum overflows"))))))
-        (t
-         (match (finish-vertex-lanes stats b ptr idx diag-slots 0 n want-angle want-mass
-                                     (f64-vec-make (if want-mass n 0) 0.0) (f64-vec-make (if want-angle n 0) 0.0) dat)
-           ((res/Err err) (res/Err err))
-           ((res/Ok lanes)
-            (let ((dvec (vec-ref lanes 2)))
-              (if (finite-vec? dvec)
-                (res/Ok (make-ddgoperators (sp/make-csrmatrix n n ptr idx dvec)
-                                           (vec-ref lanes 0) (vec-ref lanes 1) b ne (if want-mass mean 1.0)))
-                (res/Err "sparse: COO duplicate sum overflows")))))))))
-
-  ;; Inline accumulation of mass, optional angle, and diagonal weight into stats[3*v..3*v+2].
-  (defmacro add-corner-m (st base ma ang dg)
-    `(let* ((_b ,base)
-            (_m (f64+ ,ma (f64-vec-ref ,st _b)))
-            (_a (f64+ ,ang (f64-vec-ref ,st (fx+ _b 1))))
-            (_d (f64+ ,dg (f64-vec-ref ,st (fx+ _b 2)))))
-       (f64-vec-set (f64-vec-set (f64-vec-set ,st _b _m) (fx+ _b 1) _a) (fx+ _b 2) _d)))
+      (if (and want-mass (or (not (finite-m mean)) (not (f64> mean 0.0))))
+        (res/Err "ddg: invalid mean edge length")
+        (match (write-diag-scan! dat stats b ptr idx 0 n want-angle want-mass)
+          ((res/Err err) (res/Err err))
+          ((res/Ok dvec)
+           (cond
+             ((not (finite-vec? dvec)) (res/Err "sparse: COO duplicate sum overflows"))
+             ((and want-mass want-angle)
+              (bind ((mv f64-vec) (kv f64-vec))
+                  (extract-mass-defects! (f64-vec-make n 0.0) (f64-vec-make n 0.0) stats b 0 n)
+                (res/Ok (make-ddgoperators (sp/make-csrmatrix n n ptr idx dvec) mv kv b ne mean))))
+             (want-mass
+              (res/Ok (make-ddgoperators (sp/make-csrmatrix n n ptr idx dvec)
+                                         (extract-mass! (f64-vec-make n 0.0) stats 0 n)
+                                         (f64-vec-make 0 0.0) b ne mean)))
+             (t
+              (res/Ok (make-ddgoperators (sp/make-csrmatrix n n ptr idx dvec)
+                                         (f64-vec-make 0 0.0) (f64-vec-make 0 0.0) b ne 1.0)))))))))
 
   ;; Computes one scalar product a*b as (m, e) with a*b = m * 2^(-e) and |m| in [0.25, 4.0] or m = 0.0.
   (def- prod-exp ((a f64) (b f64)) -> (values f64 i64)
@@ -595,6 +582,13 @@
                    (mul-pow2 (f64* (f64* l2-s 0.125) (f64/ m-c2 area-m)) (fx- e-area (fx+ (fx* 2 e2) e-c2))))))
          (f64+ t1 t2)))))
 
+  ;; Non-inlined recursive helper adding 3 deltas into v (prevents 15 inline ownership probes in commit-face-cold/angc-cold).
+  (def- add-f64-3! ((v !f64-vec) (step i64) (k0 i64) (d0 f64) (k1 i64) (d1 f64) (k2 i64) (d2 f64)) -> !f64-vec
+    (if (fx>= step 3) v
+      (let ((k (cond ((fx= step 0) k0) ((fx= step 1) k1) (t k2)))
+            (d (cond ((fx= step 0) d0) ((fx= step 1) d1) (t d2))))
+        (add-f64-3! (f64-vec-set v k (f64+ (f64-vec-ref v k) d)) (fx+ step 1) k0 d0 k1 d1 k2 d2))))
+
   ;; Commits one assembled face's masses, angles, stiffness weights, and edge lengths and tail-calls assemble-faces.
   (def- commit-face-cold ((pos f64-vec) (tris i32-vec) (top Topology) (edge-slots i32-vec) (diag-slots i32-vec)
                           (flags i64) (n i64) (h i64) (nt i64) (stats !f64-vec) (dat !f64-vec) (edge-length f64)
@@ -609,9 +603,10 @@
            (wa (if uniform (if (fx< m1 0) 1.0 0.5) (f64* qa 0.5)))
            (wb (if uniform (if (fx< m2 0) 1.0 0.5) (f64* qb 0.5)))
            (wc (if uniform (if (fx< m0 0) 1.0 0.5) (f64* qc 0.5)))
-           ((s1 !f64-vec) (add-corner-m stats (fx* a 3) ma anga (f64+ wb wc)))
-           ((s2 !f64-vec) (add-corner-m s1 (fx* b 3) mb angb (f64+ wc wa)))
-           ((s3 !f64-vec) (add-corner-m s2 (fx* c 3) mc angc (f64+ wa wb)))
+           (ai (fx* a 3)) (bi (fx* b 3)) (ci (fx* c 3))
+           ((s1 !f64-vec) (add-f64-3! stats 0 ai ma (fx+ ai 1) anga (fx+ ai 2) (f64+ wb wc)))
+           ((s2 !f64-vec) (add-f64-3! s1 0 bi mb (fx+ bi 1) angb (fx+ bi 2) (f64+ wc wa)))
+           ((s3 !f64-vec) (add-f64-3! s2 0 ci mc (fx+ ci 1) angc (fx+ ci 2) (f64+ wa wb)))
            (cached (fx> (i32-vec-len edge-slots) 0))
            (ptr (topology-indptr top)) (idx (topology-indices top)) (so (fx* h 2))
            (k0 (if cached (i32-vec-ref edge-slots so) (find-slot idx (i32-vec-ref ptr a) (i32-vec-ref ptr (fx+ a 1)) b)))
@@ -621,9 +616,8 @@
            (k4 (if cached (i32-vec-ref edge-slots (fx+ so 4)) (find-slot idx (i32-vec-ref ptr c) (i32-vec-ref ptr (fx+ c 1)) a)))
            (k5 (if cached (i32-vec-ref edge-slots (fx+ so 5)) (find-slot idx (i32-vec-ref ptr a) (i32-vec-ref ptr (fx+ a 1)) c)))
            (nw0 (f64- 0.0 wc)) (nw1 (f64- 0.0 wa)) (nw2 (f64- 0.0 wb))
-           ((d1 !f64-vec) (csr-edge-put-m dat k0 nw0 f0)) ((d2 !f64-vec) (csr-edge-put-m d1 k1 nw0 f0))
-           ((d3 !f64-vec) (csr-edge-put-m d2 k2 nw1 f1)) ((d4 !f64-vec) (csr-edge-put-m d3 k3 nw1 f1))
-           ((d5 !f64-vec) (csr-edge-put-m d4 k4 nw2 f2)) ((d6 !f64-vec) (csr-edge-put-m d5 k5 nw2 f2))
+           ((d3 !f64-vec) (add-f64-3! dat 0 k0 nw0 k1 nw0 k2 nw1))
+           ((d6 !f64-vec) (add-f64-3! d3 0 k3 nw1 k4 nw2 k5 nw2))
            (el1 (if f0 (f64+ edge-length lab) edge-length))
            (el2 (if f1 (f64+ el1 lbc) el1))
            (el3 (if f2 (f64+ el2 lca) el2)))
@@ -675,40 +669,42 @@
                                         (mul-pow2 (f64sqrt bc-s) (fx- 0 ew))
                                         (mul-pow2 (f64sqrt ca-s) (fx- 0 ev)))))))))))))
 
+  ;; Binds triangle corners, 3*v offsets, edge vectors, and squared doubled-area ns for face h.
+  (defmacro face-geom-m (pos tris h body)
+    `(let* ((a (i32-vec-ref ,tris ,h)) (b (i32-vec-ref ,tris (fx+ ,h 1))) (c (i32-vec-ref ,tris (fx+ ,h 2)))
+            (ai (fx+ (fx+ a a) a)) (bi (fx+ (fx+ b b) b)) (ci (fx+ (fx+ c c) c))
+            (ax (f64-vec-ref ,pos ai)) (ay (f64-vec-ref ,pos (fx+ ai 1))) (az (f64-vec-ref ,pos (fx+ ai 2)))
+            (bx (f64-vec-ref ,pos bi)) (by (f64-vec-ref ,pos (fx+ bi 1))) (bz (f64-vec-ref ,pos (fx+ bi 2)))
+            (cx (f64-vec-ref ,pos ci)) (cy (f64-vec-ref ,pos (fx+ ci 1))) (cz (f64-vec-ref ,pos (fx+ ci 2)))
+            (ux (f64- bx ax)) (uy (f64- by ay)) (uz (f64- bz az))
+            (vx (f64- cx ax)) (vy (f64- cy ay)) (vz (f64- cz az))
+            (wx (f64- cx bx)) (wy (f64- cy by)) (wz (f64- cz bz))
+            (nx (f64- (f64* uy vz) (f64* uz vy))) (ny (f64- (f64* uz vx) (f64* ux vz))) (nz (f64- (f64* ux vy) (f64* uy vx)))
+            (ns (f64+ (f64+ (f64* nx nx) (f64* ny ny)) (f64* nz nz))))
+       ,body))
+
   ;; Cold fallback for assemble-faces handling high-valence (> 7) vertices or extreme-scale faces, tail-calling back.
   (def- assemble-face-cold ((pos f64-vec) (tris i32-vec) (top Topology) (edge-slots i32-vec) (diag-slots i32-vec)
                             (flags i64) (n i64) (h i64) (nt i64)
                             (stats !f64-vec) (dat !f64-vec) (edge-length f64)) -> (res/Result DdgOperators str)
-    (let* ((a (i32-vec-ref tris h)) (b (i32-vec-ref tris (fx+ h 1))) (c (i32-vec-ref tris (fx+ h 2)))
-           (ai (fx* a 3)) (bi (fx* b 3)) (ci (fx* c 3))
-           (ax (f64-vec-ref pos ai)) (ay (f64-vec-ref pos (fx+ ai 1))) (az (f64-vec-ref pos (fx+ ai 2)))
-           (bx (f64-vec-ref pos bi)) (by (f64-vec-ref pos (fx+ bi 1))) (bz (f64-vec-ref pos (fx+ bi 2)))
-           (cx (f64-vec-ref pos ci)) (cy (f64-vec-ref pos (fx+ ci 1))) (cz (f64-vec-ref pos (fx+ ci 2)))
-           (ux (f64- bx ax)) (uy (f64- by ay)) (uz (f64- bz az))
-           (vx (f64- cx ax)) (vy (f64- cy ay)) (vz (f64- cz az))
-           (wx (f64- cx bx)) (wy (f64- cy by)) (wz (f64- cz bz))
-           (nx (f64- (f64* uy vz) (f64* uz vy)))
-           (ny (f64- (f64* uz vx) (f64* ux vz)))
-           (nz (f64- (f64* ux vy) (f64* uy vx)))
-           (ns (f64+ (f64+ (f64* nx nx) (f64* ny ny)) (f64* nz nz)))
-           (ab (dot3-m ux uy uz ux uy uz)) (bc (dot3-m wx wy wz wx wy wz)) (ca (dot3-m vx vy vz vx vy vz))
-           (da (dot3-m ux uy uz vx vy vz)) (db (f64- 0.0 (dot3-m ux uy uz wx wy wz))) (dc (dot3-m vx vy vz wx wy wz)))
-      (if (and (f64< ns 1e300) (f64> ns 1e-300) (f64> ab 1.0e-305) (f64< ab 1.0e305)
-               (f64> bc 1.0e-305) (f64< bc 1.0e305) (f64> ca 1.0e-305) (f64< ca 1.0e305)
-               (finite-m da) (finite-m db) (finite-m dc))
-        (let* ((area (f64sqrt ns)) (want-angle (not (fx= (fxand flags 2) 0)))
-               (qa (f64/ da area)) (qb (f64/ db area)) (qc (f64/ dc area))
-               (ma (mixed-area-m area da db dc ab ca qc qb))
-               (mb (mixed-area-m area db dc da bc ab qa qc))
-               (mc (mixed-area-m area dc da db ca bc qb qa)))
-          (commit-face-cold pos tris top edge-slots diag-slots flags n h nt stats dat edge-length
-                            a b c qa qb qc ma mb mc
-                            (if want-angle (corner-angle-fast area da) 0.0)
-                            (if want-angle (corner-angle-fast area db) 0.0)
-                            (if want-angle (corner-angle-fast area dc) 0.0)
-                            (f64sqrt ab) (f64sqrt bc) (f64sqrt ca)))
-        (assemble-face-scaled pos tris top edge-slots diag-slots flags n h nt stats dat edge-length
-                              a b c ux uy uz vx vy vz wx wy wz))))
+    (face-geom-m pos tris h
+      (face-dots-m
+        (if (and (f64< ns 1e300) (f64> ns 1e-300) dots-ok)
+          (let* ((area (f64sqrt ns)) (want-angle (not (fx= (fxand flags 2) 0)))
+                 (cached4 (and (fx= flags 4) (fx> (i32-vec-len edge-slots) 0)))
+                 (inv-area (if cached4 (f64/ 1.0 area) 0.0))
+                 (qa (if cached4 (f64* da inv-area) (f64/ da area)))
+                 (qb (if cached4 (f64* db inv-area) (f64/ db area)))
+                 (qc (if cached4 (f64* dc inv-area) (f64/ dc area))))
+            (mixed-areas3-m area da db dc ab bc ca qa qb qc
+              (commit-face-cold pos tris top edge-slots diag-slots flags n h nt stats dat edge-length
+                                a b c qa qb qc ma mb mc0
+                                (if want-angle (corner-angle-fast area da) 0.0)
+                                (if want-angle (corner-angle-fast area db) 0.0)
+                                (if want-angle (corner-angle-fast area dc) 0.0)
+                                (f64sqrt ab) (f64sqrt bc) (f64sqrt ca))))
+          (assemble-face-scaled pos tris top edge-slots diag-slots flags n h nt stats dat edge-length
+                                a b c ux uy uz vx vy vz wx wy wz)))))
 
   ;; Inline accumulation of mass and diagonal weight for all 3 triangle corners with zero branches between writes.
   (defmacro add-md3-m (st ai bi ci ma mb mc dga dgb dgc)
@@ -719,254 +715,201 @@
             ((_s2 !f64-vec) (f64-vec-set (f64-vec-set _s1 ,bi _mb) (fx+ ,bi 2) _db)))
        (f64-vec-set (f64-vec-set _s2 ,ci _mc) (fx+ ,ci 2) _dc)))
 
-  ;; Inline accumulation of mass, angle, and diagonal weight for all 3 corners with zero branches between writes.
-  (defmacro add-corner3-m (st ai bi ci ma mb mc aa ab ac dga dgb dgc)
-    `(let* ((_ma (f64+ ,ma (f64-vec-ref ,st ,ai))) (_aa (f64+ ,aa (f64-vec-ref ,st (fx+ ,ai 1)))) (_da (f64+ ,dga (f64-vec-ref ,st (fx+ ,ai 2))))
-            (_mb (f64+ ,mb (f64-vec-ref ,st ,bi))) (_ab (f64+ ,ab (f64-vec-ref ,st (fx+ ,bi 1)))) (_db (f64+ ,dgb (f64-vec-ref ,st (fx+ ,bi 2))))
-            (_mc (f64+ ,mc (f64-vec-ref ,st ,ci))) (_ac (f64+ ,ac (f64-vec-ref ,st (fx+ ,ci 1)))) (_dc (f64+ ,dgc (f64-vec-ref ,st (fx+ ,ci 2))))
-            ((_s1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set ,st ,ai _ma) (fx+ ,ai 1) _aa) (fx+ ,ai 2) _da))
-            ((_s2 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set _s1 ,bi _mb) (fx+ ,bi 1) _ab) (fx+ ,bi 2) _db)))
-       (f64-vec-set (f64-vec-set (f64-vec-set _s2 ,ci _mc) (fx+ ,ci 1) _ac) (fx+ ,ci 2) _dc)))
-
-  ;; Inline 6-slot CSR off-diagonal update: computes all 6 values first (preserving -0.0), then writes back-to-back
-  ;; in one basic block so write checks are hoisted once.
-  (defmacro csr-edge-put6-m (dat k0 k1 k2 k3 k4 k5 nw0 nw1 nw2 f0 f1 f2)
-    `(let* ((_v0 (if ,f0 ,nw0 (f64+ (f64-vec-ref ,dat ,k0) ,nw0)))
-            (_v1 (if ,f0 ,nw0 (f64+ (f64-vec-ref ,dat ,k1) ,nw0)))
-            (_v2 (if ,f1 ,nw1 (f64+ (f64-vec-ref ,dat ,k2) ,nw1)))
-            (_v3 (if ,f1 ,nw1 (f64+ (f64-vec-ref ,dat ,k3) ,nw1)))
-            (_v4 (if ,f2 ,nw2 (f64+ (f64-vec-ref ,dat ,k4) ,nw2)))
-            (_v5 (if ,f2 ,nw2 (f64+ (f64-vec-ref ,dat ,k5) ,nw2)))
+  ;; Inline 6-slot CSR off-diagonal update: unconditional add into zero-initialized dat (nw = 0.0 - w is never -0.0).
+  (defmacro csr-edge-put6-m (dat k0 k1 k2 k3 k4 k5 nw0 nw1 nw2)
+    `(let* ((_v0 (f64+ (f64-vec-ref ,dat ,k0) ,nw0)) (_v1 (f64+ (f64-vec-ref ,dat ,k1) ,nw0))
+            (_v2 (f64+ (f64-vec-ref ,dat ,k2) ,nw1)) (_v3 (f64+ (f64-vec-ref ,dat ,k3) ,nw1))
+            (_v4 (f64+ (f64-vec-ref ,dat ,k4) ,nw2)) (_v5 (f64+ (f64-vec-ref ,dat ,k5) ,nw2))
             ((_d1 !f64-vec) (f64-vec-set (f64-vec-set ,dat ,k0 _v0) ,k1 _v1))
             ((_d2 !f64-vec) (f64-vec-set (f64-vec-set _d1 ,k2 _v2) ,k3 _v3)))
        (f64-vec-set (f64-vec-set _d2 ,k4 _v4) ,k5 _v5)))
 
-  ;; Zero-call leaf CSR face assembly for cached multi-step flows (branchless back-to-back writes -> 2 pwf checks/face).
-  (def- assemble-faces-cached ((pos f64-vec) (tris i32-vec) (top Topology) (edge-slots i32-vec) (diag-slots i32-vec)
-                               (mates i32-vec) (n i64) (h i64) (nt i64)
-                               (stats !f64-vec) (dat !f64-vec) (edge-length f64)) -> (res/Result DdgOperators str)
-    (if (fx>= h nt)
-      (finish-operators top stats diag-slots n nil t dat edge-length)
-      (let* ((a (i32-vec-ref tris h)) (b (i32-vec-ref tris (fx+ h 1))) (c (i32-vec-ref tris (fx+ h 2)))
-             (ai (fx+ (fx+ a a) a)) (bi (fx+ (fx+ b b) b)) (ci (fx+ (fx+ c c) c))
-             (ax (f64-vec-ref pos ai)) (ay (f64-vec-ref pos (fx+ ai 1))) (az (f64-vec-ref pos (fx+ ai 2)))
-             (bx (f64-vec-ref pos bi)) (by (f64-vec-ref pos (fx+ bi 1))) (bz (f64-vec-ref pos (fx+ bi 2)))
-             (cx (f64-vec-ref pos ci)) (cy (f64-vec-ref pos (fx+ ci 1))) (cz (f64-vec-ref pos (fx+ ci 2)))
-             (ux (f64- bx ax)) (uy (f64- by ay)) (uz (f64- bz az))
-             (vx (f64- cx ax)) (vy (f64- cy ay)) (vz (f64- cz az))
-             (wx (f64- cx bx)) (wy (f64- cy by)) (wz (f64- cz bz))
-             (nx (f64- (f64* uy vz) (f64* uz vy)))
-             (ny (f64- (f64* uz vx) (f64* ux vz)))
-             (nz (f64- (f64* ux vy) (f64* uy vx)))
-             (ns (f64+ (f64+ (f64* nx nx) (f64* ny ny)) (f64* nz nz))))
-        (if (not (and (f64< ns 1e300) (f64> ns 1e-300)))
-          (assemble-face-cold pos tris top edge-slots diag-slots 4 n h nt stats dat edge-length)
-          (let* ((area (f64sqrt ns)) (inv-area (f64/ 1.0 area))
-                 (ab (dot3-m ux uy uz ux uy uz)) (bc (dot3-m wx wy wz wx wy wz)) (ca (dot3-m vx vy vz vx vy vz))
-                 (da (dot3-m ux uy uz vx vy vz)) (db (f64- 0.0 (dot3-m ux uy uz wx wy wz))) (dc (dot3-m vx vy vz wx wy wz)))
-            (if (not (and (f64> ab 1.0e-305) (f64< ab 1.0e305) (f64> bc 1.0e-305) (f64< bc 1.0e305)
-                          (f64> ca 1.0e-305) (f64< ca 1.0e305) (finite-m da) (finite-m db) (finite-m dc)))
-              (assemble-face-cold pos tris top edge-slots diag-slots 4 n h nt stats dat edge-length)
-              (let* ((qa (f64* da inv-area)) (qb (f64* db inv-area)) (qc (f64* dc inv-area))
-                     (ma (mixed-area-m area da db dc ab ca qc qb))
-                     (mb (mixed-area-m area db dc da bc ab qa qc))
-                     (mc (mixed-area-m area dc da db ca bc qb qa))
-                     (m0 (i32-vec-ref mates h)) (m1 (i32-vec-ref mates (fx+ h 1))) (m2 (i32-vec-ref mates (fx+ h 2)))
-                     (f0 (or (fx< m0 0) (fx> (fxshr m0 2) h)))
-                     (f1 (or (fx< m1 0) (fx> (fxshr m1 2) (fx+ h 1))))
-                     (f2 (or (fx< m2 0) (fx> (fxshr m2 2) (fx+ h 2))))
-                     (wa (f64* qa 0.5)) (wb (f64* qb 0.5)) (wc (f64* qc 0.5))
-                     ((s3 !f64-vec) (add-md3-m stats ai bi ci ma mb mc (f64+ wb wc) (f64+ wc wa) (f64+ wa wb)))
-                     (so (fx+ h h)) (nw0 (f64- 0.0 wc)) (nw1 (f64- 0.0 wa)) (nw2 (f64- 0.0 wb))
-                     (k0 (i32-vec-ref edge-slots so)) (k1 (i32-vec-ref edge-slots (fx+ so 1)))
-                     (k2 (i32-vec-ref edge-slots (fx+ so 2))) (k3 (i32-vec-ref edge-slots (fx+ so 3)))
-                     (k4 (i32-vec-ref edge-slots (fx+ so 4))) (k5 (i32-vec-ref edge-slots (fx+ so 5)))
-                     ((d6 !f64-vec) (csr-edge-put6-m dat k0 k1 k2 k3 k4 k5 nw0 nw1 nw2 f0 f1 f2))
-                     (el1 (if f0 (f64+ edge-length (f64sqrt ab)) edge-length))
-                     (el2 (if f1 (f64+ el1 (f64sqrt bc)) el1))
-                     (el3 (if f2 (f64+ el2 (f64sqrt ca)) el2)))
-                (assemble-faces-cached pos tris top edge-slots diag-slots mates n (fx+ h 3) nt s3 d6 el3))))))))
+  ;; Binds squared edge lengths (ab bc ca), corner dots (da db dc), and range predicate dots-ok.
+  (defmacro face-dots-m (body)
+    `(let* ((ab (dot3-m ux uy uz ux uy uz)) (bc (dot3-m wx wy wz wx wy wz)) (ca (dot3-m vx vy vz vx vy vz))
+            (da (dot3-m ux uy uz vx vy vz)) (db (f64- 0.0 (dot3-m ux uy uz wx wy wz))) (dc (dot3-m vx vy vz wx wy wz))
+            (dots-ok (and (f64> ab 1.0e-305) (f64< ab 1.0e305) (f64> bc 1.0e-305) (f64< bc 1.0e305)
+                          (f64> ca 1.0e-305) (f64< ca 1.0e305) (finite-m da) (finite-m db) (finite-m dc))))
+       ,body))
 
-  ;; Zero-call leaf CSR face assembly for cotangent stiffness + mass (Heat method: back-to-back writes -> 2 pwf checks/face).
+  ;; Accumulates unique undirected edge lengths for face h into el3 using packed mate halfedges.
+  (defmacro face-el-m (mates h edge-length ab bc ca)
+    `(let* ((_hp (fxshl ,h 2))
+            (_m0 (i32-vec-ref ,mates ,h)) (_m1 (i32-vec-ref ,mates (fx+ ,h 1))) (_m2 (i32-vec-ref ,mates (fx+ ,h 2)))
+            (_e1 (if (or (fx< _m0 0) (fx> _m0 (fx+ _hp 3))) (f64+ ,edge-length (f64sqrt ,ab)) ,edge-length))
+            (_e2 (if (or (fx< _m1 0) (fx> _m1 (fx+ _hp 7))) (f64+ _e1 (f64sqrt ,bc)) _e1)))
+       (if (or (fx< _m2 0) (fx> _m2 (fx+ _hp 11))) (f64+ _e2 (f64sqrt ,ca)) _e2)))
+
+  ;; Compact lookup of guaranteed-present target in sorted idx[lo..hi) when 1 <= hi - lo <= 7 (keeps Wasm32 compact).
+  (def- find-slot-le7 ((idx i32-vec) (lo i64) (hi i64) (target i64)) -> i64
+    (if (fx>= (fx- hi lo) 6) (bsearch67-m idx lo (i32-vec-ref idx (fx+ lo 3)) target) (find-slot-lin idx lo target)))
+
+  ;; Commits 3 vertex masses, 3 diagonal weights, and 6 off-diagonal weights directly into unique (m3 d6) via cached slots.
+  (defmacro cached-commit-m (mass dat es ds h a b c ma mb mc0 wa wb wc body)
+    `(let* ((_ma1 (f64+ ,ma (f64-vec-ref ,mass ,a))) (_mb1 (f64+ ,mb (f64-vec-ref ,mass ,b))) (_mc1 (f64+ ,mc0 (f64-vec-ref ,mass ,c)))
+            ((m3 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set ,mass ,a _ma1) ,b _mb1) ,c _mc1))
+            (_da0 (i32-vec-ref ,ds ,a)) (_db0 (i32-vec-ref ,ds ,b)) (_dc0 (i32-vec-ref ,ds ,c))
+            (_vd0 (f64+ (f64+ ,wb ,wc) (f64-vec-ref ,dat _da0))) (_vd1 (f64+ (f64+ ,wc ,wa) (f64-vec-ref ,dat _db0)))
+            (_vd2 (f64+ (f64+ ,wa ,wb) (f64-vec-ref ,dat _dc0)))
+            ((_d3 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set ,dat _da0 _vd0) _db0 _vd1) _dc0 _vd2))
+            (_so (fx+ ,h ,h)) (_k0 (i32-vec-ref ,es _so)) (_k1 (i32-vec-ref ,es (fx+ _so 1))) (_k2 (i32-vec-ref ,es (fx+ _so 2)))
+            (_k3 (i32-vec-ref ,es (fx+ _so 3))) (_k4 (i32-vec-ref ,es (fx+ _so 4))) (_k5 (i32-vec-ref ,es (fx+ _so 5)))
+            ((d6 !f64-vec) (csr-edge-put6-m _d3 _k0 _k1 _k2 _k3 _k4 _k5 (f64- 0.0 ,wc) (f64- 0.0 ,wa) (f64- 0.0 ,wb))))
+       ,body))
+
+  ;; Looks up all 6 off-diagonal CSR slots for a deg-6/7 face and commits cotangent weights into d6.
+  (defmacro put6-deg67-m (dat idx pa0 pb0 pc0 a b c wa wb wc)
+    `(let* ((_ma3 (i32-vec-ref ,idx (fx+ ,pa0 3))) (_k0 (bsearch67-m ,idx ,pa0 _ma3 ,b)) (_k5 (bsearch67-m ,idx ,pa0 _ma3 ,c))
+            (_mb3 (i32-vec-ref ,idx (fx+ ,pb0 3))) (_k1 (bsearch67-m ,idx ,pb0 _mb3 ,a)) (_k2 (bsearch67-m ,idx ,pb0 _mb3 ,c))
+            (_mc3 (i32-vec-ref ,idx (fx+ ,pc0 3))) (_k3 (bsearch67-m ,idx ,pc0 _mc3 ,b)) (_k4 (bsearch67-m ,idx ,pc0 _mc3 ,a)))
+       (csr-edge-put6-m ,dat _k0 _k1 _k2 _k3 _k4 _k5 (f64- 0.0 ,wc) (f64- 0.0 ,wa) (f64- 0.0 ,wb))))
+
+  ;; Zero-call leaf CSR face assembly for ddg-assemble-cached writing directly into mass and dat (zero stats buffer).
+  (def- assemble-faces-cached ((pos f64-vec) (tris i32-vec) (top Topology) (es i32-vec) (ds i32-vec)
+                               (mates i32-vec) (n i64) (h i64) (nt i64)
+                               (mass !f64-vec) (dat !f64-vec) (edge-length f64)) -> (res/Result DdgOperators str)
+    (if (fx>= h nt)
+      (let* ((ne (fx/ (fx+ (i32-vec-len mates) (topology-boundary-count top)) 2)) (mean (f64/ edge-length (f64 ne))))
+        (if (or (not (finite-m mean)) (not (f64> mean 0.0))) (res/Err "ddg: invalid mean edge length")
+          (match (check-cached-md dat mass ds 0 n 0.0)
+            ((res/Err err) (res/Err err))
+            ((res/Ok _)
+             (res/Ok (make-ddgoperators (sp/make-csrmatrix n n (topology-indptr top) (topology-indices top) dat)
+                                        mass (f64-vec-make 0 0.0) (topology-boundary top) ne mean))))))
+      (face-geom-m pos tris h
+        (if (not (and (f64< ns 1e300) (f64> ns 1e-300)))
+          (assemble-face-cold pos tris top es ds 4 n 0 nt (f64-vec-make (f64-vec-len pos) 0.0) (f64-vec-make (f64-vec-len dat) 0.0) 0.0)
+          (face-dots-m
+            (if (not dots-ok)
+              (assemble-face-cold pos tris top es ds 4 n 0 nt (f64-vec-make (f64-vec-len pos) 0.0) (f64-vec-make (f64-vec-len dat) 0.0) 0.0)
+              (let* ((area (f64sqrt ns)) (inv-area (f64/ 1.0 area))
+                     (qa (f64* da inv-area)) (qb (f64* db inv-area)) (qc (f64* dc inv-area)))
+                (mixed-areas3-m area da db dc ab bc ca qa qb qc
+                  (let ((el3 (face-el-m mates h edge-length ab bc ca))
+                        (wa (f64* qa 0.5)) (wb (f64* qb 0.5)) (wc (f64* qc 0.5)))
+                    (cached-commit-m mass dat es ds h a b c ma mb mc0 wa wb wc
+                      (assemble-faces-cached pos tris top es ds mates n (fx+ h 3) nt m3 d6 el3)))))))))))
+
+  ;; Cold tail-call trampoline allocating empty slot vectors outside hot leaf assemble-faces-stiff/curv loops.
+  (def- assemble-face-cold-empty ((pos f64-vec) (tris i32-vec) (top Topology) (flags i64) (n i64) (h i64) (nt i64)
+                                  (stats !f64-vec) (dat !f64-vec) (edge-length f64)) -> (res/Result DdgOperators str)
+    (let ((emp (i32-vec-make 0 0))) (assemble-face-cold pos tris top emp emp flags n h nt stats dat edge-length)))
+
+  ;; Zero-alloc handler for degree < 6 (boundary) or obtuse/steep curvature faces; commits inline and tail-calls directly back.
+  (def- assemble-face-deg-small ((pos f64-vec) (tris i32-vec) (top Topology) (ptr i32-vec) (idx i32-vec) (mates i32-vec)
+                                 (flags i64) (n i64) (h i64) (nt i64) (stats !f64-vec) (dat !f64-vec) (edge-length f64)
+                                 (a i64) (b i64) (c i64) (area f64) (ab f64) (bc f64) (ca f64)
+                                 (da f64) (db f64) (dc f64)) -> (res/Result DdgOperators str)
+    (let* ((ai (fx+ (fx+ a a) a)) (bi (fx+ (fx+ b b) b)) (ci (fx+ (fx+ c c) c))
+           (inv-area (f64/ 1.0 area)) (qa (f64* da inv-area)) (qb (f64* db inv-area)) (qc (f64* dc inv-area)))
+      (mixed-areas3-m area da db dc ab bc ca qa qb qc
+        (let* ((wa (f64* qa 0.5)) (wb (f64* qb 0.5)) (wc (f64* qc 0.5))
+               ((s1 !f64-vec) (add-md3-m stats ai bi ci ma mb mc0 (f64+ wb wc) (f64+ wc wa) (f64+ wa wb)))
+               (el3 (face-el-m mates h edge-length ab bc ca))
+               (pa0 (i32-vec-ref ptr a)) (pa1 (i32-vec-ref ptr (fx+ a 1)))
+               (pb0 (i32-vec-ref ptr b)) (pb1 (i32-vec-ref ptr (fx+ b 1)))
+               (pc0 (i32-vec-ref ptr c)) (pc1 (i32-vec-ref ptr (fx+ c 1)))
+               (k0 (find-slot-le7 idx pa0 pa1 b)) (k1 (find-slot-le7 idx pb0 pb1 a))
+               (k2 (find-slot-le7 idx pb0 pb1 c)) (k3 (find-slot-le7 idx pc0 pc1 b))
+               (k4 (find-slot-le7 idx pc0 pc1 a)) (k5 (find-slot-le7 idx pa0 pa1 c))
+               ((d6 !f64-vec) (csr-edge-put6-m dat k0 k1 k2 k3 k4 k5 (f64- 0.0 wc) (f64- 0.0 wa) (f64- 0.0 wb))))
+          (if (fx= flags 4)
+            (assemble-faces-stiff pos tris top ptr idx mates n (fx+ h 3) nt s1 d6 el3)
+            (let* ((anga (angle-from-cot qa)) (angb (angle-from-cot qb))
+                   (angc0 (f64- (f64- 3.141592653589793 anga) angb))
+                   (angc (if (f64> angc0 0.0) angc0 (angle-from-cot qc)))
+                   (aa (f64+ anga (f64-vec-ref s1 (fx+ ai 1)))) (ab1 (f64+ angb (f64-vec-ref s1 (fx+ bi 1))))
+                   (ac (f64+ angc (f64-vec-ref s1 (fx+ ci 1))))
+                   ((s3 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set s1 (fx+ ai 1) aa) (fx+ bi 1) ab1) (fx+ ci 1) ac)))
+              (assemble-faces-curv pos tris top ptr idx mates n (fx+ h 3) nt s3 d6 el3)))))))
+
+  ;; Compact leaf CSR face assembly for cotangent stiffness + mass (handles acute & obtuse deg-6/7 inline).
   (def- assemble-faces-stiff ((pos f64-vec) (tris i32-vec) (top Topology) (ptr i32-vec) (idx i32-vec) (mates i32-vec)
                               (n i64) (h i64) (nt i64)
                               (stats !f64-vec) (dat !f64-vec) (edge-length f64)) -> (res/Result DdgOperators str)
     (if (fx>= h nt)
-      (finish-operators top stats (i32-vec-make 0 0) n nil t dat edge-length)
-      (let* ((a (i32-vec-ref tris h)) (b (i32-vec-ref tris (fx+ h 1))) (c (i32-vec-ref tris (fx+ h 2)))
-             (ai (fx+ (fx+ a a) a)) (bi (fx+ (fx+ b b) b)) (ci (fx+ (fx+ c c) c))
-             (ax (f64-vec-ref pos ai)) (ay (f64-vec-ref pos (fx+ ai 1))) (az (f64-vec-ref pos (fx+ ai 2)))
-             (bx (f64-vec-ref pos bi)) (by (f64-vec-ref pos (fx+ bi 1))) (bz (f64-vec-ref pos (fx+ bi 2)))
-             (cx (f64-vec-ref pos ci)) (cy (f64-vec-ref pos (fx+ ci 1))) (cz (f64-vec-ref pos (fx+ ci 2)))
-             (ux (f64- bx ax)) (uy (f64- by ay)) (uz (f64- bz az))
-             (vx (f64- cx ax)) (vy (f64- cy ay)) (vz (f64- cz az))
-             (wx (f64- cx bx)) (wy (f64- cy by)) (wz (f64- cz bz))
-             (nx (f64- (f64* uy vz) (f64* uz vy)))
-             (ny (f64- (f64* uz vx) (f64* ux vz)))
-             (nz (f64- (f64* ux vy) (f64* uy vx)))
-             (ns (f64+ (f64+ (f64* nx nx) (f64* ny ny)) (f64* nz nz))))
+      (finish-operators top stats n nil t dat edge-length)
+      (face-geom-m pos tris h
         (if (not (and (f64< ns 1e300) (f64> ns 1e-300)))
-          (let ((emp (i32-vec-make 0 0)))
-            (assemble-face-cold pos tris top emp emp 4 n h nt stats dat edge-length))
-          (let* ((area (f64sqrt ns)) (inv-area (f64/ 1.0 area))
-                 (ab (dot3-m ux uy uz ux uy uz)) (bc (dot3-m wx wy wz wx wy wz)) (ca (dot3-m vx vy vz vx vy vz))
-                 (da (dot3-m ux uy uz vx vy vz)) (db (f64- 0.0 (dot3-m ux uy uz wx wy wz))) (dc (dot3-m vx vy vz wx wy wz))
-                 (pa0 (i32-vec-ref ptr a)) (pa1 (i32-vec-ref ptr (fx+ a 1)))
-                 (pb0 (i32-vec-ref ptr b)) (pb1 (i32-vec-ref ptr (fx+ b 1)))
-                 (pc0 (i32-vec-ref ptr c)) (pc1 (i32-vec-ref ptr (fx+ c 1)))
-                 (k0 (find-slot7-m idx pa0 pa1 b)) (k1 (find-slot7-m idx pb0 pb1 a))
-                 (k2 (find-slot7-m idx pb0 pb1 c)) (k3 (find-slot7-m idx pc0 pc1 b))
-                 (k4 (find-slot7-m idx pc0 pc1 a)) (k5 (find-slot7-m idx pa0 pa1 c)))
-            (if (or (fx< k0 0) (fx< k1 0) (fx< k2 0) (fx< k3 0) (fx< k4 0) (fx< k5 0)
-                    (not (and (f64> ab 1.0e-305) (f64< ab 1.0e305) (f64> bc 1.0e-305) (f64< bc 1.0e305)
-                              (f64> ca 1.0e-305) (f64< ca 1.0e305) (finite-m da) (finite-m db) (finite-m dc))))
-              (let ((emp (i32-vec-make 0 0)))
-                (assemble-face-cold pos tris top emp emp 4 n h nt stats dat edge-length))
-              (let* ((qa (f64* da inv-area)) (qb (f64* db inv-area)) (qc (f64* dc inv-area))
-                     (ma (mixed-area-m area da db dc ab ca qc qb))
-                     (mb (mixed-area-m area db dc da bc ab qa qc))
-                     (mc (mixed-area-m area dc da db ca bc qb qa))
-                     (m0 (i32-vec-ref mates h)) (m1 (i32-vec-ref mates (fx+ h 1))) (m2 (i32-vec-ref mates (fx+ h 2)))
-                     (f0 (or (fx< m0 0) (fx> (fxshr m0 2) h)))
-                     (f1 (or (fx< m1 0) (fx> (fxshr m1 2) (fx+ h 1))))
-                     (f2 (or (fx< m2 0) (fx> (fxshr m2 2) (fx+ h 2))))
-                     (wa (f64* qa 0.5)) (wb (f64* qb 0.5)) (wc (f64* qc 0.5))
-                     ((s3 !f64-vec) (add-md3-m stats ai bi ci ma mb mc (f64+ wb wc) (f64+ wc wa) (f64+ wa wb)))
-                     (nw0 (f64- 0.0 wc)) (nw1 (f64- 0.0 wa)) (nw2 (f64- 0.0 wb))
-                     ((d6 !f64-vec) (csr-edge-put6-m dat k0 k1 k2 k3 k4 k5 nw0 nw1 nw2 f0 f1 f2))
-                     (el1 (if f0 (f64+ edge-length (f64sqrt ab)) edge-length))
-                     (el2 (if f1 (f64+ el1 (f64sqrt bc)) el1))
-                     (el3 (if f2 (f64+ el2 (f64sqrt ca)) el2)))
-                (assemble-faces-stiff pos tris top ptr idx mates n (fx+ h 3) nt s3 d6 el3))))))))
+          (assemble-face-cold-empty pos tris top 4 n h nt stats dat edge-length)
+          (face-dots-m
+            (let* ((area (f64sqrt ns))
+                   (pa0 (i32-vec-ref ptr a)) (da0 (fx- (i32-vec-ref ptr (fx+ a 1)) pa0))
+                   (pb0 (i32-vec-ref ptr b)) (db0 (fx- (i32-vec-ref ptr (fx+ b 1)) pb0))
+                   (pc0 (i32-vec-ref ptr c)) (dc0 (fx- (i32-vec-ref ptr (fx+ c 1)) pc0)))
+              (cond
+                ((or (fx> da0 7) (fx> db0 7) (fx> dc0 7) (not dots-ok))
+                 (assemble-face-cold-empty pos tris top 4 n h nt stats dat edge-length))
+                ((or (fx< da0 6) (fx< db0 6) (fx< dc0 6))
+                 (assemble-face-deg-small pos tris top ptr idx mates 4 n h nt stats dat edge-length a b c area ab bc ca da db dc))
+                (t
+                 (let* ((inv-area (f64/ 1.0 area)) (qa (f64* da inv-area)) (qb (f64* db inv-area)) (qc (f64* dc inv-area)))
+                   (mixed-areas3-m area da db dc ab bc ca qa qb qc
+                     (let* ((el3 (face-el-m mates h edge-length ab bc ca))
+                            (wa (f64* qa 0.5)) (wb (f64* qb 0.5)) (wc (f64* qc 0.5))
+                            ((s3 !f64-vec) (add-md3-m stats ai bi ci ma mb mc0 (f64+ wb wc) (f64+ wc wa) (f64+ wa wb)))
+                            ((d6 !f64-vec) (put6-deg67-m dat idx pa0 pb0 pc0 a b c wa wb wc)))
+                       (assemble-faces-stiff pos tris top ptr idx mates n (fx+ h 3) nt s3 d6 el3))))))))))))
 
-  ;; Zero-call leaf CSR face assembly for cotangent curvatures: writes dat/md first so zero edge/slot values are live
-  ;; across inline atan-pos-m, keeping loop-pwf active on both stats and dat across all faces.
+  ;; Cold tail-call continuation when pi - anga - angb <= 0 in assemble-faces-curv (keeps hot loop 100% call-free leaf).
+  (def- commit-angc-cold ((pos f64-vec) (tris i32-vec) (top Topology) (ptr i32-vec) (idx i32-vec) (mates i32-vec)
+                          (n i64) (h i64) (nt i64) (stats !f64-vec) (dat !f64-vec) (el3 f64)
+                          (ai i64) (bi i64) (ci i64) (anga f64) (angb f64) (qc f64)) -> (res/Result DdgOperators str)
+    (let (((s1 !f64-vec) (add-f64-3! stats 0 (fx+ ai 1) anga (fx+ bi 1) angb (fx+ ci 1) (angle-from-cot qc))))
+      (assemble-faces-curv pos tris top ptr idx mates n (fx+ h 3) nt s1 dat el3)))
+
+  ;; Zero-call true-leaf CSR face assembly for acute deg-6/7 cotangent curvatures: commits md/dat/el FIRST so only
+  ;; (qa, qb, qc, el3) stay live across atan-pos-lt118-m (zero obtuse branches, zero negative-cot branches).
   (def- assemble-faces-curv ((pos f64-vec) (tris i32-vec) (top Topology) (ptr i32-vec) (idx i32-vec) (mates i32-vec)
                              (n i64) (h i64) (nt i64)
                              (stats !f64-vec) (dat !f64-vec) (edge-length f64)) -> (res/Result DdgOperators str)
     (if (fx>= h nt)
-      (finish-operators top stats (i32-vec-make 0 0) n t t dat edge-length)
-      (let* ((a (i32-vec-ref tris h)) (b (i32-vec-ref tris (fx+ h 1))) (c (i32-vec-ref tris (fx+ h 2)))
-             (ai (fx+ (fx+ a a) a)) (bi (fx+ (fx+ b b) b)) (ci (fx+ (fx+ c c) c))
-             (ax (f64-vec-ref pos ai)) (ay (f64-vec-ref pos (fx+ ai 1))) (az (f64-vec-ref pos (fx+ ai 2)))
-             (bx (f64-vec-ref pos bi)) (by (f64-vec-ref pos (fx+ bi 1))) (bz (f64-vec-ref pos (fx+ bi 2)))
-             (cx (f64-vec-ref pos ci)) (cy (f64-vec-ref pos (fx+ ci 1))) (cz (f64-vec-ref pos (fx+ ci 2)))
-             (ux (f64- bx ax)) (uy (f64- by ay)) (uz (f64- bz az))
-             (vx (f64- cx ax)) (vy (f64- cy ay)) (vz (f64- cz az))
-             (wx (f64- cx bx)) (wy (f64- cy by)) (wz (f64- cz bz))
-             (nx (f64- (f64* uy vz) (f64* uz vy)))
-             (ny (f64- (f64* uz vx) (f64* ux vz)))
-             (nz (f64- (f64* ux vy) (f64* uy vx)))
-             (ns (f64+ (f64+ (f64* nx nx) (f64* ny ny)) (f64* nz nz))))
+      (finish-operators top stats n t t dat edge-length)
+      (face-geom-m pos tris h
         (if (not (and (f64< ns 1e300) (f64> ns 1e-300)))
-          (let ((emp (i32-vec-make 0 0)))
-            (assemble-face-cold pos tris top emp emp 6 n h nt stats dat edge-length))
-          (let* ((area (f64sqrt ns))
-                 (ab (dot3-m ux uy uz ux uy uz)) (bc (dot3-m wx wy wz wx wy wz)) (ca (dot3-m vx vy vz vx vy vz))
-                 (da (dot3-m ux uy uz vx vy vz)) (db (f64- 0.0 (dot3-m ux uy uz wx wy wz))) (dc (dot3-m vx vy vz wx wy wz))
-                 (pa0 (i32-vec-ref ptr a)) (pa1 (i32-vec-ref ptr (fx+ a 1)))
-                 (pb0 (i32-vec-ref ptr b)) (pb1 (i32-vec-ref ptr (fx+ b 1)))
-                 (pc0 (i32-vec-ref ptr c)) (pc1 (i32-vec-ref ptr (fx+ c 1)))
-                 (k0 (find-slot7-m idx pa0 pa1 b)) (k1 (find-slot7-m idx pb0 pb1 a))
-                 (k2 (find-slot7-m idx pb0 pb1 c)) (k3 (find-slot7-m idx pc0 pc1 b))
-                 (k4 (find-slot7-m idx pc0 pc1 a)) (k5 (find-slot7-m idx pa0 pa1 c)))
-            (if (or (fx< k0 0) (fx< k1 0) (fx< k2 0) (fx< k3 0) (fx< k4 0) (fx< k5 0)
-                    (not (and (f64> ab 1.0e-305) (f64< ab 1.0e305) (f64> bc 1.0e-305) (f64< bc 1.0e305)
-                              (f64> ca 1.0e-305) (f64< ca 1.0e305) (finite-m da) (finite-m db) (finite-m dc))))
-              (let ((emp (i32-vec-make 0 0)))
-                (assemble-face-cold pos tris top emp emp 6 n h nt stats dat edge-length))
-              (let* ((inv-area (f64/ 1.0 area))
-                     (qa (f64* da inv-area)) (qb (f64* db inv-area)) (qc (f64* dc inv-area))
-                     (ma (mixed-area-m area da db dc ab ca qc qb))
-                     (mb (mixed-area-m area db dc da bc ab qa qc))
-                     (mc (mixed-area-m area dc da db ca bc qb qa))
-                     (m0 (i32-vec-ref mates h)) (m1 (i32-vec-ref mates (fx+ h 1))) (m2 (i32-vec-ref mates (fx+ h 2)))
-                     (f0 (or (fx< m0 0) (fx> (fxshr m0 2) h)))
-                     (f1 (or (fx< m1 0) (fx> (fxshr m1 2) (fx+ h 1))))
-                     (f2 (or (fx< m2 0) (fx> (fxshr m2 2) (fx+ h 2))))
-                     (wa (f64* qa 0.5)) (wb (f64* qb 0.5)) (wc (f64* qc 0.5))
-                     (nw0 (f64- 0.0 wc)) (nw1 (f64- 0.0 wa)) (nw2 (f64- 0.0 wb))
-                     ((d6 !f64-vec) (csr-edge-put6-m dat k0 k1 k2 k3 k4 k5 nw0 nw1 nw2 f0 f1 f2))
-                     (el1 (if f0 (f64+ edge-length (f64sqrt ab)) edge-length))
-                     (el2 (if f1 (f64+ el1 (f64sqrt bc)) el1))
-                     (el3 (if f2 (f64+ el2 (f64sqrt ca)) el2))
-                     (anga (angle-from-cot-m qa))
-                     (angb (angle-from-cot-m qb))
-                     (angc0 (f64- (f64- 3.141592653589793 anga) angb))
-                     (angc (if (f64> angc0 0.0) angc0 (angle-from-cot qc)))
-                     ((s3 !f64-vec) (add-corner3-m stats ai bi ci ma mb mc anga angb angc (f64+ wb wc) (f64+ wc wa) (f64+ wa wb))))
-                (assemble-faces-curv pos tris top ptr idx mates n (fx+ h 3) nt s3 d6 el3))))))))
+          (assemble-face-cold-empty pos tris top 6 n h nt stats dat edge-length)
+          (face-dots-m
+            (let* ((area (f64sqrt ns))
+                   (pa0 (i32-vec-ref ptr a)) (da0 (fx- (i32-vec-ref ptr (fx+ a 1)) pa0))
+                   (pb0 (i32-vec-ref ptr b)) (db0 (fx- (i32-vec-ref ptr (fx+ b 1)) pb0))
+                   (pc0 (i32-vec-ref ptr c)) (dc0 (fx- (i32-vec-ref ptr (fx+ c 1)) pc0)))
+              (cond
+                ((or (fx> da0 7) (fx> db0 7) (fx> dc0 7) (not dots-ok))
+                 (assemble-face-cold-empty pos tris top 6 n h nt stats dat edge-length))
+                ((or (fx< da0 6) (fx< db0 6) (fx< dc0 6) (f64< da 0.0) (f64< db 0.0) (f64< dc 0.0))
+                 (assemble-face-deg-small pos tris top ptr idx mates 6 n h nt stats dat edge-length a b c area ab bc ca da db dc))
+                (t
+                 (let* ((inv-area (f64/ 1.0 area)) (qa (f64* da inv-area)) (qb (f64* db inv-area)) (qc (f64* dc inv-area)))
+                   (if (or (not (f64< qa 1.1875)) (not (f64< qb 1.1875)))
+                     (assemble-face-deg-small pos tris top ptr idx mates 6 n h nt stats dat edge-length a b c area ab bc ca da db dc)
+                     (let* ((ta (f64* (f64* bc 0.125) qa)) (tb (f64* (f64* ca 0.125) qb)) (tc (f64* (f64* ab 0.125) qc))
+                            (wa (f64* qa 0.5)) (wb (f64* qb 0.5)) (wc (f64* qc 0.5))
+                            ((s1 !f64-vec) (add-md3-m stats ai bi ci (f64+ tc tb) (f64+ ta tc) (f64+ tb ta)
+                                                      (f64+ wb wc) (f64+ wc wa) (f64+ wa wb)))
+                            (el3 (face-el-m mates h edge-length ab bc ca))
+                            ((d6 !f64-vec) (put6-deg67-m dat idx pa0 pb0 pc0 a b c wa wb wc))
+                            (anga (f64- 1.5707963267948966 (atan-pos-lt118-m qa)))
+                            (angb (f64- 1.5707963267948966 (atan-pos-lt118-m qb)))
+                            (angc0 (f64- (f64- 3.141592653589793 anga) angb)))
+                       (if (not (f64> angc0 0.0))
+                         (commit-angc-cold pos tris top ptr idx mates n h nt s1 d6 el3 ai bi ci anga angb qc)
+                         (let* ((aa (f64+ anga (f64-vec-ref s1 (fx+ ai 1)))) (ab1 (f64+ angb (f64-vec-ref s1 (fx+ bi 1))))
+                                (ac (f64+ angc0 (f64-vec-ref s1 (fx+ ci 1))))
+                                ((s3 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set s1 (fx+ ai 1) aa) (fx+ bi 1) ab1) (fx+ ci 1) ac)))
+                           (assemble-faces-curv pos tris top ptr idx mates n (fx+ h 3) nt s3 d6 el3))))))))))))))
 
-  ;; General CSR face assembly loop for uniform or UV assembly and cold-path re-entry; flags: 1=uniform 2=angle 4=mass.
+  ;; Dispatches specialized CSR face assembly loops or assemble-face-cold for uniform/UV/cold re-entry.
   (def- assemble-faces ((pos f64-vec) (tris i32-vec) (top Topology) (edge-slots i32-vec) (diag-slots i32-vec)
                         (flags i64) (n i64) (h i64) (nt i64)
                         (stats !f64-vec) (dat !f64-vec) (edge-length f64)) -> (res/Result DdgOperators str)
     (cond
       ((fx>= h nt)
-       (finish-operators top stats diag-slots n (not (fx= (fxand flags 2) 0)) (not (fx= (fxand flags 4) 0)) dat edge-length))
-      ((and (fx= flags 4) (fx> (i32-vec-len edge-slots) 0))
-       (assemble-faces-cached pos tris top edge-slots diag-slots (topology-mates top) n h nt stats dat edge-length))
-      ((fx= flags 4)
+       (finish-operators top stats n (not (fx= (fxand flags 2) 0)) (not (fx= (fxand flags 4) 0)) dat edge-length))
+      ((and (fx= flags 4) (fx= (i32-vec-len edge-slots) 0))
        (assemble-faces-stiff pos tris top (topology-indptr top) (topology-indices top) (topology-mates top) n h nt stats dat edge-length))
       ((fx= flags 6)
        (assemble-faces-curv pos tris top (topology-indptr top) (topology-indices top) (topology-mates top) n h nt stats dat edge-length))
-      (t
-       (let* ((a (i32-vec-ref tris h)) (b (i32-vec-ref tris (fx+ h 1))) (c (i32-vec-ref tris (fx+ h 2)))
-              (ai (fx* a 3)) (bi (fx* b 3)) (ci (fx* c 3))
-              (ax (f64-vec-ref pos ai)) (ay (f64-vec-ref pos (fx+ ai 1))) (az (f64-vec-ref pos (fx+ ai 2)))
-              (bx (f64-vec-ref pos bi)) (by (f64-vec-ref pos (fx+ bi 1))) (bz (f64-vec-ref pos (fx+ bi 2)))
-              (cx (f64-vec-ref pos ci)) (cy (f64-vec-ref pos (fx+ ci 1))) (cz (f64-vec-ref pos (fx+ ci 2)))
-              (ux (f64- bx ax)) (uy (f64- by ay)) (uz (f64- bz az))
-              (vx (f64- cx ax)) (vy (f64- cy ay)) (vz (f64- cz az))
-              (wx (f64- cx bx)) (wy (f64- cy by)) (wz (f64- cz bz))
-              (nx (f64- (f64* uy vz) (f64* uz vy)))
-              (ny (f64- (f64* uz vx) (f64* ux vz)))
-              (nz (f64- (f64* ux vy) (f64* uy vx)))
-              (ns (f64+ (f64+ (f64* nx nx) (f64* ny ny)) (f64* nz nz))))
-         (if (not (and (f64< ns 1e300) (f64> ns 1e-300)))
-           (assemble-face-cold pos tris top edge-slots diag-slots flags n h nt stats dat edge-length)
-           (let* ((area (f64sqrt ns))
-                  (ab (dot3-m ux uy uz ux uy uz)) (bc (dot3-m wx wy wz wx wy wz)) (ca (dot3-m vx vy vz vx vy vz))
-                  (da (dot3-m ux uy uz vx vy vz)) (db (f64- 0.0 (dot3-m ux uy uz wx wy wz))) (dc (dot3-m vx vy vz wx wy wz))
-                  (cached (fx> (i32-vec-len edge-slots) 0))
-                  (ptr (topology-indptr top)) (idx (topology-indices top)) (so (fx* h 2))
-                  (pa0 (i32-vec-ref ptr a)) (pa1 (i32-vec-ref ptr (fx+ a 1)))
-                  (pb0 (i32-vec-ref ptr b)) (pb1 (i32-vec-ref ptr (fx+ b 1)))
-                  (pc0 (i32-vec-ref ptr c)) (pc1 (i32-vec-ref ptr (fx+ c 1)))
-                  (k0 (if cached (i32-vec-ref edge-slots so) (find-slot7-m idx pa0 pa1 b)))
-                  (k1 (if cached (i32-vec-ref edge-slots (fx+ so 1)) (find-slot7-m idx pb0 pb1 a)))
-                  (k2 (if cached (i32-vec-ref edge-slots (fx+ so 2)) (find-slot7-m idx pb0 pb1 c)))
-                  (k3 (if cached (i32-vec-ref edge-slots (fx+ so 3)) (find-slot7-m idx pc0 pc1 b)))
-                  (k4 (if cached (i32-vec-ref edge-slots (fx+ so 4)) (find-slot7-m idx pc0 pc1 a)))
-                  (k5 (if cached (i32-vec-ref edge-slots (fx+ so 5)) (find-slot7-m idx pa0 pa1 c))))
-             (if (or (fx< k0 0) (fx< k1 0) (fx< k2 0) (fx< k3 0) (fx< k4 0) (fx< k5 0)
-                     (not (and (f64> ab 1.0e-305) (f64< ab 1.0e305) (f64> bc 1.0e-305) (f64< bc 1.0e305)
-                               (f64> ca 1.0e-305) (f64< ca 1.0e305) (finite-m da) (finite-m db) (finite-m dc))))
-               (assemble-face-cold pos tris top edge-slots diag-slots flags n h nt stats dat edge-length)
-               (let* ((uniform (not (fx= (fxand flags 1) 0))) (want-angle (not (fx= (fxand flags 2) 0)))
-                      (qa (f64/ da area)) (qb (f64/ db area)) (qc (f64/ dc area))
-                      (ma (mixed-area-m area da db dc ab ca qc qb))
-                      (mb (mixed-area-m area db dc da bc ab qa qc))
-                      (mc (mixed-area-m area dc da db ca bc qb qa))
-                      (mates (topology-mates top))
-                      (m0 (i32-vec-ref mates h)) (m1 (i32-vec-ref mates (fx+ h 1))) (m2 (i32-vec-ref mates (fx+ h 2)))
-                      (f0 (or (fx< m0 0) (fx> (fxshr m0 2) h)))
-                      (f1 (or (fx< m1 0) (fx> (fxshr m1 2) (fx+ h 1))))
-                      (f2 (or (fx< m2 0) (fx> (fxshr m2 2) (fx+ h 2))))
-                      (wa (if uniform (if (fx< m1 0) 1.0 0.5) (f64* qa 0.5)))
-                      (wb (if uniform (if (fx< m2 0) 1.0 0.5) (f64* qb 0.5)))
-                      (wc (if uniform (if (fx< m0 0) 1.0 0.5) (f64* qc 0.5)))
-                      ((s1 !f64-vec) (add-corner-m stats ai ma (if want-angle (corner-angle-fast area da) 0.0) (f64+ wb wc)))
-                      ((s2 !f64-vec) (add-corner-m s1 bi mb (if want-angle (corner-angle-fast area db) 0.0) (f64+ wc wa)))
-                      ((s3 !f64-vec) (add-corner-m s2 ci mc (if want-angle (corner-angle-fast area dc) 0.0) (f64+ wa wb)))
-                      (nw0 (f64- 0.0 wc)) (nw1 (f64- 0.0 wa)) (nw2 (f64- 0.0 wb))
-                      ((d1 !f64-vec) (csr-edge-put-m dat k0 nw0 f0)) ((d2 !f64-vec) (csr-edge-put-m d1 k1 nw0 f0))
-                      ((d3 !f64-vec) (csr-edge-put-m d2 k2 nw1 f1)) ((d4 !f64-vec) (csr-edge-put-m d3 k3 nw1 f1))
-                      ((d5 !f64-vec) (csr-edge-put-m d4 k4 nw2 f2)) ((d6 !f64-vec) (csr-edge-put-m d5 k5 nw2 f2))
-                      (el1 (if f0 (f64+ edge-length (f64sqrt ab)) edge-length))
-                      (el2 (if f1 (f64+ el1 (f64sqrt bc)) el1))
-                      (el3 (if f2 (f64+ el2 (f64sqrt ca)) el2)))
-                 (assemble-faces pos tris top edge-slots diag-slots flags n (fx+ h 3) nt s3 d6 el3)))))))))
+      (t (assemble-face-cold pos tris top edge-slots diag-slots flags n h nt stats dat edge-length))))
 
   ;; Shares topology and allocation validation between sparse assembly and matrix-free FEM integration.
   (def- checked-topology ((m mesh/Mesh) (lim DdgLimits)) -> (res/Result Topology str)
@@ -979,52 +922,57 @@
         ((or (> n (ddglimits-max-vertices lim)) (> nf (ddglimits-max-faces lim)) (fx> entries 33554432))
          (res/Err "ddg: mesh exceeds limits"))
         ((not (finite-vec? p)) (res/Err "ddg: non-finite position"))
-        ((not (indices-valid? tris n 0 nt)) (res/Err "ddg: invalid triangle indices"))
+        ((not (indices-valid? tris (fx- n 1) 0 nt)) (res/Err "ddg: invalid triangle indices"))
         (t (topology tris n)))))
 
-  ;; Precomputes per-face off-diagonal CSR data slot indices once for multi-step flows.
-  (def- fill-edge-slots ((tris i32-vec) (ptr i32-vec) (idx i32-vec) (h i64) (nt i64) (out !i32-vec)) -> i32-vec
+  ;; Precomputes per-face off-diagonal CSR data slot indices once for multi-step flows (uses non-inlined find-slot).
+  (def- fill-edge-slots ((out !i32-vec) (tris i32-vec) (ptr i32-vec) (idx i32-vec) (h i64) (nt i64)) -> i32-vec
     (if (fx>= h nt) out
       (let* ((a (i32-vec-ref tris h)) (b (i32-vec-ref tris (fx+ h 1))) (c (i32-vec-ref tris (fx+ h 2)))
-             (so (fx* h 2))
+             (so (fx+ h h))
              (pa0 (i32-vec-ref ptr a)) (pa1 (i32-vec-ref ptr (fx+ a 1)))
              (pb0 (i32-vec-ref ptr b)) (pb1 (i32-vec-ref ptr (fx+ b 1)))
              (pc0 (i32-vec-ref ptr c)) (pc1 (i32-vec-ref ptr (fx+ c 1)))
-             ((o1 !i32-vec) (i32-vec-set out so (find-slot idx pa0 pa1 b)))
-             ((o2 !i32-vec) (i32-vec-set o1 (fx+ so 1) (find-slot idx pb0 pb1 a)))
-             ((o3 !i32-vec) (i32-vec-set o2 (fx+ so 2) (find-slot idx pb0 pb1 c)))
-             ((o4 !i32-vec) (i32-vec-set o3 (fx+ so 3) (find-slot idx pc0 pc1 b)))
-             ((o5 !i32-vec) (i32-vec-set o4 (fx+ so 4) (find-slot idx pc0 pc1 a)))
-             ((o6 !i32-vec) (i32-vec-set o5 (fx+ so 5) (find-slot idx pa0 pa1 c))))
-        (fill-edge-slots tris ptr idx (fx+ h 3) nt o6))))
+             (k0 (find-slot idx pa0 pa1 b)) (k1 (find-slot idx pb0 pb1 a))
+             (k2 (find-slot idx pb0 pb1 c)) (k3 (find-slot idx pc0 pc1 b))
+             (k4 (find-slot idx pc0 pc1 a)) (k5 (find-slot idx pa0 pa1 c))
+             ((o1 !i32-vec) (i32-vec-set (i32-vec-set out so k0) (fx+ so 1) k1))
+             ((o2 !i32-vec) (i32-vec-set (i32-vec-set o1 (fx+ so 2) k2) (fx+ so 3) k3)))
+        (fill-edge-slots (i32-vec-set (i32-vec-set o2 (fx+ so 4) k4) (fx+ so 5) k5) tris ptr idx (fx+ h 3) nt))))
 
-  ;; Precomputes per-vertex diagonal CSR data slot indices once for multi-step flows.
-  (def- fill-diag-slots ((ptr i32-vec) (idx i32-vec) (i i64) (n i64) (out !i32-vec)) -> i32-vec
+  ;; Precomputes per-vertex diagonal CSR data slot indices once for multi-step flows (branchless for deg 6..7).
+  (def- fill-diag-slots ((out !i32-vec) (ptr i32-vec) (idx i32-vec) (i i64) (n i64)) -> i32-vec
     (if (fx>= i n) out
-      (fill-diag-slots ptr idx (fx+ i 1) n
-                       (i32-vec-set out i (find-slot idx (i32-vec-ref ptr i) (i32-vec-ref ptr (fx+ i 1)) i)))))
+      (let* ((lo (i32-vec-ref ptr i)) (hi (i32-vec-ref ptr (fx+ i 1)))
+             (ds0 (find-one7-m idx lo hi i))
+             (ds (if (fx>= ds0 0) ds0 (find-slot idx lo hi i))))
+        (fill-diag-slots (i32-vec-set out i ds) ptr idx (fx+ i 1) n))))
 
-  ;; Builds a reusable topology and CSR slot cache for multi-step flows over fixed triangle connectivity.
+  ;; Builds a reusable topology, CSR slot, and degree-run cache for multi-step flows over fixed triangle connectivity.
   (def ddg-build-cache ((m mesh/Mesh) (lim DdgLimits)) -> (res/Result DdgMeshCache str)
     (match (checked-topology m lim)
       ((res/Err err) (res/Err err))
       ((res/Ok top)
        (let* ((tr (mesh/mesh-tris m)) (nt (i32-vec-len tr)) (n (fx/ (f64-vec-len (mesh/mesh-positions m)) 3))
               (ptr (topology-indptr top)) (idx (topology-indices top))
-              (es (fill-edge-slots tr ptr idx 0 nt (i32-vec-make (fx* nt 2) 0)))
-              (ds (fill-diag-slots ptr idx 0 n (i32-vec-make n 0))))
-         (res/Ok (make-ddgmeshcache top es ds tr n))))))
+              (es (fill-edge-slots (i32-vec-make (fx* nt 2) 0) tr ptr idx 0 nt))
+              (ds (fill-diag-slots (i32-vec-make n 0) ptr idx 0 n))
+              (runs (build-deg-runs ptr n)))
+         (res/Ok (make-ddgmeshcache top es ds runs tr n))))))
 
   ;; Reassembles cotangent operators for updated vertex positions after verifying cache connectivity parity.
   (def ddg-assemble-cached ((m mesh/Mesh) (cache DdgMeshCache)) -> (res/Result DdgOperators str)
     (let* ((p (mesh/mesh-positions m)) (tr (mesh/mesh-tris m)) (np (f64-vec-len p)) (nt (i32-vec-len tr))
-           (n (ddgmeshcache-n cache)) (top (ddgmeshcache-top cache)) (nnz (i32-vec-len (topology-indices top))))
+           (n (ddgmeshcache-n cache)) (top (ddgmeshcache-top cache)) (nnz (i32-vec-len (topology-indices top)))
+           (es (ddgmeshcache-edge-slots cache)) (ds (ddgmeshcache-diag-slots cache)))
       (cond
-        ((not (and (fx= np (fx* 3 n)) (or (eq tr (ddgmeshcache-tris cache)) (equal tr (ddgmeshcache-tris cache)))))
+        ((not (and (fx> n 0) (fx> nt 0) (fx= np (fx* 3 n)) (fx= (fxmod nt 3) 0)
+                   (fx= (i32-vec-len es) (fx* 2 nt)) (fx= (i32-vec-len ds) n)
+                   (or (eq tr (ddgmeshcache-tris cache)) (equal tr (ddgmeshcache-tris cache)))))
          (res/Err "ddg: mesh topology does not match cache"))
         ((not (finite-vec? p)) (res/Err "ddg: non-finite position"))
-        (t (assemble-faces p tr top (ddgmeshcache-edge-slots cache) (ddgmeshcache-diag-slots cache)
-                           4 n 0 nt (f64-vec-make np 0.0) (f64-vec-make nnz 0.0) 0.0)))))
+        (t (assemble-faces-cached p tr top es ds (topology-mates top) n 0 nt
+                                  (f64-vec-make n 0.0) (f64-vec-make nnz 0.0) 0.0)))))
 
   ;; Allocates the sparse assembly workspace directly in CSR layout after validating the input surface.
   (def- build-operators ((m mesh/Mesh) (lim DdgLimits) (uniform bool) (want-angle bool) (want-mass bool))
@@ -1134,107 +1082,95 @@
           (f64+ y (f64* a (f64- (f64-vec-ref p (fx+ co 1)) py)))
           (f64+ z (f64* a (f64- (f64-vec-ref p (fx+ co 2)) pz)))))))
 
+  ;; Stores validated curvature lanes for vertex i and tail-calls curvature-rows.
+  (defmacro curv-store-m (ops ptr col val m kf p i n end o h hx hy hz a b mean normal k1 k2)
+    `(curvature-rows ,ops ,ptr ,col ,val ,m ,kf ,p (fx+ ,i 1) ,n ,end (f64-vec-set ,mean ,i ,h)
+                     (f64-vec-set (f64-vec-set (f64-vec-set ,normal ,o ,hx) (fx+ ,o 1) ,hy) (fx+ ,o 2) ,hz)
+                     (f64-vec-set ,k1 ,i ,a) (f64-vec-set ,k2 ,i ,b)))
+
   ;; Cold fallback for curvature-rows on non-6/7-degree rows or extreme curvature scales; tail-calls back.
-  (def- curvature-row-cold ((ops DdgOperators) (cc CurvCtx) (i i64) (n i64) (end i64)
-                            (hx f64) (hy f64) (hz f64) (h f64) (kg f64)
+  (def- curvature-row-cold ((ops DdgOperators) (ptr i32-vec) (col i32-vec) (val f64-vec) (m f64-vec) (kf f64-vec) (p f64-vec)
+                            (i i64) (n i64) (end i64) (hx f64) (hy f64) (hz f64) (h f64) (kg f64)
                             (mean !f64-vec) (normal !f64-vec) (k1 !f64-vec) (k2 !f64-vec)) -> (res/Result DdgCurvature str)
     (bind (a b) (principal-curvatures-cold h kg)
       (if (not (and (finite-m hx) (finite-m hy) (finite-m hz) (finite-m a) (finite-m b) (finite-m kg)))
         (res/Err "ddg: non-finite curvature")
-        (let* ((o (fx+ (fx+ i i) i))
-               ((mn1 !f64-vec) (f64-vec-set mean i h))
-               ((nr1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set normal o hx) (fx+ o 1) hy) (fx+ o 2) hz))
-               ((ka1 !f64-vec) (f64-vec-set k1 i a))
-               ((kb1 !f64-vec) (f64-vec-set k2 i b)))
-          (curvature-rows ops cc (fx+ i 1) n end mn1 nr1 ka1 kb1)))))
+        (curv-store-m ops ptr col val m kf p i n end (fx+ (fx+ i i) i) h hx hy hz a b mean normal k1 k2))))
 
-  ;; Handles one non-6/7-degree vertex in curvature-rows without bloating the hot leaf loop.
-  (def- curvature-row-irregular ((ops DdgOperators) (cc CurvCtx) (i i64) (n i64) (k i64) (end i64)
+  ;; Accumulates 6 CSR neighbor displacements into (x5 y5 z5) in exact pairwise order with minimal live XMMs.
+  (defmacro curv-sum6-m (col val p k px py pz body)
+    `(let* ((_u0 (i32-vec-ref ,col ,k)) (_c0 (fx+ (fx+ _u0 _u0) _u0)) (_a0 (f64-vec-ref ,val ,k))
+            (_u1 (i32-vec-ref ,col (fx+ ,k 1))) (_c1 (fx+ (fx+ _u1 _u1) _u1)) (_a1 (f64-vec-ref ,val (fx+ ,k 1)))
+            (_x01 (f64+ (f64* _a0 (f64- (f64-vec-ref ,p _c0) ,px)) (f64* _a1 (f64- (f64-vec-ref ,p _c1) ,px))))
+            (_y01 (f64+ (f64* _a0 (f64- (f64-vec-ref ,p (fx+ _c0 1)) ,py)) (f64* _a1 (f64- (f64-vec-ref ,p (fx+ _c1 1)) ,py))))
+            (_z01 (f64+ (f64* _a0 (f64- (f64-vec-ref ,p (fx+ _c0 2)) ,pz)) (f64* _a1 (f64- (f64-vec-ref ,p (fx+ _c1 2)) ,pz))))
+            (_u2 (i32-vec-ref ,col (fx+ ,k 2))) (_c2 (fx+ (fx+ _u2 _u2) _u2)) (_a2 (f64-vec-ref ,val (fx+ ,k 2)))
+            (_u3 (i32-vec-ref ,col (fx+ ,k 3))) (_c3 (fx+ (fx+ _u3 _u3) _u3)) (_a3 (f64-vec-ref ,val (fx+ ,k 3)))
+            (_x03 (f64+ _x01 (f64+ (f64* _a2 (f64- (f64-vec-ref ,p _c2) ,px)) (f64* _a3 (f64- (f64-vec-ref ,p _c3) ,px)))))
+            (_y03 (f64+ _y01 (f64+ (f64* _a2 (f64- (f64-vec-ref ,p (fx+ _c2 1)) ,py)) (f64* _a3 (f64- (f64-vec-ref ,p (fx+ _c3 1)) ,py)))))
+            (_z03 (f64+ _z01 (f64+ (f64* _a2 (f64- (f64-vec-ref ,p (fx+ _c2 2)) ,pz)) (f64* _a3 (f64- (f64-vec-ref ,p (fx+ _c3 2)) ,pz)))))
+            (_u4 (i32-vec-ref ,col (fx+ ,k 4))) (_c4 (fx+ (fx+ _u4 _u4) _u4)) (_a4 (f64-vec-ref ,val (fx+ ,k 4)))
+            (_u5 (i32-vec-ref ,col (fx+ ,k 5))) (_c5 (fx+ (fx+ _u5 _u5) _u5)) (_a5 (f64-vec-ref ,val (fx+ ,k 5)))
+            (x5 (f64+ _x03 (f64+ (f64* _a4 (f64- (f64-vec-ref ,p _c4) ,px)) (f64* _a5 (f64- (f64-vec-ref ,p _c5) ,px)))))
+            (y5 (f64+ _y03 (f64+ (f64* _a4 (f64- (f64-vec-ref ,p (fx+ _c4 1)) ,py)) (f64* _a5 (f64- (f64-vec-ref ,p (fx+ _c5 1)) ,py)))))
+            (z5 (f64+ _z03 (f64+ (f64* _a4 (f64- (f64-vec-ref ,p (fx+ _c4 2)) ,pz)) (f64* _a5 (f64- (f64-vec-ref ,p (fx+ _c5 2)) ,pz))))))
+       ,body))
+
+  ;; Finishes one degree-6/7 curvature row using inv-mass fast path, delegating extreme masses or scales to cold helpers.
+  (defmacro curv-finish-m (ops ptr col val m kf p i n end o sx sy sz mean normal k1 k2)
+    `(let ((_mass (f64-vec-ref ,m ,i)))
+       (if (not (and (f64> _mass 1.0e-300) (f64< _mass 1.0e300)))
+         (curvature-row-extreme-mass ,ops ,ptr ,col ,val ,m ,kf ,p ,i ,n ,end ,sx ,sy ,sz _mass ,mean ,normal ,k1 ,k2)
+         (let* ((_im (f64/ 1.0 _mass)) (_i2m (f64* 0.5 _im))
+                (_hx (f64* ,sx _i2m)) (_hy (f64* ,sy _i2m)) (_hz (f64* ,sz _i2m))
+                (_hs (f64+ (f64+ (f64* _hx _hx) (f64* _hy _hy)) (f64* _hz _hz))) (_kg (f64* (f64-vec-ref ,kf ,i) _im)))
+           (if (and (f64> _hs 1.0e-300) (f64< _hs 1.0e300) (f64> _kg -1.0e300) (f64< _kg 1.0e300))
+             (let* ((_h (f64sqrt _hs)) (_d (f64- _hs _kg))
+                    (_a (if (f64> _d 0.0) (f64+ _h (f64sqrt _d)) _h)) (_b (if (f64> _d 0.0) (f64/ _kg _a) _h)))
+               (if (not (and (finite-m _hx) (finite-m _hy) (finite-m _hz) (finite-m _a) (finite-m _b) (finite-m _kg)))
+                 (res/Err "ddg: non-finite curvature")
+                 (curv-store-m ,ops ,ptr ,col ,val ,m ,kf ,p ,i ,n ,end ,o _h _hx _hy _hz _a _b ,mean ,normal ,k1 ,k2)))
+             (curvature-row-cold ,ops ,ptr ,col ,val ,m ,kf ,p ,i ,n ,end _hx _hy _hz (norm3-m _hx _hy _hz) _kg ,mean ,normal ,k1 ,k2))))))
+
+  ;; Handles non-7-degree vertices in curvature-rows (preserves exact deg-6 pairwise sum + inv-mass order for 0 ULP parity).
+  (def- curvature-row-irregular ((ops DdgOperators) (ptr i32-vec) (col i32-vec) (val f64-vec) (m f64-vec) (kf f64-vec) (p f64-vec)
+                                 (i i64) (n i64) (k i64) (end i64)
                                  (mean !f64-vec) (normal !f64-vec) (k1 !f64-vec) (k2 !f64-vec)) -> (res/Result DdgCurvature str)
-    (let* ((p (curvctx-p cc)) (m (curvctx-m cc)) (kf (curvctx-kf cc))
-           (o (fx+ (fx+ i i) i)) (px (f64-vec-ref p o)) (py (f64-vec-ref p (fx+ o 1))) (pz (f64-vec-ref p (fx+ o 2))))
-      (bind (x y z) (curv-row-gen (curvctx-col cc) (curvctx-val cc) p k end px py pz 0.0 0.0 0.0)
-        (let* ((mass (f64-vec-ref m i))
-               (hx (f64/ (f64* x 0.5) mass)) (hy (f64/ (f64* y 0.5) mass)) (hz (f64/ (f64* z 0.5) mass))
-               (h (norm3-m hx hy hz)) (kg (f64/ (f64-vec-ref kf i) mass)))
-          (if (and (f64> h 1.0e-150) (f64< h 1.0e150) (f64> kg -1.0e300) (f64< kg 1.0e300))
-            (let* ((d (f64- (f64* h h) kg)) (a (if (f64> d 0.0) (f64+ h (f64sqrt d)) h)) (b (if (f64> d 0.0) (f64/ kg a) h)))
-              (if (not (and (finite-m hx) (finite-m hy) (finite-m hz) (finite-m a) (finite-m b) (finite-m kg)))
-                (res/Err "ddg: non-finite curvature")
-                (let* (((mn1 !f64-vec) (f64-vec-set mean i h))
-                       ((nr1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set normal o hx) (fx+ o 1) hy) (fx+ o 2) hz))
-                       ((ka1 !f64-vec) (f64-vec-set k1 i a))
-                       ((kb1 !f64-vec) (f64-vec-set k2 i b)))
-                  (curvature-rows ops cc (fx+ i 1) n end mn1 nr1 ka1 kb1))))
-            (curvature-row-cold ops cc i n end hx hy hz h kg mean normal k1 k2))))))
+    (let* ((o (fx+ (fx+ i i) i)) (px (f64-vec-ref p o)) (py (f64-vec-ref p (fx+ o 1))) (pz (f64-vec-ref p (fx+ o 2))))
+      (if (not (fx= (fx- end k) 6))
+        (bind (x y z) (curv-row-gen col val p k end px py pz 0.0 0.0 0.0)
+          (curvature-row-extreme-mass ops ptr col val m kf p i n end x y z (f64-vec-ref m i) mean normal k1 k2))
+        (curv-sum6-m col val p k px py pz
+          (curv-finish-m ops ptr col val m kf p i n end o x5 y5 z5 mean normal k1 k2)))))
 
   ;; Cold fallback for degree-6/7 curvature vertices whose mass would overflow or lose bits in 1/mass.
-  (def- curvature-row-extreme-mass ((ops DdgOperators) (cc CurvCtx) (i i64) (n i64) (end i64)
-                                    (x f64) (y f64) (z f64) (mass f64)
+  (def- curvature-row-extreme-mass ((ops DdgOperators) (ptr i32-vec) (col i32-vec) (val f64-vec) (m f64-vec) (kf f64-vec) (p f64-vec)
+                                    (i i64) (n i64) (end i64) (x f64) (y f64) (z f64) (mass f64)
                                     (mean !f64-vec) (normal !f64-vec) (k1 !f64-vec) (k2 !f64-vec)) -> (res/Result DdgCurvature str)
     (let* ((hx (f64/ (f64* x 0.5) mass)) (hy (f64/ (f64* y 0.5) mass)) (hz (f64/ (f64* z 0.5) mass))
-           (h (norm3-m hx hy hz)) (kg (f64/ (f64-vec-ref (curvctx-kf cc) i) mass)))
+           (h (norm3-m hx hy hz)) (kg (f64/ (f64-vec-ref kf i) mass)))
       (if (and (f64> h 1.0e-150) (f64< h 1.0e150) (f64> kg -1.0e300) (f64< kg 1.0e300))
         (let* ((d (f64- (f64* h h) kg)) (a (if (f64> d 0.0) (f64+ h (f64sqrt d)) h)) (b (if (f64> d 0.0) (f64/ kg a) h)))
           (if (not (and (finite-m hx) (finite-m hy) (finite-m hz) (finite-m a) (finite-m b) (finite-m kg)))
             (res/Err "ddg: non-finite curvature")
-            (let* ((o (fx+ (fx+ i i) i))
-                   ((mn1 !f64-vec) (f64-vec-set mean i h))
-                   ((nr1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set normal o hx) (fx+ o 1) hy) (fx+ o 2) hz))
-                   ((ka1 !f64-vec) (f64-vec-set k1 i a))
-                   ((kb1 !f64-vec) (f64-vec-set k2 i b)))
-              (curvature-rows ops cc (fx+ i 1) n end mn1 nr1 ka1 kb1))))
-        (curvature-row-cold ops cc i n end hx hy hz h kg mean normal k1 k2))))
+            (curv-store-m ops ptr col val m kf p i n end (fx+ (fx+ i i) i) h hx hy hz a b mean normal k1 k2)))
+        (curvature-row-cold ops ptr col val m kf p i n end hx hy hz h kg mean normal k1 k2))))
 
-  ;; Compact 9-param leaf curvature-rows loop unrolled for degree 6 and 7 vertices (minimal TLS spills).
-  (def- curvature-rows ((ops DdgOperators) (cc CurvCtx) (i i64) (n i64) (k i64)
+  ;; Straight-line leaf curvature-rows loop for degree-7 interior vertices (zero deg-7 branches, direct typed params).
+  (def- curvature-rows ((ops DdgOperators) (ptr i32-vec) (col i32-vec) (val f64-vec) (m f64-vec) (kf f64-vec) (p f64-vec)
+                        (i i64) (n i64) (k i64)
                         (mean !f64-vec) (normal !f64-vec) (k1 !f64-vec) (k2 !f64-vec)) -> (res/Result DdgCurvature str)
-    (let ((kf (curvctx-kf cc)))
-      (if (fx>= i n) (res/Ok (make-ddgcurvature kf mean normal k1 k2 ops))
-        (let* ((ptr (curvctx-ptr cc)) (end (i32-vec-ref ptr (fx+ i 1))) (deg (fx- end k)))
-          (if (not (or (fx= deg 7) (fx= deg 6)))
-            (curvature-row-irregular ops cc i n k end mean normal k1 k2)
-            (let* ((col (curvctx-col cc)) (val (curvctx-val cc)) (m (curvctx-m cc)) (p (curvctx-p cc))
-                   (o (fx+ (fx+ i i) i)) (px (f64-vec-ref p o)) (py (f64-vec-ref p (fx+ o 1))) (pz (f64-vec-ref p (fx+ o 2)))
-                   (u0 (i32-vec-ref col k)) (c0 (fx+ (fx+ u0 u0) u0)) (a0 (f64-vec-ref val k))
-                   (u1 (i32-vec-ref col (fx+ k 1))) (c1 (fx+ (fx+ u1 u1) u1)) (a1 (f64-vec-ref val (fx+ k 1)))
-                   (u2 (i32-vec-ref col (fx+ k 2))) (c2 (fx+ (fx+ u2 u2) u2)) (a2 (f64-vec-ref val (fx+ k 2)))
-                   (u3 (i32-vec-ref col (fx+ k 3))) (c3 (fx+ (fx+ u3 u3) u3)) (a3 (f64-vec-ref val (fx+ k 3)))
-                   (u4 (i32-vec-ref col (fx+ k 4))) (c4 (fx+ (fx+ u4 u4) u4)) (a4 (f64-vec-ref val (fx+ k 4)))
-                   (u5 (i32-vec-ref col (fx+ k 5))) (c5 (fx+ (fx+ u5 u5) u5)) (a5 (f64-vec-ref val (fx+ k 5)))
-                   (x5 (f64+ (f64+ (f64+ (f64* a0 (f64- (f64-vec-ref p c0) px)) (f64* a1 (f64- (f64-vec-ref p c1) px)))
-                                         (f64+ (f64* a2 (f64- (f64-vec-ref p c2) px)) (f64* a3 (f64- (f64-vec-ref p c3) px))))
-                                   (f64+ (f64* a4 (f64- (f64-vec-ref p c4) px)) (f64* a5 (f64- (f64-vec-ref p c5) px)))))
-                   (y5 (f64+ (f64+ (f64+ (f64* a0 (f64- (f64-vec-ref p (fx+ c0 1)) py)) (f64* a1 (f64- (f64-vec-ref p (fx+ c1 1)) py)))
-                                         (f64+ (f64* a2 (f64- (f64-vec-ref p (fx+ c2 1)) py)) (f64* a3 (f64- (f64-vec-ref p (fx+ c3 1)) py))))
-                                   (f64+ (f64* a4 (f64- (f64-vec-ref p (fx+ c4 1)) py)) (f64* a5 (f64- (f64-vec-ref p (fx+ c5 1)) py)))))
-                   (z5 (f64+ (f64+ (f64+ (f64* a0 (f64- (f64-vec-ref p (fx+ c0 2)) pz)) (f64* a1 (f64- (f64-vec-ref p (fx+ c1 2)) pz)))
-                                         (f64+ (f64* a2 (f64- (f64-vec-ref p (fx+ c2 2)) pz)) (f64* a3 (f64- (f64-vec-ref p (fx+ c3 2)) pz))))
-                                   (f64+ (f64* a4 (f64- (f64-vec-ref p (fx+ c4 2)) pz)) (f64* a5 (f64- (f64-vec-ref p (fx+ c5 2)) pz)))))
-                   (u6 (if (fx= deg 7) (i32-vec-ref col (fx+ k 6)) 0)) (c6 (fx+ (fx+ u6 u6) u6))
-                   (a6 (if (fx= deg 7) (f64-vec-ref val (fx+ k 6)) 0.0))
-                   (x (if (fx= deg 7) (f64+ x5 (f64* a6 (f64- (f64-vec-ref p c6) px))) x5))
-                   (y (if (fx= deg 7) (f64+ y5 (f64* a6 (f64- (f64-vec-ref p (fx+ c6 1)) py))) y5))
-                   (z (if (fx= deg 7) (f64+ z5 (f64* a6 (f64- (f64-vec-ref p (fx+ c6 2)) pz))) z5))
-                   (mass (f64-vec-ref m i)))
-              (if (not (and (f64> mass 1.0e-300) (f64< mass 1.0e300)))
-                (curvature-row-extreme-mass ops cc i n end x y z mass mean normal k1 k2)
-                (let* ((inv-m (f64/ 1.0 mass)) (inv-2m (f64* 0.5 inv-m))
-                       (hx (f64* x inv-2m)) (hy (f64* y inv-2m)) (hz (f64* z inv-2m))
-                       (hs (f64+ (f64+ (f64* hx hx) (f64* hy hy)) (f64* hz hz)))
-                       (kg (f64* (f64-vec-ref kf i) inv-m)))
-                  (if (and (f64> hs 1.0e-300) (f64< hs 1.0e300) (f64> kg -1.0e300) (f64< kg 1.0e300))
-                    (let* ((h (f64sqrt hs)) (d (f64- hs kg))
-                           (a (if (f64> d 0.0) (f64+ h (f64sqrt d)) h))
-                           (b (if (f64> d 0.0) (f64/ kg a) h)))
-                      (if (not (and (finite-m hx) (finite-m hy) (finite-m hz) (finite-m a) (finite-m b) (finite-m kg)))
-                        (res/Err "ddg: non-finite curvature")
-                        (let* (((mn1 !f64-vec) (f64-vec-set mean i h))
-                               ((nr1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set normal o hx) (fx+ o 1) hy) (fx+ o 2) hz))
-                               ((ka1 !f64-vec) (f64-vec-set k1 i a))
-                               ((kb1 !f64-vec) (f64-vec-set k2 i b)))
-                          (curvature-rows ops cc (fx+ i 1) n end mn1 nr1 ka1 kb1))))
-                    (curvature-row-cold ops cc i n end hx hy hz (norm3-m hx hy hz) kg mean normal k1 k2))))))))))
+    (if (fx>= i n) (res/Ok (make-ddgcurvature kf mean normal k1 k2 ops))
+      (let ((end (i32-vec-ref ptr (fx+ i 1))))
+        (if (not (fx= (fx- end k) 7))
+          (curvature-row-irregular ops ptr col val m kf p i n k end mean normal k1 k2)
+          (let* ((o (fx+ (fx+ i i) i)) (px (f64-vec-ref p o)) (py (f64-vec-ref p (fx+ o 1))) (pz (f64-vec-ref p (fx+ o 2))))
+            (curv-sum6-m col val p k px py pz
+              (let* ((u6 (i32-vec-ref col (fx+ k 6))) (c6 (fx+ (fx+ u6 u6) u6)) (a6 (f64-vec-ref val (fx+ k 6)))
+                     (x (f64+ x5 (f64* a6 (f64- (f64-vec-ref p c6) px))))
+                     (y (f64+ y5 (f64* a6 (f64- (f64-vec-ref p (fx+ c6 1)) py))))
+                     (z (f64+ z5 (f64* a6 (f64- (f64-vec-ref p (fx+ c6 2)) pz)))))
+                (curv-finish-m ops ptr col val m kf p i n end o x y z mean normal k1 k2))))))))
 
   ;; Finds the largest absolute entry of a vector, returning early on any non-finite lane.
   (def- vec-max-abs ((v f64-vec) (i i64) (n i64) (best f64)) -> f64
@@ -1263,11 +1199,11 @@
                 (l (ddgoperators-stiffness ops-s)) (ptr (sp/csrmatrix-indptr l))
                 (kf (ddgoperators-angle-defects ops-s)))
            (cond
-             ((not (and (mass-positive? area 0 n) (f64> me 0.0) (finite-m me)))
+             ((not (and (dinv-ok? area 0 n) (f64> me 0.0) (finite-m me)))
               (res/Err "ddg: non-positive or non-finite vertex area"))
              ((not (curv-kg-finite? kf area-s (fx* 2 e) 0 n)) (res/Err "ddg: non-finite curvature"))
              (t
-              (match (curvature-rows ops-s (make-curvctx ptr (sp/csrmatrix-indices l) (sp/csrmatrix-data l) area-s kf ps)
+              (match (curvature-rows ops-s ptr (sp/csrmatrix-indices l) (sp/csrmatrix-data l) area-s kf ps
                                      0 n 0
                                      (f64-vec-make n 0.0) (f64-vec-make np 0.0)
                                      (f64-vec-make n 0.0) (f64-vec-make n 0.0))
@@ -1298,8 +1234,8 @@
           ((res/Ok ops)
            (let* ((area (ddgoperators-mass ops)) (n (f64-vec-len area))
                   (l (ddgoperators-stiffness ops)) (ptr (sp/csrmatrix-indptr l)))
-             (curvature-rows ops (make-curvctx ptr (sp/csrmatrix-indices l) (sp/csrmatrix-data l)
-                                               area (ddgoperators-angle-defects ops) p)
+             (curvature-rows ops ptr (sp/csrmatrix-indices l) (sp/csrmatrix-data l)
+                             area (ddgoperators-angle-defects ops) p
                              0 n 0
                              (f64-vec-make n 0.0) (f64-vec-make np 0.0)
                              (f64-vec-make n 0.0) (f64-vec-make n 0.0))))))))
@@ -1321,49 +1257,32 @@
                            (i32-vec-set (i32-vec-set queue c 1) (fx+ n tail) c))
            (connected-loop ptr col n front tail (fx+ k 1) end queue))))))
 
-  ;; Checks CSR row-pointer monotonicity: ptr[i] <= ptr[i+1] for all i in [0..n), 4-way unrolled with BCE.
-  (def- ptr-monotone-tail? ((ptr i32-vec) (i i64) (n i64)) -> bool
-    (if (fx>= i n) t
-      (and (fx<= (i32-vec-ref ptr i) (i32-vec-ref ptr (fx+ i 1))) (ptr-monotone-tail? ptr (fx+ i 1) n))))
-
-  ;; 4-way unrolled CSR monotonicity check over [i..lim) with direct upper-bound exit.
-  (def- ptr-monotone-4? ((ptr i32-vec) (i i64) (lim i64)) -> bool
-    (if (fx>= i lim) t
-      (let ((p0 (i32-vec-ref ptr i)) (p1 (i32-vec-ref ptr (fx+ i 1)))
-            (p2 (i32-vec-ref ptr (fx+ i 2))) (p3 (i32-vec-ref ptr (fx+ i 3))) (p4 (i32-vec-ref ptr (fx+ i 4))))
-        (and (fx<= p0 p1) (fx<= p1 p2) (fx<= p2 p3) (fx<= p3 p4) (ptr-monotone-4? ptr (fx+ i 4) lim)))))
-
-  ;; Dispatches 4-way BCE ptr monotonicity check plus scalar tail.
+  ;; Checks CSR row-pointer monotonicity: ptr[i] <= ptr[i+1] for all i in [0..n), 4-way unrolled with scalar tail.
   (def- ptr-monotone? ((ptr i32-vec) (i i64) (n i64)) -> bool
-    (let ((lim (fxand n -4)))
-      (and (ptr-monotone-4? ptr i lim) (ptr-monotone-tail? ptr lim n))))
+    (cond
+      ((fx<= (fx+ i 4) n)
+       (let ((p0 (i32-vec-ref ptr i)) (p1 (i32-vec-ref ptr (fx+ i 1))) (p2 (i32-vec-ref ptr (fx+ i 2)))
+             (p3 (i32-vec-ref ptr (fx+ i 3))) (p4 (i32-vec-ref ptr (fx+ i 4))))
+         (and (fx<= p0 p1) (fx<= p1 p2) (fx<= p2 p3) (fx<= p3 p4) (ptr-monotone? ptr (fx+ i 4) n))))
+      ((fx< i n) (and (fx<= (i32-vec-ref ptr i) (i32-vec-ref ptr (fx+ i 1))) (ptr-monotone? ptr (fx+ i 1) n)))
+      (t t)))
 
-  ;; Scalar tail check for CSR column index range.
-  (def- indices-range-tail? ((ind i32-vec) (k i64) (nnz i64) (ncols i64)) -> bool
-    (if (fx>= k nnz) t
-      (let ((c (i32-vec-ref ind k)))
-        (and (fx>= c 0) (fx< c ncols) (indices-range-tail? ind (fx+ k 1) nnz ncols)))))
-
-  ;; 8-way branchless CSR column range check: sign-bit OR of c | (m - c) tests 0 <= c <= m per 8 lanes.
-  (def- indices-range-8? ((ind i32-vec) (k i64) (lim i64) (m i64)) -> bool
-    (if (fx>= k lim) t
-      (let* ((c0 (i32-vec-ref ind k)) (c1 (i32-vec-ref ind (fx+ k 1)))
-             (c2 (i32-vec-ref ind (fx+ k 2))) (c3 (i32-vec-ref ind (fx+ k 3)))
-             (c4 (i32-vec-ref ind (fx+ k 4))) (c5 (i32-vec-ref ind (fx+ k 5)))
-             (c6 (i32-vec-ref ind (fx+ k 6))) (c7 (i32-vec-ref ind (fx+ k 7)))
-             (b0 (fxor (fxor (fxor c0 (fx- m c0)) (fxor c1 (fx- m c1)))
-                       (fxor (fxor c2 (fx- m c2)) (fxor c3 (fx- m c3)))))
-             (b1 (fxor (fxor (fxor c4 (fx- m c4)) (fxor c5 (fx- m c5)))
-                       (fxor (fxor c6 (fx- m c6)) (fxor c7 (fx- m c7))))))
-        (if (fx< (fxor b0 b1) 0) nil (indices-range-8? ind (fx+ k 8) lim m)))))
-
-  ;; Checks every CSR column index lies in [0, ncols) so unchecked SpMV/shift loops can never read out of bounds.
+  ;; Checks every CSR column index lies in [0, ncols) via 8-way branchless sign-bit OR plus scalar tail.
   (def- indices-in-range? ((ind i32-vec) (k i64) (nnz i64) (ncols i64)) -> bool
-    (let ((lim (fxand nnz -8)))
-      (and (indices-range-8? ind k lim (fx- ncols 1)) (indices-range-tail? ind lim nnz ncols))))
+    (let ((m (fx- ncols 1)))
+      (cond
+        ((fx<= (fx+ k 8) nnz)
+         (let* ((c0 (i32-vec-ref ind k)) (c1 (i32-vec-ref ind (fx+ k 1))) (c2 (i32-vec-ref ind (fx+ k 2)))
+                (c3 (i32-vec-ref ind (fx+ k 3))) (c4 (i32-vec-ref ind (fx+ k 4))) (c5 (i32-vec-ref ind (fx+ k 5)))
+                (c6 (i32-vec-ref ind (fx+ k 6))) (c7 (i32-vec-ref ind (fx+ k 7)))
+                (b0 (fxor (fxor (fxor c0 (fx- m c0)) (fxor c1 (fx- m c1))) (fxor (fxor c2 (fx- m c2)) (fxor c3 (fx- m c3)))))
+                (b1 (fxor (fxor (fxor c4 (fx- m c4)) (fxor c5 (fx- m c5))) (fxor (fxor c6 (fx- m c6)) (fxor c7 (fx- m c7))))))
+           (if (fx< (fxor b0 b1) 0) nil (indices-in-range? ind (fx+ k 8) nnz ncols))))
+        ((fx< k nnz) (let ((c (i32-vec-ref ind k))) (and (fx>= c 0) (fx< c ncols) (indices-in-range? ind (fx+ k 1) nnz ncols))))
+        (t t))))
 
   ;; Checks every Jacobi inverse-diagonal lane is strictly positive and finite with BCE.
-  (def- dinv-ok? ((dinv f64-vec) (i i64) (n i64)) -> bool
+  (def- dinv-ok? ((dinv &f64-vec) (i i64) (n i64)) -> bool
     (if (fx>= i n) t
       (let ((v (f64-vec-ref dinv i)))
         (and (f64> v 0.0) (finite-m v) (dinv-ok? dinv (fx+ i 1) n)))))
@@ -1393,8 +1312,8 @@
              ((res/Ok _) (connected-loop ptr (sp/csrmatrix-indices l) n 0 1 0 (i32-vec-ref ptr 1)
                                           (i32-vec-set (i32-vec-make (fx* 2 n) 0) 0 1)))))))
 
-  ;; General row continuation for spmv-fast on non-6/7-degree rows, tail-calling back to spmv-fast (keeps spmv-fast leaf!).
-  (def- spmv-fast-gen ((ptr i32-vec) (ind i32-vec) (dat f64-vec) (x &f64-vec) (i i64) (n i64)
+  ;; General self-recursive CSR SpMV loop over irregular / non-run rows (hoists y write check across rows at -O1 and -O2).
+  (def- spmv-fast-gen ((ptr i32-vec) (ind i32-vec) (dat &f64-vec) (x &f64-vec) (i i64) (n i64)
                        (k i64) (end i64) (acc f64) (y !f64-vec)) -> !f64-vec
     (cond
       ((fx<= (fx+ k 4) end)
@@ -1406,23 +1325,15 @@
       ((fx< k end)
        (spmv-fast-gen ptr ind dat x i n (fx+ k 1) end
                       (f64+ acc (f64* (f64-vec-ref dat k) (f64-vec-ref x (i32-vec-ref ind k)))) y))
-      (t (spmv-fast ptr ind dat x (fx+ i 1) n end (f64-vec-set y i acc)))))
+      (t
+       (let ((ni (fx+ i 1)) ((y1 !f64-vec) (f64-vec-set y i acc)))
+         (if (fx>= ni n) y1
+           (spmv-fast-gen ptr ind dat x ni n end (i32-vec-ref ptr (fx+ ni 1)) 0.0 y1))))))
 
-  ;; Single-latch zero-call leaf CSR SpMV (loop-pwf hoists y writable check once across all rows!).
-  (def- spmv-fast ((ptr i32-vec) (ind i32-vec) (dat f64-vec) (x &f64-vec) (i i64) (n i64) (k i64) (y !f64-vec)) -> !f64-vec
+  ;; Entry wrapper for irregular CSR SpMV rows (deg-7 and deg-6 runs dispatch to specialized kernels below).
+  (def- spmv-fast ((ptr i32-vec) (ind i32-vec) (dat &f64-vec) (x &f64-vec) (i i64) (n i64) (k i64) (y !f64-vec)) -> !f64-vec
     (if (fx>= i n) y
-      (let* ((end (i32-vec-ref ptr (fx+ i 1))) (d (fx- end k)))
-        (if (or (fx= d 7) (fx= d 6))
-          (let* ((p0 (f64* (f64-vec-ref dat k) (f64-vec-ref x (i32-vec-ref ind k))))
-                 (p1 (f64* (f64-vec-ref dat (fx+ k 1)) (f64-vec-ref x (i32-vec-ref ind (fx+ k 1)))))
-                 (p2 (f64* (f64-vec-ref dat (fx+ k 2)) (f64-vec-ref x (i32-vec-ref ind (fx+ k 2)))))
-                 (p3 (f64* (f64-vec-ref dat (fx+ k 3)) (f64-vec-ref x (i32-vec-ref ind (fx+ k 3)))))
-                 (p4 (f64* (f64-vec-ref dat (fx+ k 4)) (f64-vec-ref x (i32-vec-ref ind (fx+ k 4)))))
-                 (p5 (f64* (f64-vec-ref dat (fx+ k 5)) (f64-vec-ref x (i32-vec-ref ind (fx+ k 5)))))
-                 (s5 (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ 0.0 p0) p1) p2) p3) p4) p5))
-                 (s (if (fx= d 7) (f64+ s5 (f64* (f64-vec-ref dat (fx+ k 6)) (f64-vec-ref x (i32-vec-ref ind (fx+ k 6))))) s5)))
-            (spmv-fast ptr ind dat x (fx+ i 1) n end (f64-vec-set y i s)))
-          (spmv-fast-gen ptr ind dat x i n k end 0.0 y)))))
+      (spmv-fast-gen ptr ind dat x i n k (i32-vec-ref ptr (fx+ i 1)) 0.0 y)))
 
   ;; Checks the independently recomputed residual, not the recursive residual used to stop PCG.
   (def- residual-ok? ((residual f64) (rhs-norm f64)) -> bool
@@ -1448,21 +1359,21 @@
         (cond ((fx= v target) mid) ((fx< v target) (find-slot-opt ind (fx+ mid 1) hi target))
               (t (find-slot-opt ind lo mid target))))))
 
-  ;; In-place ax[i] = b[i] - ax[i] for zero-alloc residual verification in pcg-finish (triggers v2f64 subpd SIMD).
-  (def- sub-from-b! ((b f64-vec) (i i64) (n i64) (ax !f64-vec)) -> !f64-vec
+  ;; In-place ax[i] = b[i] - ax[i] for zero-alloc residual verification (triggers v2f64 subpd SIMD).
+  (def- sub-from-b! ((b &f64-vec) (i i64) (n i64) (ax !f64-vec)) -> !f64-vec
     (if (fx>= i n) ax
       (sub-from-b! b (fx+ i 1) n (f64-vec-set ax i (f64- (f64-vec-ref b i) (f64-vec-ref ax i))))))
 
-  ;; Certifies final PCG solution against true residual ||b - A x|| and finiteness using degree-run SpMV (zero extra b copy).
-  (def- pcg-finish ((runs i32-vec) (nruns i64) (ptr i32-vec) (ind i32-vec) (dat f64-vec) (b f64-vec) (x f64-vec)
-                    (n i64) (bn f64) (status i64)) -> (res/Result f64-vec str)
+  ;; Certifies final PCG solution against true residual ||b - A x|| reusing caller scratch ax (zero extra alloc).
+  (def- pcg-finish ((ctx PcgCtx) (x f64-vec) (ax !f64-vec) (status i64)) -> (res/Result f64-vec str)
     (if (not (fx= status 0))
       (res/Err (cat "ddg: " (sp/solve-status-name status)))
-      (let* (((ax !f64-vec) (spmv-runs runs 0 nruns ptr ind dat x (f64-vec-make n 0.0)))
-             (resv (sub-from-b! b 0 n ax))
+      (let* ((n (pcgctx-n ctx)) (b (pcgctx-b ctx))
+             ((ax1 !f64-vec) (spmv-runs (pcgctx-runs ctx) 0 (pcgctx-nruns ctx) (pcgctx-ptr ctx) (pcgctx-ind ctx) (pcgctx-dat ctx) x ax))
+             (resv (sub-from-b! b 0 n ax1))
              (rn (norm-of-m resv)))
         (cond
-          ((not (residual-ok? rn bn)) (res/Err "ddg: true solver residual exceeds tolerance"))
+          ((not (residual-ok? rn (pcgctx-bn ctx))) (res/Err "ddg: true solver residual exceeds tolerance"))
           ((not (finite-vec? x)) (res/Err "ddg: non-finite solution"))
           (t (res/Ok x))))))
 
@@ -1491,47 +1402,53 @@
           i
           (scan-non-run ptr (fx+ i 1) n)))))
 
-  ;; Fills flat 4-tuple runs array [i0, cnt, k0, kind] where kind is 7, 6, or 0 (general).
+  ;; Fills flat 4-tuple runs array [i0, cnt, k0, kind] where kind is 7, 6, or 0 (single 4-write site -> -3.8 KB Wasm).
   (def- fill-deg-runs ((ptr i32-vec) (i i64) (n i64) (pos i64) (out !i32-vec)) -> i32-vec
     (if (fx>= i n) out
       (let* ((k0 (i32-vec-ref ptr i)) (d (fx- (i32-vec-ref ptr (fx+ i 1)) k0))
              (e7 (if (fx= d 7) (scan-deg-run ptr (fx+ i 1) n 7) i))
-             (e6 (if (fx= d 6) (scan-deg-run ptr (fx+ i 1) n 6) i)))
-        (cond
-          ((fx>= (fx- e7 i) 8)
-           (let (((o1 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set out pos i) (fx+ pos 1) (fx- e7 i)) (fx+ pos 2) k0) (fx+ pos 3) 7)))
-             (fill-deg-runs ptr e7 n (fx+ pos 4) o1)))
-          ((fx>= (fx- e6 i) 8)
-           (let (((o1 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set out pos i) (fx+ pos 1) (fx- e6 i)) (fx+ pos 2) k0) (fx+ pos 3) 6)))
-             (fill-deg-runs ptr e6 n (fx+ pos 4) o1)))
-          (t
-           (let* ((eg (scan-non-run ptr (fx+ i 1) n))
-                  ((o1 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set out pos i) (fx+ pos 1) (fx- eg i)) (fx+ pos 2) k0) (fx+ pos 3) 0)))
-             (fill-deg-runs ptr eg n (fx+ pos 4) o1)))))))
+             (e6 (if (fx= d 6) (scan-deg-run ptr (fx+ i 1) n 6) i))
+             (end-i (cond ((fx>= (fx- e7 i) 8) e7) ((fx>= (fx- e6 i) 8) e6) (t (scan-non-run ptr (fx+ i 1) n))))
+             (kind (cond ((fx>= (fx- e7 i) 8) 7) ((fx>= (fx- e6 i) 8) 6) (t 0)))
+             ((o1 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set out pos i) (fx+ pos 1) (fx- end-i i))
+                                                      (fx+ pos 2) k0) (fx+ pos 3) kind)))
+        (fill-deg-runs ptr end-i n (fx+ pos 4) o1))))
 
   ;; Builds CSR degree-run table once per solve so constant-degree runs use linear-stride SpMV loops.
   (def- build-deg-runs ((ptr i32-vec) (n i64)) -> i32-vec
     (let ((nr (count-deg-runs ptr 0 n 0)))
       (fill-deg-runs ptr 0 n 0 (i32-vec-make (fx* nr 4) 0))))
 
-  ;; Standalone 8-param degree-7 SpMV run using additive stride 7*t0 and balanced 3-level sum tree.
-  (def- spmv-run-deg7 ((ind i32-vec) (dat f64-vec) (x &f64-vec) (t0 i64) (cnt i64) (i0 i64) (k0 i64) (y !f64-vec)) -> !f64-vec
-    (if (fx>= t0 cnt) y
-      (let* ((t2 (fx+ t0 t0)) (t4 (fx+ t2 t2)) (k (fx+ k0 (fx- (fx+ t4 t4) t0)))
-             (p0 (f64* (f64-vec-ref dat k) (f64-vec-ref x (i32-vec-ref ind k))))
-             (p1 (f64* (f64-vec-ref dat (fx+ k 1)) (f64-vec-ref x (i32-vec-ref ind (fx+ k 1)))))
-             (p2 (f64* (f64-vec-ref dat (fx+ k 2)) (f64-vec-ref x (i32-vec-ref ind (fx+ k 2)))))
-             (p3 (f64* (f64-vec-ref dat (fx+ k 3)) (f64-vec-ref x (i32-vec-ref ind (fx+ k 3)))))
-             (p4 (f64* (f64-vec-ref dat (fx+ k 4)) (f64-vec-ref x (i32-vec-ref ind (fx+ k 4)))))
-             (p5 (f64* (f64-vec-ref dat (fx+ k 5)) (f64-vec-ref x (i32-vec-ref ind (fx+ k 5)))))
-             (p6 (f64* (f64-vec-ref dat (fx+ k 6)) (f64-vec-ref x (i32-vec-ref ind (fx+ k 6)))))
-             (s (f64+ (f64+ (f64+ p0 p1) (f64+ p2 p3)) (f64+ (f64+ p4 p5) p6))))
-        (spmv-run-deg7 ind dat x (fx+ t0 1) cnt i0 k0 (f64-vec-set y (fx+ i0 t0) s)))))
+  ;; Balanced 3-level 7-term CSR dot product starting at slot k0 (0 ULP parity).
+  (defmacro spmv-row7-m (ind dat x k0)
+    `(let* ((_k ,k0)
+            (_p0 (f64* (f64-vec-ref ,dat _k) (f64-vec-ref ,x (i32-vec-ref ,ind _k))))
+            (_p1 (f64* (f64-vec-ref ,dat (fx+ _k 1)) (f64-vec-ref ,x (i32-vec-ref ,ind (fx+ _k 1)))))
+            (_p2 (f64* (f64-vec-ref ,dat (fx+ _k 2)) (f64-vec-ref ,x (i32-vec-ref ,ind (fx+ _k 2)))))
+            (_p3 (f64* (f64-vec-ref ,dat (fx+ _k 3)) (f64-vec-ref ,x (i32-vec-ref ,ind (fx+ _k 3)))))
+            (_p4 (f64* (f64-vec-ref ,dat (fx+ _k 4)) (f64-vec-ref ,x (i32-vec-ref ,ind (fx+ _k 4)))))
+            (_p5 (f64* (f64-vec-ref ,dat (fx+ _k 5)) (f64-vec-ref ,x (i32-vec-ref ,ind (fx+ _k 5)))))
+            (_p6 (f64* (f64-vec-ref ,dat (fx+ _k 6)) (f64-vec-ref ,x (i32-vec-ref ,ind (fx+ _k 6))))))
+       (f64+ (f64+ (f64+ _p0 _p1) (f64+ _p2 _p3)) (f64+ (f64+ _p4 _p5) _p6))))
 
-  ;; Standalone 8-param degree-6 SpMV run using additive stride 6*t0 for inner PCG iterations.
-  (def- spmv-run-deg6 ((ind i32-vec) (dat f64-vec) (x &f64-vec) (t0 i64) (cnt i64) (i0 i64) (k0 i64) (y !f64-vec)) -> !f64-vec
-    (if (fx>= t0 cnt) y
-      (let* ((t2 (fx+ t0 t0)) (k (fx+ k0 (fx+ (fx+ t2 t2) t2)))
+  ;; 2-row unrolled 7-param degree-7 SpMV run (y first, kbase + 7*i, balanced 3-level sum tree -> 0 ULP diff).
+  (def- spmv-run-deg7-2 ((y !f64-vec) (ind i32-vec) (dat &f64-vec) (x &f64-vec) (i i64) (end i64) (kbase i64)) -> !f64-vec
+    (if (fx>= i end) y
+      (let* ((k (fx+ kbase (fx* i 7)))
+             (s0 (spmv-row7-m ind dat x k))
+             (s1 (spmv-row7-m ind dat x (fx+ k 7))))
+        (spmv-run-deg7-2 (f64-vec-set (f64-vec-set y i s0) (fx+ i 1) s1) ind dat x (fx+ i 2) end kbase))))
+
+  ;; Dispatches 2-row unrolled degree-7 SpMV run plus optional single odd tail row in exact balanced-tree order.
+  (def- spmv-run-deg7 ((y !f64-vec) (ind i32-vec) (dat &f64-vec) (x &f64-vec) (i0 i64) (cnt i64) (k0 i64)) -> !f64-vec
+    (let* ((even (fxand cnt -2)) (end2 (fx+ i0 even))
+           ((y1 !f64-vec) (spmv-run-deg7-2 y ind dat x i0 end2 (fx- k0 (fx* i0 7)))))
+      (if (fx= even cnt) y1 (f64-vec-set y1 end2 (spmv-row7-m ind dat x (fx+ k0 (fx* even 7)))))))
+
+  ;; Standalone 7-param degree-6 SpMV run (y first, kbase + 6*i) for inner PCG iterations.
+  (def- spmv-run-deg6 ((y !f64-vec) (ind i32-vec) (dat &f64-vec) (x &f64-vec) (i i64) (end i64) (kbase i64)) -> !f64-vec
+    (if (fx>= i end) y
+      (let* ((k (fx+ kbase (fx* i 6)))
              (p0 (f64* (f64-vec-ref dat k) (f64-vec-ref x (i32-vec-ref ind k))))
              (p1 (f64* (f64-vec-ref dat (fx+ k 1)) (f64-vec-ref x (i32-vec-ref ind (fx+ k 1)))))
              (p2 (f64* (f64-vec-ref dat (fx+ k 2)) (f64-vec-ref x (i32-vec-ref ind (fx+ k 2)))))
@@ -1539,34 +1456,34 @@
              (p4 (f64* (f64-vec-ref dat (fx+ k 4)) (f64-vec-ref x (i32-vec-ref ind (fx+ k 4)))))
              (p5 (f64* (f64-vec-ref dat (fx+ k 5)) (f64-vec-ref x (i32-vec-ref ind (fx+ k 5)))))
              (s (f64+ (f64+ (f64+ p0 p1) (f64+ p2 p3)) (f64+ p4 p5))))
-        (spmv-run-deg6 ind dat x (fx+ t0 1) cnt i0 k0 (f64-vec-set y (fx+ i0 t0) s)))))
+        (spmv-run-deg6 (f64-vec-set y i s) ind dat x (fx+ i 1) end kbase))))
 
   ;; Degree-run SpMV driver for initial and final residuals (keeps sequential spmv-fast on degree-6 rows).
-  (def- spmv-runs ((runs i32-vec) (ri i64) (nruns i64) (ptr i32-vec) (ind i32-vec) (dat f64-vec)
+  (def- spmv-runs ((runs i32-vec) (ri i64) (nruns i64) (ptr i32-vec) (ind i32-vec) (dat &f64-vec)
                    (x &f64-vec) (y !f64-vec)) -> !f64-vec
     (if (fx>= ri nruns) y
       (let* ((i0 (i32-vec-ref runs ri)) (cnt (i32-vec-ref runs (fx+ ri 1)))
              (k0 (i32-vec-ref runs (fx+ ri 2))) (kind (i32-vec-ref runs (fx+ ri 3)))
              ((y1 !f64-vec)
-              (if (fx= kind 7) (spmv-run-deg7 ind dat x 0 cnt i0 k0 y)
+              (if (fx= kind 7) (spmv-run-deg7 y ind dat x i0 cnt k0)
                 (spmv-fast ptr ind dat x i0 (fx+ i0 cnt) k0 y))))
         (spmv-runs runs (fx+ ri 4) nruns ptr ind dat x y1))))
 
   ;; Degree-run SpMV driver for inner PCG iterations (uses specialized degree-7 and degree-6 balanced-tree kernels).
-  (def- spmv-runs-pcg ((runs i32-vec) (ri i64) (nruns i64) (ptr i32-vec) (ind i32-vec) (dat f64-vec)
+  (def- spmv-runs-pcg ((runs i32-vec) (ri i64) (nruns i64) (ptr i32-vec) (ind i32-vec) (dat &f64-vec)
                        (x &f64-vec) (y !f64-vec)) -> !f64-vec
     (if (fx>= ri nruns) y
       (let* ((i0 (i32-vec-ref runs ri)) (cnt (i32-vec-ref runs (fx+ ri 1)))
              (k0 (i32-vec-ref runs (fx+ ri 2))) (kind (i32-vec-ref runs (fx+ ri 3)))
              ((y1 !f64-vec)
               (cond
-                ((fx= kind 7) (spmv-run-deg7 ind dat x 0 cnt i0 k0 y))
-                ((fx= kind 6) (spmv-run-deg6 ind dat x 0 cnt i0 k0 y))
+                ((fx= kind 7) (spmv-run-deg7 y ind dat x i0 cnt k0))
+                ((fx= kind 6) (spmv-run-deg6 y ind dat x i0 (fx+ i0 cnt) (fx- k0 (fx* i0 6))))
                 (t (spmv-fast ptr ind dat x i0 (fx+ i0 cnt) k0 y)))))
         (spmv-runs-pcg runs (fx+ ri 4) nruns ptr ind dat x y1))))
 
   ;; Standalone 8-param loop computing 4-way r.(dinv*r) in exact 4-accumulator summation order.
-  (def- pcg-rz-4 ((dinv f64-vec) (r &f64-vec) (i i64) (lim i64) (a0 f64) (a1 f64) (a2 f64) (a3 f64)) -> f64
+  (def- pcg-rz-4 ((dinv &f64-vec) (r &f64-vec) (i i64) (lim i64) (a0 f64) (a1 f64) (a2 f64) (a3 f64)) -> f64
     (if (fx>= i lim) (f64+ (f64+ a0 a1) (f64+ a2 a3))
       (let ((r0 (f64-vec-ref r i)) (r1 (f64-vec-ref r (fx+ i 1)))
             (r2 (f64-vec-ref r (fx+ i 2))) (r3 (f64-vec-ref r (fx+ i 3))))
@@ -1577,93 +1494,79 @@
           (f64+ a3 (f64* r3 (f64* (f64-vec-ref dinv (fx+ i 3)) r3)))))))
 
   ;; Scalar tail for r.(dinv*r).
-  (def- pcg-rz-tail ((dinv f64-vec) (r &f64-vec) (i i64) (n i64) (acc f64)) -> f64
+  (def- pcg-rz-tail ((dinv &f64-vec) (r &f64-vec) (i i64) (n i64) (acc f64)) -> f64
     (if (fx>= i n) acc
       (let ((ri (f64-vec-ref r i)))
         (pcg-rz-tail dinv r (fx+ i 1) n (f64+ acc (f64* ri (f64* (f64-vec-ref dinv i) ri)))))))
 
   ;; Pointer-distinct ping-pong search-direction update dst[i] = dinv[i]*r[i] + beta*p[i].
-  (def- pcg-update-p! ((dinv f64-vec) (r &f64-vec) (p &f64-vec) (beta f64) (i i64) (n i64) (dst !f64-vec)) -> !f64-vec
+  (def- pcg-update-p! ((dinv &f64-vec) (r &f64-vec) (p &f64-vec) (beta f64) (i i64) (n i64) (dst !f64-vec)) -> !f64-vec
     (if (fx>= i n) dst
       (pcg-update-p! dinv r p beta (fx+ i 1) n
         (f64-vec-set dst i (f64+ (f64* (f64-vec-ref dinv i) (f64-vec-ref r i)) (f64* beta (f64-vec-ref p i)))))))
 
-  ;; Updates x and r in place, checks ||r||, computes r.(dinv*r), and ping-pongs p and q.
-  (def- pcg-after-spmv ((ctx PcgCtx) (x !f64-vec) (r !f64-vec) (p !f64-vec) (q !f64-vec) (rz f64) (it i64))
-      -> (res/Result f64-vec str)
-    (let ((pq (f64-vec-dot p q)))
-      (cond
-        ((not (finite-m pq)) (pcg-finish (pcgctx-runs ctx) (pcgctx-nruns ctx) (pcgctx-ptr ctx) (pcgctx-ind ctx) (pcgctx-dat ctx) (pcgctx-b ctx) x (pcgctx-n ctx) (pcgctx-bn ctx) 3))
-        ((not (f64> pq 0.0)) (pcg-finish (pcgctx-runs ctx) (pcgctx-nruns ctx) (pcgctx-ptr ctx) (pcgctx-ind ctx) (pcgctx-dat ctx) (pcgctx-b ctx) x (pcgctx-n ctx) (pcgctx-bn ctx) 2))
-        (t
-         (let* ((alpha (f64/ rz pq))
-                ((x1 !f64-vec) (f64-vec-axpy alpha p x))
-                ((r1 !f64-vec) (f64-vec-axpy (f64- 0.0 alpha) q r))
-                (rn (norm-of-m r1)))
-           (cond
-             ((not (finite-m rn)) (pcg-finish (pcgctx-runs ctx) (pcgctx-nruns ctx) (pcgctx-ptr ctx) (pcgctx-ind ctx) (pcgctx-dat ctx) (pcgctx-b ctx) x1 (pcgctx-n ctx) (pcgctx-bn ctx) 3))
-             ((not (f64> rn (pcgctx-thresh ctx))) (pcg-finish (pcgctx-runs ctx) (pcgctx-nruns ctx) (pcgctx-ptr ctx) (pcgctx-ind ctx) (pcgctx-dat ctx) (pcgctx-b ctx) x1 (pcgctx-n ctx) (pcgctx-bn ctx) 0))
-             (t
-              (let* ((n (pcgctx-n ctx)) (lim (fxand n -4)) (dinv (pcgctx-dinv ctx))
-                     (rz1 (pcg-rz-tail dinv r1 lim n (pcg-rz-4 dinv r1 0 lim 0.0 0.0 0.0 0.0)))
-                     (beta (f64/ rz1 rz)))
-                (if (not (and (finite-m beta) (finite-m rz1)))
-                  (pcg-finish (pcgctx-runs ctx) (pcgctx-nruns ctx) (pcgctx-ptr ctx) (pcgctx-ind ctx) (pcgctx-dat ctx) (pcgctx-b ctx) x1 n (pcgctx-bn ctx) 3)
-                  (let (((pnext !f64-vec) (pcg-update-p! dinv r1 p beta 0 n q)))
-                    (pcg-loop ctx x1 r1 pnext p rz1 (fx+ it 1))))))))))))
+  ;; Shared Jacobi-PCG inner update binding unique (sx sr sp sq) plus (srz sst) for done-body and next-body.
+  (defmacro pcg-step-m (n dinv thresh x r p q rz done-body next-body)
+    `(let ((_pq (f64-vec-dot ,p ,q)))
+       (cond
+         ((not (finite-m _pq)) (let (((sx !f64-vec) ,x) ((sr !f64-vec) ,r) ((sp !f64-vec) ,p) ((sq !f64-vec) ,q) (sst 3)) ,done-body))
+         ((not (f64> _pq 0.0)) (let (((sx !f64-vec) ,x) ((sr !f64-vec) ,r) ((sp !f64-vec) ,p) ((sq !f64-vec) ,q) (sst 2)) ,done-body))
+         (t
+          (let* ((_al (f64/ ,rz _pq))
+                 ((sx !f64-vec) (f64-vec-axpy _al ,p ,x)) ((sr !f64-vec) (f64-vec-axpy (f64- 0.0 _al) ,q ,r))
+                 (_rn (norm-of-m sr)))
+            (cond
+              ((not (finite-m _rn)) (let (((sp !f64-vec) ,p) ((sq !f64-vec) ,q) (sst 3)) ,done-body))
+              ((not (f64> _rn ,thresh)) (let (((sp !f64-vec) ,p) ((sq !f64-vec) ,q) (sst 0)) ,done-body))
+              (t
+               (let* ((_lim (fxand ,n -4))
+                      (srz (pcg-rz-tail ,dinv sr _lim ,n (pcg-rz-4 ,dinv sr 0 _lim 0.0 0.0 0.0 0.0))) (_be (f64/ srz ,rz)))
+                 (if (not (and (finite-m _be) (finite-m srz)))
+                   (let (((sp !f64-vec) ,p) ((sq !f64-vec) ,q) (sst 3)) ,done-body)
+                   (let* (((sp !f64-vec) (pcg-update-p! ,dinv sr ,p _be 0 ,n ,q)) ((sq !f64-vec) ,p))
+                     ,next-body))))))))))
 
   ;; Zero-alloc Jacobi-PCG outer step dispatching degree-run SpMV over unique (x, r, p, q).
   (def- pcg-loop ((ctx PcgCtx) (x !f64-vec) (r !f64-vec) (p !f64-vec) (q !f64-vec) (rz f64) (it i64))
       -> (res/Result f64-vec str)
-    (if (fx>= it (pcgctx-maxit ctx))
-      (pcg-finish (pcgctx-runs ctx) (pcgctx-nruns ctx) (pcgctx-ptr ctx) (pcgctx-ind ctx) (pcgctx-dat ctx) (pcgctx-b ctx) x (pcgctx-n ctx) (pcgctx-bn ctx) 1)
+    (if (fx>= it (pcgctx-maxit ctx)) (pcg-finish ctx x q 1)
       (let (((q1 !f64-vec) (spmv-runs-pcg (pcgctx-runs ctx) 0 (pcgctx-nruns ctx) (pcgctx-ptr ctx) (pcgctx-ind ctx) (pcgctx-dat ctx) p q)))
-        (pcg-after-spmv ctx x r p q1 rz it))))
+        (pcg-step-m (pcgctx-n ctx) (pcgctx-dinv ctx) (pcgctx-thresh ctx) x r p q1 rz
+                    (pcg-finish ctx sx sq sst) (pcg-loop ctx sx sr sp sq srz (fx+ it 1))))))
 
   ;; Executes the validated zero-alloc Jacobi-PCG inner loop assuming ||b|| is already in the normal squaring range.
-  (def- solve-dinv-core ((a sp/CsrMatrix) (dinv f64-vec) (b f64-vec) (guess f64-vec) (bn f64) (it i64))
+  (def- solve-dinv-core ((a sp/CsrMatrix) (dinv f64-vec) (b f64-vec) (guess f64-vec) (bn f64) (it i64) (runs i32-vec))
       -> (res/Result f64-vec str)
     (let* ((n (sp/csrmatrix-nrows a)) (ng (f64-vec-len guess))
            (ptr (sp/csrmatrix-indptr a)) (ind (sp/csrmatrix-indices a)) (dat (sp/csrmatrix-data a))
-           (runs (build-deg-runs ptr n)) (nruns (i32-vec-len runs))
-           (thresh (f64* 1.0e-13 bn))
+           (nruns (i32-vec-len runs)) (thresh (f64* 1.0e-13 bn))
+           (ctx (make-pcgctx runs nruns ptr ind dat b dinv n bn thresh it))
            ((r !f64-vec)
             (if (fx= ng 0) (f64-vec-scale b 1.0)
               (let (((ax0 !f64-vec) (spmv-runs runs 0 nruns ptr ind dat guess (f64-vec-make n 0.0))))
                 (sub-from-b! b 0 n ax0))))
            (rn (norm-of-m r)))
       (cond
-        ((not (finite-m rn)) (pcg-finish runs nruns ptr ind dat b (if (fx= ng 0) (f64-vec-make n 0.0) guess) n bn 3))
-        ((not (f64> rn thresh)) (pcg-finish runs nruns ptr ind dat b (if (fx= ng 0) (f64-vec-make n 0.0) guess) n bn 0))
+        ((not (finite-m rn)) (pcg-finish ctx (if (fx= ng 0) (f64-vec-make n 0.0) guess) r 3))
+        ((not (f64> rn thresh)) (pcg-finish ctx (if (fx= ng 0) (f64-vec-make n 0.0) guess) r 0))
         (t
          (let* (((z !f64-vec) (f64-vec-mul dinv r))
                 (rz (f64-vec-dot r z)))
-           (if (not (finite-m rz)) (pcg-finish runs nruns ptr ind dat b (if (fx= ng 0) (f64-vec-make n 0.0) guess) n bn 3)
-             (let ((ctx (make-pcgctx runs nruns ptr ind dat b dinv n bn thresh it))
-                   ((x0 !f64-vec) (if (fx= ng 0) (f64-vec-make n 0.0) (f64-vec-scale guess 1.0))))
+           (if (not (finite-m rz)) (pcg-finish ctx (if (fx= ng 0) (f64-vec-make n 0.0) guess) z 3)
+             (let (((x0 !f64-vec) (if (fx= ng 0) (f64-vec-make n 0.0) (f64-vec-scale guess 1.0))))
                (pcg-loop ctx x0 r z (f64-vec-make n 0.0) rz 0))))))))
 
   ;; Inner validated Jacobi-PCG driver shared by ddg-solve, ddg-solve-dinv, and solve-dirichlet-checked.
   ;; Rescales extreme nonzero right-hand sides by an exact power of two so p.Ap never underflows near convergence.
-  (def- solve-dinv-checked ((a sp/CsrMatrix) (dinv f64-vec) (b f64-vec) (guess f64-vec) (it i64))
+  (def- solve-dinv-checked ((a sp/CsrMatrix) (dinv f64-vec) (b f64-vec) (guess f64-vec) (it i64) (runs0 i32-vec))
       -> (res/Result f64-vec str)
     (let ((n (sp/csrmatrix-nrows a)) (ng (f64-vec-len guess)) (bn (sc/vec-norm2 b)))
       (cond
         ((not (finite-m bn)) (res/Err "ddg: non-finite right-hand side norm"))
-        ((f64= bn 0.0)
-         (match (sp/sparse-pcg a b (f64-vec-make 0 0.0) 'jacobi (sp/solve-opts 1.0e-13 0.0 it 0))
-           ((res/Err err) (res/Err err))
-           ((res/Ok r)
-            (let ((x (sp/solveresult-x r)))
-              (cond
-                ((not (fx= (sp/solveresult-status r) 0))
-                 (res/Err (cat "ddg: " (sp/solve-status-name (sp/solveresult-status r)))))
-                ((not (residual-ok? (sp/solveresult-residual r) bn))
-                 (res/Err "ddg: true solver residual exceeds tolerance"))
-                ((not (finite-vec? x)) (res/Err "ddg: non-finite solution"))
-                (t (res/Ok x)))))))
+        ((f64= bn 0.0) (res/Ok (f64-vec-make n 0.0)))
         ((and (f64> bn 1.0e-120) (f64< bn 1.0e120))
-         (solve-dinv-core a dinv b guess bn it))
+         (let ((runs (if (fx> (i32-vec-len runs0) 0) runs0 (build-deg-runs (sp/csrmatrix-indptr a) n))))
+           (solve-dinv-core a dinv b guess bn it runs)))
         (t
          (let* ((eb (pow2-exp bn 0))
                 (bs (scale-vec-pow2 b eb 0 n (f64-vec-make n 0.0)))
@@ -1673,11 +1576,12 @@
                         (if (finite-vec? g1) g1 (f64-vec-make 0 0.0))))))
            (if (not (and (finite-m bsn) (f64> bsn 0.0)))
              (res/Err "ddg: non-finite right-hand side norm")
-             (match (solve-dinv-core a dinv bs gs bsn it)
-               ((res/Err err) (res/Err err))
-               ((res/Ok xs)
-                (let ((x (scale-vec-pow2 xs (fx- 0 eb) 0 n (f64-vec-make n 0.0))))
-                  (if (finite-vec? x) (res/Ok x) (res/Err "ddg: non-finite solution")))))))))))
+             (let ((runs (if (fx> (i32-vec-len runs0) 0) runs0 (build-deg-runs (sp/csrmatrix-indptr a) n))))
+               (match (solve-dinv-core a dinv bs gs bsn it runs)
+                 ((res/Err err) (res/Err err))
+                 ((res/Ok xs)
+                  (let ((x (scale-vec-pow2 xs (fx- 0 eb) 0 n (f64-vec-make n 0.0))))
+                    (if (finite-vec? x) (res/Ok x) (res/Err "ddg: non-finite solution"))))))))))))
 
   ;; Solves SPD A x = b using a precomputed positive finite Jacobi inverse diagonal (validates CSR bounds and dinv).
   (def ddg-solve-dinv ((a sp/CsrMatrix) (dinv f64-vec) (b f64-vec) (guess f64-vec) (lim DdgLimits))
@@ -1692,7 +1596,7 @@
         ((not (and (fx= (f64-vec-len b) n) (or (fx= ng 0) (fx= ng n))
                    (finite-vec? guess) (finite-vec? b)))
          (res/Err "ddg: invalid solve load or initial guess"))
-        (t (solve-dinv-checked a dinv b guess it)))))
+        (t (solve-dinv-checked a dinv b guess it (i32-vec-make 0 0))))))
 
   ;; Runs Jacobi-PCG, certifies the true relative residual and starts exact homogeneous loads at zero.
   (def ddg-solve ((a sp/CsrMatrix) (b f64-vec) (guess f64-vec) (lim DdgLimits)) -> (res/Result f64-vec str)
@@ -1711,34 +1615,46 @@
               (match (extract-dinv (sp/csrmatrix-indptr a) (sp/csrmatrix-indices a) (sp/csrmatrix-data a)
                                    0 n (f64-vec-make n 0.0))
                 ((res/Err err) (res/Err err))
-                ((res/Ok dinv) (solve-dinv-checked a dinv b guess it))))))))))
+                ((res/Ok dinv) (solve-dinv-checked a dinv b guess it (i32-vec-make 0 0)))))))))))
+
+  ;; Handles rare empty CSR rows in constrain so the main constrain loop writes data on every trip (enabling loop-pwf).
+  (def- constrain-empty ((ptr i32-vec) (ind i32-vec) (src f64-vec) (n i64) (pins i32-vec) (v f64-vec) (rhs f64-vec)
+                         (i i64) (k i64) (d-ok bool) (data !f64-vec) (b !f64-vec) (dinv !f64-vec)) -> System
+    (if (fx>= i n) (make-system (sp/make-csrmatrix n n ptr ind data) b dinv d-ok)
+      (let ((end (i32-vec-ref ptr (fx+ i 1))) (rf (not (fx= (i32-vec-ref pins i) 0))))
+        (if (fx< k end)
+          (constrain ptr ind src n pins v rhs i k end 0.0 rf nil d-ok data b dinv)
+          (let (((b1 !f64-vec) (f64-vec-set b i (if rf (f64-vec-ref v i) (f64-vec-ref rhs i)))))
+            (constrain-empty ptr ind src n pins v rhs (fx+ i 1) k nil data b1 dinv))))))
 
   ;; Eliminates fixed columns, substitutes identity rows, and extracts Jacobi dinv in one pass.
-  ;; Tracks row-diag per row so any row lacking a diagonal entry clears d-ok and triggers ddg-solve fallback.
+  ;; Every loop back-edge updates data so loop-pwf hoists ownership checks across all nnz writes.
   (def- constrain ((ptr i32-vec) (ind i32-vec) (src f64-vec) (n i64) (pins i32-vec) (v f64-vec) (rhs f64-vec)
                     (i i64) (k i64) (end i64) (carry f64) (row-fixed bool) (row-diag bool) (d-ok bool)
                     (data !f64-vec) (b !f64-vec) (dinv !f64-vec)) -> System
-    (cond
-      ((fx>= i n) (make-system (sp/make-csrmatrix n n ptr ind data) b dinv d-ok))
-      ((fx>= k end)
-       (let* ((load (if row-fixed (f64-vec-ref v i) (f64+ (f64-vec-ref rhs i) carry)))
-              ((b1 !f64-vec) (f64-vec-set b i load))
-              (ok-row (and d-ok row-diag))
-              (ni (fx+ i 1)))
-         (if (fx>= ni n) (make-system (sp/make-csrmatrix n n ptr ind data) b1 dinv ok-row)
-           (constrain ptr ind src n pins v rhs ni k (i32-vec-ref ptr (fx+ ni 1)) 0.0
-                      (not (fx= (i32-vec-ref pins ni) 0)) nil ok-row data b1 dinv))))
-      (t
-       (let* ((c (i32-vec-ref ind k)) (w (f64-vec-ref src k))
-              (col-fixed (not (fx= (i32-vec-ref pins c) 0)))
-              (on-diag (fx= i c))
-              (value (cond (row-fixed (if on-diag 1.0 0.0)) (col-fixed 0.0) (t w)))
-              (delta (if (and col-fixed (not row-fixed)) (f64- 0.0 (f64* w (f64-vec-ref v c))) 0.0))
-              (iv (if on-diag (f64/ 1.0 value) 1.0))
-              (ok1 (if on-diag (and d-ok (f64> value 0.0) (finite-m iv)) d-ok))
-              ((di1 !f64-vec) (if on-diag (f64-vec-set dinv i iv) dinv)))
-         (constrain ptr ind src n pins v rhs i (fx+ k 1) end (f64+ carry delta) row-fixed
-                    (or row-diag on-diag) ok1 (f64-vec-set data k value) b di1)))))
+    (let* ((c (i32-vec-ref ind k)) (w (f64-vec-ref src k))
+           (col-fixed (not (fx= (i32-vec-ref pins c) 0)))
+           (on-diag (fx= i c))
+           (value (cond (row-fixed (if on-diag 1.0 0.0)) (col-fixed 0.0) (t w)))
+           (delta (if (and col-fixed (not row-fixed)) (f64- 0.0 (f64* w (f64-vec-ref v c))) 0.0))
+           (iv (if on-diag (f64/ 1.0 value) 1.0))
+           (ok1 (if on-diag (and d-ok (f64> value 0.0) (finite-m iv)) d-ok))
+           (rd1 (or row-diag on-diag))
+           (ncarry (f64+ carry delta))
+           ((di1 !f64-vec) (if on-diag (f64-vec-set dinv i iv) dinv))
+           ((data1 !f64-vec) (f64-vec-set data k value))
+           (nk (fx+ k 1)))
+      (if (fx< nk end)
+        (constrain ptr ind src n pins v rhs i nk end ncarry row-fixed rd1 ok1 data1 b di1)
+        (let* ((load (if row-fixed (f64-vec-ref v i) (f64+ (f64-vec-ref rhs i) ncarry)))
+               ((b1 !f64-vec) (f64-vec-set b i load))
+               (ok-row (and ok1 rd1))
+               (ni (fx+ i 1)))
+          (if (fx>= ni n) (make-system (sp/make-csrmatrix n n ptr ind data1) b1 di1 ok-row)
+            (let ((nend (i32-vec-ref ptr (fx+ ni 1))))
+              (if (fx< nk nend)
+                (constrain ptr ind src n pins v rhs ni nk nend 0.0 (not (fx= (i32-vec-ref pins ni) 0)) nil ok-row data1 b1 di1)
+                (constrain-empty ptr ind src n pins v rhs ni nk ok-row data1 b1 di1))))))))
 
   ;; Overwrites iterative approximations at fixed vertices so prescribed values are returned bit for bit.
   (def- restore-pins ((pins i32-vec) (v f64-vec) (i i64) (n i64) (x !f64-vec)) -> !f64-vec
@@ -1747,17 +1663,15 @@
           (t (restore-pins pins v (fx+ i 1) n (f64-vec-set x i (f64-vec-ref v i))))))
 
   ;; Runs constrained Dirichlet elimination and solves after all inputs and CSR bounds have been checked.
-  (def- solve-dirichlet-checked ((a sp/CsrMatrix) (rhs f64-vec) (pins i32-vec) (v f64-vec) (lim DdgLimits) (it i64))
+  (def- solve-dirichlet-checked ((a sp/CsrMatrix) (rhs f64-vec) (pins i32-vec) (v f64-vec) (lim DdgLimits) (it i64) (runs i32-vec))
       -> (res/Result f64-vec str)
     (let* ((n (sp/csrmatrix-nrows a)) (ptr (sp/csrmatrix-indptr a)) (nnz (i32-vec-ref ptr n))
-           (s (constrain ptr (sp/csrmatrix-indices a) (sp/csrmatrix-data a) n pins v rhs 0 0
-                         (if (fx> n 0) (i32-vec-ref ptr 1) 0) 0.0
-                         (if (fx> n 0) (not (fx= (i32-vec-ref pins 0) 0)) nil) nil t
-                         (f64-vec-make nnz 0.0) (f64-vec-make n 0.0) (f64-vec-make n 0.0)))
+           (s (constrain-empty ptr (sp/csrmatrix-indices a) (sp/csrmatrix-data a) n pins v rhs 0 0 t
+                               (f64-vec-make nnz 0.0) (f64-vec-make n 0.0) (f64-vec-make n 0.0)))
            (start (restore-pins pins v 0 n (f64-vec-make n 0.0))))
       (if (not (system-dinv-ok s))
         (ddg-solve (system-matrix s) (system-rhs s) start lim)
-        (match (solve-dinv-checked (system-matrix s) (system-dinv s) (system-rhs s) start it)
+        (match (solve-dinv-checked (system-matrix s) (system-dinv s) (system-rhs s) start it runs)
           ((res/Err err) (res/Err err))
           ((res/Ok x) (res/Ok (restore-pins pins v 0 n (f64-vec-scale x 1.0))))))))
 
@@ -1771,7 +1685,7 @@
                    (fx= n (f64-vec-len rhs)) (fx= n (i32-vec-len pins)) (fx= n (f64-vec-len v))
                    (finite-vec? rhs) (finite-vec? v)))
          (res/Err "ddg: invalid Dirichlet data"))
-        (t (solve-dirichlet-checked a rhs pins v lim it)))))
+        (t (solve-dirichlet-checked a rhs pins v lim it (i32-vec-make 0 0))))))
 
   ;; Solves with pointwise Dirichlet values; the caller must pin each null component of the operator.
   (def ddg-solve-dirichlet ((a sp/CsrMatrix) (rhs f64-vec) (pins i32-vec) (v f64-vec) (lim DdgLimits))
@@ -1786,7 +1700,7 @@
         (t
          (match (sp/csr-validate a)
            ((res/Err err) (res/Err err))
-           ((res/Ok _) (solve-dirichlet-checked a rhs pins v lim it)))))))
+           ((res/Ok _) (solve-dirichlet-checked a rhs pins v lim it (i32-vec-make 0 0))))))))
 
   ;; Updates only the n diagonal slots of out = alpha*L + beta*M and computes dinv[i] = 1/v in one pass.
   ;; Scans short rows linearly, binary-searches sorted long rows, and falls back to linear scan for unsorted long rows.
@@ -1821,19 +1735,12 @@
          (if (not (finite-vec? (car pair))) (res/Err "ddg: non-finite shifted matrix")
            (res/Ok (cons (sp/make-csrmatrix n n ptr col (car pair)) (cdr pair))))))))
 
-  ;; Verifies that every diagonal mass weight is strictly positive and finite.
-  (def- mass-positive? ((mass f64-vec) (i i64) (n i64)) -> bool
-    (if (fx>= i n) t
-      (let ((mi (f64-vec-ref mass i)))
-        (and (f64> mi 0.0) (finite-m mi) (mass-positive? mass (fx+ i 1) n)))))
-
   ;; Builds alpha L + beta M and Jacobi dinv using fast CSR bounds validation instead of full sort re-check.
   (def ddg-mass-shift-trusted ((l sp/CsrMatrix) (mass f64-vec) (alpha f64) (beta f64))
       -> (res/Result (pair sp/CsrMatrix f64-vec) str)
     (let ((n (sp/csrmatrix-nrows l)))
       (if (not (and (csr-square-ok? l) (fx= n (f64-vec-len mass))
-                    (f64> alpha 0.0) (finite-m alpha) (f64> beta 0.0) (finite-m beta)
-                    (mass-positive? mass 0 n)))
+                    (f64> alpha 0.0) (finite-m alpha) (f64> beta 0.0) (finite-m beta) (dinv-ok? mass 0 n)))
         (res/Err "ddg: invalid mass shift")
         (mass-shift-checked l mass alpha beta))))
 
@@ -1842,8 +1749,7 @@
       -> (res/Result (pair sp/CsrMatrix f64-vec) str)
     (let ((n (sp/csrmatrix-nrows l)))
       (if (not (and (fx>= n 0) (fx= n (sp/csrmatrix-ncols l)) (fx= n (f64-vec-len mass))
-                    (f64> alpha 0.0) (finite-m alpha) (f64> beta 0.0) (finite-m beta)
-                    (mass-positive? mass 0 n)))
+                    (f64> alpha 0.0) (finite-m alpha) (f64> beta 0.0) (finite-m beta) (dinv-ok? mass 0 n)))
         (res/Err "ddg: invalid mass shift")
         (match (sp/csr-validate l)
           ((res/Err err) (res/Err err))
@@ -1851,6 +1757,237 @@
 
   ;; Builds alpha L + beta M without copying column indices or changing sparsity.
   (def ddg-mass-shift ((l sp/CsrMatrix) (mass f64-vec) (alpha f64) (beta f64)) -> (res/Result sp/CsrMatrix str)
-    (match (ddg-mass-shift-dinv l mass alpha beta)
-      ((res/Err err) (res/Err err))
-      ((res/Ok pair) (res/Ok (car pair))))))
+    (match (ddg-mass-shift-dinv l mass alpha beta) ((res/Err err) (res/Err err)) ((res/Ok pair) (res/Ok (car pair)))))
+
+  ;; Validates a precomputed 4-tuple [i0, cnt, k0, kind] degree-run table against (n, nnz) before trusted SpMV.
+  (def- runs-valid? ((runs i32-vec) (k i64) (nr i64) (n i64) (nnz i64)) -> bool
+    (if (fx>= k nr) t
+      (let ((i0 (i32-vec-ref runs k)) (cnt (i32-vec-ref runs (fx+ k 1)))
+            (k0 (i32-vec-ref runs (fx+ k 2))) (kind (i32-vec-ref runs (fx+ k 3))))
+        (and (fx>= i0 0) (fx>= cnt 0) (fx<= (fx+ i0 cnt) n) (fx>= k0 0) (fx<= k0 nnz)
+             (or (fx= kind 0)
+                 (and (fx= kind 6) (fx<= (fx+ k0 (fx* cnt 6)) nnz))
+                 (and (fx= kind 7) (fx<= (fx+ k0 (fx* cnt 7)) nnz)))
+             (runs-valid? runs (fx+ k 4) nr n nnz)))))
+
+  ;; Solves the heat diffusion step (time*L + M) u = src-rhs on opaque DdgOperators, returning (u . plan) for Poisson reuse.
+  (def ddg-heat-diffuse ((ops DdgOperators) (mass f64-vec) (time f64) (src-rhs f64-vec) (zero f64-vec) (lim DdgLimits))
+      -> (res/Result (pair f64-vec DdgHeatPlan) str)
+    (let* ((l (ddgoperators-stiffness ops)) (n (sp/csrmatrix-nrows l)) (it (ddglimits-max-iterations lim)))
+      (cond
+        ((not (and (ddg-limits-valid? lim) (fixnump it) (csr-square-ok? l) (<= n (ddglimits-max-vertices lim))))
+         (res/Err "ddg: invalid solve limits"))
+        ((not (and (fx= n (f64-vec-len mass)) (f64> time 0.0) (finite-m time) (dinv-ok? mass 0 n))) (res/Err "ddg: invalid mass shift"))
+        ((not (and (fx= n (f64-vec-len src-rhs)) (fx= n (f64-vec-len zero)) (finite-vec? src-rhs) (finite-vec? zero)))
+         (res/Err "ddg: invalid solve load or initial guess"))
+        (t
+         (match (mass-shift-checked l mass time 1.0)
+           ((res/Err err) (res/Err err))
+           ((res/Ok hd)
+            (if (not (dinv-ok? (cdr hd) 0 n)) (res/Err "sparse: preconditioner needs a positive finite diagonal")
+              (let ((runs (build-deg-runs (sp/csrmatrix-indptr l) n)))
+                (match (solve-dinv-checked (car hd) (cdr hd) src-rhs zero it runs)
+                  ((res/Err err) (res/Err err))
+                  ((res/Ok u) (res/Ok (cons u (make-ddgheatplan l runs)))))))))))))
+
+  ;; Solves the pinned heat Poisson problem on an opaque DdgHeatPlan, reusing precomputed degree runs and skipping re-scans.
+  (def ddg-heat-poisson ((plan DdgHeatPlan) (rhs f64-vec) (pins i32-vec) (zero f64-vec) (lim DdgLimits))
+      -> (res/Result f64-vec str)
+    (let* ((l (ddgheatplan-stiffness plan)) (runs (ddgheatplan-runs plan)) (nr (i32-vec-len runs))
+           (n (sp/csrmatrix-nrows l)) (nnz (f64-vec-len (sp/csrmatrix-data l))) (it (ddglimits-max-iterations lim)))
+      (cond
+        ((not (and (ddg-limits-valid? lim) (fixnump it) (csr-square-ok? l) (fx= (fxmod nr 4) 0) (runs-valid? runs 0 nr n nnz)))
+         (res/Err "ddg: invalid solve limits"))
+        ((not (and (<= n (ddglimits-max-vertices lim)) (fx= n (f64-vec-len rhs)) (fx= n (i32-vec-len pins))
+                   (fx= n (f64-vec-len zero)) (finite-vec? rhs) (finite-vec? zero)))
+         (res/Err "ddg: invalid Dirichlet data"))
+        (t (solve-dirichlet-checked l rhs pins zero lim it runs)))))
+
+  ;; Zeroes f64-vec[i..n) in place (auto-vectorizes to AVX2 stores).
+  (def- mcf-zero! ((v !f64-vec) (i i64) (n i64)) -> !f64-vec (if (fx>= i n) v (mcf-zero! (f64-vec-set v i 0.0) (fx+ i 1) n)))
+
+  ;; Scales f64-vec[i..n) in place by s (auto-vectorizes to AVX2 muls).
+  (def- mcf-scale! ((v !f64-vec) (s f64) (i i64) (n i64)) -> !f64-vec (if (fx>= i n) v (mcf-scale! (f64-vec-set v i (f64* (f64-vec-ref v i) s)) s (fx+ i 1) n)))
+
+  ;; Computes dst[i] = a[i] * b[i] in place on borrowed inputs.
+  (def- mcf-mul! ((dst !f64-vec) (a &f64-vec) (b &f64-vec) (i i64) (n i64)) -> !f64-vec (if (fx>= i n) dst (mcf-mul! (f64-vec-set dst i (f64* (f64-vec-ref a i) (f64-vec-ref b i))) a b (fx+ i 1) n)))
+
+  ;; Returns t iff every lane of borrowed v[i..n) is exact zero (avoids allocating a copy on planar axes).
+  (def- mcf-all-zero? ((v &f64-vec) (i i64) (n i64)) -> bool (if (fx>= i n) t (and (f64= (f64-vec-ref v i) 0.0) (mcf-all-zero? v (fx+ i 1) n))))
+
+  ;; Computes mass-weighted centroid offsets relative to vertex 0 on borrowed pos and mass.
+  (def- mcf-centroid ((p &f64-vec) (m &f64-vec) (inv-s f64) (ax f64) (ay f64) (az f64) (i i64) (n i64)
+                      (ws f64) (xs f64) (ys f64) (zs f64)) -> (values f64 f64 f64)
+    (if (fx>= i n) (let ((iw (f64/ 1.0 ws))) (values (f64* xs iw) (f64* ys iw) (f64* zs iw)))
+      (let ((w (f64* (f64-vec-ref m i) inv-s)) (o (fx+ (fx+ i i) i)))
+        (mcf-centroid p m inv-s ax ay az (fx+ i 1) n (f64+ ws w)
+          (f64+ xs (f64* w (f64- (f64-vec-ref p o) ax))) (f64+ ys (f64* w (f64- (f64-vec-ref p (fx+ o 1)) ay)))
+          (f64+ zs (f64* w (f64- (f64-vec-ref p (fx+ o 2)) az)))))))
+
+  ;; Fills centered RHS b[i] = ((pos[3i+ax] - anc) - off) * (beta * mass[i]) in place.
+  (def- mcf-prep-b! ((b !f64-vec) (p &f64-vec) (m &f64-vec) (ax i64) (anc f64) (off f64) (beta f64) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) b
+      (let ((q (f64- (f64- (f64-vec-ref p (fx+ (fx+ (fx+ i i) i) ax)) anc) off)))
+        (mcf-prep-b! (f64-vec-set b i (f64* q (f64* beta (f64-vec-ref m i)))) p m ax anc off beta (fx+ i 1) n))))
+
+  ;; Fills warm-start initial guess x[i] = (pos[3i+ax] - anc) - off in place.
+  (def- mcf-prep-x! ((x !f64-vec) (p &f64-vec) (ax i64) (anc f64) (off f64) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) x
+      (let ((q (f64- (f64- (f64-vec-ref p (fx+ (fx+ (fx+ i i) i) ax)) anc) off)))
+        (mcf-prep-x! (f64-vec-set x i q) p ax anc off (fx+ i 1) n))))
+
+  ;; Verifies every shifted output coordinate x[i] + c is finite before storing into npos.
+  (def- mcf-add-finite? ((x &f64-vec) (c f64) (i i64) (n i64)) -> bool (if (fx>= i n) t (and (finite-m (f64+ (f64-vec-ref x i) c)) (mcf-add-finite? x c (fx+ i 1) n))))
+
+  ;; Writes shifted axis solution x[i] + c into npos[3i + ax] in place.
+  (def- mcf-store-axis! ((npos !f64-vec) (x &f64-vec) (ax i64) (c f64) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) npos (mcf-store-axis! (f64-vec-set npos (fx+ (fx+ (fx+ i i) i) ax) (f64+ (f64-vec-ref x i) c)) x ax c (fx+ i 1) n)))
+
+  ;; Advances after storing one axis into np1: next axis, done, or zero dat/mass and start next MCF step.
+  (def- mcf-advance ((mc McfCtx) (axis i64) (pos !f64-vec) (np1 !f64-vec) (dat !f64-vec) (mass !f64-vec)
+                     (dinv !f64-vec) (x !f64-vec) (rhs !f64-vec) (r !f64-vec) (p !f64-vec) (q !f64-vec))
+      -> (res/Result (pair i64 f64-vec) str)
+    (cond
+      ((fx< axis 2) (mcf-solve-axis mc (fx+ axis 1) pos np1 dat mass dinv x rhs r p q))
+      ((fx= (mcfctx-left mc) 1) (res/Ok (cons 0 np1)))
+      (t
+       (let* ((cache (mcfctx-cache mc)) (tr (ddgmeshcache-tris cache)) (nnz (f64-vec-len dat)) (n (ddgmeshcache-n cache))
+              (mc2 (make-mcfctx cache (mcfctx-alpha mc) (mcfctx-beta mc) (mcfctx-it mc) (fx- (mcfctx-left mc) 1) 0 0.0 0.0 (mcfctx-fr mc))))
+         (mcf-assemble! mc2 tr (ddgmeshcache-edge-slots cache) (ddgmeshcache-diag-slots cache) 0 (i32-vec-len tr)
+                        np1 pos (mcf-zero! dat 0 nnz) (mcf-zero! mass 0 n) dinv x rhs r p q)))))
+
+  ;; Certifies one solved MCF axis against true residual ||b - A x|| and advances to next axis or step.
+  (def- mcf-axis-done ((mc McfCtx) (status i64) (pos !f64-vec) (npos !f64-vec) (dat !f64-vec) (mass !f64-vec)
+                       (dinv !f64-vec) (x !f64-vec) (rhs !f64-vec) (r !f64-vec) (p !f64-vec) (q !f64-vec))
+      -> (res/Result (pair i64 f64-vec) str)
+    (if (not (fx= status 0)) (res/Err (cat "ddg: " (sp/solve-status-name status)))
+      (let* ((cache (mcfctx-cache mc)) (n (ddgmeshcache-n cache)) (top (ddgmeshcache-top cache))
+             (runs (ddgmeshcache-runs cache)) (axis (mcfctx-axis mc)) (fr (mcfctx-fr mc))
+             ((q1 !f64-vec) (spmv-runs runs 0 (i32-vec-len runs) (topology-indptr top) (topology-indices top) dat x q))
+             ((q2 !f64-vec) (sub-from-b! rhs 0 n q1)) (rn (norm-of-m q2)))
+        (cond
+          ((not (residual-ok? rn (mcfctx-bn mc))) (res/Err "ddg: true solver residual exceeds tolerance"))
+          ((not (finite-vec? x)) (res/Err "ddg: non-finite solution"))
+          (t
+           (let ((c (cond ((fx= axis 0) (mcfframe-cx fr)) ((fx= axis 1) (mcfframe-cy fr)) (t (mcfframe-cz fr)))))
+             (if (not (mcf-add-finite? x c 0 n)) (res/Err "ddg: non-finite translated flow")
+               (mcf-advance mc axis pos (mcf-store-axis! npos x axis c 0 n) dat mass dinv x rhs r p q2))))))))
+
+  ;; Zero-alloc private Jacobi-PCG loop reusing all 10 MCF buffers across axes and steps.
+  (def- mcf-pcg-loop ((mc McfCtx) (rz f64) (it i64) (pos !f64-vec) (npos !f64-vec) (dat !f64-vec) (mass !f64-vec)
+                      (dinv !f64-vec) (x !f64-vec) (rhs !f64-vec) (r !f64-vec) (p !f64-vec) (q !f64-vec))
+      -> (res/Result (pair i64 f64-vec) str)
+    (if (fx>= it (mcfctx-it mc)) (mcf-axis-done mc 1 pos npos dat mass dinv x rhs r p q)
+      (let* ((cache (mcfctx-cache mc)) (top (ddgmeshcache-top cache)) (runs (ddgmeshcache-runs cache))
+             ((q1 !f64-vec) (spmv-runs-pcg runs 0 (i32-vec-len runs) (topology-indptr top) (topology-indices top) dat p q)))
+        (pcg-step-m (ddgmeshcache-n cache) dinv (mcfctx-thresh mc) x r p q1 rz
+                    (mcf-axis-done mc sst pos npos dat mass dinv sx rhs sr sp sq)
+                    (mcf-pcg-loop mc srz (fx+ it 1) pos npos dat mass dinv sx rhs sr sp sq)))))
+
+  ;; Prepares and solves one MCF axis; handles exact-zero planar loads directly and falls back atomically on extreme bn.
+  (def- mcf-solve-axis ((mc McfCtx) (axis i64) (pos !f64-vec) (npos !f64-vec) (dat !f64-vec) (mass !f64-vec)
+                        (dinv !f64-vec) (x !f64-vec) (rhs !f64-vec) (r !f64-vec) (p !f64-vec) (q !f64-vec))
+      -> (res/Result (pair i64 f64-vec) str)
+    (let* ((cache (mcfctx-cache mc)) (n (ddgmeshcache-n cache)) (beta (mcfctx-beta mc)) (warm (f64= beta 1.0)) (fr (mcfctx-fr mc))
+           (anc (cond ((fx= axis 0) (mcfframe-ax fr)) ((fx= axis 1) (mcfframe-ay fr)) (t (mcfframe-az fr))))
+           (off (cond ((fx= axis 0) (mcfframe-ox fr)) ((fx= axis 1) (mcfframe-oy fr)) (t (mcfframe-oz fr))))
+           ((b1 !f64-vec) (mcf-prep-b! rhs pos mass axis anc off beta 0 n))
+           ((x1 !f64-vec) (if warm (mcf-prep-x! x pos axis anc off 0 n) (mcf-zero! x 0 n))))
+      (if (not (and (finite-vec? b1) (finite-vec? x1))) (res/Err "ddg: invalid solve load or initial guess")
+        (let* ((ss (f64-vec-dot b1 b1))
+               (bn (cond ((and (finite-m ss) (f64> ss 1.0e-280)) (f64sqrt ss))
+                         ((and (f64= ss 0.0) (mcf-all-zero? b1 0 n)) 0.0)
+                         (t (sc/vec-norm2 (f64-vec-scale b1 1.0))))))
+          (cond
+            ((f64= bn 0.0)
+             (let* ((c (cond ((fx= axis 0) (mcfframe-cx fr)) ((fx= axis 1) (mcfframe-cy fr)) (t (mcfframe-cz fr))))
+                    ((x0 !f64-vec) (mcf-zero! x1 0 n)))
+               (mcf-advance mc axis pos (mcf-store-axis! npos x0 axis c 0 n) dat mass dinv x0 b1 r p q)))
+            ((not (and (f64> bn 1.0e-120) (f64< bn 1.0e120))) (res/Ok (cons (mcfctx-left mc) pos)))
+            (t
+             (let* ((thresh (f64* 1.0e-13 bn)) (top (ddgmeshcache-top cache)) (runs (ddgmeshcache-runs cache))
+                    (mc2 (make-mcfctx cache (mcfctx-alpha mc) beta (mcfctx-it mc) (mcfctx-left mc) axis bn thresh fr))
+                    ((r1 !f64-vec) (if warm (sub-from-b! b1 0 n (spmv-runs runs 0 (i32-vec-len runs) (topology-indptr top) (topology-indices top) dat x1 r))
+                                     (f64-vec-axpy 1.0 b1 (mcf-zero! r 0 n))))
+                    (rn (norm-of-m r1)))
+               (cond
+                 ((not (finite-m rn)) (mcf-axis-done mc2 3 pos npos dat mass dinv x1 b1 r1 p q))
+                 ((not (f64> rn thresh)) (mcf-axis-done mc2 0 pos npos dat mass dinv x1 b1 r1 p q))
+                 (t
+                  (let* (((p1 !f64-vec) (mcf-mul! p dinv r1 0 n)) (rz (f64-vec-dot r1 p1)))
+                    (if (not (finite-m rz)) (mcf-axis-done mc2 3 pos npos dat mass dinv x1 b1 r1 p1 q)
+                      (mcf-pcg-loop mc2 rz 0 pos npos dat mass dinv x1 b1 r1 p1 q))))))))))))
+
+  ;; Shifts dat[ds[i]] += beta*mass[i], writes dinv[i] = 1/v, computes centroid, and solves the 3 axes in place.
+  (def- mcf-shift-diag! ((mc McfCtx) (i i64) (n i64) (mmax f64) (ds i32-vec)
+                         (pos !f64-vec) (npos !f64-vec) (dat !f64-vec) (mass !f64-vec)
+                         (dinv !f64-vec) (x !f64-vec) (rhs !f64-vec) (r !f64-vec) (p !f64-vec) (q !f64-vec))
+      -> (res/Result (pair i64 f64-vec) str)
+    (if (fx>= i n)
+      (if (not (finite-vec? dat)) (res/Err "ddg: non-finite shifted matrix")
+        (let ((ax (f64-vec-ref pos 0)) (ay (f64-vec-ref pos 1)) (az (f64-vec-ref pos 2)))
+          (bind (ox oy oz) (mcf-centroid pos mass (f64/ 1.0 mmax) ax ay az 0 n 0.0 0.0 0.0 0.0)
+            (let ((cx (f64+ ax ox)) (cy (f64+ ay oy)) (cz (f64+ az oz)))
+              (if (not (and (finite-m cx) (finite-m cy) (finite-m cz))) (res/Err "ddg: non-finite flow centroid")
+                (let ((mc2 (make-mcfctx (mcfctx-cache mc) (mcfctx-alpha mc) (mcfctx-beta mc) (mcfctx-it mc) (mcfctx-left mc)
+                                        0 0.0 0.0 (make-mcfframe ax ay az ox oy oz cx cy cz))))
+                  (mcf-solve-axis mc2 0 pos npos dat mass dinv x rhs r p q)))))))
+      (let* ((sl (i32-vec-ref ds i)) (v (f64+ (f64-vec-ref dat sl) (f64* (mcfctx-beta mc) (f64-vec-ref mass i)))) (iv (f64/ 1.0 v)))
+        (cond
+          ((not (finite-m v)) (res/Err "ddg: non-finite shifted matrix"))
+          ((not (and (f64> v 0.0) (finite-m iv))) (res/Err "sparse: preconditioner needs a positive finite diagonal"))
+          (t (mcf-shift-diag! mc (fx+ i 1) n mmax ds pos npos (f64-vec-set dat sl v) mass (f64-vec-set dinv i iv) x rhs r p q))))))
+
+  ;; Zero-call leaf face assembly for cached MCF (inline single-branch acute/obtuse mixed area, zero stats buffer).
+  (def- mcf-assemble! ((mc McfCtx) (tris i32-vec) (es i32-vec) (ds i32-vec) (h i64) (nt i64)
+                       (pos !f64-vec) (npos !f64-vec) (dat !f64-vec) (mass !f64-vec)
+                       (dinv !f64-vec) (x !f64-vec) (rhs !f64-vec) (r !f64-vec) (p !f64-vec) (q !f64-vec))
+      -> (res/Result (pair i64 f64-vec) str)
+    (if (fx>= h nt)
+      (let ((n (ddgmeshcache-n (mcfctx-cache mc))))
+        (match (check-cached-md dat mass ds 0 n 0.0)
+          ((res/Err err) (res/Err err))
+          ((res/Ok mmax)
+           (let ((bm (f64* (mcfctx-beta mc) mmax)))
+             (if (not (and (f64> mmax 1.0e-50) (f64< mmax 1.0e50) (f64> bm 1.0e-50) (f64< bm 1.0e50)))
+               (res/Ok (cons (mcfctx-left mc) pos))
+               (let ((nnz (f64-vec-len dat)))
+                 (mcf-shift-diag! mc 0 n mmax ds pos npos (mcf-scale! dat (mcfctx-alpha mc) 0 nnz) mass dinv x rhs r p q)))))))
+      (face-geom-m pos tris h
+        (if (not (and (f64< ns 1e300) (f64> ns 1e-300))) (res/Ok (cons (mcfctx-left mc) pos))
+          (face-dots-m
+            (if (not dots-ok) (res/Ok (cons (mcfctx-left mc) pos))
+              (let* ((area (f64sqrt ns)) (inv-area (f64/ 1.0 area))
+                     (qa (f64* da inv-area)) (qb (f64* db inv-area)) (qc (f64* dc inv-area)))
+                (mixed-areas3-m area da db dc ab bc ca qa qb qc
+                  (let ((wa (f64* qa 0.5)) (wb (f64* qb 0.5)) (wc (f64* qc 0.5)))
+                    (cached-commit-m mass dat es ds h a b c ma mb mc0 wa wb wc
+                      (mcf-assemble! mc tris es ds (fx+ h 3) nt pos npos d6 m3 dinv x rhs r p q)))))))))))
+
+  ;; Validated fail-closed zero-alloc multi-step implicit mean-curvature flow over a cached mesh topology.
+  ;; Returns (Ok (cons 0 final-pos)) when all steps finish, (Ok (cons left cur-pos)) on extreme-scale fallback, or (Err msg).
+  (def ddg-mcf-cached ((m mesh/Mesh) (cache DdgMeshCache) (step f64) (steps int) (lim DdgLimits))
+      -> (res/Result (pair i64 f64-vec) str)
+    (let* ((it (ddglimits-max-iterations lim)) (n (ddgmeshcache-n cache)) (top (ddgmeshcache-top cache))
+           (ptr (topology-indptr top)) (ind (topology-indices top)) (nnz (i32-vec-len ind))
+           (es (ddgmeshcache-edge-slots cache)) (ds (ddgmeshcache-diag-slots cache))
+           (runs (ddgmeshcache-runs cache)) (nr (i32-vec-len runs))
+           (pos0 (mesh/mesh-positions m)) (tr (mesh/mesh-tris m)) (np (f64-vec-len pos0)) (nt (i32-vec-len tr)))
+      (cond
+        ((not (and (ddg-limits-valid? lim) (fixnump it) (fixnump steps) (fx> steps 0) (<= steps it)
+                   (f64> step 0.0) (finite-m step)))
+         (res/Err "ddg: invalid flow step or limits"))
+        ((not (and (fx> n 0) (fx> nt 0) (fx= np (fx* 3 n)) (fx= (fxmod nt 3) 0)
+                   (<= n (ddglimits-max-vertices lim)) (<= (fx/ nt 3) (ddglimits-max-faces lim))
+                   (fx= (i32-vec-len ptr) (fx+ n 1)) (fx= (i32-vec-ref ptr 0) 0) (fx= (i32-vec-ref ptr n) nnz)
+                   (fx= (i32-vec-len es) (fx* 2 nt)) (fx= (i32-vec-len ds) n)
+                   (fx= (fxmod nr 4) 0) (runs-valid? runs 0 nr n nnz)
+                   (or (eq tr (ddgmeshcache-tris cache)) (equal tr (ddgmeshcache-tris cache)))))
+         (res/Err "ddg: mesh topology does not match cache"))
+        ((not (finite-vec? pos0)) (res/Err "ddg: non-finite position"))
+        (t
+         (let* ((large (f64> step 1.0)) (alpha (if large 1.0 step)) (beta (if large (f64/ 1.0 step) 1.0))
+                (mc (make-mcfctx cache alpha beta it steps 0 0.0 0.0 (make-mcfframe 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0))))
+           (mcf-assemble! mc tr es ds 0 nt (f64-vec-scale pos0 1.0) (f64-vec-make np 0.0) (f64-vec-make nnz 0.0)
+                          (f64-vec-make n 0.0) (f64-vec-make n 0.0) (f64-vec-make n 0.0) (f64-vec-make n 0.0)
+                          (f64-vec-make n 0.0) (f64-vec-make n 0.0) (f64-vec-make n 0.0))))))))
