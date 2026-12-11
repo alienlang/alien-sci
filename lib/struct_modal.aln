@@ -24,17 +24,14 @@
   ;; Constant coefficients for the displacement/velocity predictors and weighted equilibrium.
   (struct Integration (dt f64) (alpha f64) (bu f64) (bv f64) (pu f64) (pv f64))
 
-  ;; Carries one time slice without exposing a raw integration state to callers.
-  (struct Motion (u f64-vec) (v f64-vec) (a f64-vec))
-
-  ;; Reusable row-packed operators and forward/backward factors for all time steps.
+  ;; Reusable row-packed K/C and L/L^T operators for zero-alloc AVX2 time stepping.
   (struct StepSystem (k (vec f64-vec)) (c (vec f64-vec)) (lower (vec f64-vec)) (upper (vec f64-vec)))
 
   ;; IEEE finiteness test, independent of sign or magnitude.
   (def- finite? ((x f64)) -> bool (f64= (f64- x x) 0.0))
 
-  ;; Narrows a dimension only after the shared structural range check succeeds.
-  (def- (narrow a b) ((v a)) -> b (let ((i 1)) (at (vec 0 v) i)))
+  ;; Zero-allocation type narrowing after the shared structural range check succeeds.
+  (def- (narrow a b) ((v a)) -> b (let ((y (if (eq 0 1) 0 v))) y))
 
   ;; One private backend policy, no larger than any accepted structural DOF dimension.
   (def- pencil-limits () -> sdp/SdpLimits
@@ -196,51 +193,97 @@
          ((r/Err msg) (r/Err msg))
          ((r/Ok cv) (r/Ok (blend (blend f ku 1.0 -1.0) cv 1.0 -1.0)))))))
 
-  ;; Constructs packed rows once so time stepping needs neither strided reads nor repeated shape checks.
+  ;; Constructs packed rows once so time stepping uses AVX2 f64-vec-dot with zero per-step vector allocations.
   (def- pack-step ((k f64-vec) (c f64-vec) (l f64-vec) (n i64)) -> StepSystem
     (let ((l0 (lc/make-matrix n n l)))
       (make-stepsystem (lc/mat-to-rows (lc/make-matrix n n k)) (lc/mat-to-rows (lc/make-matrix n n c))
                        (lc/mat-to-rows l0) (lc/mat-to-cols l0))))
 
-  ;; Forms f[i] - (K*u)[i] - (C*v)[i] without repacking either matrix inside the integration loop.
-  (def- packed-rhs ((p StepSystem) (u &f64-vec) (v &f64-vec) (f &f64-vec) (z !f64-vec) (i i64) (n i64)) -> f64-vec
+  ;; Zeros a preallocated workspace vector 4 lanes at a time in place before an AVX2 triangular solve.
+  (def- zero-fill! ((z !f64-vec) (i i64) (n i64)) -> !f64-vec
+    (cond
+      ((fx<= (fx+ i 4) n)
+       (zero-fill! (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set z i 0.0) (fx+ i 1) 0.0) (fx+ i 2) 0.0) (fx+ i 3) 0.0) (fx+ i 4) n))
+      ((fx>= i n) z)
+      (t (zero-fill! (f64-vec-set z i 0.0) (fx+ i 1) n))))
+
+  ;; Zero-allocation AVX2 triangular solve in either direction on a zeroed workspace !f64-vec.
+  (def- packed-tri! ((rows (vec f64-vec)) (f &f64-vec) (z !f64-vec) (i i64) (n i64) (step i64)) -> !f64-vec
+    (if (or (fx< i 0) (fx>= i n)) z
+      (let* ((row (at rows i)) (x (f64/ (f64- (f64-vec-ref f i) (f64-vec-dot row z)) (f64-vec-ref row i))))
+        (packed-tri! rows f (f64-vec-set z i x) (fx+ i step) n step))))
+
+  ;; Forms f[i] - (K*u)[i] - (C*v)[i] into preallocated workspace z without allocating inside the time loop.
+  (def- packed-rhs! ((p StepSystem) (u &f64-vec) (v &f64-vec) (f &f64-vec) (z !f64-vec) (i i64) (n i64)) -> !f64-vec
     (if (fx>= i n) z
       (let* ((ku (f64-vec-dot (at (stepsystem-k p) i) u)) (cv (f64-vec-dot (at (stepsystem-c p) i) v))
              (val (f64- (f64- (f64-vec-ref f i) ku) cv)))
-        (packed-rhs p u v f (f64-vec-set z i val) (fx+ i 1) n))))
+        (packed-rhs! p u v f (f64-vec-set z i val) (fx+ i 1) n))))
 
-  ;; Triangular solve in either direction; the still-unassigned output lanes begin at zero.
-  (def- packed-tri ((rows (vec f64-vec)) (f &f64-vec) (z !f64-vec) (i i64) (n i64) (step i64)) -> f64-vec
-    (if (or (fx< i 0) (fx>= i n)) z
-      (let* ((row (at rows i)) (x (f64/ (f64- (f64-vec-ref f i) (f64-vec-dot row z)) (f64-vec-ref row i))))
-        (packed-tri rows f (f64-vec-set z i x) (fx+ i step) n step))))
+  ;; Computes a*x + b*y into preallocated !f64-vec z without contraction, bit-identical to blend.
+  (def- blend-into! ((x &f64-vec) (y &f64-vec) (a f64) (b f64) (z !f64-vec) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) z
+      (blend-into! x y a b (f64-vec-set z i (f64+ (f64* a (f64-vec-ref x i)) (f64* b (f64-vec-ref y i))))
+        (fx+ i 1) n)))
 
-  ;; Advances one HHT step in the acceleration formulation using a reusable factor.
-  (def- advance ((sys StepSystem) (x Motion) (f0 f64-vec) (f1 f64-vec) (p Integration) (n i64)) -> (r/Result Motion str)
-    (let* ((u (motion-u x)) (v (motion-v x)) (acc (motion-a x)) (dt (integration-dt p))
-           (alpha (integration-alpha p)) (s (f64+ 1.0 alpha)) (h (f64- 0.0 alpha))
-           (up (blend (blend u v 1.0 dt) acc 1.0 (integration-pu p)))
-           (vp (blend v acc 1.0 (integration-pv p)))
-           (ub (if (f64= alpha 0.0) up (blend up u s h))) (vb (if (f64= alpha 0.0) vp (blend vp v s h)))
-           (fb (if (f64= alpha 0.0) f1 (blend f1 f0 s h)))
-           (rhs (packed-rhs sys ub vb fb (f64-vec-make n 0.0) 0 n))
-           (y (packed-tri (stepsystem-lower sys) rhs (f64-vec-make n 0.0) 0 n 1))
-           (an (packed-tri (stepsystem-upper sys) y (f64-vec-make n 0.0) (fx- n 1) n -1))
-           (un (blend up an 1.0 (integration-bu p))) (vn (blend vp an 1.0 (integration-bv p))))
-      (if (and (lc/f64-vec-all-finite-p un) (lc/f64-vec-all-finite-p vn) (lc/f64-vec-all-finite-p an))
-        (r/Ok (make-motion un vn an))
-        (r/Err "struct: non-finite dynamic state"))))
+  ;; Fills displacement predictor up = (u + dt*v) + pu*a in place with exact rounding order.
+  (def- predict-u-into! ((u &f64-vec) (v &f64-vec) (acc &f64-vec) (dt f64) (pu f64)
+                         (up !f64-vec) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) up
+      (let ((u1 (f64+ (f64+ (f64* 1.0 (f64-vec-ref u i)) (f64* dt (f64-vec-ref v i))) (f64* pu (f64-vec-ref acc i)))))
+        (predict-u-into! u v acc dt pu (f64-vec-set up i u1) (fx+ i 1) n))))
 
-  ;; Reuses the effective factor across all steps and records each converged time slice.
-  (def- history ((sys StepSystem) (p Integration) (forcing f64-vec) (x Motion) (f0 f64-vec)
-                 (u !f64-vec) (v !f64-vec) (acc !f64-vec) (i i64) (n i64) (samples i64)) -> (r/Result StructHistory str)
-    (let* ((off (fx* i n)) ((ou !f64-vec) (save u (motion-u x) off 0 n))
-           ((ov !f64-vec) (save v (motion-v x) off 0 n)) ((oa !f64-vec) (save acc (motion-a x) off 0 n)))
-      (if (fx>= (fx+ i 1) samples) (r/Ok (make-structhistory ou ov oa n samples))
-        (let ((f1 (sample forcing (f64-vec-make n 0.0) (fx+ off n) 0 n)))
-          (match (advance sys x f0 f1 p n)
-            ((r/Err msg) (r/Err msg))
-            ((r/Ok xn) (history sys p forcing xn f1 ou ov oa (fx+ i 1) n samples)))))))
+  ;; Blends forcing slice f1 = forcing[off1..off1+n) with f0 = forcing[off0..off0+n) into fb in place.
+  (def- blend-forcing! ((forcing &f64-vec) (off0 i64) (off1 i64) (s f64) (h f64)
+                        (fb !f64-vec) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) fb
+      (blend-forcing! forcing off0 off1 s h
+        (f64-vec-set fb i (f64+ (f64* s (f64-vec-ref forcing (fx+ off1 i))) (f64* h (f64-vec-ref forcing (fx+ off0 i)))))
+        (fx+ i 1) n)))
+
+  ;; Copies forcing slice forcing[off..off+n) into fb in place without allocating a temporary vector.
+  (def- copy-forcing! ((forcing &f64-vec) (off i64) (fb !f64-vec) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) fb
+      (copy-forcing! forcing off (f64-vec-set fb i (f64-vec-ref forcing (fx+ off i))) (fx+ i 1) n)))
+
+  ;; Checks finiteness of a borrowed vector 4 lanes at a time without consuming an affine !f64-vec binding.
+  (def- all-finite? ((v &f64-vec) (i i64) (n i64)) -> bool
+    (cond
+      ((fx<= (fx+ i 4) n)
+       (let ((s4 (f64+ (f64+ (f64-vec-ref v i) (f64-vec-ref v (fx+ i 1))) (f64+ (f64-vec-ref v (fx+ i 2)) (f64-vec-ref v (fx+ i 3))))))
+         (if (f64= (f64- s4 s4) 0.0) (all-finite? v (fx+ i 4) n)
+           (let ((a (f64-vec-ref v i)) (b (f64-vec-ref v (fx+ i 1))) (c (f64-vec-ref v (fx+ i 2))) (d (f64-vec-ref v (fx+ i 3))))
+             (and (f64= (f64- a a) 0.0) (f64= (f64- b b) 0.0) (f64= (f64- c c) 0.0) (f64= (f64- d d) 0.0) (all-finite? v (fx+ i 4) n))))))
+      ((fx>= i n) t)
+      (t (let ((x (f64-vec-ref v i))) (and (f64= (f64- x x) 0.0) (all-finite? v (fx+ i 1) n))))))
+
+  ;; Reuses preallocated workspaces and AVX2 packed factors for zero per-step allocations across all time steps.
+  (def- history-ws ((sys StepSystem) (p Integration) (forcing &f64-vec)
+                    (uc !f64-vec) (vc !f64-vec) (ac !f64-vec)
+                    (up !f64-vec) (vp !f64-vec) (ub !f64-vec) (vb !f64-vec) (fb !f64-vec) (rhs !f64-vec) (yw !f64-vec)
+                    (ou !f64-vec) (ov !f64-vec) (oa !f64-vec) (i i64) (n i64) (samples i64)) -> (r/Result StructHistory str)
+    (let* ((off (fx* i n))
+           ((ou1 !f64-vec) (save ou uc off 0 n))
+           ((ov1 !f64-vec) (save ov vc off 0 n))
+           ((oa1 !f64-vec) (save oa ac off 0 n)))
+      (if (fx>= (fx+ i 1) samples) (r/Ok (make-structhistory ou1 ov1 oa1 n samples))
+        (let* (((up1 !f64-vec) (predict-u-into! uc vc ac (integration-dt p) (integration-pu p) up 0 n))
+               ((vp1 !f64-vec) (blend-into! vc ac 1.0 (integration-pv p) vp 0 n))
+               (alpha (integration-alpha p)) (s (f64+ 1.0 alpha)) (h (f64- 0.0 alpha))
+               (zero-a (f64= alpha 0.0))
+               ((ub1 !f64-vec) (if zero-a ub (blend-into! up1 uc s h ub 0 n)))
+               ((vb1 !f64-vec) (if zero-a vb (blend-into! vp1 vc s h vb 0 n)))
+               ((fb1 !f64-vec) (if zero-a (copy-forcing! forcing (fx+ off n) fb 0 n)
+                                 (blend-forcing! forcing off (fx+ off n) s h fb 0 n)))
+               ((rhs1 !f64-vec) (if zero-a (packed-rhs! sys up1 vp1 fb1 rhs 0 n)
+                                  (packed-rhs! sys ub1 vb1 fb1 rhs 0 n)))
+               ((yw1 !f64-vec) (packed-tri! (stepsystem-lower sys) rhs1 (zero-fill! yw 0 n) 0 n 1))
+               ((ac1 !f64-vec) (packed-tri! (stepsystem-upper sys) yw1 (zero-fill! ac 0 n) (fx- n 1) n -1))
+               ((uc1 !f64-vec) (blend-into! up1 ac1 1.0 (integration-bu p) uc 0 n))
+               ((vc1 !f64-vec) (blend-into! vp1 ac1 1.0 (integration-bv p) vc 0 n)))
+          (if (and (all-finite? uc1 0 n) (all-finite? vc1 0 n) (all-finite? ac1 0 n))
+            (history-ws sys p forcing uc1 vc1 ac1 up1 vp1 ub1 vb1 fb1 rhs1 yw1 ou1 ov1 oa1 (fx+ i 1) n samples)
+            (r/Err "struct: non-finite dynamic state"))))))
 
   ;; Initializes equilibrium acceleration, then factors the constant effective operator once.
   (def- (integrate a) ((k f64-vec) (m f64-vec) (forcing f64-vec) (u f64-vec) (v f64-vec)
@@ -263,8 +306,13 @@
                  (match (fr/struct-cholesky eff n lim)
                    ((r/Err msg) (r/Err msg))
                    ((r/Ok l)
-                    (let ((size (fx* n samples)))
-                      (history (pack-step k c l n) p forcing (make-motion u v a0) f0
+                    (let ((size (fx* n samples))
+                          ((uc !f64-vec) (lc/copy-f64-into u 0 (f64-vec-make n 0.0) 0 0 n))
+                          ((vc !f64-vec) (lc/copy-f64-into v 0 (f64-vec-make n 0.0) 0 0 n))
+                          ((ac !f64-vec) (lc/copy-f64-into a0 0 (f64-vec-make n 0.0) 0 0 n)))
+                      (history-ws (pack-step k c l n) p forcing uc vc ac
+                        (f64-vec-make n 0.0) (f64-vec-make n 0.0) (f64-vec-make n 0.0) (f64-vec-make n 0.0)
+                        (f64-vec-make n 0.0) (f64-vec-make n 0.0) (f64-vec-make n 0.0)
                         (f64-vec-make size 0.0) (f64-vec-make size 0.0) (f64-vec-make size 0.0) 0 n samples)))))))))))))
 
   ;; Integrates sample-major loading on reduced K and M; alpha=0 is average-acceleration Newmark.
@@ -289,5 +337,4 @@
                (t
                 (match (sdp/sdp-check-symmetric k n (pencil-limits))
                   ((r/Err msg) (r/Err msg))
-                  ((r/Ok _) (integrate k m forcing u v dt alpha damp-m damp-k lim n samples)))))))))))
-)
+                  ((r/Ok _) (integrate k m forcing u v dt alpha damp-m damp-k lim n samples))))))))))))
