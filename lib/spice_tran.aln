@@ -3,6 +3,7 @@
   (import result :as r)
   (import spice_netlist :as nl)
   (import spice_dc :as dc)
+  (import ml.math_pure :as math)
   (export SpiceSample spicesample-time spicesample-op spice-transient)
 
   ;; Each sample contains the exact grid time, node voltages, branch currents and residual certificate.
@@ -12,16 +13,33 @@
   (struct Integration (c nl/SpiceCircuit) (limits nl/SpiceLimits) (layout nl/SpiceLayout) (stop f64) (dt f64)
                       (method sym) (uic bool) (steps int))
 
-  ;; Body-only inline finiteness check avoiding cross-module boxing in transient inner loops.
-  (defmacro fin-v (x) `(f64= (f64- ,x ,x) 0.0))
+  ;; Flat SoA device table precomputed once per small-dense transient run (n <= 16, R/C/D/V/I).
+  (struct TranPack (n i64) (nodes i64) (ndev i64) (orig-n i64) (aoff i64) (nl bool) (s-idx i64) (s-orig i64)
+                   (dk i32-vec) (dp i32-vec) (dn i32-vec) (db i32-vec)
+                   (dv0 f64-vec) (dv1 f64-vec) (dv2 f64-vec) (d-idx i32-vec) (c-idx i32-vec))
+
+  ;; Body-only inline absolute value avoiding cross-module boxing in transient inner loops.
+  (defmacro fabs-v (x) `(let ((v# ,x)) (if (f64< v# 0.0) (f64- 0.0 v#) (f64+ v# 0.0))))
+  ;; Inline IEEE-754 finiteness test keeping parameter occurrences in direct f64 builtin context.
+  (defmacro fin-v (x) `(let ((v# ,x)) (f64= (f64- v# v#) 0.0)))
+  ;; Inline ordered f64 <= comparison keeping parameters in direct f64 builtin context.
+  (defmacro fle-v (a b) `(let ((a# ,a) (b# ,b)) (or (f64< a# b#) (f64= a# b#))))
+  ;; Inline ordered f64 >= comparison keeping parameters in direct f64 builtin context.
+  (defmacro fge-v (a b) `(let ((a# ,a) (b# ,b)) (or (f64> a# b#) (f64= a# b#))))
+  ;; Inline 1e-11 relative residual tolerance term keeping x in direct f64 context.
+  (defmacro rel-v (x) `(f64* 1e-11 (fabs-v ,x)))
+  ;; Inline differential node voltage v(p) - v(n) at offset base inside a flat vector.
+  (defmacro volt-off-m (x off p n) `(f64- (f64-vec-ref ,x (fx+ ,off ,p)) (f64-vec-ref ,x (fx+ ,off ,n))))
 
   ;; Narrows only within the fixnum domain; rejects boxed selectors before arithmetic.
   (def- lane ((x int)) -> i64 (if (fixnump x) x -1))
 
   ;; Validates a packed initial condition before it is sent to the companion equations.
   (def- finite-state ((x f64-vec) (i i64) (n i64)) -> bool
-    (or (fx>= i n)
-      (let ((v (f64-vec-ref x i))) (and (fin-v v) (finite-state x (fx+ i 1) n)))))
+    (cond
+      ((fx>= i n) t)
+      ((fin-v (f64-vec-ref x i)) (finite-state x (fx+ i 1) n))
+      (t nil)))
 
   ;; Reads a previous terminal voltage difference from validated node indices.
   (def- difference ((x f64-vec) (d nl/SpiceDevice)) -> f64
@@ -40,6 +58,400 @@
             (if (fin-v value)
               (cap-history a x0 x1 old dt trap (fx+ i 1) (f64-vec-set out i value))
               (r/Err "spice: non-finite capacitor current")))))))
+
+  ;; ============================================================================
+  ;; Zero-Alloc Small-Dense (n <= 16) Transient Workspace & Flat SoA Engine
+  ;; ============================================================================
+  ;; Packed ws (!f64-vec): [0..aoff-1] = matrix a (n*(n+1)+n),
+  ;; [aoff..aoff+2n) = rr/sc, [aoff+2n..aoff+3n) = dx, [aoff+3n..aoff+4n) = x,
+  ;; [aoff+4n..aoff+5n) = v, [aoff+5n..aoff+5n+2*ndev) = dcache, [+0..+2] = (ok, mk, mr).
+
+  ;; Zeroes lanes [off..off+n) of a unique f64-vec in place.
+  (def- zero-range ((v !f64-vec) (i i64) (end i64)) -> !f64-vec
+    (if (fx>= i end) v (zero-range (f64-vec-set v i 0.0) (fx+ i 1) end)))
+
+  ;; Copies lanes [0..n) from src[src-off+i] to dst[dst-off+i] in place.
+  (def- copy-f64 ((src &f64-vec) (src-off i64) (dst !f64-vec) (dst-off i64) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) dst
+      (copy-f64 src src-off (f64-vec-set dst (fx+ dst-off i) (f64-vec-ref src (fx+ src-off i))) dst-off (fx+ i 1) n)))
+
+  ;; Copies lanes [0..n) within one unique f64-vec from src-off to dst-off descending (zero #505 preamble).
+  (def- copy-self ((v !f64-vec) (src-off i64) (dst-off i64) (j i64)) -> !f64-vec
+    (if (fx< j 0) v
+      (let ((x (f64-vec-ref v (fx+ src-off j))))
+        (copy-self (f64-vec-set v (fx+ dst-off j) x) src-off dst-off (fx- j 1)))))
+
+  ;; Clones lanes [off..off+n) of a workspace into a fresh immutable f64-vec.
+  (def- clone-slice ((src &f64-vec) (off i64) (n i64)) -> f64-vec
+    (copy-f64 src off (f64-vec-make n 0.0) 0 0 n))
+
+  ;; Private scan summary avoiding multi-value _rmv wrapper in Wasm32.
+  (struct PackCnt (ok bool) (na i64) (nd i64) (nc i64) (ss i64))
+
+  ;; Checks whether all devices fit the fast SoA table (R, C, D, V, I, no shorted C) and counts active devices, diodes, caps, waveforms.
+  (def- pack-scan ((ds (vec nl/SpiceDevice)) (i i64) (na i64) (nd i64) (nc i64) (ss i64)) -> PackCnt
+    (if (fx>= i (len ds)) (make-packcnt t na nd nc ss)
+      (let* ((d (at ds i)) (k (nl/spicedevice-kind d))
+             (p (lane (nl/spicedevice-p d))) (n (lane (nl/spicedevice-n d))))
+        (case k
+          ((r) (pack-scan ds (fx+ i 1) (if (fx= p n) na (fx+ na 1)) nd nc ss))
+          ((d) (pack-scan ds (fx+ i 1) (fx+ na 1) (fx+ nd 1) nc ss))
+          ((c) (if (fx= p n)
+                 (make-packcnt nil 0 0 0 -1)
+                 (let ((keep (f64> (f64-vec-ref (nl/spicedevice-params d) 0) 0.0)))
+                   (pack-scan ds (fx+ i 1) (if keep (fx+ na 1) na) nd (if keep (fx+ nc 1) nc) ss))))
+          ((v) (let ((ns (if (fx> (f64-vec-len (nl/spicedevice-params d)) 3) (if (fx= ss -1) i -2) ss)))
+                 (pack-scan ds (fx+ i 1) (fx+ na 1) nd nc ns)))
+          ((i) (let ((ns (if (fx> (f64-vec-len (nl/spicedevice-params d)) 3) (if (fx= ss -1) i -2) ss)))
+                 (pack-scan ds (fx+ i 1) (if (fx= p n) na (fx+ na 1)) nd nc ns)))
+          (else (make-packcnt nil 0 0 0 -1))))))
+
+  ;; Populates flat SoA TranPack arrays once, skipping no-op shorted R/I and zero-capacitance C; stores orig index in db for C.
+  (def- pack-fill ((ds (vec nl/SpiceDevice)) (bs i64-vec) (i i64) (ai i64) (di i64) (ci i64)
+                   (n i64) (nodes i64) (nl? bool) (ss-orig i64) (ss-pk i64)
+                   (dk !i32-vec) (dp !i32-vec) (dn !i32-vec) (db !i32-vec)
+                   (dv0 !f64-vec) (dv1 !f64-vec) (dv2 !f64-vec)
+                   (d-idx !i32-vec) (c-idx !i32-vec)) -> TranPack
+    (if (fx>= i (len ds))
+      (make-tranpack n nodes ai (len ds) (fx+ (fx* n (fx+ n 1)) n) nl? ss-pk (if (fx>= ss-pk 0) ss-orig -1)
+        dk dp dn db dv0 dv1 dv2 d-idx c-idx)
+      (let* ((d (at ds i)) (k (nl/spicedevice-kind d)) (a (nl/spicedevice-params d))
+             (p (lane (nl/spicedevice-p d))) (nn (lane (nl/spicedevice-n d)))
+             (skip (or (and (or (eq k 'r) (eq k 'i)) (fx= p nn))
+                       (and (eq k 'c) (not (f64> (f64-vec-ref a 0) 0.0))))))
+        (if skip
+          (pack-fill ds bs (fx+ i 1) ai di ci n nodes nl? ss-orig ss-pk dk dp dn db dv0 dv1 dv2 d-idx c-idx)
+          (let* ((b (if (eq k 'c) i (i64-vec-ref bs i))) (kc (case k ((r) 0) ((d) 1) ((v) 2) ((c) 3) (else 4)))
+                 (v0 (if (eq k 'r) (f64/ 1.0 (f64-vec-ref a 0)) (f64-vec-ref a 0)))
+                 (v1 (if (eq k 'd) (f64* (f64-vec-ref a 1) (f64-vec-ref a 2)) 0.0))
+                 (v2 (if (eq k 'd) (f64-vec-ref a 3) 0.0))
+                 (nsp (if (fx= i ss-orig) ai ss-pk))
+                 ((d1 !i32-vec) (if (eq k 'd) (i32-vec-set d-idx di ai) d-idx))
+                 ((c1 !i32-vec) (if (eq k 'c) (i32-vec-set c-idx ci ai) c-idx)))
+            (pack-fill ds bs (fx+ i 1) (fx+ ai 1) (if (eq k 'd) (fx+ di 1) di) (if (eq k 'c) (fx+ ci 1) ci)
+              n nodes nl? ss-orig nsp
+              (i32-vec-set dk ai kc) (i32-vec-set dp ai p) (i32-vec-set dn ai nn) (i32-vec-set db ai b)
+              (f64-vec-set dv0 ai v0) (f64-vec-set dv1 ai v1) (f64-vec-set dv2 ai v2) d1 c1))))))
+
+  ;; Builds a flat TranPack when 1 <= n <= 16 and all devices are in {R, C, D, V, I} (no shorted C) with at most one waveform source.
+  (def- try-build-pack ((c nl/SpiceCircuit) (l nl/SpiceLayout)) -> (? TranPack)
+    (let ((n (lane (nl/spicelayout-size l))) (ds (nl/spicecircuit-devices c)))
+      (if (or (fx< n 1) (fx> n 16)) nil
+        (let ((pc (pack-scan ds 0 0 0 0 -1)))
+          (if (or (not (packcnt-ok pc)) (fx= (packcnt-ss pc) -2)) nil
+            (let ((na (packcnt-na pc)))
+              (pack-fill ds (nl/spicelayout-branches l) 0 0 0 0 n (len (nl/spicecircuit-names c))
+                (nl/spicelayout-nonlinear l) (packcnt-ss pc) -1
+                (i32-vec-make na 0) (i32-vec-make na 0) (i32-vec-make na 0) (i32-vec-make na 0)
+                (f64-vec-make na 0.0) (f64-vec-make na 0.0) (f64-vec-make na 0.0)
+                (i32-vec-make (packcnt-nd pc) 0) (i32-vec-make (packcnt-nc pc) 0))))))))
+
+  ;; Updates trapezoidal capacitor history in place at original device index db[i]; sets hist[orig-n]=1.0 if non-finite.
+  (def- cap-hist-upd ((pk TranPack) (x0 &f64-vec) (x1 &f64-vec) (hist !f64-vec)
+                      (dt f64) (trap bool) (j i64) (nc i64)) -> !f64-vec
+    (if (fx>= j nc) hist
+      (let* ((i (i32-vec-ref (tranpack-c-idx pk) j)) (hi (i32-vec-ref (tranpack-db pk) i))
+             (c (f64-vec-ref (tranpack-dv0 pk) i))
+             (p (i32-vec-ref (tranpack-dp pk) i)) (n (i32-vec-ref (tranpack-dn pk) i))
+             (g (f64/ (f64* (if trap 2.0 1.0) c) dt))
+             (i0 (if trap (f64-vec-ref hist hi) 0.0))
+             (v1 (f64- (f64-vec-ref x1 p) (f64-vec-ref x1 n)))
+             (v0 (f64- (f64-vec-ref x0 p) (f64-vec-ref x0 n)))
+             (val (if (f64= c 0.0) 0.0 (f64- (f64* g (f64- v1 v0)) i0))))
+        (if (fin-v val)
+          (cap-hist-upd pk x0 x1 (f64-vec-set hist hi val) dt trap (fx+ j 1) nc)
+          (f64-vec-set hist (tranpack-orig-n pk) 1.0)))))
+
+  ;; Descending infinity-norm on a[off+j..off+lo] (zero #505 preamble for n <= 16); returns +inf on non-finite.
+  (def- norm-sm ((a &f64-vec) (off i64) (j i64) (lo i64) (mx f64)) -> f64
+    (if (fx< j lo)
+      mx
+      (let ((x (f64-vec-ref a (fx+ off j))))
+        (if (f64= x 0.0)
+          (norm-sm a off (fx- j 1) lo mx)
+          (let ((v (if (f64< x 0.0) (f64- 0.0 x) x)))
+            (cond
+              ((fle-v v mx) (norm-sm a off (fx- j 1) lo mx))
+              ((fin-v v) (norm-sm a off (fx- j 1) lo v))
+              (t (f64/ 1.0 0.0))))))))
+
+  ;; Evaluates max(|rr[i]| / (5e-13 + sc[i])) descending over i in [0..n-1] at base aoff (zero #505 preamble).
+  (def- merit-sm ((ws &f64-vec) (aoff i64) (n i64) (i i64) (worst f64)) -> f64
+    (if (fx< i 0) worst
+      (let* ((ri (fx+ aoff i)) (v (fabs-v (f64-vec-ref ws ri)))
+             (tol (f64+ 5e-13 (f64-vec-ref ws (fx+ ri n)))) (q (f64/ v tol)))
+        (if (and (fin-v tol) (fin-v q))
+          (merit-sm ws aoff n (fx- i 1) (if (f64> q worst) q worst))
+          (f64/ 1.0 0.0)))))
+
+  ;; Forms ws[v-off+i] = ws[x-off+i] + alpha * ws[dx-off+i] descending over i in [1..n-1].
+  (def- advance-sm ((ws !f64-vec) (x-off i64) (dx-off i64) (v-off i64) (i i64) (a f64)) -> !f64-vec
+    (if (fx< i 1) (f64-vec-set ws v-off 0.0)
+      (let ((val (f64+ (f64-vec-ref ws (fx+ x-off i)) (f64* a (f64-vec-ref ws (fx+ dx-off i))))))
+        (advance-sm (f64-vec-set ws (fx+ v-off i) val) x-off dx-off v-off (fx- i 1) a))))
+
+  ;; Applies PNJ limiting over ONLY diode indices d-idx using precomputed nv and rs (zero SpiceDevice unpacking).
+  (def- limit-pack ((pk TranPack) (ws &f64-vec) (x-off i64) (dx-off i64) (j i64) (nd i64) (alpha f64)) -> f64
+    (if (fx>= j nd) alpha
+      (let* ((i (i32-vec-ref (tranpack-d-idx pk) j))
+             (p (i32-vec-ref (tranpack-dp pk) i)) (n (i32-vec-ref (tranpack-dn pk) i)) (b (i32-vec-ref (tranpack-db pk) i))
+             (nv (f64-vec-ref (tranpack-dv1 pk) i)) (rs (f64-vec-ref (tranpack-dv2 pk) i))
+             (dv (f64- (volt-off-m ws dx-off p n) (f64* rs (f64-vec-ref ws (fx+ dx-off b))))))
+        (if (not (f64> dv (f64* 2.0 nv)))
+          (limit-pack pk ws x-off dx-off (fx+ j 1) nd alpha)
+          (let* ((v0 (f64- (volt-off-m ws x-off p n) (f64* rs (f64-vec-ref ws (fx+ x-off b)))))
+                 (v1 (f64+ v0 dv))
+                 (vc (f64* nv (f64- (math/log nv) (f64+ 0.34657359027997265 (math/log (f64-vec-ref (tranpack-dv0 pk) i))))))
+                 (q (if (not (f64> v1 vc)) 1.0
+                      (let* ((z (if (f64> v0 0.0) (f64+ 1.0 (f64/ dv nv)) (f64/ v1 nv)))
+                             (v (if (f64> z 0.0) (f64+ (if (f64> v0 0.0) v0 0.0) (f64* nv (math/log z))) v1))
+                             (q0 (f64/ (f64- v v0) dv)))
+                        (if (and (f64> q0 0.0) (f64< q0 1.0)) q0 1.0)))))
+            (limit-pack pk ws x-off dx-off (fx+ j 1) nd (if (f64< q alpha) q alpha)))))))
+
+  ;; Stamps residual+scale for all flat SoA devices in ONE self-tail-recursive loop (ZERO mutual TLS spills, 8 sets total).
+  (def- stamp-res-pack ((ws !f64-vec) (pk TranPack) (xo i64) (dc-off i64) (prev &f64-vec) (hist &f64-vec)
+                        (dt f64) (trap bool) (sval f64) (i i64)) -> !f64-vec
+    (if (fx>= i (tranpack-ndev pk))
+      ws
+      (let* ((aoff (tranpack-aoff pk))
+             (w (tranpack-n pk))
+             (k (i32-vec-ref (tranpack-dk pk) i))
+             (p (i32-vec-ref (tranpack-dp pk) i))
+             (n (i32-vec-ref (tranpack-dn pk) i))
+             (v0 (f64-vec-ref (tranpack-dv0 pk) i))
+             (vv (volt-off-m ws xo p n))
+             (b (if (or (fx= k 1) (fx= k 2)) (i32-vec-ref (tranpack-db pk) i) -1))
+             (ib (if (fx>= b 0) (f64-vec-ref ws (fx+ xo b)) 0.0))
+             (cur (cond
+                    ((fx= k 0) (f64* v0 vv))
+                    ((or (fx= k 1) (fx= k 2)) ib)
+                    ((fx= k 3)
+                     (let ((g (f64/ (f64* (if trap 2.0 1.0) v0) dt))
+                           (old-i (if trap (f64-vec-ref hist (i32-vec-ref (tranpack-db pk) i)) 0.0)))
+                       (f64- (f64* g (f64- vv (f64- (f64-vec-ref prev p) (f64-vec-ref prev n)))) old-i)))
+                    (t (if (fx= i (tranpack-s-idx pk)) sval v0))))
+             ((w1 !f64-vec)
+              (if (fx= p n) ws
+                (let* ((sc (rel-v cur)) (rp (fx+ aoff p)) (rn (fx+ aoff n)) (sp (fx+ rp w)) (sn (fx+ rn w))
+                       (vp (f64+ (f64-vec-ref ws rp) (f64- 0.0 cur))) (vn (f64+ (f64-vec-ref ws rn) cur))
+                       (vsp (f64+ (f64-vec-ref ws sp) sc)) (vsn (f64+ (f64-vec-ref ws sn) sc)))
+                  (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set ws rp vp) sp vsp) rn vn) sn vsn)))))
+        (cond
+          ((fx< b 0)
+           (stamp-res-pack w1 pk xo dc-off prev hist dt trap sval (fx+ i 1)))
+          ((fx= k 1)
+           (let* ((nv (f64-vec-ref (tranpack-dv1 pk) i)) (rs (f64-vec-ref (tranpack-dv2 pk) i))
+                  (vj (f64- vv (f64* ib rs))) (z (f64/ vj nv)) (e (math/exp z))
+                  (ii (if (f64< (fabs-v z) 1e-5)
+                        (f64* (f64* v0 z) (f64+ 1.0 (f64* z (f64+ 0.5 (f64/ z 6.0)))))
+                        (f64* v0 (f64- e 1.0))))
+                  ((w2 !f64-vec) (if (fx>= dc-off 0)
+                                   (let ((ck (fx+ dc-off (fxshl i 1))))
+                                     (f64-vec-set (f64-vec-set w1 ck ii) (fx+ ck 1) (f64/ (f64* v0 e) nv)))
+                                   w1))
+                  (rb (fx+ aoff b)) (sb (fx+ rb w))
+                  (vr (f64+ (f64-vec-ref w2 rb) (f64- ii ib)))
+                  (vs (f64+ (f64-vec-ref w2 sb) (f64+ (rel-v ii) (rel-v ib)))))
+             (stamp-res-pack (f64-vec-set (f64-vec-set w2 rb vr) sb vs) pk xo dc-off prev hist dt trap sval (fx+ i 1))))
+          (t
+           (let* ((exc (if (fx= i (tranpack-s-idx pk)) sval v0)) (rb (fx+ aoff b)) (sb (fx+ rb w))
+                  (vr (f64+ (f64-vec-ref w1 rb) (f64- exc vv)))
+                  (vs (f64+ (f64-vec-ref w1 sb) (f64+ (rel-v exc) (rel-v vv)))))
+             (stamp-res-pack (f64-vec-set (f64-vec-set w1 rb vr) sb vs) pk xo dc-off prev hist dt trap sval (fx+ i 1))))))))
+
+  ;; Stamps all flat SoA devices into dense Jacobian+RHS in ONE self-tail-recursive loop (ZERO mutual TLS spills).
+  (def- stamp-jac-pack ((ws !f64-vec) (pk TranPack) (xo i64) (dc-off i64)
+                        (prev &f64-vec) (hist &f64-vec) (dt f64) (trap bool) (sval f64) (i i64)) -> !f64-vec
+    (if (fx>= i (tranpack-ndev pk))
+      ws
+      (let* ((w (tranpack-n pk))
+             (s (fx+ w 1))
+             (k (i32-vec-ref (tranpack-dk pk) i))
+             (p (i32-vec-ref (tranpack-dp pk) i))
+             (n (i32-vec-ref (tranpack-dn pk) i))
+             (v0 (f64-vec-ref (tranpack-dv0 pk) i))
+             (vv (volt-off-m ws xo p n)))
+        (if (or (fx= k 1) (fx= k 2))
+          (let* ((b (i32-vec-ref (tranpack-db pk) i))
+                 (ib (f64-vec-ref ws (fx+ xo b)))
+                 (rb (fx* b s))
+                 ((m1 !f64-vec)
+                  (if (fx= p n) ws
+                    (let* ((rp (fx* p s)) (rn (fx* n s))
+                           ((t1 !f64-vec) (if (fx= p 0) ws
+                                            (let* ((k1 (fx+ rp w)) (k2 (fx+ rp b))
+                                                   (v1 (f64+ (f64-vec-ref ws k1) (f64- 0.0 ib))) (v2 (f64+ (f64-vec-ref ws k2) 1.0)))
+                                              (f64-vec-set (f64-vec-set ws k1 v1) k2 v2)))))
+                      (if (fx= n 0) t1
+                        (let* ((k1 (fx+ rn w)) (k2 (fx+ rn b))
+                               (v1 (f64+ (f64-vec-ref t1 k1) ib)) (v2 (f64+ (f64-vec-ref t1 k2) -1.0)))
+                          (f64-vec-set (f64-vec-set t1 k1 v1) k2 v2))))))
+                 (rs (if (fx= k 1) (f64-vec-ref (tranpack-dv2 pk) i) 0.0))
+                 (nv (if (fx= k 1) (f64-vec-ref (tranpack-dv1 pk) i) 1.0))
+                 (need-sh (and (fx= k 1) (fx< dc-off 0)))
+                 (z (if need-sh (f64/ (f64- vv (f64* ib rs)) nv) 0.0))
+                 (e (if need-sh (math/exp z) 0.0))
+                 (brhs
+                   (cond
+                     ((fx= k 2)
+                      (f64- (if (fx= i (tranpack-s-idx pk)) sval v0) vv))
+                     ((fx>= dc-off 0)
+                      (f64- (f64-vec-ref m1 (fx+ dc-off (fxshl i 1))) ib))
+                     (t
+                      (let ((ii (if (f64< (fabs-v z) 1e-5)
+                                  (f64* (f64* v0 z) (f64+ 1.0 (f64* z (f64+ 0.5 (f64/ z 6.0)))))
+                                  (f64* v0 (f64- e 1.0)))))
+                        (f64- ii ib)))))
+                 (g
+                   (cond
+                     ((fx= k 2) -1.0)
+                     ((fx>= dc-off 0)
+                      (f64-vec-ref m1 (fx+ (fx+ dc-off (fxshl i 1)) 1)))
+                     (t (f64/ (f64* v0 e) nv))))
+                 (gpn (f64- 0.0 g))
+                 (bb (if (fx= k 2) 0.0 (f64+ 1.0 (f64* rs g))))
+                 (kr (fx+ rb w))
+                 (vr (f64+ (f64-vec-ref m1 kr) brhs))
+                 ((m2 !f64-vec) (f64-vec-set m1 kr vr))
+                 ((m3 !f64-vec) (if (or (fx= p n) (f64= gpn 0.0)) m2
+                                  (let (((t1 !f64-vec) (if (fx= p 0) m2
+                                                         (let* ((kp (fx+ rb p)) (vp (f64+ (f64-vec-ref m2 kp) gpn)))
+                                                           (f64-vec-set m2 kp vp)))))
+                                    (if (fx= n 0) t1
+                                      (let* ((kn (fx+ rb n)) (vn (f64+ (f64-vec-ref t1 kn) g)))
+                                        (f64-vec-set t1 kn vn))))))
+                 ((m4 !f64-vec) (if (f64= bb 0.0) m3
+                                  (let* ((kb (fx+ rb b)) (vb (f64+ (f64-vec-ref m3 kb) bb))) (f64-vec-set m3 kb vb)))))
+            (stamp-jac-pack m4 pk xo dc-off prev hist dt trap sval (fx+ i 1)))
+          (let* ((g (cond ((fx= k 0) v0)
+                      ((fx= k 3) (f64/ (f64* (if trap 2.0 1.0) v0) dt))
+                      (t 0.0)))
+                 (cur (cond ((fx= k 0) (f64* v0 vv))
+                        ((fx= k 3)
+                         (let ((old-i (if trap (f64-vec-ref hist (i32-vec-ref (tranpack-db pk) i)) 0.0)))
+                           (f64- (f64* g (f64- vv (f64- (f64-vec-ref prev p) (f64-vec-ref prev n)))) old-i)))
+                        (t (if (fx= i (tranpack-s-idx pk)) sval v0))))
+                 (rp (fx* p s))
+                 (rn (fx* n s))
+                 (ng (f64- 0.0 g))
+                 ((m1 !f64-vec) (if (fx= p 0) ws
+                                  (let* ((kk (fx+ rp w)) (v (f64+ (f64-vec-ref ws kk) (f64- 0.0 cur)))) (f64-vec-set ws kk v))))
+                 ((m2 !f64-vec) (if (fx= n 0) m1
+                                  (let* ((kk (fx+ rn w)) (v (f64+ (f64-vec-ref m1 kk) cur))) (f64-vec-set m1 kk v))))
+                 ((m3 !f64-vec)
+                   (cond
+                     ((f64= g 0.0) m2)
+                     ((fx= p 0) (let* ((kk (fx+ rn n)) (v (f64+ (f64-vec-ref m2 kk) g))) (f64-vec-set m2 kk v)))
+                     ((fx= n 0) (let* ((kk (fx+ rp p)) (v (f64+ (f64-vec-ref m2 kk) g))) (f64-vec-set m2 kk v)))
+                     (t (let* ((kpp (fx+ rp p)) (kpn (fx+ rp n)) (knp (fx+ rn p)) (knn (fx+ rn n))
+                               (vpp (f64+ (f64-vec-ref m2 kpp) g)) (vpn (f64+ (f64-vec-ref m2 kpn) ng))
+                               (vnp (f64+ (f64-vec-ref m2 knp) ng)) (vnn (f64+ (f64-vec-ref m2 knn) g)))
+                          (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set m2 kpp vpp) kpn vpn) knp vnp) knn vnn))))))
+            (stamp-jac-pack m3 pk xo dc-off prev hist dt trap sval (fx+ i 1)))))))
+
+  ;; Extracts solved dx[i] = ws[i*s + n] descending into ws[dx-off+i].
+  (def- copy-rhs-sm ((ws !f64-vec) (dx-off i64) (s i64) (n i64) (i i64)) -> !f64-vec
+    (if (fx< i 0) ws
+      (let ((x (f64-vec-ref ws (fx+ (fx* i s) n))))
+        (copy-rhs-sm (f64-vec-set ws (fx+ dx-off i) x) dx-off s n (fx- i 1)))))
+
+  ;; Keeps unmoved start point when backtracking exhausts tries and start already satisfies tolerance.
+  (def- tran-keep-start ((pk TranPack) (ws !f64-vec) (prev &f64-vec) (hist &f64-vec)
+                         (dt f64) (trap bool) (sval f64) (old f64)) -> !f64-vec
+    (let* ((aoff (tranpack-aoff pk)) (n (tranpack-n pk)) (x-off (fx+ aoff (fx* 3 n)))
+           (dx-off (fx+ aoff (fxshl n 1))) (v-off (fx+ aoff (fxshl n 2)))
+           (meta (fx+ aoff (fx+ (fx* 5 n) (fxshl (tranpack-ndev pk) 1))))
+           (vn (norm-sm ws x-off (fx- n 1) 0 0.0)) (tol (f64+ 1e-12 (f64* 1e-9 vn))))
+      (if (and (fge-v old 0.0) (fle-v old 1.0) (fin-v vn)
+               (or (not (tranpack-nl pk)) (fle-v (norm-sm ws dx-off (fx- n 1) 0 0.0) tol)))
+        (let* (((w1 !f64-vec) (stamp-res-pack (zero-range ws aoff (fx+ aoff (fxshl n 1))) pk x-off -1 prev hist dt trap sval 0))
+               (nodes (tranpack-nodes pk)) (mk (norm-sm w1 aoff (fx- nodes 1) 0 0.0))
+               (mr (norm-sm w1 aoff (fx- n 1) nodes mk)))
+          (f64-vec-set (f64-vec-set (f64-vec-set (copy-self w1 x-off v-off (fx- n 1)) meta 1.0) (fx+ meta 1) mk) (fx+ meta 2) mr))
+        (f64-vec-set ws meta 0.0))))
+
+  ;; Damped Newton backtracking reusing single packed ws in place; writes [ok=1.0, mk, mr] at ws[meta..] and sol at v-off.
+  (def- tran-backtrack ((pk TranPack) (ws !f64-vec) (prev &f64-vec) (hist &f64-vec)
+                        (dt f64) (trap bool) (sval f64) (iter i64) (old f64) (alpha f64) (tries i64)) -> !f64-vec
+    (if (fx<= tries 0)
+      (tran-keep-start pk ws prev hist dt trap sval old)
+      (let* ((aoff (tranpack-aoff pk)) (n (tranpack-n pk)) (nlp (tranpack-nl pk))
+             (dx-off (fx+ aoff (fxshl n 1))) (x-off (fx+ aoff (fx* 3 n))) (v-off (fx+ aoff (fxshl n 2)))
+             (dc-off (if nlp (fx+ aoff (fx* 5 n)) -1))
+             (meta (fx+ aoff (fx+ (fx* 5 n) (fxshl (tranpack-ndev pk) 1))))
+             ((w1 !f64-vec) (advance-sm ws x-off dx-off v-off (fx- n 1) alpha))
+             ((w2 !f64-vec) (stamp-res-pack (zero-range w1 aoff (fx+ aoff (fxshl n 1))) pk v-off dc-off prev hist dt trap sval 0))
+             (q (merit-sm w2 aoff n (fx- n 1) 0.0)) (vn (norm-sm w2 v-off (fx- n 1) 0 0.0)))
+        (if (fin-v vn)
+          (if (fle-v q 1.0)
+            (let ((tol (f64+ 1e-12 (f64* 1e-9 vn))))
+              (if (or (not nlp) (fle-v (norm-sm w2 dx-off (fx- n 1) 0 0.0) tol))
+                (let* ((nodes (tranpack-nodes pk)) (mk (norm-sm w2 aoff (fx- nodes 1) 0 0.0))
+                       (mr (norm-sm w2 aoff (fx- n 1) nodes mk)))
+                  (f64-vec-set (f64-vec-set (f64-vec-set w2 meta 1.0) (fx+ meta 1) mk) (fx+ meta 2) mr))
+                (tran-newton pk (copy-self w2 v-off x-off (fx- n 1)) prev hist dt trap sval (fx- iter 1) q dc-off)))
+            (let* (((w3 !f64-vec) (if (fge-v old 0.0) w2
+                                    (stamp-res-pack (zero-range w2 aoff (fx+ aoff (fxshl n 1))) pk x-off -1 prev hist dt trap sval 0)))
+                   (old1 (if (fge-v old 0.0) old (merit-sm w3 aoff n (fx- n 1) 0.0))))
+              (if (f64< q old1)
+                (tran-newton pk (copy-self w3 v-off x-off (fx- n 1)) prev hist dt trap sval (fx- iter 1) q dc-off)
+                (tran-backtrack pk w3 prev hist dt trap sval iter old1 (f64* alpha 0.5) (fx- tries 1)))))
+          (tran-backtrack pk w2 prev hist dt trap sval iter old (f64* alpha 0.5) (fx- tries 1))))))
+
+  ;; Zero-alloc damped Newton for one transient step; on success sets ws[meta]=1.0, [meta+1]=mk, [meta+2]=mr, sol at v-off.
+  (def- tran-newton ((pk TranPack) (ws !f64-vec) (prev &f64-vec) (hist &f64-vec)
+                     (dt f64) (trap bool) (sval f64) (iter i64) (old f64) (dc-off i64)) -> !f64-vec
+    (let* ((aoff (tranpack-aoff pk)) (n (tranpack-n pk)) (meta (fx+ aoff (fx+ (fx* 5 n) (fxshl (tranpack-ndev pk) 1)))))
+      (if (fx<= iter 0) (f64-vec-set ws meta 0.0)
+        (let* ((s (fx+ n 1)) (sc-off (fx* n s)) (dx-off (fx+ aoff (fxshl n 1))) (x-off (fx+ aoff (fx* 3 n)))
+               ((w0 !f64-vec) (f64-vec-set (zero-range ws 0 sc-off) 0 1.0))
+               ((w1 !f64-vec) (stamp-jac-pack w0 pk x-off dc-off prev hist dt trap sval 0))
+               ((w2 !f64-vec) (dc/spice-solve-dense-sm w1 n)))
+          (if (not (f64= (f64-vec-ref w2 0) 0.0))
+            (f64-vec-set w2 meta 0.0)
+            (let* (((w3 !f64-vec) (copy-rhs-sm w2 dx-off s n (fx- n 1)))
+                   (nlp (tranpack-nl pk))
+                   (alpha (if nlp (limit-pack pk w3 x-off dx-off 0 (i32-vec-len (tranpack-d-idx pk)) 1.0) 1.0)))
+              (tran-backtrack pk w3 prev hist dt trap sval iter old alpha (if nlp 24 1))))))))
+
+  ;; Zero-alloc fast marching loop for small-dense R/C/D/V/I circuits, falling back cleanly to spice-step-with-layout if needed.
+  (def- march-pack ((plan Integration) (pk TranPack) (i i64) (tm0 f64) (x0 f64-vec)
+                    (ws !f64-vec) (hist !f64-vec) (out (!vec SpiceSample)))
+      -> (r/Result (vec SpiceSample) str)
+    (let ((nsteps (lane (integration-steps plan))))
+      (if (fx> i nsteps) (r/Ok out)
+        (let* ((tm (if (fx= i nsteps) (integration-stop plan) (f64* (integration-dt plan) (f64 i))))
+               (dt (f64- tm tm0)) (c (integration-c plan))
+               (trap (and (eq (integration-method plan) 'trap) (not (and (integration-uic plan) (fx= i 1))))))
+          (if (not (f64> dt 0.0)) (r/Err "spice: transient time grid did not advance")
+            (let* ((aoff (tranpack-aoff pk)) (n (tranpack-n pk)) (so (tranpack-s-orig pk))
+                   (orig-n (tranpack-orig-n pk))
+                   (sval (if (fx>= so 0) (nl/spice-source-value (at (nl/spicecircuit-devices c) so) tm t) 0.0))
+                   (meta (fx+ aoff (fx+ (fx* 5 n) (fxshl (tranpack-ndev pk) 1))))
+                   ((ws1 !f64-vec) (tran-newton pk (copy-f64 x0 0 ws (fx+ aoff (fx* 3 n)) 0 n) x0 hist dt trap sval 80 -1.0 -1))
+                   (ok (f64= (f64-vec-ref ws1 meta) 1.0)))
+              (if ok
+                (let* ((x1 (clone-slice ws1 (fx+ aoff (fxshl n 2)) n))
+                       (op (dc/make-spiceop x1 (f64-vec-ref ws1 (fx+ meta 1)) (f64-vec-ref ws1 (fx+ meta 2)))))
+                  (if (and (eq (integration-method plan) 'trap) (fx< i nsteps))
+                    (let (((h1 !f64-vec) (cap-hist-upd pk x0 x1 hist dt trap 0 (i32-vec-len (tranpack-c-idx pk)))))
+                      (if (not (f64= (f64-vec-ref h1 orig-n) 0.0))
+                        (r/Err "spice: non-finite capacitor current")
+                        (march-pack plan pk (fx+ i 1) tm x1 ws1 h1 (put out i (make-spicesample tm op)))))
+                    (march-pack plan pk (fx+ i 1) tm x1 ws1 hist (put out i (make-spicesample tm op)))))
+                (let ((h-snap (clone-slice hist 0 orig-n)))
+                  (match (dc/spice-step-with-layout c (integration-layout plan)
+                           (dc/make-spicestep tm dt (if trap 'trap 'be) x0 h-snap))
+                    ((r/Err e) (r/Err (cat e " at t=" (str tm))))
+                    ((r/Ok op)
+                     (let ((x1 (dc/spiceop-solution op)))
+                       (if (and (eq (integration-method plan) 'trap) (fx< i nsteps))
+                         (let (((h1 !f64-vec) (cap-hist-upd pk x0 x1 hist dt trap 0 (i32-vec-len (tranpack-c-idx pk)))))
+                           (if (not (f64= (f64-vec-ref h1 orig-n) 0.0))
+                             (r/Err "spice: non-finite capacitor current")
+                             (march-pack plan pk (fx+ i 1) tm x1 ws1 h1 (put out i (make-spicesample tm op)))))
+                         (march-pack plan pk (fx+ i 1) tm x1 ws1 hist (put out i (make-spicesample tm op)))))))))))))))
 
   ;; Accepts only strictly advancing times and stores no partial trace when a solve fails, reusing the frozen layout.
   (def- march ((plan Integration) (i i64) (tm0 f64) (x0 f64-vec) (history f64-vec) (out (!vec SpiceSample)))
@@ -61,16 +473,23 @@
                      ((r/Ok h) (march plan (fx+ i 1) tm x1 h (put out i (make-spicesample tm op)))))
                    (march plan (fx+ i 1) tm x1 history (put out i (make-spicesample tm op))))))))))))
 
-  ;; Records the unmodified start state; a UIC sample is not a solved operating point.
+  ;; Records the unmodified start state; dispatches eligible small-dense circuits to zero-alloc march-pack.
   (def- begin-run ((plan Integration) (x f64-vec) (op dc/SpiceOp)) -> (r/Result (vec SpiceSample) str)
-    (march plan 1 0.0 x (f64-vec-make (len (nl/spicecircuit-devices (integration-c plan))) 0.0)
-      (vec-make (fx+ 1 (lane (integration-steps plan))) (make-spicesample 0.0 op))))
+    (let* ((c (integration-c plan)) (l (integration-layout plan))
+           ((out (!vec SpiceSample)) (vec-make (fx+ 1 (lane (integration-steps plan))) (make-spicesample 0.0 op)))
+           (pk (try-build-pack c l)))
+      (if pk
+        (let* ((n (tranpack-n pk)) (ndev (tranpack-ndev pk)) (aoff (tranpack-aoff pk))
+               ((ws !f64-vec) (f64-vec-make (fx+ aoff (fx+ (fx+ (fx* 5 n) (fxshl ndev 1)) 3)) 0.0))
+               ((hist !f64-vec) (f64-vec-make (fx+ (tranpack-orig-n pk) 1) 0.0)))
+          (march-pack plan pk 1 0.0 x ws hist out))
+        (march plan 1 0.0 x (f64-vec-make (len (nl/spicecircuit-devices c)) 0.0) out))))
 
   ;; Snaps near-multiples before checking the integer step budget, avoiding roundoff-sized companion steps.
   (def- step-count ((stop f64) (dt f64) (budget i64)) -> i64
     (let ((q (f64/ stop dt)))
       (if (or (not (fin-v q)) (f64> q (f64 (fx+ budget 1)))) -1
-        (let* ((k (f64->int q)) (sliver (f64- stop (f64* (f64 k) dt)))
+        (let* ((k (lane (f64->int q))) (sliver (f64- stop (f64* (f64 k) dt)))
                (n (if (or (fx= k 0) (f64> sliver (f64* 1e-12 dt))) (fx+ k 1) k)))
           (if (fx> n budget) -1 n)))))
 
@@ -101,5 +520,4 @@
               (let ((n (lane (nl/spicelayout-size l))))
                 (if (fx> (fx+ steps 1) (fx/ (lane (nl/spicelimits-cells limits)) n))
                   (r/Err "spice: transient storage exceeds limit")
-                  (init-run (make-integration c limits l stop dt method (if initial t nil) steps) n initial))))))))))
-)
+                  (init-run (make-integration c limits l stop dt method (if initial t nil) steps) n initial)))))))))))
