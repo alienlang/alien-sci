@@ -4,22 +4,72 @@
   (import result :as r)
   (import tomo_radon :as tr)
   (import fft :as fft)
+  (import fft_plan :as fp)
   (import ml.math_pure :as m)
-  (import raster_math :as rm)
 
   ;; Ordered comparisons reject NaN, unlike negating a single strict comparison.
   (defmacro f64<= (x y) `(let ((a# ,x) (b# ,y)) (or (f64< a# b#) (f64= a# b#))))
   ;; Reverse the ordered comparison without evaluating operands twice.
   (defmacro f64>= (x y) `(f64<= ,y ,x))
 
-  ;; Keep the π/half-turn convention shared by angular quadrature and fan rebinning.
+  ;; Keep the pi/half-turn convention shared by angular quadrature and fan rebinning.
   (def- pi () -> f64 3.141592653589793)
   ;; One full detector rotation in radians.
   (def- turn () -> f64 6.283185307179586)
+  ;; Floor of x as an f64 (0.0 on non-finite inputs); fixnump narrowing avoids rt_b_f64 calls.
+  (def- f64-floor ((x f64)) -> f64
+    (cond
+      ((not (tr/tomo-finite? x)) 0.0)
+      ((or (f64>= x 4503599627370496.0) (f64<= x -4503599627370496.0)) x)
+      (t (let* ((ti (f64->int x)) (ft (f64 (if (fixnump ti) (fx+ ti 0) 0))))
+           (if (f64< x ft) (f64- ft 1.0) ft)))))
+  ;; Ceiling of x as an f64 (0.0 on non-finite inputs); fixnump narrowing avoids rt_b_f64 calls.
+  (def- f64-ceil ((x f64)) -> f64
+    (cond
+      ((not (tr/tomo-finite? x)) 0.0)
+      ((or (f64>= x 4503599627370496.0) (f64<= x -4503599627370496.0)) x)
+      (t (let* ((ti (f64->int x)) (ft (f64 (if (fixnump ti) (fx+ ti 0) 0))))
+           (if (f64> x ft) (f64+ ft 1.0) ft)))))
+  ;; Evaluates atan(z) for |z| <= 0.268 via degree-13 alternating Taylor polynomial.
+  (def- atan-core ((z f64)) -> f64
+    (let* ((z2 (f64* z z))
+           (p (->> (f64+ 0.07692307692307693 (f64* z2 -0.06666666666666667))
+                (f64* z2) (f64+ -0.09090909090909091) (f64* z2) (f64+ 0.1111111111111111)
+                (f64* z2) (f64+ -0.14285714285714285) (f64* z2) (f64+ 0.2)
+                (f64* z2) (f64+ -0.3333333333333333))))
+      (f64+ z (f64* (f64* z (f64* z z)) p))))
+  ;; Evaluates atan(x) for x >= 0 via reciprocal and pi/6 range reduction.
+  (def- atan-pos ((x f64)) -> f64
+    (cond
+      ((f64> x 1.0) (f64- 1.5707963267948966 (atan-pos (f64/ 1.0 x))))
+      ((f64> x 0.2679491924311227)
+       (f64+ 0.5235987755982989
+             (atan-core (f64/ (f64- (f64* 1.7320508075688772 x) 1.0)
+                              (f64+ 1.7320508075688772 x)))))
+      (t (atan-core x))))
+  ;; Pure f64 arctangent in (-pi/2, pi/2); returns 0.0 on NaN.
+  (def- fatan ((x f64)) -> f64
+    (cond
+      ((not (tr/tomo-finite? x))
+       (cond ((f64> x 0.0) 1.5707963267948966) ((f64< x 0.0) -1.5707963267948966) (t 0.0)))
+      ((f64< x 0.0) (f64- 0.0 (atan-pos (f64- 0.0 x))))
+      (t (atan-pos x))))
+  ;; Pure f64 four-quadrant atan2(y, x) in [-pi, pi], using exact pi/6 range reduction.
+  (def- f64-atan2 ((y f64) (x f64)) -> f64
+    (cond
+      ((or (not (tr/tomo-finite? x)) (not (tr/tomo-finite? y))) 0.0)
+      ((f64> x 0.0) (f64* (fatan (f64/ y x)) 1.0))
+      ((f64< x 0.0)
+       (if (f64>= y 0.0)
+         (f64+ (fatan (f64/ y x)) 3.141592653589793)
+         (f64- (fatan (f64/ y x)) 3.141592653589793)))
+      ((f64> y 0.0) 1.5707963267948966)
+      ((f64< y 0.0) -1.5707963267948966)
+      (t 0.0)))
   ;; Only these transfer functions have defined Nyquist normalization.
   (def- window? ((w sym)) -> bool
     (or (eq w 'ram-lak) (eq w 'shepp-logan) (eq w 'cosine) (eq w 'hamming) (eq w 'hann)))
-  ;; The scan uses the first n samples of a convolution with support ±(n-1).
+  ;; The scan uses the first n samples of a convolution with support +-(n-1).
   (def- next-power ((target i64) (p i64)) -> i64
     (if (fx>= p target) p (next-power target (fx* p 2))))
   ;; Build the exact retained lags of the sampled bandlimited ramp; no DC bin is artificially overwritten.
@@ -44,10 +94,10 @@
     (if (fx= j (f64-vec-len base)) out
       (let ((v (f64* (f64-vec-ref base j) (apodize w (f64/ (f64 (fx* 2 j)) (f64 n))))))
         (response base w n (fx+ j 1) (f64-vec-set out j v)))))
-  ;; Copy a single detector row into fresh zero padding.
+  ;; Copy a single detector row into fresh zero padding (used for m >= 4096 fallback).
   (def- pad ((x f64-vec) (start i64) (n i64) (i i64) (out !f64-vec)) -> f64-vec
     (if (fx>= i n) out (pad x start n (fx+ i 1) (f64-vec-set out i (f64-vec-ref x (fx+ start i))))))
-  ;; Filter one view in the frequency domain using AVX2 elementwise ramp multiplication.
+  ;; Filter one view in the frequency domain via fft fallback (used only for m >= 4096).
   (def- filter-row ((x f64-vec) (start i64) (nd i64) (h f64-vec) (n i64) (plan fft/FftPlan)) -> (r/Result f64-vec str)
     (match (fft/rfft-with-plan (pad x start nd 0 (f64-vec-make n 0.0)) plan)
       ((r/Err e) (r/Err e))
@@ -55,11 +105,11 @@
        (match (fft/complex-vec-new (f64-vec-mul (fft/complexvec-re c) h) (f64-vec-mul (fft/complexvec-im c) h))
          ((r/Err e) (r/Err e))
          ((r/Ok d) (fft/irfft-with-plan d n plan))))))
-  ;; Save only the unpadded bins; no ray is taken from a circularly wrapped neighboring row.
+  ;; Save only the unpadded bins for the m >= 4096 fallback path.
   (def- save ((x f64-vec) (start i64) (n i64) (j i64) (out !f64-vec)) -> !f64-vec
     (if (fx>= j n) out
       (save x start n (fx+ j 1) (f64-vec-set out (fx+ start j) (f64-vec-ref x j)))))
-  ;; Track a failed FFT without trying to recover by silently replacing invalid bins.
+  ;; Fallback row loop for huge detectors (m >= 4096 where Stockham FFT runs).
   (def- filter-rows ((x f64-vec) (h f64-vec) (nd i64) (n i64) (plan fft/FftPlan) (i i64) (nr i64) (out !f64-vec))
     -> (r/Result f64-vec str)
     (if (fx>= i nr) (r/Ok out)
@@ -68,6 +118,200 @@
         ((r/Ok row)
          (let (((next !f64-vec) (save row i nd 0 out)))
            (filter-rows x h nd n plan (fx+ i nd) nr next))))))
+
+
+  ;; Descriptor carrying read-only FFT plan tables and sinogram metadata for zero-alloc workspace filtering.
+  (struct FilterCtx (y f64-vec) (h f64-vec) (nd i64) (nr i64) (m i64) (even-p bool) (inv-m f64)
+    (tw-re f64-vec) (tw-im f64-vec) (br i64-vec) (rw-re f64-vec) (rw-im f64-vec) (rcos f64-vec) (rsin f64-vec))
+  ;; Zero-fill tmp[k..end) and tmp[m+k..m+end) in one tight #505-BCE leaf loop.
+  (def- ws-zero-tail ((m i64) (k i64) (tmp !f64-vec)) -> !f64-vec
+    (if (fx>= k m) tmp
+      (ws-zero-tail m (fx+ k 1) (f64-vec-set (f64-vec-set tmp k 0.0) (fx+ m k) 0.0))))
+  ;; Pack real view y[start..start+nd) as (even, odd) pairs into tmp[0..m) and tmp[m..2m) with zero branches inside loop.
+  (def- ws-pack-pairs ((y f64-vec) (start i64) (m i64) (k i64) (pairs i64) (tmp !f64-vec)) -> !f64-vec
+    (if (fx>= k pairs) tmp
+      (let ((p (fx+ start (fxshl k 1))))
+        (ws-pack-pairs y start m (fx+ k 1) pairs
+          (f64-vec-set (f64-vec-set tmp k (f64-vec-ref y p)) (fx+ m k) (f64-vec-ref y (fx+ p 1)))))))
+  ;; Pack zero-padded real view y[start..start+nd) into reused 2m+1 buffer tmp (re at 0..m, im at m..2m).
+  (def- ws-pack-real ((y f64-vec) (start i64) (nd i64) (m i64) (tmp !f64-vec)) -> !f64-vec
+    (let* ((pairs (fxshr nd 1))
+           ((t1 !f64-vec) (ws-pack-pairs y start m 0 pairs tmp)))
+      (if (fx= (fxand nd 1) 1)
+        (ws-zero-tail m (fx+ pairs 1) (f64-vec-set (f64-vec-set t1 pairs (f64-vec-ref y (fx+ start (fxshl pairs 1)))) (fx+ m pairs) 0.0))
+        (ws-zero-tail m pairs t1))))
+  ;; Fused 5-param leaf bit-reversal + Radix-4 stage 1 from tmp[0..2m) into buf[0..2m) (full pwf hoisting).
+  (def- ws-r4-s1 ((br i64-vec) (tmp &f64-vec) (buf !f64-vec) (m i64) (i i64)) -> !f64-vec
+    (if (fx>= i m) buf
+      (let* ((i1 (fx+ i 1)) (i2 (fx+ i 2)) (i3 (fx+ i 3))
+             (p0 (i64-vec-ref br i)) (p1 (i64-vec-ref br i2))
+             (p2 (i64-vec-ref br i1)) (p3 (i64-vec-ref br i3))
+             (r0 (f64-vec-ref tmp p0)) (x0 (f64-vec-ref tmp (fx+ m p0)))
+             (r1 (f64-vec-ref tmp p1)) (x1 (f64-vec-ref tmp (fx+ m p1)))
+             (r2 (f64-vec-ref tmp p2)) (x2 (f64-vec-ref tmp (fx+ m p2)))
+             (r3 (f64-vec-ref tmp p3)) (x3 (f64-vec-ref tmp (fx+ m p3)))
+             (t0r (f64+ r0 r2)) (t0i (f64+ x0 x2)) (t1r (f64- r0 r2)) (t1i (f64- x0 x2))
+             (t2r (f64+ r1 r3)) (t2i (f64+ x1 x3)) (t3r (f64- r1 r3)) (t3i (f64- x1 x3))
+             ((b1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set buf i (f64+ t0r t2r))
+                               i1 (f64+ t1r t3i)) i2 (f64- t0r t2r)) i3 (f64- t1r t3i)))
+             ((b2 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set b1 (fx+ m i) (f64+ t0i t2i))
+                               (fx+ m i1) (f64- t1i t3r)) (fx+ m i2) (f64- t0i t2i)) (fx+ m i3) (f64+ t1i t3r))))
+        (ws-r4-s1 br tmp b2 m (fx+ i 4)))))
+  ;; Fused 5-param leaf bit-reversal + Radix-2 stage 1 from tmp[0..2m) into buf[0..2m).
+  (def- ws-r2-s1 ((br i64-vec) (tmp &f64-vec) (buf !f64-vec) (m i64) (i i64)) -> !f64-vec
+    (if (fx>= i m) buf
+      (let* ((i1 (fx+ i 1)) (p0 (i64-vec-ref br i)) (p1 (i64-vec-ref br i1))
+             (r0 (f64-vec-ref tmp p0)) (x0 (f64-vec-ref tmp (fx+ m p0)))
+             (r1 (f64-vec-ref tmp p1)) (x1 (f64-vec-ref tmp (fx+ m p1)))
+             ((b1 !f64-vec) (f64-vec-set (f64-vec-set buf i (f64+ r0 r1)) i1 (f64- r0 r1)))
+             ((b2 !f64-vec) (f64-vec-set (f64-vec-set b1 (fx+ m i) (f64+ x0 x1)) (fx+ m i1) (f64- x0 x1))))
+        (ws-r2-s1 br tmp b2 m (fx+ i 2)))))
+  ;; Zero-spill 8-param leaf Radix-4 inner j loop (1..q-1) over single packed 2m buffer buf (full pwf + #505 BCE).
+  (def- ws-r4-j-leaf ((buf !f64-vec) (wre f64-vec) (wim f64-vec) (m i64) (q i64) (step i64) (base i64) (j i64)) -> !f64-vec
+    (if (fx>= j q) buf
+      (let* ((i0 (fx+ base j)) (i1 (fx+ i0 q)) (i2 (fx+ i1 q)) (i3 (fx+ i2 q))
+             (m0 (fx+ m i0)) (m1 (fx+ m i1)) (m2 (fx+ m i2)) (m3 (fx+ m i3))
+             (k1 (fx* j step)) (k2 (fxshl k1 1)) (k3 (fx+ k2 k1))
+             (w1r (f64-vec-ref wre k1)) (w1i (f64-vec-ref wim k1))
+             (w2r (f64-vec-ref wre k2)) (w2i (f64-vec-ref wim k2))
+             (w3r (f64-vec-ref wre k3)) (w3i (f64-vec-ref wim k3))
+             (a0r (f64-vec-ref buf i0)) (a0i (f64-vec-ref buf m0))
+             (b1r (f64-vec-ref buf i2)) (b1i (f64-vec-ref buf m2))
+             (b2r (f64-vec-ref buf i1)) (b2i (f64-vec-ref buf m1))
+             (b3r (f64-vec-ref buf i3)) (b3i (f64-vec-ref buf m3))
+             (a1r (f64- (f64* b1r w1r) (f64* b1i w1i))) (a1i (f64+ (f64* b1r w1i) (f64* b1i w1r)))
+             (a2r (f64- (f64* b2r w2r) (f64* b2i w2i))) (a2i (f64+ (f64* b2r w2i) (f64* b2i w2r)))
+             (a3r (f64- (f64* b3r w3r) (f64* b3i w3i))) (a3i (f64+ (f64* b3r w3i) (f64* b3i w3r)))
+             (t0r (f64+ a0r a2r)) (t0i (f64+ a0i a2i)) (t1r (f64- a0r a2r)) (t1i (f64- a0i a2i))
+             (t2r (f64+ a1r a3r)) (t2i (f64+ a1i a3i)) (t3r (f64- a1r a3r)) (t3i (f64- a1i a3i))
+             ((b1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set buf i0 (f64+ t0r t2r))
+                               i1 (f64+ t1r t3i)) i2 (f64- t0r t2r)) i3 (f64- t1r t3i)))
+             ((b2 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set b1 m0 (f64+ t0i t2i))
+                               m1 (f64- t1i t3r)) m2 (f64- t0i t2i)) m3 (f64+ t1i t3r))))
+        (ws-r4-j-leaf b2 wre wim m q step base (fx+ j 1)))))
+  ;; Outer Radix-4 stage and group driver (twiddle-free j = 0 inline, delegating j = 1..q-1 to zero-spill ws-r4-j-leaf).
+  (def- ws-r4-stages ((buf !f64-vec) (wre f64-vec) (wim f64-vec) (m i64) (q i64) (step i64) (base i64)) -> !f64-vec
+    (if (fx>= q m) buf
+      (let* ((i1 (fx+ base q)) (i2 (fx+ i1 q)) (i3 (fx+ i2 q))
+             (m0 (fx+ m base)) (m1 (fx+ m i1)) (m2 (fx+ m i2)) (m3 (fx+ m i3))
+             (a0r (f64-vec-ref buf base)) (a0i (f64-vec-ref buf m0))
+             (a1r (f64-vec-ref buf i2)) (a1i (f64-vec-ref buf m2))
+             (a2r (f64-vec-ref buf i1)) (a2i (f64-vec-ref buf m1))
+             (a3r (f64-vec-ref buf i3)) (a3i (f64-vec-ref buf m3))
+             (t0r (f64+ a0r a2r)) (t0i (f64+ a0i a2i)) (t1r (f64- a0r a2r)) (t1i (f64- a0i a2i))
+             (t2r (f64+ a1r a3r)) (t2i (f64+ a1i a3i)) (t3r (f64- a1r a3r)) (t3i (f64- a1i a3i))
+             ((b1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set buf base (f64+ t0r t2r))
+                               i1 (f64+ t1r t3i)) i2 (f64- t0r t2r)) i3 (f64- t1r t3i)))
+             ((b2 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set b1 m0 (f64+ t0i t2i))
+                               m1 (f64- t1i t3r)) m2 (f64- t0i t2i)) m3 (f64+ t1i t3r)))
+             ((b3 !f64-vec) (ws-r4-j-leaf b2 wre wim m q step base 1))
+             (nb (fx+ base (fxshl q 2))))
+        (if (fx< nb m)
+          (ws-r4-stages b3 wre wim m q step nb)
+          (ws-r4-stages b3 wre wim m (fxshl q 2) (fxshr step 2) 0)))))
+  ;; Run full half-length DIT complex FFT from tmp[0..2m) into buf[0..2m) with zero heap allocations.
+  (def- ws-fft-run ((ctx FilterCtx) (tmp &f64-vec) (buf !f64-vec)) -> !f64-vec
+    (let ((m (filterctx-m ctx)))
+      (if (filterctx-even-p ctx)
+        (ws-r4-stages (ws-r4-s1 (filterctx-br ctx) tmp buf m 0) (filterctx-tw-re ctx) (filterctx-tw-im ctx) m 4 (fxshr m 4) 0)
+        (let (((b1 !f64-vec) (ws-r2-s1 (filterctx-br ctx) tmp buf m 0)))
+          (if (fx> m 2)
+            (ws-r4-stages b1 (filterctx-tw-re ctx) (filterctx-tw-im ctx) m 2 (fxshr m 3) 0)
+            b1)))))
+  ;; Cold error-path helper: checks whether any unpacked forward rfft bin u[0..m] is non-finite.
+  (def- ws-u-finite-loop? ((buf &f64-vec) (rw-re f64-vec) (rw-im f64-vec)
+                           (k i64) (m i64) (half-m i64)) -> bool
+    (if (fx> k half-m) t
+      (let* ((mk (fx- m k))
+             (wr1 (f64-vec-ref rw-re k)) (wi1 (f64-vec-ref rw-im k))
+             (wr2 (f64-vec-ref rw-re mk)) (wi2 (f64-vec-ref rw-im mk))
+             (h1r (f64* 0.5 (f64-vec-ref buf k))) (h1i (f64* 0.5 (f64-vec-ref buf (fx+ m k))))
+             (h2r (f64* 0.5 (f64-vec-ref buf mk))) (h2i (f64* 0.5 (f64-vec-ref buf (fx+ m mk))))
+             (er (f64+ h2r h1r)) (or0 (f64+ h2i h1i))
+             (ei1 (f64- h1i h2i)) (oi1 (f64- h2r h1r))
+             (tr1 (f64- (f64* wr1 or0) (f64* wi1 oi1))) (ti1 (f64+ (f64* wr1 oi1) (f64* wi1 or0)))
+             (ei2 (f64- h2i h1i)) (oi2 (f64- h1r h2r))
+             (tr2 (f64- (f64* wr2 or0) (f64* wi2 oi2))) (ti2 (f64+ (f64* wr2 oi2) (f64* wi2 or0)))
+             (u1r (f64+ tr1 er)) (u1i (f64+ ti1 ei1)) (u2r (f64+ tr2 er)) (u2i (f64+ ti2 ei2)))
+        (and (f64= (f64+ (f64+ (f64- u1r u1r) (f64- u1i u1i)) (f64+ (f64- u2r u2r) (f64- u2i u2i))) 0.0)
+             (ws-u-finite-loop? buf rw-re rw-im (fx+ k 1) m half-m)))))
+  ;; Cold error-path disambiguator matching base rfft-with-plan vs complex-vec-new error messages.
+  (def- ws-spec-err ((buf &f64-vec) (rw-re f64-vec) (rw-im f64-vec) (m i64) (half-m i64)) -> str
+    (let* ((z0r (f64-vec-ref buf 0)) (z0i (f64-vec-ref buf m))
+           (u0 (f64+ z0r z0i)) (um (f64- z0r z0i)))
+      (if (and (f64= (f64+ (f64- u0 u0) (f64- um um)) 0.0)
+               (ws-u-finite-loop? buf rw-re rw-im 1 m half-m))
+        "fft: input contains non-finite values"
+        "fft: numerical overflow")))
+  ;; Leaf single-pass rfft-unpack + ramp-multiply + irfft-pack from buf[0..2m) into tmp[0..2m), writing chk at tmp[2m].
+  (def- ws-spec-fuse ((buf &f64-vec) (tmp !f64-vec) (h f64-vec)
+                      (rw-re f64-vec) (rw-im f64-vec) (rcos f64-vec) (rsin f64-vec)
+                      (k i64) (m i64) (half-m i64) (chk f64)) -> !f64-vec
+    (if (fx> k half-m) (f64-vec-set tmp (fxshl m 1) chk)
+      (let* ((mk (fx- m k)) (m-k (fx+ m k)) (m-mk (fx+ m mk))
+             (wr1 (f64-vec-ref rw-re k)) (wi1 (f64-vec-ref rw-im k))
+             (wr2 (f64-vec-ref rw-re mk)) (wi2 (f64-vec-ref rw-im mk))
+             (h1r (f64* 0.5 (f64-vec-ref buf k))) (h1i (f64* 0.5 (f64-vec-ref buf m-k)))
+             (h2r (f64* 0.5 (f64-vec-ref buf mk))) (h2i (f64* 0.5 (f64-vec-ref buf m-mk)))
+             (er (f64+ h2r h1r)) (or0 (f64+ h2i h1i))
+             (ei1 (f64- h1i h2i)) (oi1 (f64- h2r h1r))
+             (tr1 (f64- (f64* wr1 or0) (f64* wi1 oi1))) (ti1 (f64+ (f64* wr1 oi1) (f64* wi1 or0)))
+             (ei2 (f64- h2i h1i)) (oi2 (f64- h1r h2r))
+             (tr2 (f64- (f64* wr2 or0) (f64* wi2 oi2))) (ti2 (f64+ (f64* wr2 oi2) (f64* wi2 or0)))
+             (u1r (f64+ tr1 er)) (u1i (f64+ ti1 ei1)) (u2r (f64+ tr2 er)) (u2i (f64+ ti2 ei2))
+             (hk1 (f64-vec-ref h k)) (hk2 (f64-vec-ref h mk))
+             (xr1 (f64* u1r hk1)) (xi1 (f64* u1i hk1)) (xr2 (f64* u2r hk2)) (xi2 (f64* u2i hk2))
+             (chk1 (f64+ chk (f64+ (f64+ (f64- xr1 xr1) (f64- xi1 xi1)) (f64+ (f64- xr2 xr2) (f64- xi2 xi2)))))
+             (c (f64-vec-ref rcos k)) (s (f64-vec-ref rsin k))
+             (ier (f64* 0.5 (f64+ xr1 xr2))) (iei (f64* 0.5 (f64- xi1 xi2)))
+             (idr (f64* 0.5 (f64- xr1 xr2))) (idi (f64* 0.5 (f64+ xi1 xi2)))
+             (ior (f64- (f64* c idr) (f64* s idi))) (ioi (f64+ (f64* c idi) (f64* s idr)))
+             ((t1 !f64-vec) (f64-vec-set (f64-vec-set tmp k (f64- ier ioi)) mk (f64+ ier ioi)))
+             ((t2 !f64-vec) (f64-vec-set (f64-vec-set t1 m-k (f64* -1.0 (f64+ iei ior))) m-mk (f64* -1.0 (f64- ior iei)))))
+        (ws-spec-fuse buf t2 h rw-re rw-im rcos rsin (fx+ k 1) m half-m chk1))))
+  ;; Verify finiteness of all 2m lanes of inverse FFT output buffer buf via 4-wide AVX2 f64-vec-sum fast path.
+  (def- ws-buf-finite? ((buf &f64-vec) (i i64) (n i64)) -> bool
+    (if (fx>= i n) t
+      (let ((x (f64-vec-ref buf i)))
+        (and (f64= (f64- x x) 0.0) (ws-buf-finite? buf (fx+ i 1) n)))))
+  ;; Unpack inverse FFT output from buf[0..2m) directly into out[start..start+nd) with exact normalization.
+  (def- ws-unpack-pairs ((buf &f64-vec) (start i64) (m i64) (k i64) (pairs i64)
+                         (sre f64) (sim f64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= k pairs) out
+      (let ((p (fx+ start (fxshl k 1)))
+            (v0 (f64* (f64-vec-ref buf k) sre))
+            (v1 (f64* (f64-vec-ref buf (fx+ m k)) sim)))
+        (ws-unpack-pairs buf start m (fx+ k 1) pairs sre sim (f64-vec-set (f64-vec-set out p v0) (fx+ p 1) v1)))))
+  ;; Unpack all nd samples of one filtered view from buf[0..2m) into out[start..start+nd).
+  (def- ws-unpack-out ((buf &f64-vec) (start i64) (nd i64) (m i64) (sre f64) (sim f64) (out !f64-vec)) -> !f64-vec
+    (let* ((pairs (fxshr nd 1))
+           ((o1 !f64-vec) (ws-unpack-pairs buf start m 0 pairs sre sim out)))
+      (if (fx= (fxand nd 1) 1)
+        (f64-vec-set o1 (fx+ start (fxshl pairs 1)) (f64* (f64-vec-ref buf pairs) sre))
+        o1)))
+  ;; Process all views sequentially reusing two 2m+1 workspaces (zero allocations per view on both default and GC64K).
+  (def- ws-filter-views ((ctx FilterCtx) (start i64) (buf !f64-vec) (tmp !f64-vec) (out !f64-vec)) -> (r/Result f64-vec str)
+    (let ((nr (filterctx-nr ctx)))
+      (if (fx>= start nr) (r/Ok out)
+        (let* ((m (filterctx-m ctx)) (nd (filterctx-nd ctx)) (h (filterctx-h ctx))
+               ((t0 !f64-vec) (ws-pack-real (filterctx-y ctx) start nd m tmp))
+               ((b1 !f64-vec) (ws-fft-run ctx t0 buf))
+               (z0r (f64-vec-ref b1 0)) (z0i (f64-vec-ref b1 m))
+               (u0 (f64+ z0r z0i)) (um (f64- z0r z0i))
+               (x0 (f64* u0 (f64-vec-ref h 0))) (xm (f64* um (f64-vec-ref h m)))
+               (chk0 (f64+ (f64- x0 x0) (f64- xm xm)))
+               ((t1 !f64-vec) (f64-vec-set (f64-vec-set t0 0 (f64* 0.5 (f64+ x0 xm))) m (f64* -1.0 (f64* 0.5 (f64- x0 xm)))))
+               (half-m (fxshr m 1))
+               ((t2 !f64-vec) (ws-spec-fuse b1 t1 h (filterctx-rw-re ctx) (filterctx-rw-im ctx)
+                                (filterctx-rcos ctx) (filterctx-rsin ctx) 1 m half-m chk0)))
+          (if (not (f64= (f64-vec-ref t2 (fxshl m 1)) 0.0))
+            (r/Err (ws-spec-err b1 (filterctx-rw-re ctx) (filterctx-rw-im ctx) m half-m))
+            (let (((b2 !f64-vec) (ws-fft-run ctx t2 b1)))
+              (if (not (let ((s (f64-vec-sum b2))) (or (f64= (f64- s s) 0.0) (ws-buf-finite? b2 0 (fxshl m 1)))))
+                (r/Err "fft: numerical overflow")
+                (let* ((inv-m (filterctx-inv-m ctx))
+                       ((o1 !f64-vec) (ws-unpack-out b2 start nd m inv-m (f64- 0.0 inv-m) out)))
+                  (ws-filter-views ctx (fx+ start nd) b2 t2 o1)))))))))
   ;; Filter each view independently using a zero-extended detector row and physical frequency units.
   (def (tomo-filter-sinogram l) ((y f64-vec) (nd int) (spacing f64) (w sym) (lim l)) -> (r/Result f64-vec str)
     (let ((cap (tr/tomo-lane-cap lim)) (nr (f64-vec-len y)))
@@ -77,14 +321,28 @@
         (let ((n (next-power (fx* 2 nd) 4)))
           (if (not (and (fx<= n cap) (fx<= n (fft/fft-max-len)) (tr/tomo-data-finite? y)))
             (r/Err "tomo: filter workspace or nonfinite sinogram")
-            (match (fft/fft-plan-create (fx/ n 2))
-              ((r/Err e) (r/Err e))
-              ((r/Ok plan)
-               (match (fft/rfft-with-plan (impulse nd n spacing 0 (f64-vec-make n 0.0)) plan)
-                 ((r/Err e) (r/Err e))
-                 ((r/Ok h)
-                  (let* ((re (fft/complexvec-re h)) (ww (response re w n 0 (f64-vec-make (f64-vec-len re) 0.0))))
-                    (filter-rows y ww nd n plan 0 nr (f64-vec-make nr 0.0))))))))))))
+            (let ((m (fx/ n 2)))
+              (match (fft/fft-plan-create m)
+                ((r/Err e) (r/Err e))
+                ((r/Ok plan)
+                 (match (fft/rfft-with-plan (impulse nd n spacing 0 (f64-vec-make n 0.0)) plan)
+                   ((r/Err e) (r/Err e))
+                   ((r/Ok h)
+                    (let* ((re0 (fft/complexvec-re h))
+                           (ww (response re0 w n 0 (f64-vec-make (f64-vec-len re0) 0.0)))
+                           (rw-re (fp/fftplan-chirp-re plan)))
+                      (if (and (fx< m 4096) (fx>= m 2) (eq (fp/fftplan-kind plan) 'pow2)
+                               (fx= (f64-vec-len rw-re) m))
+                        (let* ((even-p (fx= (fxand (fp/log2-exact m) 1) 0))
+                               (ctx (make-filterctx y ww nd nr m even-p (f64/ 1.0 (f64 m))
+                                      (fp/fftplan-tw-re plan) (fp/fftplan-tw-im plan) (fp/fftplan-bitrev plan)
+                                      rw-re (fp/fftplan-chirp-im plan)
+                                      (fp/fftplan-real-cos plan) (fp/fftplan-real-sin plan)))
+                               ((buf !f64-vec) (f64-vec-make (fxshl m 1) 0.0))
+                               ((tmp !f64-vec) (f64-vec-make (fx+ (fxshl m 1) 1) 0.0))
+                               ((out !f64-vec) (f64-vec-make nr 0.0)))
+                          (ws-filter-views ctx 0 buf tmp out))
+                        (filter-rows y ww nd n plan 0 nr (f64-vec-make nr 0.0))))))))))))))
 
   ;; Require ordered unique view angles for quadrature and bracket searches.
   (def- sorted? ((a f64-vec) (i i64) (n i64)) -> bool
@@ -131,61 +389,71 @@
   (def- scale-axis-pow2 ((xs f64-vec) (c f64) (inv-d f64) (i i64) (n i64) (out !f64-vec)) -> !f64-vec
     (if (fx>= i n) out
       (scale-axis-pow2 xs c inv-d (fx+ i 1) n (f64-vec-set out i (f64* (f64* (f64-vec-ref xs i) c) inv-d)))))
-  ;; One branch-free interior sample for 0.0 <= q < nd; loads lo right after (f64 k) dies to break SSE2 cvtsi2sd dep.
+  ;; Evaluate exact detector coordinate q from precomputed xcos (or xcos*inv-d) and row offset ys.
+  (def- eval-qx ((xv f64) (ys f64) (d f64) (fast-p bool) (center f64)) -> f64
+    (if fast-p (f64+ (f64+ xv ys) center)
+      (f64+ (f64/ (f64+ xv ys) d) center)))
+  ;; Binary search smallest index in (a, b] where q crosses bound under mode (0:>=, 1:<, 2:>, 3:<=).
+  (def- bsearch-qx ((xb &f64-vec) (ys f64) (d f64) (fast-p bool) (center f64)
+                    (bound f64) (mode i64) (a i64) (b i64)) -> i64
+    (if (fx<= (fx- b a) 1) b
+      (let* ((mid (fx+ a (fxshr (fx- b a) 1)))
+             (q (eval-qx (f64-vec-ref xb mid) ys d fast-p center))
+             (hit (cond ((fx= mode 0) (f64>= q bound))
+                        ((fx= mode 1) (f64< q bound))
+                        ((fx= mode 2) (f64> q bound))
+                        (t (f64<= q bound)))))
+        (if hit (bsearch-qx xb ys d fast-p center bound mode a mid)
+          (bsearch-qx xb ys d fast-p center bound mode mid b)))))
+  ;; Exact column span [lo, hi) (packed as lo<<26|hi, or 0 when empty) where q is in [lo-b, fnd) (or (lo-b, fnd) if strict-lo).
+  (def- view-span ((xb &f64-vec) (ys f64) (d f64) (fast-p bool) (center f64)
+                   (lo-b f64) (strict-lo bool) (fnd f64) (q0 f64) (q1 f64) (nx i64)) -> i64
+    (let* ((ok0 (if strict-lo (f64> q0 lo-b) (f64>= q0 lo-b)))
+           (ok1 (if strict-lo (f64> q1 lo-b) (f64>= q1 lo-b)))
+           (lt0 (f64< q0 fnd))
+           (lt1 (f64< q1 fnd)))
+      (cond
+        ((and ok0 lt0 ok1 lt1) nx)
+        ((or (and (not ok0) (not ok1)) (and (not lt0) (not lt1))) 0)
+        ((f64> q1 q0)
+         (let* ((last (fx- nx 1))
+                (m-lo (if strict-lo 2 0))
+                (lo (if ok0 0 (bsearch-qx xb ys d fast-p center lo-b m-lo 0 last)))
+                (hi
+                  (cond
+                    (lt1 nx)
+                    ((f64>= (eval-qx (f64-vec-ref xb lo) ys d fast-p center) fnd)
+                     lo)
+                    (t (bsearch-qx xb ys d fast-p center fnd 0 lo last)))))
+           (if (fx>= lo hi) 0 (fxor (fxshl lo 26) hi))))
+        (t
+         (let* ((last (fx- nx 1))
+                (m-hi (if strict-lo 3 1))
+                (lo (if lt0 0 (bsearch-qx xb ys d fast-p center fnd 1 0 last)))
+                (hi (if ok1 nx
+                      (let ((ql (eval-qx (f64-vec-ref xb lo) ys d fast-p center)))
+                        (if (if strict-lo (f64<= ql lo-b) (f64< ql lo-b)) lo
+                          (bsearch-qx xb ys d fast-p center lo-b m-hi lo last))))))
+           (if (fx>= lo hi) 0 (fxor (fxshl lo 26) hi)))))))
+  ;; Branch-free interior sample for 0.0 <= q < nd; loads lo right after (f64 k) dies to break SSE2 cvtsi2sd dep.
   (defmacro sample-in-row (row one q)
     `(let* ((q# ,q) (k# (fx+ (f64->int q#) 0))
             (t# (f64- q# (f64 k#)))
             (lo# (f64-vec-ref ,row k#))
             (hi# (f64-vec-ref ,row (fx+ k# 1))))
        (f64+ (f64* (f64- ,one t#) lo#) (f64* t# hi#))))
-  ;; One boundary-safe sample for arbitrary q reading row[0..nd-1] with row[nd] = 0.0.
+  ;; Boundary-safe sample for arbitrary q reading row[0..nd-1] with row[nd] = 0.0.
   (defmacro sample-any-row (row fnd q)
     `(let ((q# ,q))
-       (cond ((and (f64>= q# 0.0) (f64< q# ,fnd))
-              (sample-in-row ,row 1.0 q#))
+       (cond ((and (f64>= q# 0.0) (f64< q# ,fnd)) (sample-in-row ,row 1.0 q#))
              ((and (f64> q# -1.0) (f64< q# 0.0))
-              (let ((t# (f64+ q# 1.0)))
-                (f64+ (f64* (f64- 1.0 t#) 0.0) (f64* t# (f64-vec-ref ,row 0)))))
+              (let ((t# (f64+ q# 1.0))) (f64+ (f64* (f64- 1.0 t#) 0.0) (f64* t# (f64-vec-ref ,row 0)))))
              (t 0.0))))
-  ;; Branch-free 4x-unrolled interior backprojection for power-of-two spacing (0 unpredictable branches, 4x fewer out writability checks and loop branches).
-  (def- bp-row-pow2-in4 ((row &f64-vec) (xcosd &f64-vec) (ysind f64) (center f64) (wj f64) (one f64)
-                         (ro i64) (ix i64) (end4 i64) (end i64) (out !f64-vec)) -> !f64-vec
-    (if (fx>= ix end4)
-      (if (fx>= ix end) out (bp-row-pow2-in1 row xcosd ysind center wj one ro ix end out))
-      (let* ((q0 (f64+ (f64+ (f64-vec-ref xcosd ix) ysind) center))
-             (q1 (f64+ (f64+ (f64-vec-ref xcosd (fx+ ix 1)) ysind) center))
-             (q2 (f64+ (f64+ (f64-vec-ref xcosd (fx+ ix 2)) ysind) center))
-             (q3 (f64+ (f64+ (f64-vec-ref xcosd (fx+ ix 3)) ysind) center))
-             (z0 (sample-in-row row one q0)) (z1 (sample-in-row row one q1))
-             (z2 (sample-in-row row one q2)) (z3 (sample-in-row row one q3))
-             (i0 (fx+ ro ix)) (i1 (fx+ i0 1)) (i2 (fx+ i0 2)) (i3 (fx+ i0 3))
-             (v0 (f64+ (f64-vec-ref out i0) (f64* z0 wj)))
-             (v1 (f64+ (f64-vec-ref out i1) (f64* z1 wj)))
-             (v2 (f64+ (f64-vec-ref out i2) (f64* z2 wj)))
-             (v3 (f64+ (f64-vec-ref out i3) (f64* z3 wj))))
-        (bp-row-pow2-in4 row xcosd ysind center wj one ro (fx+ ix 4) end4 end
-                         (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set out i0 v0) i1 v1) i2 v2) i3 v3)))))
-  ;; Scalar tail for branch-free interior backprojection over [ix, end).
-  (def- bp-row-pow2-in1 ((row &f64-vec) (xcosd &f64-vec) (ysind f64) (center f64) (wj f64) (one f64)
-                         (ro i64) (ix i64) (end i64) (out !f64-vec)) -> !f64-vec
-    (if (fx>= ix end) out
-      (let* ((q (f64+ (f64+ (f64-vec-ref xcosd ix) ysind) center))
-             (z (sample-in-row row one q))
-             (idx (fx+ ro ix)))
-        (bp-row-pow2-in1 row xcosd ysind center wj one ro (fx+ ix 1) end
-                         (f64-vec-set out idx (f64+ (f64-vec-ref out idx) (f64* z wj)))))))
-  ;; Two-view fused branch-free interior backprojection, 2x unrolled (4 view-pixel updates/iter, halving L2 out traffic and loop branches).
-  (def- bp-row-pow2-2v ((r0 &f64-vec) (x0 &f64-vec) (ys0 f64) (w0 f64)
-                        (r1 &f64-vec) (x1 &f64-vec) (ys1 f64) (w1 f64)
-                        (center f64) (one f64) (ro i64) (ix i64) (end2 i64) (end i64) (out !f64-vec)) -> !f64-vec
-    (if (fx>= ix end2)
-      (if (fx>= ix end) out
-        (let* ((q0 (f64+ (f64+ (f64-vec-ref x0 ix) ys0) center))
-               (q1 (f64+ (f64+ (f64-vec-ref x1 ix) ys1) center))
-               (z0 (sample-in-row r0 one q0)) (z1 (sample-in-row r1 one q1))
-               (idx (fx+ ro ix))
-               (v2 (f64+ (f64+ (f64-vec-ref out idx) (f64* z0 w0)) (f64* z1 w1))))
-          (f64-vec-set out idx v2)))
+  ;; Two-view fused 2-pixel-unrolled branch-free interior loop (omitting end eliminates a GPR spill inside the hot loop).
+  (def- bp-row-pow2-2v-loop ((r0 &f64-vec) (x0 &f64-vec) (ys0 f64) (w0 f64)
+                             (r1 &f64-vec) (x1 &f64-vec) (ys1 f64) (w1 f64)
+                             (center f64) (one f64) (ro i64) (ix i64) (end2 i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= ix end2) out
       (let* ((ix1 (fx+ ix 1))
              (q00 (f64+ (f64+ (f64-vec-ref x0 ix) ys0) center))
              (q10 (f64+ (f64+ (f64-vec-ref x1 ix) ys1) center))
@@ -196,62 +464,93 @@
              (i0 (fx+ ro ix)) (i1 (fx+ i0 1))
              (va (f64+ (f64+ (f64-vec-ref out i0) (f64* z00 w0)) (f64* z10 w1)))
              (vb (f64+ (f64+ (f64-vec-ref out i1) (f64* z01 w0)) (f64* z11 w1))))
-        (bp-row-pow2-2v r0 x0 ys0 w0 r1 x1 ys1 w1 center one ro (fx+ ix 2) end2 end
-                        (f64-vec-set (f64-vec-set out i0 va) i1 vb)))))
-  ;; Dispatches interior span [ix0, ix1) to 4x-unrolled branch-free kernel.
-  (def- bp-row-pow2-in ((row &f64-vec) (xcosd &f64-vec) (ysind f64) (center f64) (wj f64)
-                        (ro i64) (ix0 i64) (ix1 i64) (out !f64-vec)) -> !f64-vec
-    (let ((cnt (fx- ix1 ix0)))
-      (if (fx<= cnt 0) out
-        (bp-row-pow2-in4 row xcosd ysind center wj 1.0 ro ix0 (fx+ ix0 (fxand cnt (fx- 0 4))) ix1 out))))
-  ;; Backproject one row for an exact power-of-two spacing <= 1.0 when endpoints can lie outside [0, nd).
-  (def- bp-row-pow2-edge ((row &f64-vec) (xcosd &f64-vec) (ysind f64) (center f64) (fnd f64) (wj f64)
-                          (ro i64) (ix i64) (nx i64) (out !f64-vec)) -> !f64-vec
-    (if (fx>= ix nx) out
-      (let* ((q (f64+ (f64+ (f64-vec-ref xcosd ix) ysind) center))
-             (z (sample-any-row row fnd q))
+        (bp-row-pow2-2v-loop r0 x0 ys0 w0 r1 x1 ys1 w1 center one ro (fx+ ix 2) end2
+                             (f64-vec-set (f64-vec-set out i0 va) i1 vb)))))
+  ;; Two-view fused interior row entry finishing any odd trailing pixel outside the hot loop.
+  (def- bp-row-pow2-2v ((r0 &f64-vec) (x0 &f64-vec) (ys0 f64) (w0 f64)
+                        (r1 &f64-vec) (x1 &f64-vec) (ys1 f64) (w1 f64)
+                        (center f64) (one f64) (ro i64) (ix i64) (end2 i64) (end i64) (out !f64-vec)) -> !f64-vec
+    (let (((o1 !f64-vec) (bp-row-pow2-2v-loop r0 x0 ys0 w0 r1 x1 ys1 w1 center one ro ix end2 out)))
+      (if (fx>= end2 end) o1
+        (let* ((q0 (f64+ (f64+ (f64-vec-ref x0 end2) ys0) center))
+               (q1 (f64+ (f64+ (f64-vec-ref x1 end2) ys1) center))
+               (z0 (sample-in-row r0 one q0)) (z1 (sample-in-row r1 one q1))
+               (idx (fx+ ro end2))
+               (v2 (f64+ (f64+ (f64-vec-ref o1 idx) (f64* z0 w0)) (f64* z1 w1))))
+          (f64-vec-set o1 idx v2)))))
+  ;; Two-view fused branch-free interior backprojection for arbitrary detector spacing d.
+  (def- bp-row-div-2v ((r0 &f64-vec) (x0 &f64-vec) (ys0 f64) (w0 f64)
+                       (r1 &f64-vec) (x1 &f64-vec) (ys1 f64) (w1 f64)
+                       (d f64) (center f64) (one f64) (ro i64) (ix i64) (end i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= ix end) out
+      (let* ((q0 (f64+ (f64/ (f64+ (f64-vec-ref x0 ix) ys0) d) center))
+             (q1 (f64+ (f64/ (f64+ (f64-vec-ref x1 ix) ys1) d) center))
+             (z0 (sample-in-row r0 one q0)) (z1 (sample-in-row r1 one q1))
+             (idx (fx+ ro ix))
+             (v (f64+ (f64+ (f64-vec-ref out idx) (f64* z0 w0)) (f64* z1 w1))))
+        (bp-row-div-2v r0 x0 ys0 w0 r1 x1 ys1 w1 d center one ro (fx+ ix 1) end (f64-vec-set out idx v)))))
+  ;; Single-view interior backprojection for odd remainder view.
+  (def- bp-row-1v-in ((r0 &f64-vec) (x0 &f64-vec) (ys0 f64) (w0 f64)
+                      (d f64) (fast-p bool) (center f64) (one f64) (ro i64) (ix i64) (end i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= ix end) out
+      (let* ((z (sample-in-row r0 one (eval-qx (f64-vec-ref x0 ix) ys0 d fast-p center)))
              (idx (fx+ ro ix)))
-        (bp-row-pow2-edge row xcosd ysind center fnd wj ro (fx+ ix 1) nx
-                          (f64-vec-set out idx (f64+ (f64-vec-ref out idx) (f64* z wj)))))))
-  ;; Find first ix in [ix, nx) where 0 <= q < fnd (for splitting partial edge rows).
-  (def- find-in-lo ((xcosd &f64-vec) (ysind f64) (center f64) (fnd f64) (ix i64) (nx i64)) -> i64
-    (if (fx>= ix nx) nx
-      (let ((q (f64+ (f64+ (f64-vec-ref xcosd ix) ysind) center)))
-        (if (and (f64>= q 0.0) (f64< q fnd)) ix (find-in-lo xcosd ysind center fnd (fx+ ix 1) nx)))))
-  ;; Find one past last ix in [lo, hi) where 0 <= q < fnd (scanning backward from hi - 1).
-  (def- find-in-hi ((xcosd &f64-vec) (ysind f64) (center f64) (fnd f64) (lo i64) (hi i64)) -> i64
-    (if (fx<= hi lo) lo
-      (let ((q (f64+ (f64+ (f64-vec-ref xcosd (fx- hi 1)) ysind) center)))
-        (if (and (f64>= q 0.0) (f64< q fnd)) hi (find-in-hi xcosd ysind center fnd lo (fx- hi 1))))))
-  ;; Backprojects one row with interior sub-span splitting so edge pixels never slow interior pixels.
-  (def- bp-row-pow2-split ((row &f64-vec) (xcosd &f64-vec) (ysind f64) (center f64) (fnd f64) (wj f64)
-                           (q0 f64) (q1 f64) (ro i64) (nx i64) (out !f64-vec)) -> !f64-vec
-    (if (and (f64>= q0 0.0) (f64< q0 fnd) (f64>= q1 0.0) (f64< q1 fnd))
-      (bp-row-pow2-in row xcosd ysind center wj ro 0 nx out)
-      (let ((lo (find-in-lo xcosd ysind center fnd 0 nx)))
-        (if (fx>= lo nx)
-          (bp-row-pow2-edge row xcosd ysind center fnd wj ro 0 nx out)
-          (let* ((hi (find-in-hi xcosd ysind center fnd lo nx))
-                 ((oa !f64-vec) (if (fx> lo 0) (bp-row-pow2-edge row xcosd ysind center fnd wj ro 0 lo out) out))
-                 ((ob !f64-vec) (bp-row-pow2-in row xcosd ysind center wj ro lo hi oa)))
-            (if (fx< hi nx) (bp-row-pow2-edge row xcosd ysind center fnd wj ro hi nx ob) ob))))))
-  ;; Backproject all rows of one view for an exact power-of-two spacing <= 1.0 using interior sub-span splitting.
-  (def- bp-view-pow2 ((row &f64-vec) (xcosd &f64-vec) (ys f64-vec) (sj f64) (inv-d f64)
-                      (center f64) (fnd f64) (wj f64) (x0 f64) (xlast f64)
-                      (nx i64) (ny i64) (iy i64) (out !f64-vec)) -> !f64-vec
-    (if (fx>= iy ny) out
-      (let* ((ysind (f64* (f64* (f64-vec-ref ys iy) sj) inv-d))
-             (q0 (f64+ (f64+ x0 ysind) center))
-             (q1 (f64+ (f64+ xlast ysind) center))
-             (ro (fx* iy nx))
-             ((o1 !f64-vec) (bp-row-pow2-split row xcosd ysind center fnd wj q0 q1 ro nx out)))
-        (bp-view-pow2 row xcosd ys sj inv-d center fnd wj x0 xlast nx ny (fx+ iy 1) o1))))
-  ;; Backproject two adjacent views (j and j+1) together row-by-row to halve L2 out traffic when both rows are interior.
-  (def- bp-view-pow2-pair ((r0 &f64-vec) (x0 &f64-vec) (s0 f64) (w0 f64) (a0 f64) (b0 f64)
-                           (r1 &f64-vec) (x1 &f64-vec) (s1 f64) (w1 f64) (a1 f64) (b1 f64)
-                           (ys f64-vec) (inv-d f64) (center f64) (fnd f64)
-                           (nx i64) (ny i64) (iy i64) (out !f64-vec)) -> !f64-vec
-    (if (fx>= iy ny) out
+        (bp-row-1v-in r0 x0 ys0 w0 d fast-p center one ro (fx+ ix 1) end
+                      (f64-vec-set out idx (f64+ (f64-vec-ref out idx) (f64* z w0)))))))
+  ;; Single-view boundary-safe edge backprojection shared by 2-view partial edges and odd remainder views.
+  (def- bp-row-1v-edge ((r0 &f64-vec) (x0 &f64-vec) (ys0 f64) (w0 f64)
+                        (d f64) (fast-p bool) (center f64) (fnd f64) (ro i64) (ix i64) (end i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= ix end) out
+      (let* ((z (sample-any-row r0 fnd (eval-qx (f64-vec-ref x0 ix) ys0 d fast-p center)))
+             (idx (fx+ ro ix)))
+        (bp-row-1v-edge r0 x0 ys0 w0 d fast-p center fnd ro (fx+ ix 1) end
+                        (f64-vec-set out idx (f64+ (f64-vec-ref out idx) (f64* z w0)))))))
+  ;; Dispatch one 2-view interior span [lo, hi) to the branch-free 2-view kernel.
+  (def- bp-row-2v-in-span ((r0 &f64-vec) (x0 &f64-vec) (ys0 f64) (w0 f64)
+                           (r1 &f64-vec) (x1 &f64-vec) (ys1 f64) (w1 f64)
+                           (d f64) (fast-p bool) (center f64) (ro i64) (lo i64) (hi i64) (out !f64-vec)) -> !f64-vec
+    (if fast-p
+      (bp-row-pow2-2v r0 x0 ys0 w0 r1 x1 ys1 w1 center 1.0 ro lo (fx+ lo (fxand (fx- hi lo) (fx- 0 2))) hi out)
+      (bp-row-div-2v r0 x0 ys0 w0 r1 x1 ys1 w1 d center 1.0 ro lo hi out)))
+  ;; Apply boundary-safe 1-view edge backprojection sequentially for view 0 then view 1 (exact left-to-right sum order).
+  (def- bp-row-2v-edge-span ((r0 &f64-vec) (x0 &f64-vec) (ys0 f64) (w0 f64)
+                             (r1 &f64-vec) (x1 &f64-vec) (ys1 f64) (w1 f64)
+                             (d f64) (fast-p bool) (center f64) (fnd f64) (ro i64) (lo i64) (hi i64) (out !f64-vec)) -> !f64-vec
+    (let (((o1 !f64-vec) (bp-row-1v-edge r0 x0 ys0 w0 d fast-p center fnd ro lo hi out)))
+      (bp-row-1v-edge r1 x1 ys1 w1 d fast-p center fnd ro lo hi o1)))
+  ;; Cold partial-row helper for a 2-view pair: computes exact [in-lo, in-hi) and [nz-lo, nz-hi) and skips outside pixels.
+  (def- bp-2v-row-partial ((r0 &f64-vec) (x0 &f64-vec) (ys0 f64) (w0 f64)
+                           (r1 &f64-vec) (x1 &f64-vec) (ys1 f64) (w1 f64)
+                           (d f64) (fast-p bool) (center f64) (fnd f64)
+                           (p0 f64) (p1 f64) (q0 f64) (q1 f64) (ro i64) (nx i64) (out !f64-vec)) -> !f64-vec
+    (let* ((i0 (view-span x0 ys0 d fast-p center 0.0 nil fnd p0 p1 nx))
+           (i1 (if (fx= i0 0) 0 (view-span x1 ys1 d fast-p center 0.0 nil fnd q0 q1 nx)))
+           (il0 (fxshr i0 26)) (ih0 (fxand i0 67108863))
+           (il1 (fxshr i1 26)) (ih1 (fxand i1 67108863))
+           (in-lo (if (fx> il0 il1) il0 il1)) (in-hi (if (fx< ih0 ih1) ih0 ih1))
+           (n0 (view-span x0 ys0 d fast-p center -1.0 t fnd p0 p1 nx))
+           (n1 (view-span x1 ys1 d fast-p center -1.0 t fnd q0 q1 nx))
+           (nl0 (fxshr n0 26)) (nh0 (fxand n0 67108863))
+           (nl1 (fxshr n1 26)) (nh1 (fxand n1 67108863))
+           (nz-lo (cond ((fx= n0 0) nl1) ((fx= n1 0) nl0) ((fx< nl0 nl1) nl0) (t nl1)))
+           (nz-hi (cond ((fx= n0 0) nh1) ((fx= n1 0) nh0) ((fx> nh0 nh1) nh0) (t nh1))))
+      (cond
+        ((fx>= nz-lo nz-hi) out)
+        ((or (fx= i0 0) (fx= i1 0) (fx>= in-lo in-hi))
+         (bp-row-2v-edge-span r0 x0 ys0 w0 r1 x1 ys1 w1 d fast-p center fnd ro nz-lo nz-hi out))
+        (t (let* (((oa !f64-vec) (if (fx< nz-lo in-lo)
+                                   (bp-row-2v-edge-span r0 x0 ys0 w0 r1 x1 ys1 w1 d fast-p center fnd ro nz-lo in-lo out)
+                                   out))
+                  ((ob !f64-vec) (bp-row-2v-in-span r0 x0 ys0 w0 r1 x1 ys1 w1 d fast-p center ro in-lo in-hi oa)))
+             (if (fx< in-hi nz-hi)
+               (bp-row-2v-edge-span r0 x0 ys0 w0 r1 x1 ys1 w1 d fast-p center fnd ro in-hi nz-hi ob)
+               ob))))))
+  ;; Backproject all rows in [iy, iy1) for a power-of-two 2-view pair directly calling bp-row-pow2-2v-loop.
+  (def- bp-2v-pow2-rows ((r0 &f64-vec) (x0 &f64-vec) (s0 f64) (w0 f64) (a0 f64) (b0 f64)
+                         (r1 &f64-vec) (x1 &f64-vec) (s1 f64) (w1 f64) (a1 f64) (b1 f64)
+                         (ys f64-vec) (inv-d f64) (center f64) (fnd f64)
+                         (nx i64) (iy1 i64) (iy i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= iy iy1) out
       (let* ((yy (f64-vec-ref ys iy))
              (ys0 (f64* (f64* yy s0) inv-d)) (ys1 (f64* (f64* yy s1) inv-d))
              (p0 (f64+ (f64+ a0 ys0) center)) (p1 (f64+ (f64+ b0 ys0) center))
@@ -260,88 +559,119 @@
              ((o1 !f64-vec)
               (if (and (f64>= p0 0.0) (f64< p0 fnd) (f64>= p1 0.0) (f64< p1 fnd)
                        (f64>= q0 0.0) (f64< q0 fnd) (f64>= q1 0.0) (f64< q1 fnd))
-                (bp-row-pow2-2v r0 x0 ys0 w0 r1 x1 ys1 w1 center 1.0 ro 0 (fxand nx (fx- 0 2)) nx out)
-                (let (((oa !f64-vec) (bp-row-pow2-split r0 x0 ys0 center fnd w0 p0 p1 ro nx out)))
-                  (bp-row-pow2-split r1 x1 ys1 center fnd w1 q0 q1 ro nx oa)))))
-        (bp-view-pow2-pair r0 x0 s0 w0 a0 b0 r1 x1 s1 w1 a1 b1 ys inv-d center fnd nx ny (fx+ iy 1) o1))))
-  ;; Branch-free interior backprojection for arbitrary spacing when every pixel in the row has 0 <= q < nd.
-  (def- bp-row-div-in ((row &f64-vec) (xcos &f64-vec) (ysin f64) (d f64) (center f64) (wj f64) (one f64)
-                       (ro i64) (ix i64) (nx i64) (out !f64-vec)) -> !f64-vec
-    (if (fx>= ix nx) out
-      (let* ((q (f64+ (f64/ (f64+ (f64-vec-ref xcos ix) ysin) d) center))
-             (z (sample-in-row row one q))
-             (idx (fx+ ro ix)))
-        (bp-row-div-in row xcos ysin d center wj one ro (fx+ ix 1) nx
-                       (f64-vec-set out idx (f64+ (f64-vec-ref out idx) (f64* z wj)))))))
-  ;; Backproject one row for arbitrary spacing when endpoints can lie outside [0, nd).
-  (def- bp-row-div-edge ((row &f64-vec) (xcos &f64-vec) (ysin f64) (d f64) (center f64) (fnd f64) (wj f64)
-                         (ro i64) (ix i64) (nx i64) (out !f64-vec)) -> !f64-vec
-    (if (fx>= ix nx) out
-      (let* ((q (f64+ (f64/ (f64+ (f64-vec-ref xcos ix) ysin) d) center))
-             (z (sample-any-row row fnd q))
-             (idx (fx+ ro ix)))
-        (bp-row-div-edge row xcos ysin d center fnd wj ro (fx+ ix 1) nx
-                         (f64-vec-set out idx (f64+ (f64-vec-ref out idx) (f64* z wj)))))))
-  ;; Backproject all rows of one view for arbitrary spacing using monotone row endpoint checks.
-  (def- bp-view-div ((row &f64-vec) (xcos &f64-vec) (ys f64-vec) (sj f64) (d f64)
-                     (center f64) (fnd f64) (wj f64) (x0 f64) (xlast f64)
-                     (nx i64) (ny i64) (iy i64) (out !f64-vec)) -> !f64-vec
-    (if (fx>= iy ny) out
-      (let* ((ysin (f64* (f64-vec-ref ys iy) sj))
-             (q0 (f64+ (f64/ (f64+ x0 ysin) d) center))
-             (q1 (f64+ (f64/ (f64+ xlast ysin) d) center))
+                (let* ((nx2 (fxand nx (fx- 0 2)))
+                       ((o0 !f64-vec) (bp-row-pow2-2v-loop r0 x0 ys0 w0 r1 x1 ys1 w1 center 1.0 ro 0 nx2 out)))
+                  (if (fx>= nx2 nx) o0
+                    (let* ((qr0 (f64+ (f64+ (f64-vec-ref x0 nx2) ys0) center))
+                           (qr1 (f64+ (f64+ (f64-vec-ref x1 nx2) ys1) center))
+                           (z0 (sample-in-row r0 1.0 qr0)) (z1 (sample-in-row r1 1.0 qr1))
+                           (idx (fx+ ro nx2)))
+                      (f64-vec-set o0 idx (f64+ (f64+ (f64-vec-ref o0 idx) (f64* z0 w0)) (f64* z1 w1))))))
+                (bp-2v-row-partial r0 x0 ys0 w0 r1 x1 ys1 w1 1.0 t center fnd p0 p1 q0 q1 ro nx out))))
+        (bp-2v-pow2-rows r0 x0 s0 w0 a0 b0 r1 x1 s1 w1 a1 b1 ys inv-d center fnd nx iy1 (fx+ iy 1) o1))))
+  ;; Backproject all rows in [iy, iy1) for an arbitrary-spacing 2-view pair with exact per-row span splitting.
+  (def- bp-2v-div-rows ((r0 &f64-vec) (x0 &f64-vec) (s0 f64) (w0 f64) (a0 f64) (b0 f64)
+                        (r1 &f64-vec) (x1 &f64-vec) (s1 f64) (w1 f64) (a1 f64) (b1 f64)
+                        (ys f64-vec) (d f64) (center f64) (fnd f64)
+                        (nx i64) (iy1 i64) (finite-q bool) (iy i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= iy iy1) out
+      (let* ((yy (f64-vec-ref ys iy))
+             (ys0 (f64* yy s0)) (ys1 (f64* yy s1))
              (ro (fx* iy nx))
              ((o1 !f64-vec)
-              (if (and (f64>= q0 0.0) (f64< q0 fnd) (f64>= q1 0.0) (f64< q1 fnd))
-                (bp-row-div-in row xcos ysin d center wj 1.0 ro 0 nx out)
-                (bp-row-div-edge row xcos ysin d center fnd wj ro 0 nx out))))
-        (bp-view-div row xcos ys sj d center fnd wj x0 xlast nx ny (fx+ iy 1) o1))))
-  ;; View-outer backprojection pairing adjacent power-of-two views to halve out traffic while preserving exact j = 0..nv-1 order.
-  (def- bp-views ((v f64-vec) (cs f64-vec) (ss f64-vec) (ws f64-vec) (xs f64-vec) (ys f64-vec)
-                  (nx i64) (ny i64) (nd i64) (d f64) (inv-d f64) (fast-p bool) (center f64) (fnd f64)
-                  (j i64) (nv i64) (base i64) (row0 !f64-vec) (row1 !f64-vec)
-                  (xbuf0 !f64-vec) (xbuf1 !f64-vec) (out !f64-vec)) -> f64-vec
+              (if (not finite-q)
+                (bp-row-2v-edge-span r0 x0 ys0 w0 r1 x1 ys1 w1 d nil center fnd ro 0 nx out)
+                (let ((p0 (f64+ (f64/ (f64+ a0 ys0) d) center)) (p1 (f64+ (f64/ (f64+ b0 ys0) d) center))
+                      (q0 (f64+ (f64/ (f64+ a1 ys1) d) center)) (q1 (f64+ (f64/ (f64+ b1 ys1) d) center)))
+                  (if (and (f64>= p0 0.0) (f64< p0 fnd) (f64>= p1 0.0) (f64< p1 fnd)
+                           (f64>= q0 0.0) (f64< q0 fnd) (f64>= q1 0.0) (f64< q1 fnd))
+                    (bp-row-div-2v r0 x0 ys0 w0 r1 x1 ys1 w1 d center 1.0 ro 0 nx out)
+                    (bp-2v-row-partial r0 x0 ys0 w0 r1 x1 ys1 w1 d nil center fnd p0 p1 q0 q1 ro nx out))))))
+        (bp-2v-div-rows r0 x0 s0 w0 a0 b0 r1 x1 s1 w1 a1 b1 ys d center fnd nx iy1 finite-q (fx+ iy 1) o1))))
+  ;; Backproject all rows in [iy, iy1) for an odd remainder view with exact per-row span splitting.
+  (def- bp-1v-rows ((r0 &f64-vec) (x0 &f64-vec) (s0 f64) (w0 f64) (a0 f64) (b0 f64)
+                    (ys f64-vec) (d f64) (inv-d f64) (fast-p bool) (finite-q bool)
+                    (center f64) (fnd f64) (nx i64) (iy1 i64) (iy i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= iy iy1) out
+      (let* ((yy (f64-vec-ref ys iy))
+             (ys0 (if fast-p (f64* (f64* yy s0) inv-d) (f64* yy s0)))
+             (ro (fx* iy nx))
+             ((o1 !f64-vec)
+              (if (not finite-q)
+                (bp-row-1v-edge r0 x0 ys0 w0 d fast-p center fnd ro 0 nx out)
+                (let ((q0 (eval-qx a0 ys0 d fast-p center)) (q1 (eval-qx b0 ys0 d fast-p center)))
+                  (if (and (f64>= q0 0.0) (f64< q0 fnd) (f64>= q1 0.0) (f64< q1 fnd))
+                    (bp-row-1v-in r0 x0 ys0 w0 d fast-p center 1.0 ro 0 nx out)
+                    (let* ((ip (view-span x0 ys0 d fast-p center 0.0 nil fnd q0 q1 nx))
+                           (np (view-span x0 ys0 d fast-p center -1.0 t fnd q0 q1 nx))
+                           (in-lo (fxshr ip 26)) (in-hi (fxand ip 67108863))
+                           (nz-lo (fxshr np 26)) (nz-hi (fxand np 67108863)))
+                      (cond
+                        ((fx>= nz-lo nz-hi) out)
+                        ((fx>= in-lo in-hi) (bp-row-1v-edge r0 x0 ys0 w0 d fast-p center fnd ro nz-lo nz-hi out))
+                        (t (let* (((oa !f64-vec) (if (fx< nz-lo in-lo)
+                                                   (bp-row-1v-edge r0 x0 ys0 w0 d fast-p center fnd ro nz-lo in-lo out)
+                                                   out))
+                                  ((ob !f64-vec) (bp-row-1v-in r0 x0 ys0 w0 d fast-p center 1.0 ro in-lo in-hi oa)))
+                             (if (fx< in-hi nz-hi)
+                               (bp-row-1v-edge r0 x0 ys0 w0 d fast-p center fnd ro in-hi nz-hi ob)
+                               ob))))))))))
+        (bp-1v-rows r0 x0 s0 w0 a0 b0 ys d inv-d fast-p finite-q center fnd nx iy1 (fx+ iy 1) o1))))
+  ;; View-outer backprojection over row band [iy0, iy1), pairing adjacent views in exact j = 0..nv-1 order.
+  (def- bp-views-band ((v f64-vec) (cs f64-vec) (ss f64-vec) (ws f64-vec) (xs f64-vec) (ys f64-vec)
+                       (nx i64) (iy0 i64) (iy1 i64) (nd i64) (d f64) (inv-d f64) (fast-p bool) (finite-q bool)
+                       (center f64) (fnd f64) (j i64) (nv i64) (base i64)
+                       (row0 !f64-vec) (row1 !f64-vec) (xbuf0 !f64-vec) (xbuf1 !f64-vec) (out !f64-vec)) -> !f64-vec
     (cond
       ((fx>= j nv) out)
-      ((and fast-p (fx<= (fx+ j 2) nv))
+      ((fx<= (fx+ j 2) nv)
        (let* (((r0 !f64-vec) (copy-view-row v base nd 0 row0))
               ((r1 !f64-vec) (copy-view-row v (fx+ base nd) nd 0 row1))
               (c0 (f64-vec-ref cs j)) (s0 (f64-vec-ref ss j)) (w0 (f64-vec-ref ws j))
               (c1 (f64-vec-ref cs (fx+ j 1))) (s1 (f64-vec-ref ss (fx+ j 1))) (w1 (f64-vec-ref ws (fx+ j 1)))
               (last (fx- nx 1))
-              ((xb0 !f64-vec) (scale-axis-pow2 xs c0 inv-d 0 nx xbuf0))
-              ((xb1 !f64-vec) (scale-axis-pow2 xs c1 inv-d 0 nx xbuf1))
-              ((o1 !f64-vec) (bp-view-pow2-pair r0 xb0 s0 w0 (f64-vec-ref xb0 0) (f64-vec-ref xb0 last)
-                                                r1 xb1 s1 w1 (f64-vec-ref xb1 0) (f64-vec-ref xb1 last)
-                                                ys inv-d center fnd nx ny 0 out)))
-         (bp-views v cs ss ws xs ys nx ny nd d inv-d fast-p center fnd (fx+ j 2) nv (fx+ base (fxshl nd 1))
-                   r0 r1 xb0 xb1 o1)))
+              ((xb0 !f64-vec) (if fast-p (scale-axis-pow2 xs c0 inv-d 0 nx xbuf0) (scale-axis xs c0 0 nx xbuf0)))
+              ((xb1 !f64-vec) (if fast-p (scale-axis-pow2 xs c1 inv-d 0 nx xbuf1) (scale-axis xs c1 0 nx xbuf1)))
+              (a0 (f64-vec-ref xb0 0)) (b0 (f64-vec-ref xb0 last))
+              (a1 (f64-vec-ref xb1 0)) (b1 (f64-vec-ref xb1 last))
+              ((o1 !f64-vec)
+               (if fast-p
+                 (bp-2v-pow2-rows r0 xb0 s0 w0 a0 b0 r1 xb1 s1 w1 a1 b1 ys inv-d center fnd nx iy1 iy0 out)
+                 (bp-2v-div-rows r0 xb0 s0 w0 a0 b0 r1 xb1 s1 w1 a1 b1 ys d center fnd nx iy1 finite-q iy0 out))))
+         (bp-views-band v cs ss ws xs ys nx iy0 iy1 nd d inv-d fast-p finite-q center fnd (fx+ j 2) nv
+                        (fx+ base (fxshl nd 1)) r0 r1 xb0 xb1 o1)))
       (t
        (let* (((r0 !f64-vec) (copy-view-row v base nd 0 row0))
-              (cj (f64-vec-ref cs j)) (sj (f64-vec-ref ss j)) (wj (f64-vec-ref ws j))
-              (last (fx- nx 1)))
-         (if fast-p
-           (let* (((xb0 !f64-vec) (scale-axis-pow2 xs cj inv-d 0 nx xbuf0))
-                  ((o1 !f64-vec) (bp-view-pow2 r0 xb0 ys sj inv-d center fnd wj (f64-vec-ref xb0 0)
-                                               (f64-vec-ref xb0 last) nx ny 0 out)))
-             (bp-views v cs ss ws xs ys nx ny nd d inv-d fast-p center fnd (fx+ j 1) nv (fx+ base nd)
-                       r0 row1 xb0 xbuf1 o1))
-           (let* (((xb0 !f64-vec) (scale-axis xs cj 0 nx xbuf0))
-                  ((o1 !f64-vec) (bp-view-div r0 xb0 ys sj d center fnd wj (f64-vec-ref xb0 0)
-                                              (f64-vec-ref xb0 last) nx ny 0 out)))
-             (bp-views v cs ss ws xs ys nx ny nd d inv-d fast-p center fnd (fx+ j 1) nv (fx+ base nd)
-                       r0 row1 xb0 xbuf1 o1)))))))
+              (c0 (f64-vec-ref cs j)) (s0 (f64-vec-ref ss j)) (w0 (f64-vec-ref ws j))
+              (last (fx- nx 1))
+              ((xb0 !f64-vec) (if fast-p (scale-axis-pow2 xs c0 inv-d 0 nx xbuf0) (scale-axis xs c0 0 nx xbuf0)))
+              (a0 (f64-vec-ref xb0 0)) (b0 (f64-vec-ref xb0 last))
+              ((o1 !f64-vec) (bp-1v-rows r0 xb0 s0 w0 a0 b0 ys d inv-d fast-p finite-q center fnd nx iy1 iy0 out)))
+         (bp-views-band v cs ss ws xs ys nx iy0 iy1 nd d inv-d fast-p finite-q center fnd (fx+ j 1) nv
+                        (fx+ base nd) r0 row1 xb0 xbuf1 o1)))))
+  ;; Tile image rows into L2-resident bands so large reconstructions keep out in L2 across all view pairs.
+  (def- bp-strips ((v f64-vec) (cs f64-vec) (ss f64-vec) (ws f64-vec) (xs f64-vec) (ys f64-vec)
+                   (nx i64) (ny i64) (strip i64) (iy0 i64) (nd i64) (d f64) (inv-d f64)
+                   (fast-p bool) (finite-q bool) (center f64) (fnd f64) (nv i64) (out !f64-vec)) -> f64-vec
+    (if (fx>= iy0 ny) out
+      (let* ((iy10 (fx+ iy0 strip)) (iy1 (if (fx< iy10 ny) iy10 ny))
+             ((o1 !f64-vec)
+              (bp-views-band v cs ss ws xs ys nx iy0 iy1 nd d inv-d fast-p finite-q center fnd 0 nv 0
+                             (f64-vec-make (fx+ nd 1) 0.0) (f64-vec-make (fx+ nd 1) 0.0)
+                             (f64-vec-make nx 0.0) (f64-vec-make nx 0.0) out)))
+        (bp-strips v cs ss ws xs ys nx ny strip iy1 nd d inv-d fast-p finite-q center fnd nv o1))))
   ;; Cartesian output is sampled at pixel centers, not at grid edges.
   (def- image ((v f64-vec) (cs f64-vec) (ss f64-vec) (ws f64-vec) (nx i64) (ny i64)
               (nd i64) (pitch f64) (d f64) (out !f64-vec)) -> f64-vec
     (let* ((xs (axis-coords nx pitch (f64* 0.5 (f64 (fx- nx 1))) 0 (f64-vec-make nx 0.0)))
            (ys (axis-coords ny pitch (f64* 0.5 (f64 (fx- ny 1))) 0 (f64-vec-make ny 0.0)))
            (fast-p (and (pow2-le1? d) (f64<= pitch 1.0e6)))
-           (inv-d (if fast-p (f64/ 1.0 d) 0.0))
-           (center (f64* 0.5 (f64 (fx- nd 1)))))
-      (bp-views v cs ss ws xs ys nx ny nd d inv-d fast-p center (f64 nd) 0 (f64-vec-len ws) 0
-                (f64-vec-make (fx+ nd 1) 0.0) (f64-vec-make (fx+ nd 1) 0.0)
-                (f64-vec-make nx 0.0) (f64-vec-make nx 0.0) out)))
+           (inv-d (if fast-p (f64/ 1.0 d) 1.0))
+           (finite-q (or fast-p (f64<= pitch 1.0e100)))
+           (center (f64* 0.5 (f64 (fx- nd 1))))
+           (s0 (fx/ 98304 nx))
+           (strip (if (fx> s0 16) s0 16)))
+      (bp-strips v cs ss ws xs ys nx ny strip 0 nd d inv-d fast-p finite-q center (f64 nd) (f64-vec-len ws) out)))
   ;; Apply half-turn quadrature to checked projection samples.
   (def- (parallel l) ((a f64-vec) (y f64-vec) (nx i64) (ny i64) (nd i64) (pitch f64) (spacing f64)
                       (w sym) (lim l)) -> (r/Result f64-vec str)
@@ -369,7 +699,7 @@
   (struct Fan (angles f64-vec) (data f64-vec) (mode sym) (n i64) (nd i64) (spacing f64) (dsd f64)
     (first f64) (span f64) (short bool) (edge-sin f64) (edge-cos f64))
   ;; Wrap into the actual directed source-angle convention before looking up bracketing views.
-  (def- wrap ((x f64)) -> f64 (f64- x (f64* (turn) (rm/f64-floor (f64/ x (turn))))))
+  (def- wrap ((x f64)) -> f64 (f64- x (f64* (turn) (f64-floor (f64/ x (turn))))))
   ;; Compare relative angles so converting beta back to an absolute angle cannot erase an interval.
   (def- bracket ((a f64-vec) (beta f64) (first f64) (lo i64) (hi i64)) -> i64
     (if (fx<= (fx- hi lo) 1) lo
@@ -391,7 +721,7 @@
   (def- taper ((x f64) (width f64)) -> f64
     (if (or (f64<= width 0.0) (f64>= x width)) 1.0
       (let ((q (m/sin (f64* 1.5707963267948966 (f64/ x width))))) (f64* q q))))
-  ;; For our signed detector convention, the redundant view is beta + π - 2*gamma.
+  ;; For our signed detector convention, the redundant view is beta + pi - 2*gamma.
   (def- parker ((f Fan) (beta f64) (gamma f64)) -> f64
     (let* ((span (fan-span f)) (excess (f64- span (pi))))
       (cond ((not (fan-short f)) 0.5)
@@ -409,7 +739,7 @@
            (edge (or (fx= bin 0) (fx= bin last)))
            (sb (cond ((fx= bin 0) smin) ((fx= bin last) smax) ((f64< s smin) smin) ((f64> s smax) smax) (t s)))
            (c (if edge (fan-edge-cos f) (f64sqrt (f64* (f64- 1.0 sb) (f64+ 1.0 sb)))))
-           (g (rm/f64-atan2 sb c))
+           (g (f64-atan2 sb c))
            (u (if (eq (fan-mode f) 'fan-angular) g (f64* (fan-dsd f) (f64/ sb c))))
            (q (if edge (f64 bin) (f64+ (f64* 0.5 (f64 last)) (f64/ u (fan-spacing f)))))
            (a (f64- theta (fan-first f)))
@@ -437,44 +767,45 @@
   ;; Rebin at the native central spacing implied by the fan's maximum parallel offset.
   (def- (reconstruct-fan l) ((f Fan) (g tr/TomoGeometryInfo) (s f64) (w sym) (lim l)) -> (r/Result f64-vec str)
     (let* ((nd (fan-nd f)) (na (if (fan-short f) (fan-n f) (fx/ (fx+ (fan-n f) 1) 2)))
-           (nx (at g 1)) (ny (at g 2)) (xp (f64 nx)) (yp (f64 ny))
-           (ratio (f64/ (f64* 2.0 s) (f64 (fx- nd 1)))) (spacing (f64* (at g 6) ratio))
-           (radius (f64* (f64* 0.5 (at g 4)) (f64sqrt (f64+ (f64* xp xp) (f64* yp yp)))))
+           (nx (fx+ (at g 1) 0)) (ny (fx+ (at g 2) 0)) (pitch (f64* (at g 4) 1.0)) (dso (f64* (at g 6) 1.0))
+           (xp (f64 nx)) (yp (f64 ny))
+           (ratio (f64/ (f64* 2.0 s) (f64 (fx- nd 1)))) (spacing (f64* dso ratio))
+           (radius (f64* (f64* 0.5 pitch) (f64sqrt (f64+ (f64* xp xp) (f64* yp yp)))))
            (extra (f64- (f64/ radius spacing) (f64* 0.5 (f64 (fx- nd 1)))))
            (cap (tr/tomo-lane-cap lim)) (bound (fx/ cap na)))
       (if (or (not (f64>= spacing 1.0e-12)) (not (f64<= extra (f64 (fx/ (fx- bound nd) 2)))))
         (r/Err "tomo: rebinned detector exceeds lane limit")
-        (let ((k (f64->int (if (f64> extra 0.0) (rm/f64-ceil extra) 0.0))))
+        (let ((k (f64->int (if (f64> extra 0.0) (f64-ceil extra) 0.0))))
           (if (not (fixnump k)) (r/Err "tomo: rebinned detector exceeds lane limit")
             (let ((wide (fx+ nd (fx* 2 k))))
               (if (fx> wide bound) (r/Err "tomo: rebinned sinogram exceeds lane limit")
                 (let* ((pa (parallel-angles 0 na (fan-first f) (f64-vec-make na 0.0)))
                        (p (rebin f pa ratio wide k 0 (f64-vec-make (fx* na wide) 0.0))))
-                  (parallel pa p nx ny wide (at g 4) spacing w lim)))))))))
+                  (parallel pa p nx ny wide pitch spacing w lim)))))))))
   ;; Reject a full scan with a half-turn gap instead of interpolating across a missing semicircle.
   (def- full-coverage? ((a f64-vec) (i i64) (end i64)) -> bool
     (or (fx= i end) (and (f64< (f64- (f64-vec-ref a i) (f64-vec-ref a (fx- i 1))) (pi))
                          (full-coverage? a (fx+ i 1) end))))
   ;; The farthest fan bin determines the required Parker arc and the rebinned detector coverage.
   (def- (fan-fbp l) ((g tr/TomoGeometryInfo) (y f64-vec) (w sym) (short bool) (lim l)) -> (r/Result f64-vec str)
-    (let* ((a (at g 8)) (n (f64-vec-len a)) (nd (at g 3)) (dsd (at g 7)) (dso (at g 6))
+    (let* (((a f64-vec) (at g 8)) (n (f64-vec-len a)) (nd (fx+ (at g 3) 0))
+           (gsp (f64* (at g 5) 1.0)) (dsd (f64* (at g 7) 1.0))
            (first (f64-vec-ref a 0)) (last (f64-vec-ref a (fx- n 1))) (span (f64- last first))
-           (u (f64* (at g 5) (f64* 0.5 (f64 (fx- nd 1))))))
+           (u (f64* gsp (f64* 0.5 (f64 (fx- nd 1))))))
       (if (not (and (fx>= n 3) (fx>= nd 2) (sorted? a 1 n) (f64< span (turn)) (or short (f64< last (f64+ first (turn))))
                     (fx= (f64-vec-len y) (fx* n nd)) (window? w) (tr/tomo-data-finite? y)))
         (r/Err "tomo: invalid fan views, filter or sinogram")
         (match (tr/tomo-fan-sincos (at g 0) u dsd)
           ((r/Err e) (r/Err e))
           ((r/Ok sc)
-           (let* ((s (car sc)) (gmax (rm/f64-atan2 s (cdr sc)))
+           (let* ((s (car sc)) (gmax (f64-atan2 s (cdr sc)))
                   (required (if short (f64+ (pi) (f64* 2.0 gmax)) (pi))))
              (if (or (not (and (f64> s 0.0) (f64<= s 1.0) (f64> (cdr sc) 0.0))) (f64< (f64+ span 1.0e-12) required)
                      (and (not short) (or (f64<= span (pi)) (not (full-coverage? a 1 n)))))
                (r/Err "tomo: fan scan coverage too short")
-               (reconstruct-fan (make-fan a y (at g 0) n nd (at g 5) dsd first span short s (cdr sc)) g s w lim))))))))
+               (reconstruct-fan (make-fan a y (at g 0) n nd gsp dsd first span short s (cdr sc)) g s w lim))))))))
   ;; Full or contiguous Parker short-scan fan FBP by bilinear fan-to-parallel rebinning.
   (def (tomo-fbp-fan g l) ((geom g) (y f64-vec) (w sym) (short bool) (lim l)) -> (r/Result f64-vec str)
     (match (tr/tomo-geometry-info geom lim)
       ((r/Err e) (r/Err e))
-      ((r/Ok q) (if (eq (at q 0) 'parallel) (r/Err "tomo: expected fan geometry") (fan-fbp q y w short lim)))))
-)
+      ((r/Ok q) (if (eq (at q 0) 'parallel) (r/Err "tomo: expected fan geometry") (fan-fbp q y w short lim))))))
