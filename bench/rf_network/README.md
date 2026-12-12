@@ -18,3 +18,9 @@ All arms perform the same numerical operations on the same fixtures:
 The checksum sums every output lane (including all four dense outputs) with lane-index weights modulo 2^32 after nearest `1e-5` quantization. The dense input has a small fixed imaginary offset so a nominal half-way quantizer case does not depend on floating-point contraction. The runner requires the pinned checksums for all three workloads even under Clang C11 `-Wall -Wextra -Werror` with address, undefined-behavior, and leak sanitizers.
 
 The timed region includes the checksums, excludes process startup and one full warmup, and pins each process to the same logical CPU. Node also warms each workload on 500 short calls. Baselines use GCC `-O3 -march=native -ffp-contract=fast`, Rust `-C opt-level=3 -C target-cpu=native`, and Go `GOAMD64=v3`. The [results](results.json) record raw nanoseconds, medians, versions, and `uptime` before and after every round.
+
+## Open Compiler Optimization Opportunities (Active WIP)
+
+- **Planar 16x16 array factor (`3.38 ms` vs C `4.00 ms`, Rust `4.62 ms`)**: Alien ranks #1 across all six arms.
+- **10-stage lossy Redheffer cascade (`1.70 ms` vs Rust `1.52 ms`, C `1.74 ms`)**: `rf-cascade-repeat` (3x-unrolled sequential Redheffer star products in registers) reduced cascade latency from `1.96 ms` to `1.70 ms`, beating GCC 15.2.1 C (`1.74 ms`); remaining ~0.18 ms vs Rust is per-bin `rf-line-s` cross-module float boxing and separate `cos`/`sin` calls, which is Active WIP.
+- **Four-port S-Z-Y-S + renormalization (`4.69 ms` vs C `3.03 ms`, Rust `3.10 ms`)**: Zero-boxing 6-GPR `inv4-step!`, packed `cd` renormalization, and fused `finish4-renorm!` reduced heap allocation by 1.8x and latency from `5.04 ms` to `4.69 ms`. Remaining gap vs C/Rust is per-write `f64-vec-set` nursery/bounds checks across 128 writes per 4x4 inversion plus `rt_b_f64_to_int` quantization in `checksum`; coalesced constant-index store checks and unboxed `cvttsd2si` are Active WIP.
