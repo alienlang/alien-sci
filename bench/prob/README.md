@@ -14,40 +14,40 @@ Choose a quiet host and four consecutive CPU IDs on distinct physical cores. The
 
 Each real-valued checksum is multiplied by 100,000 and truncated toward zero. The benchmark requires identical quantized checksums across all available arms and CPU placements. The `prob` test suite separately compares full floating-point draw bits. Timings are implementation comparisons, not claims about package-level performance of Stan, hmmlearn or pgmpy.
 
-## Measured Results (CPU 48 / 48-51, Full `-O2`)
+## Measured Results (CPU 64 / 64-67, Full `-O2`)
 
-All four workloads compile cleanly at `-O2` from `bench/prob/alien_arm.aln`. AMD EPYC Genoa host pinned to CPU 48 (1 core) and CPUs 48-51 (4 cores), 5 interleaved rounds, end-to-end process wall medians in milliseconds (GCC 15.2.1, Rust 1.100.1, Go 1.27.3, Node v24.19.0, Python 3.14.10 / NumPy 2.5.5; C ASan+UBSan+LSan clean on all 4 workloads); full raw samples in [`results.json`](results.json).
+All four workloads compile cleanly at `-O2` from `bench/prob/alien_arm.aln`. AMD EPYC Genoa host pinned to CPU 64 (1 core) and CPUs 64-67 (4 cores), 5 interleaved rounds, end-to-end process wall medians in milliseconds (GCC 15.2.1, Rust 1.100.1, Go 1.27.3, Node v24.19.0, Python 3.14.10 / NumPy 2.5.5; Clang 21.1.0 C ASan+UBSan+LSan clean on all 4 workloads); full raw samples in [`results.json`](results.json).
 
-- **`hmm` (50,000 observations, 32 states, 8 symbols, Active WIP vs C/Rust):**
-  - **Alien -O2:** 103.31 ms
-  - **C -O3:** 101.34 ms
-  - **Rust -O:** 95.11 ms
-  - **Go:** 157.58 ms
-  - **Node V8:** 325.10 ms
-  - **Python/NumPy:** 798.55 ms
+- **`hmm` (50,000 observations, 32 states, 8 symbols, `#1` overall):**
+  - **Alien -O2:** 93.31 ms (unit-stride 256-bit AVX2 `row-tree8!`/`scaled-gamma!`/`weigh-norm!`/`weigh-in!`/`scale-in!`/`weigh-sum` + split-group `vit-pair!`, preserving all `> 1e-50` underflow guards)
+  - **Rust -O:** 97.85 ms
+  - **C -O3:** 101.79 ms
+  - **Go:** 159.84 ms
+  - **Node V8:** 326.95 ms
+  - **Python/NumPy:** 807.65 ms
 - **`bn` (200 exact queries on 20-node cascade, Active WIP vs C/Rust/Go):**
-  - **Alien -O2:** 7.45 ms
-  - **C -O3:** 5.36 ms
-  - **Rust -O:** 5.43 ms
-  - **Go:** 5.55 ms
-  - **Node V8:** 71.64 ms
-  - **Python/NumPy:** 153.11 ms
+  - **Alien -O2:** 7.89 ms
+  - **Go:** 5.74 ms
+  - **C -O3:** 5.94 ms
+  - **Rust -O:** 6.00 ms
+  - **Node V8:** 83.95 ms
+  - **Python/NumPy:** 158.43 ms
 - **`hmc1` (4 chains x 5,000 draws, 1 core, Active WIP vs C/Rust/Go):**
-  - **Alien -O2:** 27.10 ms
-  - **C -O3:** 16.41 ms
-  - **Rust -O:** 16.23 ms
-  - **Go:** 19.93 ms
-  - **Node V8:** 223.01 ms
-  - **Python/NumPy:** 796.30 ms
+  - **Alien -O2:** 28.66 ms
+  - **Rust -O:** 15.85 ms
+  - **C -O3:** 17.28 ms
+  - **Go:** 20.58 ms
+  - **Node V8:** 221.98 ms
+  - **Python/NumPy:** 806.53 ms
 - **`hmc4` (4 chains x 5,000 draws, 4 cores, Active WIP vs C/Rust/Go):**
-  - **Alien -O2:** 15.20 ms
-  - **C -O3:** 8.48 ms
-  - **Rust -O:** 8.30 ms
-  - **Go:** 11.44 ms
-  - **Node V8:** 203.26 ms
-  - **Python/NumPy:** 496.76 ms
+  - **Alien -O2:** 15.82 ms
+  - **C -O3:** 8.77 ms
+  - **Rust -O:** 8.80 ms
+  - **Go:** 11.67 ms
+  - **Node V8:** 205.60 ms
+  - **Python/NumPy:** 491.33 ms
 
 ### Open Compiler Optimization Opportunities
 
-- **HMC Box-Muller and ELF startup (`hmc1`, `hmc4`, `bn`, Active WIP):** Moving `hmc1`/`hmc4` to `-O2` with 256-draw thread-local arena chunking and zero-spill `leap-inner!` cut `hmc1` from `36.95 ms -> 27.10 ms` and `hmc4` from `21.27 ms -> 15.20 ms`. Closing the remaining gap on `hmc1`/`hmc4` and `bn` requires reducing compiled ELF initialization work and inlining cross-module `log`/`cos` calls in Box-Muller momentum sampling.
-- **HMM panel sweeps (`hmm`, Active WIP):** Reciprocal-scale normalization and 4-way unrolled sweeps keep `hmm` within 2% of C (`103.31 ms` vs `101.34 ms`); reducing parameter-spill pressure in `tree8!` / `vit-pair!` will close the remaining gap to Rust (`95.11 ms`).
+- **HMC Box-Muller and ELF startup (`hmc1`, `hmc4`, `bn`, Active WIP):** Closing the remaining gap on `hmc1`/`hmc4` and `bn` requires reducing compiled ELF initialization work and inlining cross-module `log`/`cos` calls in Box-Muller momentum sampling.
+- **Viterbi argmax vectorization (`hmm`, Active WIP):** `row-tree8!` and the linear normalization sweeps now lower to 256-bit AVX2 (`vmulpd`/`vaddpd`), putting `hmm` at `#1` overall (`93.31 ms` vs Rust `97.85 ms` and C `101.79 ms`); adding SIMD `vmaxpd` + argmax mask tracking for `vit-pair!` remains an active compiler opportunity.
