@@ -13,3 +13,7 @@ The defaults are five rotated rounds and `bench/rheo_poly/results.json`. The run
 - **Startup:** 500 trajectories of 200 fixed RK4 steps, interleaving Giesekus/FENE-P and shear/uniaxial extension. Every stage is checked against the physical conformation domain. The fixed-step entry points isolate kernel cost from the adaptive controller used by the main library API.
 
 The Alien arm invokes the checked public library paths; the foreign arms specialize the same numerical methods to these input families. Scalar binary64 kernels retain the same ordered reductions. Node reuses small `Float64Array` workspaces without `BigInt`; Go passes only small fixed-size records; Python uses NumPy for quantization, not a different vectorized integrator. The runner checks each workload's quantized weighted sum in every sample and runs the complete C baseline under Clang C11 with `-Wall -Wextra -Werror` and ASan, UBSan, and LSan before writing a result. The benchmark compares execution time for these fixtures, not general rheology throughput or accuracy.
+
+## Open Compiler Optimization Opportunities
+
+- **Flow (`27.87 ms` vs Rust `11.99 ms`; faster than C `31.55 ms`)**: Alien beats GCC 15.2.1 on the matched adaptive 8-point Gauss-Legendre quadrature, while Rust gains roughly 2.3x from LLVM SLP auto-vectorization of the symmetric quadrature nodes into 4-wide AVX2 `vsqrtpd`. Adding 4-wide `f64` SLP auto-vectorization in AIR-L would close the gap to Rust on the identical GL8 algorithm.
