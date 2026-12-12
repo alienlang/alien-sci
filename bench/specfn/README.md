@@ -13,3 +13,13 @@ The runner needs `taskset`, `timeout`, Clang (or override `SPECFN_CC` with GCC),
 - **Other**: 200,000 rows of both Lambert W branches, scaled erfc, Dawson and Hurwitz zeta.
 
 The comparison arms are emitted from the same [Alien workload loops](alien_arm.aln) and the production numerical kernels. They do not substitute library special functions from SciPy, Boost.Math or the target language. They use native elementary math, binary64 arithmetic and the same per-lane quantization. The checked Alien public API also constructs and validates `Result` and packed outputs. The Python arm uses NumPy for fixed-width batch descriptors and executes the same scalar, branch-dependent kernels in Python. The checksums verify every computed lane after quantization; the separate [oracle suite](../../tests/specfn_test.aln) checks accuracy without quantization.
+
+## Latest Verified Results (CPU 64, Clang 21.1.0 C ASan+UBSan+LSan Clean)
+
+- **Bessel (`100000 J/Y/K rows`):** Alien **46.82 ms** (`#1` overall; beats C `48.89 ms`, Rust `51.37 ms`, Go `58.37 ms`, Node `116.35 ms`, Python `2,638 ms`) via zero-alloc `specfn-jy-into`/`specfn-kv-f64`, table-driven `1/k` Hankel/K asymptotic series, single-`1/dn` complex CF2, and incremental CF1.
+- **Elliptic (`100000 RF/RD/RJ/F/E/sn/cn/dn rows`):** Alien **146.80 ms** (beats Node `226.65 ms`, Python `4,154 ms`; vs C `129.28 ms`, Rust `131.61 ms`, Go `140.44 ms`).
+- **Other (`200000 W0/W-1/erfcx/Dawson/zeta rows`):** Alien **117.61 ms** (beats Node `160.65 ms`, Go `201.91 ms`, Python `1,875 ms`; vs C `87.13 ms`, Rust `91.84 ms`).
+
+## Open Compiler Optimization Opportunities (Active WIP)
+
+- **Pure-Lisp `pow`/`log`/`exp` and multi-return unboxing (`elliptic`, `other`):** `specfn_other` spends the majority of its gap to C/Rust inside `ml.math_pure/{pow-k,log-k,exp-k}` vs glibc libm, while `specfn_elliptic` pays per-step `f64sqrt` + `divsd` latency without hardware FMA3 contraction. Direct AVX2/FMA3 lowering and unboxed multi-value `f64` returns are Active WIP.
