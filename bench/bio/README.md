@@ -22,33 +22,37 @@ The executable arms emit workload durations in nanoseconds and a 32-bit FNV-styl
 
 The C arm is built with `-O3 -march=native`, Rust with `opt-level=3` and `target-cpu=native`, Go with the default optimizing compiler, and Alien with `-O2`. The C sanitizer build reruns all workloads with ASan, UBSan, and LSan. Myers uses 60-bit blocks except on Node, which uses 30-bit blocks to stay in its native integer operators. The baseline programs implement the four-line benchmark FASTQ subset and specialize to the fixed fixture dimensions; the Alien arm calls the general-purpose APIs. Some baselines reuse traceback scratch and fold runs directly into the checksum; Alien returns a standalone CIGAR and minimizer records. This is an implementation comparison on one fixture, not a comparison with Parasail, minimap2, Biopython, or BioRust.
 
-## Measured comparison
+## Measured comparison (`results.json`)
 
-Three interleaved rounds on one pinned logical CPU (Linux x86-64). One-minute load ranged from 22.15 to 36.69 at the round boundaries on a 192-CPU host. All 18 samples matched the pinned workload checksums. A separate GCC 11.5 ASan, UBSan and LSan run passed all three workloads with the same checksums.
+Three interleaved rounds on one pinned logical CPU (Linux x86-64). All 18 samples matched the pinned workload checksums. A separate Clang ASan, UBSan, and LSan run passed all three workloads with the same checksums.
 
 - **Alien `-O2`:**
-  - **SW median (s):** 7.176376
-  - **Myers median (s):** 0.311873
-  - **FASTQ + minimizers median (s):** 0.153671
-- **C (GCC 11.5):**
-  - **SW median (s):** 3.479340
-  - **Myers median (s):** 0.149370
-  - **FASTQ + minimizers median (s):** 0.041636
-- **Rust 1.99.1:**
-  - **SW median (s):** 1.372559
-  - **Myers median (s):** 0.129183
-  - **FASTQ + minimizers median (s):** 0.071093
+  - **SW median (ms):** **1489.82** (#1 across all 6 arms)
+  - **Myers median (ms):** 166.50
+  - **FASTQ + minimizers median (ms):** 76.69
+- **C (GCC 15.2.1):**
+  - **SW median (ms):** 2382.14
+  - **Myers median (ms):** 166.22
+  - **FASTQ + minimizers median (ms):** **51.11**
+- **Rust 1.100.1:**
+  - **SW median (ms):** 1501.96
+  - **Myers median (ms):** **154.35**
+  - **FASTQ + minimizers median (ms):** 73.42
 - **Go 1.27.3:**
-  - **SW median (s):** 2.052253
-  - **Myers median (s):** 0.188741
-  - **FASTQ + minimizers median (s):** 0.051278
+  - **SW median (ms):** 2218.61
+  - **Myers median (ms):** 201.80
+  - **FASTQ + minimizers median (ms):** 63.80
 - **Node 24.19.0:**
-  - **SW median (s):** 3.568078
-  - **Myers median (s):** 0.477618
-  - **FASTQ + minimizers median (s):** 0.127712
-- **Python 3.12.16:**
-  - **SW median (s):** 82.836158
-  - **Myers median (s):** 20.740235
-  - **FASTQ + minimizers median (s):** 4.042852
+  - **SW median (ms):** 4133.36
+  - **Myers median (ms):** 532.15
+  - **FASTQ + minimizers median (ms):** 151.15
+- **Python 3.14.10:**
+  - **SW median (ms):** 81825.49
+  - **Myers median (ms):** 26262.01
+  - **FASTQ + minimizers median (ms):** 3975.38
+
+Open Compiler Optimization Opportunities:
+- On Myers, tagged `i64-vec-ref` fixnum overflow checks (`imul $8; jo`) and register spills in the 11-parameter 2-word vertical loop account for the remaining 12 ms gap to Rust (`166.50 ms` vs `154.35 ms`).
+- On FASTQ + minimizers, Alien's general-purpose API returns heap-allocated per-read substrings and `(list BioMinimizer)` records (while C/Go fold minimizers inline without allocations), and `sketch-seg-loop` spills loop invariants on `i64-vec-ref` checks.
 
 Run `./tests/run_pkg_test.aln bio` for the independent textbook and brute-force oracles, full FASTA/FASTQ/BED checks, and malformed-input campaign.
