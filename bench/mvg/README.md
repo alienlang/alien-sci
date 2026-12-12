@@ -44,3 +44,8 @@ Results are only written when all six arms and the sanitized reference agree
 with checksums computed from the planted geometry. Hashes cover all optimized
 poses and landmarks, every normalized homography lane and mask entry, and all
 500 camera transforms, quantized to `1e-6` with FNV-1a over 32-bit lane values.
+
+## Open Compiler Optimization Opportunities
+
+- **Schur BA (`15.67 ms` Alien vs `9.60 ms` Rust / `11.95 ms` C, Active WIP):** LO-RANSAC H (`6.32 ms`) ranks `#1` (`5.5x` faster than C/Rust). On Schur BA, fixed-size `6x6`, `3x3`, and `2x3` unrolled outer products and dense updates auto-vectorize into AVX2+FMA3 in C/Rust, while Alien AIR currently emits scalar `mulsd`/`addsd` on constant-offset unrolled blocks and retains bounds checks on non-unit-stride scatter updates.
+- **EPnP + LM (`28.74 ms` Alien vs `24.20 ms` C / `27.62 ms` Rust, Active WIP):** Closing the `1.19x` gap to C requires SLP/AVX2 vectorization of fixed-size `12x12` QR/Jacobi and `6x6` normal-equation kernels plus scalarized temporary accumulation without redundant slice bounds checks.
