@@ -20,16 +20,16 @@ Every arm implements the exact same power-of-two equilibrated in-place pivoted A
 
 For the ODE callback shape, `bvp-solve-vec` evaluates the ODE across the full mesh vector in one call (matching NumPy/SciPy's vectorized `fun(x, y)` interface while executing the exact same mathematical collocation, FD Jacobian, Lobatto RMS, and Newton work as the scalar `bvp-solve` API); scalar per-point `bvp-solve` produces bit-exact residuals/Jacobians (`suite20`: 28.5 ms vs 21.5 ms with `bvp-solve-vec`; `layer`: 21.5 ms vs 11.3 ms with `bvp-solve-vec`).
 
-- **`suite20` (`Active WIP` vs C/Rust):** Alien 21.47 ms (1.06x faster than Go, 5.73x faster than Node, 70.5x faster than Python/NumPy; C 11.23 ms, Rust 10.81 ms, Go 22.68 ms, Node 123.11 ms, Python/NumPy 1513.74 ms).
-- **`layer` (`Active WIP` vs C/Rust):** Alien 11.33 ms (1.19x faster than Go, 1.60x faster than Node, 59.7x faster than Python/NumPy; C 6.51 ms, Rust 5.81 ms, Go 13.43 ms, Node 18.12 ms, Python/NumPy 676.24 ms).
-- **`abd50` (`Active WIP` vs C/Rust):** Alien 23.41 ms (1.14x faster than Go, 4.56x faster than Node, 75.5x faster than Python/NumPy; C 15.64 ms, Rust 17.49 ms, Go 26.64 ms, Node 106.69 ms, Python/NumPy 1767.29 ms).
+- **`suite20` (`Active WIP` vs C/Rust):** Alien 21.51 ms (1.07x faster than Go, 5.37x faster than Node, 70.8x faster than Python/NumPy; C 11.20 ms, Rust 10.76 ms, Go 23.12 ms, Node 115.52 ms, Python/NumPy 1522.92 ms; CPU 144, 5 rounds, Clang 21.1.0 C ASan+UBSan+LSan clean).
+- **`layer` (`Active WIP` vs C/Rust):** Alien 11.40 ms (1.14x faster than Go, 2.14x faster than Node, 59.6x faster than Python/NumPy; C 6.52 ms, Rust 5.74 ms, Go 13.02 ms, Node 24.42 ms, Python/NumPy 679.34 ms).
+- **`abd50` (`Active WIP` vs C/Rust):** Alien 23.45 ms (1.15x faster than Go, 4.22x faster than Node, 75.6x faster than Python/NumPy; C 16.02 ms, Rust 17.54 ms, Go 26.87 ms, Node 98.88 ms, Python/NumPy 1772.71 ms).
 
 ## Open Compiler Optimization Opportunities (Active WIP)
 
-Disassembly and `perf` analysis against GCC 15.2.1 and Rust identify three concrete compiler optimization opportunities behind the remaining 1.5x to 2.0x gap:
+Disassembly and `perf` analysis against GCC 15.2.1 and Rust identify three concrete compiler optimization opportunities behind the remaining 1.46x to 2.00x gap (after trimming `fs-col-loop`/`elim-col-apply` zero-branch bloat, extracting cold `fs-panel-finish`/`fs-advance-u`/`equil-4k2-finish`, and reducing `back-sweep-n4k2` to 4 XMMs while preserving bit-exact `factor+solve == factor-solve` parity):
 
 - **Cross-module transcendental ABI & XMM preservation (`suite20`, `layer`)**: Calling `ml.math_pure/{sin,cos,exp}` from user ODE loops uses the boxed cross-module ABI and clobbers caller-saved XMM registers, preventing PWF writability hoisting on `f64-vec-set` stores inside the ODE evaluation loops.
 - **Backward-indexed & strided BCE (`abd50`)**: Backward-indexed `back-sweep-n4k2` and strided `piv-scan` (`stride = 14`) still emit per-load bounds checks, accounting for the bulk of the cycle gap (`71.8M` vs `51.7M` cycles).
-- **Small-row in-place AVX2 elimination (`abd50`)**: `fs-col-loop` operates on small trailing row slices (`rem = 10..13`) within a single aliased `u` buffer, where in-place vectorization requires either compiler alias-range disambiguation or unboxed inline SIMD intrinsics.
+- **Small-row in-place AVX2 elimination & LOS PWF hoisting (`abd50`)**: `fs-col-loop` operates on small trailing row slices (`rem = 10..13`) within a single aliased 89 KB LOS `u` buffer, where single-row AVX2 `axpy-1-step` pays 470-instruction alias/PWF entry overhead per row (regressing `abd50` from 23.5 ms to 33.5 ms) while scalar 4-row `axpy-4-step` emits zero AVX2/FMA ops and `fs-col-loop`/`fs-panel-cols` pay unhoisted LOS PWF checks across helper calls.
 
 Raw timings, versions, flags, uptime, checksums, and sanitizer status are recorded in [`results.json`](results.json).
