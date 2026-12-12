@@ -21,10 +21,10 @@ The runner rotates arm order and records `uptime` around each round. One logical
 - Node and NumPy: actual interpreter executables rather than launch wrappers.
 - Clang C11 separately checks all outputs under `-Wall -Wextra -Werror` and ASan, UBSan and LSan. Sanitizer timings are not samples.
 
-## Open Compiler Optimization Opportunities
+## Open Compiler Optimization Opportunities (Active WIP)
 
-On the current compiler (`build/alien -O2`), 64-bus AC Newton-Raphson ranks `#1` across all six arms (`~12.88 ms` vs C `15.13 ms` / Rust `18.23 ms`), while DC PTDF/LODF (`~261 us` vs C `191 us` / Rust `257 us`) and short-circuit Zbus/fault sweep (`~1.10 ms` vs C `548 us` / Rust `753 us`) retain clear compiler-level headroom verified in `--emit-air-l`:
+On the current compiler (`build/alien -O2`), 64-bus AC Newton-Raphson ranks `#1` across all six arms (`12.96 ms` vs C `15.25 ms` / Rust `18.55 ms`), DC PTDF/LODF matches Rust (`265 us` vs Rust `265 us`, C `190 us`), and short-circuit Zbus/fault sweep (`1.20 ms` vs C `561 us` / Rust `743 us`, with `zbus` lowered to zero-spill 256-bit AVX2 `zfuse2-re`/`zfuse2-im` cutting Zbus time from `1.09 ms` to `0.80 ms`) retains compiler headroom verified via disassembly:
 
-- **256-bit AVX2 + FMA complex 2-store SLP (`#641`):** `power_fault/zfuse2-soa` lowers to 128-bit SSE2 without FMA and carries CPS state across calls, whereas GCC 15.2.1 vectorizes `inverse_z` with 256-bit AVX2 + FMA (`vfmadd231pd`), achieving roughly 2x higher complex FMA throughput per cycle.
-- **Stack/arena-allocated temporary `f64-vec` buffers and gather bounds-check hoisting:** DC PTDF/LODF performs heap allocations for temporary work matrices (`augment`, `ptdf`, `lodf`) and 20,000 indexed endpoint gathers in `lodf-row-fused` (each with runtime bounds checks), whereas C keeps all 64-bus scratch matrices on the stack with unchecked indexing.
+- **Fused 2-store AVX2 + FMA (`vfmadd231pd`) for complex SoA updates:** `zfuse2-re` and `zfuse2-im` now emit pure 256-bit AVX2 (`vmovupd`, `vmulpd`, `vsubpd`) with zero `%gs` argument spills, but run two separate real/imaginary passes without fused `vfmadd231pd` and spend ~0.28 ms across 128 per-fault allocations in `sweep` plus `rt_b_f64_to_int` hashing; single-pass 2-store AVX2+FMA lowering and unboxed `cvttsd2si` are Active WIP.
+- **Stack/arena-allocated temporary `f64-vec` buffers and gather bounds-check hoisting:** DC PTDF/LODF performs heap allocations for temporary work matrices (`augment`, `ptdf`, `lodf`) and 20,000 indexed endpoint gathers in `lodf-row-fused` (each with runtime bounds checks), whereas C keeps all 64-bus scratch matrices on the stack with unchecked indexing; stack promotion and gather BCE are Active WIP.
 
