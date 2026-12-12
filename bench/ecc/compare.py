@@ -221,7 +221,8 @@ def python_arm(mode, path):
 
 def build(work):
     import numpy as np
-    cc, rust, go, node = [tool(name, env) for name, env in (("gcc", "CC"), ("rustc", "RUSTC"), ("go", "GO"), ("node", "NODE"))]
+    cc = os.environ.get('ALIEN_CC') or os.environ.get('ALIEN_GCC') or tool('gcc', 'CC')
+    rust, go, node = [tool(name, env) for name, env in (("rustc", "RUSTC"), ("go", "GO"), ("node", "NODE"))]
     # Run the Node binary itself if a shell wrapper selected it.
     node = run([node, '-p', 'process.execPath'])
     alien = tool(str(ROOT / 'build/alien'), 'ALIEN_BIN')
@@ -235,7 +236,7 @@ def build(work):
     for ext in mains:
         (work / f'arm.{ext}').write_text(headers[ext] + Renderer(src, ext).render() + mains[ext])
     run([cc, *C_FLAGS, work/'arm.c', '-o', work/'c'])
-    sancc = tool('gcc', 'SAN_CC')
+    sancc = os.environ.get('ALIEN_SANITIZER_CC') or tool('gcc', 'SAN_CC')
     probe_c = work/'san_probe.c'
     probe_c.write_text('int main(void) { return 0; }\n')
     probe_call = subprocess.run(
