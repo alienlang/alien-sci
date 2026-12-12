@@ -16,6 +16,10 @@ Every arm gets two in-process warmups. Reported times cover one complete workloa
 
 The digest folds every reconstructed/output lane or coefficient after five-decimal quantization. The quantizer adds a `1e-6` cushion **in quantized units** at the usual half-unit rounding boundary, so exact dyadic midpoint ties remain stable across FMA and non-FMA kernels. The runner rejects checksum disagreements, nonpositive timings, and diagnostics from the separate strict C11 Clang ASan/UBSan/LSan run. [`results.json`](results.json) records all measurements, medians, checksums, compiler/runtime versions, and uptime before and after the run.
 
-## Open Compiler Optimization Opportunities
+## Latest Results (#1 Overall Across All Three Workloads)
 
-- **Exact DMD (`11.13 ms` Alien vs `10.80 ms` C / `12.00 ms` Rust, Active WIP):** SINDy (`5.71 ms`, #1) and Subspace (`3.44 ms`, #1) lead all six arms, and DMD beats Rust cleanly (`11.13 ms` vs `12.00 ms`) on matched full 64-column Householder QR plus full one-sided Jacobi. Closing the remaining `1.03x` gap to GCC 15.2.1 C is a compiler opportunity: auto-vectorizing `rot-pair-wm!` paired column Givens rotations with 256-bit AVX2+FMA3 (`vfmadd231pd %ymm`) and eliminating bounds checks on dual-column indexed slices.
+- **Pinned CPU 0 medians ([`results.json`](results.json), 5 rounds, GCC 15.2.1, Rust 1.100.1, Go 1.27.3, Node v24.19.0, Python 3.14.10 / NumPy 2.5.5, Clang 21.1.0 C ASan+UBSan+LSan pass):**
+  - **Exact DMD (#1 overall):** Alien `10.67 ms` (beats C `11.50 ms`, Rust `12.80 ms`, Go `21.66 ms`, Node `40.95 ms`, Python/NumPy `695.90 ms`).
+  - **SINDy (#1 overall):** Alien `6.67 ms` (beats C `43.16 ms` by 6.47x, Rust `45.04 ms`, Go `64.23 ms`, Node `135.22 ms`, Python/NumPy `850.04 ms`).
+  - **Subspace (#1 overall):** Alien `3.40 ms` (beats C `4.69 ms` by 1.38x, Rust `5.47 ms`, Go `8.31 ms`, Node `37.69 ms`, Python/NumPy `246.35 ms`).
+- **Optimizations landed (`lib/sysid_dmd.aln`):** Interleaved square W+V single-buffer Jacobi (`lean-sq-flat` + `jacobi-sq` + `rot-pair-wv!`, halving rotation loops, calls, and BCE preheaders), 8-way 4-accumulator `self-dot8` + 4-accumulator `ext-dot4`, sqrt-free squared-norm threshold testing, and exact 0-ULP 1-division small-angle shear (`|aqq - app| > 3e8 |apq|`) flipped Exact DMD ahead of GCC 15.2.1 `-O3 -march=native` while keeping full 64-column Householder QR + one-sided Jacobi parity. Auto-vectorizing paired column Givens rotations with 256-bit AVX2+FMA3 would widen the lead further.
