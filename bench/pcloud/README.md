@@ -20,11 +20,14 @@ all arms and the sanitizer run produce the expected checksums.
   solves each 3×3 symmetric PCA problem.
 
 All arms read one little-endian binary64 fixture and use contiguous slabs.
-The comparisons implement the same midpoint/median partition, exact
-neighbor ordering, centered and rescaled robust normal equations, and a
-cyclic eigensolver on normalized covariance.
-`baseline.py` is the Python arm and the source of the generated C, Rust,
-Go and Node kernels. Python uses NumPy-backed buffers, not NumPy or SciPy
+The KD-tree and ICP arms implement the same midpoint/median partition, exact
+neighbor ordering, and centered/rescaled Huber normal equations. For PCA
+normals, the reference arms query the KD-tree directly, while Alien's public
+`pcloud-normals` API uses a radius-certified uniform 3D CSR grid with exact
+KD-tree fallback for uncertified points (producing identical k-nearest neighbor
+sets, centered covariance, cyclic eigensolver results, and bit-exact quantized
+checksums). `baseline.py` is the Python arm and the source of the generated C,
+Rust, Go and Node kernels. Python uses NumPy-backed buffers, not NumPy or SciPy
 solver calls. Alien uses the public library APIs; its per-call allocation
 and nominal validation are included. Other arms reuse a few working
 buffers within a workload. Node performs two full warmup passes. The
