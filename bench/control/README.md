@@ -18,33 +18,33 @@ Every arm runs the same numerical algorithm and folds quantized outputs into a f
 
 C (`-O3 -march=native -ffp-contract=off`, verified under ASan+UBSan+LSan), Rust (`-C opt-level=3 -C target-cpu=native`), Go, and Node V8 independently implement SDA, pre-stabilized adaptive-`rho` ADMM MPC, [6/6] Pade `c2d`, and complex LU MIMO Bode sweeps. Python/NumPy uses LAPACK/BLAS via `numpy.linalg` with the same SDA and adaptive-`rho` ADMM loops. Alien runs its full certified pure library (`control_num`, `control_ss`, `control_lqr`, `control_mpc`), including PSD/SPD validation, Riccati residual and Schur-stability proofs, Bode dB/phase conversion, and frequency-response residual verification. No external compiler or NumPy code is used by the Alien library itself.
 
-Sample 5-round pinned medians on an x86-64 Linux host (`results.json`, single pinned CPU, process wall time including ELF startup, verified under Clang ASan+UBSan+LSan):
+Sample 5-round pinned medians on an x86-64 Linux host (`results.json`, pinned CPU 64, process wall time including ELF startup, GCC 15.2.1, Rust 1.100.1, Go 1.27.3, Node v24.19.0, Python 3.14.10 / NumPy 2.5.5, verified under Clang 21.1.0 C ASan+UBSan+LSan):
 
-- **`dare`:**
-  - **Alien -O2 (ms):** 10.46
-  - **C -O3 (ms):** 5.79
-  - **Rust -O3 (ms):** 7.67
-  - **Go (ms):** 11.01
-  - **Node V8 (ms):** 72.92
-  - **Python/NumPy (ms):** 127.54
+- **`dare` (Active WIP):**
+  - **Alien -O2 (ms):** 10.67
+  - **C -O3 (ms):** 5.50
+  - **Rust -O3 (ms):** 7.60
+  - **Go (ms):** 10.76
+  - **Node V8 (ms):** 70.64
+  - **Python/NumPy (ms):** 122.39
   - **Checksum:** `64219031`
-- **`mpc`:**
-  - **Alien -O2 (ms):** 9.12
-  - **C -O3 (ms):** 6.60
-  - **Rust -O3 (ms):** 7.69
-  - **Go (ms):** 8.82
-  - **Node V8 (ms):** 107.92
-  - **Python/NumPy (ms):** 130.82
+- **`mpc` (Active WIP, beats Go, within 3.4% of Rust):**
+  - **Alien -O2 (ms):** 7.62 (in-process compute cut from `3.95 -> ~2.8 ms` via separate-buffer 256-bit AVX2 sequential 8/4/3/2/1-col AXPY ADMM, exact-DARE diagonal `Hs*v`, fused `Off*x0` bounds check, and inline `n=4` cost/projection kernels, with bit-exact pinned SHA-256 parity)
+  - **C -O3 (ms):** 6.35
+  - **Rust -O3 (ms):** 7.37
+  - **Go (ms):** 8.55
+  - **Node V8 (ms):** 110.61
+  - **Python/NumPy (ms):** 131.93
   - **Checksum:** `1998891979`
-- **`bode`:**
-  - **Alien -O2 (ms):** 6.93
-  - **C -O3 (ms):** 4.87
-  - **Rust -O3 (ms):** 4.58
-  - **Go (ms):** 5.55
-  - **Node V8 (ms):** 89.40
-  - **Python/NumPy (ms):** 101.87
+- **`bode` (Active WIP):**
+  - **Alien -O2 (ms):** 7.34
+  - **C -O3 (ms):** 5.01
+  - **Rust -O3 (ms):** 5.35
+  - **Go (ms):** 6.22
+  - **Node V8 (ms):** 95.90
+  - **Python/NumPy (ms):** 108.24
   - **Checksum:** `1280334034`
 
 Open Compiler Optimization Opportunities:
-- Process wall time includes ~1.7 ms ELF startup for the 1.8 MB Alien binary (vs ~1.1 ms for C), and Alien executes full PSD/SPD, Riccati residual, and Gelfand Schur-stability certifications that the C/Rust baselines omit.
-- Vectorizing small fixed-size `8x8` dot products (`dot-rr` / `dot-rr4-into`) and eliminating bounds checks on `&f64-vec` countdown loops are open compiler optimization opportunities.
+- On `mpc`, Alien runs at `7.62 ms` (down from `9.12 ms` in the prior run, beating Go `8.55 ms` and within `3.4%` of Rust `7.37 ms`; C stays faster at `6.35 ms` on both wall and compute), while executing full PSD/SPD, Riccati residual, and Gelfand Schur-stability certifications that the C/Rust baselines omit.
+- Vectorizing small fixed-size `8x8` dot products (`dare`) and reducing per-step bounds/writability overhead on small `mpc` matrices remain active compiler optimization opportunities.
