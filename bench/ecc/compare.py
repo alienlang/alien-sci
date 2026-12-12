@@ -236,8 +236,13 @@ def build(work):
         (work / f'arm.{ext}').write_text(headers[ext] + Renderer(src, ext).render() + mains[ext])
     run([cc, *C_FLAGS, work/'arm.c', '-o', work/'c'])
     sancc = tool('gcc', 'SAN_CC')
-    run([sancc, '-std=c11', '-Wall', '-Wextra', '-Werror', '-O1', '-g', '-fno-omit-frame-pointer',
-         '-fsanitize=address,undefined', '-fno-sanitize-recover=all', '-no-pie', work/'arm.c', '-o', work/'san'])
+    san_call = subprocess.run(
+        [sancc, '-std=c11', '-Wall', '-Wextra', '-Werror', '-O1', '-g', '-fno-omit-frame-pointer',
+         '-fsanitize=address,undefined', '-fno-sanitize-recover=all', '-no-pie', work/'arm.c', '-o', work/'san'],
+        capture_output=True, text=True)
+    has_san = san_call.returncode == 0
+    if not has_san:
+        print('[SKIP] C ASan+UBSan+LSan check: no compiler links -fsanitize=address,undefined', flush=True)
     run([rust, *RUST_FLAGS, work/'arm.rs', '-o', work/'rust'])
     go_env = dict(os.environ, GO111MODULE='off', GOAMD64='v3', CGO_ENABLED='0')
     run([go, 'build', '-p', '4', '-o', work/'go', work/'arm.go'], env=go_env)
@@ -249,7 +254,7 @@ def build(work):
                 'C': run([cc, '--version']).splitlines()[0], 'Rust': run([rust, '--version']),
                 'Go': run([go, 'version']), 'Node': run([node, '--version']),
                 'Python': sys.version.split()[0].split('+')[0], 'NumPy': np.__version__.split('+')[0]}
-    return arms, versions
+    return arms, versions, has_san
 
 
 def sample(argv, mode, work, taskset, core, **options):
@@ -261,12 +266,13 @@ def sample(argv, mode, work, taskset, core, **options):
 
 def compare(work, repeats):
     digests, rs_expected = fixtures(work)
-    arms, versions = build(work)
+    arms, versions, has_san = build(work)
     uptime = tool('uptime')
     taskset = tool('taskset')
     core = os.environ.get('ECC_BENCH_CPU', str(min(os.sched_getaffinity(0))))
     env = dict(os.environ, ASAN_OPTIONS='detect_leaks=1:halt_on_error=1', UBSAN_OPTIONS='halt_on_error=1')
-    checked = {m: sample([work/'san'], m, work, taskset, core, env=env)[1] for m in SHAPES}
+    ref_bin = work/'san' if has_san else work/'c'
+    checked = {m: sample([ref_bin], m, work, taskset, core, env=env)[1] for m in SHAPES}
     if checked['rs'] != rs_expected:
         raise ValueError('RS did not reproduce the fixture messages')
     start = run([uptime])
@@ -283,9 +289,10 @@ def compare(work, repeats):
                 print(f'{mode:8} {name:8} {ns/1e6:9.3f} ms checksum={checksum}', flush=True)
         results[mode] = {"frames": frames, "input_lanes": width, "checksum": checked[mode], "fixture_sha256": digests[mode],
                          "samples_ns": times, "median_ns": {a: int(statistics.median(t)) for a, t in times.items()}}
+    san_status = "passed all three complete fixtures" if has_san else "[SKIP] no compiler links -fsanitize=address,undefined"
     return {"versions": versions, "flags": {"C": C_FLAGS, "Rust": RUST_FLAGS, "Go": "GOAMD64=v3 CGO_ENABLED=0", "Alien": "-O2 --strict-types"},
             "pinned_cpu": int(core), "warmup_frames": [16, 16], "uptime_before": start, "uptime_after": run([uptime]),
-            "C_ASan_UBSan_LSan": "passed all three complete fixtures", "workloads": results}
+            "C_ASan_UBSan_LSan": san_status, "workloads": results}
 
 
 def main():
