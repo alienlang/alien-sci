@@ -17,3 +17,13 @@ The same little-endian binary64 slab and same scalar algorithm feed every langua
 This measures matched numerical algorithms, not cold imports, API validation, or the public solvers' additional convergence and diagnostics paths. The package tests separately cover those paths, adaptive covariance ordering, special-function accuracy, and cross-target determinism.
 
 The runner checks that the Go arm uses the same branch-based min, max, and clamp as Alien. It rotates the order each round, records uptime, verifies three exact quantized checksums for every arm against the sanitized C run, then writes [`results.json`](results.json). A failed or unavailable sanitizer or a checksum mismatch prevents publication.
+
+## Latest Verified Results (CPU 64, Clang 21.1.0 C ASan+UBSan+LSan Clean)
+
+- **Gaussian, Clayton and Gumbel MLE (`copula_mle`):** Alien **483.03 ms** (`#1` overall; beats Rust `499.05 ms`, C `547.79 ms`, Node `842.48 ms`, Go `965.26 ms`, Python `5,874 ms`) via zero-`divsd`, frameless, 64-entry Sterbenz table `quant_math/qk-log1p` (<= 1 ULP across all IEEE-754 boundaries).
+- **8D Gaussian boxes (`mvn`):** Alien **538.93 ms** (beats Rust `577.50 ms`, C `577.73 ms`, Node `631.31 ms`, Python `14,419 ms`; within `1.038x` of Go `519.27 ms`) via fused `b_points` recurrence and branchless `maxsd`/`minsd` `quant_math/clamp-f`.
+- **GEV and GPD MLE (`evt_mle`):** Alien **403.25 ms** (beats Go `503.83 ms`, Node `722.40 ms`, Python `5,176 ms`; vs Rust `313.11 ms`, C `318.39 ms`).
+
+## Open Compiler Optimization Opportunities (Active WIP)
+
+- **Branchless float select and hardware FMA3 (`mvn`, `evt_mle`):** `(if (f64> p 0.5) (f64- 0.0 pz) pz)` in `b_points` lowers to a 50%-mispredicted conditional jump instead of branchless sign-flip / `cmov`, and `b_evt_loss` spills loop-carried `f64` parameters across calls to `ml.math_pure/exp-k`. Callee-saved XMM allocation across pure math calls and direct hardware FMA3 lowering are Active WIP.
