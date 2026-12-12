@@ -15,3 +15,7 @@ PATH="$PWD/build:$PATH" ./bench/semi_tcad/run.aln /tmp 0 5
 Replace `0` with a quiet logical CPU inside the process affinity mask. `SEMI_CC`, `SEMI_CLANG`, `SEMI_RUSTC`, `SEMI_GO`, `SEMI_NODE`, and `SEMI_PYTHON` override tool discovery. Python must provide NumPy. The driver pins all arms to the same CPU, rotates arm order, and records uptime before and after each round. Measurements exclude startup and Node's in-process warmup; Node runs at least 600 warmup calls for each of the MOS and band-state scalar kernels and four complete diode sweeps. C is compiled with `-O3 -march=native -ffp-contract=fast`, Rust with `-C opt-level=3 -C target-cpu=native`, Go with `GOAMD64=v3`, and Alien with `-O2 --strict-types`.
 
 The runner writes [results.json](results.json) only after the signed quantization and unsigned 32-bit checksums agree in all six arms and the Clang C11 `-Wall -Wextra -Werror` ASan/UBSan/LSan run passes on the same fixtures. Timings are not accuracy oracles; the [numerical tests](../../tests/semi_tcad_test.aln) cover accuracy separately.
+
+## Open Compiler Optimization Opportunities
+
+- **PN I-V (`6.94 ms` vs Rust `4.91 ms`, C `5.47 ms`)**: On the matched 5-unknown-per-node (`5N`, `L=5, U=10`) partial-pivoted band LU, Alien pays per-lane bounds checks and higher XMM spill pressure across the 10-lane unrolled elimination step and band assembly. Inter-procedural bounds-check elimination on affine band strides (`17*j + d`) and live-range splitting in `step-fast` would close the remaining gap to Rust and GCC.
