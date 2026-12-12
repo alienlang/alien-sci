@@ -86,8 +86,8 @@ OP = {key: (op, ty) for pre, typ in [('f64', F), ('fx', I)]
 OP.update(fxmod=('%', I), fxand=('&', I), fxshl=('<<', I),
           **{'ieee/f64-ge': ('>=', B), 'ieee/f64-le': ('<=', B)})
 MATH = dict(zip(('m/sin', 'm/cos', 'm/exp', 'm/log', 'm/pow', 'm/tanh', 'm/erf', 'f64sqrt',
-                 'ieee/f64-floor', 'g/geo-atan2'),
-                ('sin', 'cos', 'exp', 'log', 'pow', 'tanh', 'erf', 'sqrt', 'floor', 'atan2')))
+                 'ieee/f64-floor', 'g/geo-atan2', 'n/abs', 'n/scale2'),
+                ('sin', 'cos', 'exp', 'log', 'pow', 'tanh', 'erf', 'sqrt', 'floor', 'atan2', 'fabs', 'ldexp')))
 
 
 def normalize(x):
@@ -292,10 +292,20 @@ class Emitter:
             return f'small_erf({v})'
         if op == 'copysign' and self.lang == 'js':
             return f'(({a[1]}) < 0 ? -({a[0]}) : {a[0]})'
+        if op == 'ldexp':
+            if self.lang == 'c':
+                return f'ldexp({a[0]}, (int)({a[1]}))'
+            if self.lang == 'go':
+                return f'math.Ldexp({a[0]}, int({a[1]}))'
+            if self.lang == 'py':
+                return f'math.ldexp({a[0]}, int({a[1]}))'
+            return f'ldexp_f64({a[0]}, {a[1]})'
+        if op == 'fabs' and self.lang == 'js':
+            return f'Math.abs({v})'
         if self.lang == 'rs':
-            return 'f64::' + {'pow': 'powf', 'log': 'ln'}.get(op, op) + '(' + v + ')'
+            return 'f64::' + {'pow': 'powf', 'log': 'ln', 'fabs': 'abs'}.get(op, op) + '(' + v + ')'
         if self.lang == 'go':
-            op = {'atan2': 'Atan2', 'copysign': 'Copysign'}.get(op, op.title())
+            op = {'atan2': 'Atan2', 'copysign': 'Copysign', 'fabs': 'Abs'}.get(op, op.title())
         return {'c': '', 'go': 'math.', 'js': 'Math.', 'py': 'math.'}[self.lang] + op + '(' + v + ')'
 
     def signature(self, f, params, ret):
@@ -369,8 +379,12 @@ HEADER = {
 use std::time::Instant;
 // The matching workload calls erfcx only for x >= 0.5. This arm is unreachable.
 fn small_erf(_: f64) -> f64 { panic!("erf outside benchmark domain") }
+fn ldexp_f64(v: f64, d: i64) -> f64 {
+    if (-1022..=1023).contains(&d) { v * f64::from_bits(((d + 1023) as u64) << 52) }
+    else { v * 2.0_f64.powi(d.clamp(-2200, 2200) as i32) }
+}
 ''',
-    'js': '"use strict";\nfunction small_erf() { throw Error("erf outside benchmark domain"); }\n',
+    'js': '"use strict";\nfunction small_erf() { throw Error("erf outside benchmark domain"); }\nfunction ldexp_f64(v, d) { return v * Math.pow(2, d); }\n',
     'py': 'import math\nimport time\nimport numpy as np\n',
 }
 DRIVER = {

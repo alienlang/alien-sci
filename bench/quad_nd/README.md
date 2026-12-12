@@ -29,28 +29,28 @@ Every arm runs on one pinned CPU with compilation and checksum computation exclu
 <summary>Recorded median timings from results.json (milliseconds, single pinned CPU 88, 5 rounds)</summary>
 
 - **Alien (`-O2`):**
-  - **`qags_500`:** 5.12 ms
-  - **`qawo_200`:** 0.92 ms
-  - **`hcubature_3d4d`:** 7.47 ms
+  - **`qags_500`:** 5.29 ms
+  - **`qawo_200`:** 0.89 ms
+  - **`hcubature_3d4d`:** 7.22 ms
 - **C (`gcc 15.2.1 -O3`):**
-  - **`qags_500`:** 3.33 ms
-  - **`qawo_200`:** 0.96 ms
-  - **`hcubature_3d4d`:** 9.93 ms
+  - **`qags_500`:** 3.38 ms
+  - **`qawo_200`:** 0.97 ms
+  - **`hcubature_3d4d`:** 9.83 ms
 - **Rust (`-O3`):**
-  - **`qags_500`:** 3.19 ms
+  - **`qags_500`:** 3.21 ms
   - **`qawo_200`:** 1.13 ms
-  - **`hcubature_3d4d`:** 13.35 ms
+  - **`hcubature_3d4d`:** 13.23 ms
 - **Go (`GOAMD64=v3`):**
-  - **`qags_500`:** 8.83 ms
-  - **`qawo_200`:** 1.86 ms
-  - **`hcubature_3d4d`:** 12.68 ms
+  - **`qags_500`:** 8.78 ms
+  - **`qawo_200`:** 1.83 ms
+  - **`hcubature_3d4d`:** 12.67 ms
 - **Node (warmed):**
-  - **`qags_500`:** 8.92 ms
-  - **`qawo_200`:** 3.27 ms
-  - **`hcubature_3d4d`:** 25.83 ms
+  - **`qags_500`:** 9.09 ms
+  - **`qawo_200`:** 3.24 ms
+  - **`hcubature_3d4d`:** 25.82 ms
 - **Python/NumPy:**
-  - **`qags_500`:** 99.57 ms
-  - **`qawo_200`:** 29.15 ms
-  - **`hcubature_3d4d`:** 746.81 ms
+  - **`qags_500`:** 98.64 ms
+  - **`qawo_200`:** 28.98 ms
+  - **`hcubature_3d4d`:** 742.57 ms
 
 </details>
