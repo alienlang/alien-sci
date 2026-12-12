@@ -16,10 +16,10 @@ The comparison arms are emitted from the same [Alien workload loops](alien_arm.a
 
 ## Latest Verified Results (CPU 64, Clang 21.1.0 C ASan+UBSan+LSan Clean)
 
-- **Bessel (`100000 J/Y/K rows`):** Alien **46.82 ms** (`#1` overall; beats C `48.89 ms`, Rust `51.37 ms`, Go `58.37 ms`, Node `116.35 ms`, Python `2,638 ms`) via zero-alloc `specfn-jy-into`/`specfn-kv-f64`, table-driven `1/k` Hankel/K asymptotic series, single-`1/dn` complex CF2, and incremental CF1.
-- **Elliptic (`100000 RF/RD/RJ/F/E/sn/cn/dn rows`):** Alien **146.80 ms** (beats Node `226.65 ms`, Python `4,154 ms`; vs C `129.28 ms`, Rust `131.61 ms`, Go `140.44 ms`).
-- **Other (`200000 W0/W-1/erfcx/Dawson/zeta rows`):** Alien **117.61 ms** (beats Node `160.65 ms`, Go `201.91 ms`, Python `1,875 ms`; vs C `87.13 ms`, Rust `91.84 ms`).
+- **Bessel (`100000 J/Y/K rows`):** Alien **47.02 ms** (down from `51.05 ms`; beats Go `49.23 ms`, Node `113.50 ms`, Python `2,255 ms`; within `1.13x` of matched Rust `41.44 ms` and C `41.54 ms`) with all six arms running the identical single-pass fused `hankel-pq` and 65-entry `INV_K` table algorithm.
+- **Elliptic (`100000 RF/RD/RJ/F/E/sn/cn/dn rows`):** Alien **146.90 ms** (beats Node `226.48 ms`, Python `4,151 ms`; vs C `128.85 ms`, Rust `131.33 ms`, Go `140.23 ms`).
+- **Other (`200000 W0/W-1/erfcx/Dawson/zeta rows`):** Alien **116.09 ms** (beats Node `161.86 ms`, Go `201.56 ms`, Python `1,869 ms`; vs C `87.16 ms`, Rust `91.89 ms`).
 
 ## Open Compiler Optimization Opportunities (Active WIP)
 
-- **Pure-Lisp `pow`/`log`/`exp` and multi-return unboxing (`elliptic`, `other`):** `specfn_other` spends the majority of its gap to C/Rust inside `ml.math_pure/{pow-k,log-k,exp-k}` vs glibc libm, while `specfn_elliptic` pays per-step `f64sqrt` + `divsd` latency without hardware FMA3 contraction. Direct AVX2/FMA3 lowering and unboxed multi-value `f64` returns are Active WIP.
+- **Pure-Lisp `sin`/`cos`/`pow`/`log`/`exp` and hardware FMA3 (`bessel`, `elliptic`, `other`):** On 100% matched kernels, `bessel`'s ~5.5 ms gap to C/Rust and `other`'s gap come primarily from pure-Lisp `ml.math_pure/{sin,cos,pow-k,log-k,exp-k}` vs glibc libm and missing hardware FMA3 contraction (`elliptic` also pays per-step `f64sqrt` + `divsd` latency). Direct AVX2/FMA3 lowering and unboxed multi-value `f64` returns are Active WIP.
