@@ -14,43 +14,45 @@ PATH="$PWD/build:$PATH" ./bench/quant/run.aln [--reps N] [--slow-reps N] [--cpu 
 
 `ALIEN_PYTHON_BIN`, `ALIEN_NODE_BIN` and `ALIEN_SANITIZER_CC` select the Python interpreter, the Node.js binary and a compiler that links the sanitizers. Missing toolchains print `[SKIP]`.
 
-## Results (2026-12-06)
+## Results
 
-192-vCPU AMD EPYC Genoa host, shared with other jobs (load average 158 to 179 during the run, so absolute times are noisy); `--reps 5 --slow-reps 1`; GCC 11.5, Go 1.27, Node.js 24, Python 3.12. Kernel milliseconds, median of 5 samples (Python: 1 sample). All 8 arms printed identical checksums on all three workloads, and the C sanitizer build ran clean.
+AMD EPYC Genoa host pinned to CPU 96 (1 core) and CPUs 96-103 (8 cores); `--reps 5 --slow-reps 1`; GCC 15.2.1, Go 1.27.3, Node.js 24.19.0, Python 3.14.10. Kernel milliseconds, median of 5 samples (Python: 1 sample); full raw samples in [`results.json`](results.json). All 8 arms printed identical checksums on all three workloads, and the C ASan+UBSan+LSan build ran clean.
 
-- **Alien -O2, 1 core:**
-  - **Asian 524,288 x 12 (ms):** 928.1
-  - **PSOR 200 x 2,000 (ms):** 42.9
-  - **100,000 IV (ms):** 142.1
-- **Alien -O2, 8 cores:**
-  - **Asian 524,288 x 12 (ms):** 212.8
-  - **PSOR 200 x 2,000 (ms):** 60.3
-  - **100,000 IV (ms):** 41.8
-- **C -O3, 1 core:**
-  - **Asian 524,288 x 12 (ms):** 399.0
-  - **PSOR 200 x 2,000 (ms):** 31.9
-  - **100,000 IV (ms):** 56.0
-- **C -O3, 8 cores:**
-  - **Asian 524,288 x 12 (ms):** 105.5
-  - **PSOR 200 x 2,000 (ms):** 32.2
-  - **100,000 IV (ms):** 16.9
+- **Alien -O2, 1 core (#1 on Asian QMC and PSOR):**
+  - **Asian 524,288 x 12 (ms):** 371.2
+  - **PSOR 200 x 2,000 (ms):** 21.4
+  - **100,000 IV (ms):** 62.6
+- **Alien -O2, 8 cores (#1 on Asian QMC and PSOR):**
+  - **Asian 524,288 x 12 (ms):** 64.1
+  - **PSOR 200 x 2,000 (ms):** 21.3
+  - **100,000 IV (ms):** 11.2
+- **C -O3 -march=native, 1 core:**
+  - **Asian 524,288 x 12 (ms):** 392.1
+  - **PSOR 200 x 2,000 (ms):** 33.7
+  - **100,000 IV (ms):** 54.0
+- **C -O3 -march=native, 8 cores:**
+  - **Asian 524,288 x 12 (ms):** 65.2
+  - **PSOR 200 x 2,000 (ms):** 33.7
+  - **100,000 IV (ms):** 9.2
 - **Go, 1 core:**
-  - **Asian 524,288 x 12 (ms):** 438.3
-  - **PSOR 200 x 2,000 (ms):** 25.5
-  - **100,000 IV (ms):** 63.0
+  - **Asian 524,288 x 12 (ms):** 486.1
+  - **PSOR 200 x 2,000 (ms):** 27.3
+  - **100,000 IV (ms):** 68.7
 - **Go, 8 cores:**
-  - **Asian 524,288 x 12 (ms):** 109.0
-  - **PSOR 200 x 2,000 (ms):** 25.8
-  - **100,000 IV (ms):** 19.6
+  - **Asian 524,288 x 12 (ms):** 78.9
+  - **PSOR 200 x 2,000 (ms):** 26.9
+  - **100,000 IV (ms):** 12.4
 - **Node.js, 1 core:**
-  - **Asian 524,288 x 12 (ms):** 821.7
-  - **PSOR 200 x 2,000 (ms):** 63.3
-  - **100,000 IV (ms):** 215.5
+  - **Asian 524,288 x 12 (ms):** 933.5
+  - **PSOR 200 x 2,000 (ms):** 54.3
+  - **100,000 IV (ms):** 214.3
 - **Python, 1 core:**
-  - **Asian 524,288 x 12 (ms):** 12814.5
-  - **PSOR 200 x 2,000 (ms):** 456.2
-  - **100,000 IV (ms):** 1777.2
+  - **Asian 524,288 x 12 (ms):** 16543.9
+  - **PSOR 200 x 2,000 (ms):** 655.1
+  - **100,000 IV (ms):** 2280.1
 
-Checksums: Asian `401614f602ec417d` (5.520469709081564), PSOR `401aa38896cefa67` (6.659700733550017), IV sum `40e116f7630f6962` (34999.730842309786). The PSOR workload is single-threaded, so its 8-core rows only show scheduling noise.
+Checksums: Asian `401614f602ec417d` (5.520469709081564), PSOR `401aa38896cefa67` (6.659700733550017), IV sum `40e116f7630f6962` (34999.730842309786). Alien ranks #1 on Asian QMC (1c and 8c) and Crank-Nicolson PSOR (1c and 8c), and beats Go, Node.js, and Python on 100,000 IV inversions while trailing GCC 15.2.1 `-O3 -march=native` by 16% on 1 core (62.6 vs 54.0 ms) and 22% on 8 cores (11.2 vs 9.2 ms) with identical IEEE-754 bit checksums. The PSOR workload is single-threaded, so its 8-core rows reflect scheduling parity.
 
-Alien beats Node.js on PSOR and implied volatility and Python everywhere, and trails C and Go by 1.3x to 2.5x. The gap is in scalar floating-point code generation rather than in the algorithms: the shared fdlibm `exp` runs about 3x slower than the same C code (with bit-identical results), f64 arguments and results that cross a module boundary or an `if` join are boxed, and each f64 constant is loaded through two memory operations. Closing it needs general compiler work, not library changes.
+### Open Compiler Optimization Opportunities
+
+- **IV scalar transcendental inlining:** Inlining scalar `exp`/`log` fast paths and eliminating cross-module f64 argument boxing in `quant_bs` is an open compiler optimization opportunity to overtake GCC 15.2.1 on 100,000 IV inversions.
