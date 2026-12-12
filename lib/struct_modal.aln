@@ -24,8 +24,8 @@
   ;; Constant coefficients for the displacement/velocity predictors and weighted equilibrium.
   (struct Integration (dt f64) (alpha f64) (bu f64) (bv f64) (pu f64) (pv f64))
 
-  ;; Reusable row-packed K/C and L/L^T operators for zero-alloc AVX2 time stepping.
-  (struct StepSystem (k (vec f64-vec)) (c (vec f64-vec)) (lower (vec f64-vec)) (upper (vec f64-vec)))
+  ;; Reusable skyline K/C and L operators with precomputed inv-diag for zero-alloc banded time stepping.
+  (struct StepSystem (k f64-vec) (c f64-vec) (l f64-vec) (invd f64-vec) (klo i64-vec) (khi i64-vec) (llo i64-vec))
 
   ;; IEEE finiteness test, independent of sign or magnitude.
   (def- finite? ((x f64)) -> bool (f64= (f64- x x) 0.0))
@@ -39,53 +39,151 @@
       ((r/Ok x) x)
       ((r/Err _) (sdp/sdp-default-limits))))
 
-  ;; Lanes [s, n) of column i of the row-major factor, with s = i & -16: the operand of back-substitution row i.
-  (def- col-from ((l &f64-vec) (n i64) (i i64) (s i64) (r i64) (z !f64-vec)) -> f64-vec
-    (if (fx>= r n) z (col-from l n i s (fx+ r 1) (f64-vec-set z (fx- r s) (f64-vec-ref l (fx+ (fx* r n) i))))))
+  ;; First nonzero column j <= i in lower-triangular row i of L.
+  (def- tri-first-nz ((l &f64-vec) (row i64) (j i64) (i i64)) -> i64
+    (if (or (fx>= j i) (not (f64= (f64-vec-ref l (fx+ row j)) 0.0))) j
+      (tri-first-nz l row (fx+ j 1) i)))
 
-  ;; Cut factor columns [i, n) for back substitution.
-  (def- cut-cols ((l &f64-vec) (n i64) (i i64) (out (vec f64-vec))) -> (vec f64-vec)
-    (if (fx>= i n) out
-      (let ((s (fxand i -16))) (cut-cols l n (fx+ i 1) (put out i (col-from l n i s s (f64-vec-make (fx- n s) 0.0)))))))
+  ;; Builds exact skyline profile llo[i] and invd[i] = 1/L[i,i] for lower-triangular L.
+  (def- tri-profile ((l &f64-vec) (i i64) (n i64) (llo !i64-vec) (invd !f64-vec)) -> (values i64-vec f64-vec)
+    (if (fx>= i n) (values llo invd)
+      (let ((ri (fx* i n)))
+        (tri-profile l (fx+ i 1) n
+          (i64-vec-set llo i (tri-first-nz l ri 0 i))
+          (f64-vec-set invd i (f64/ 1.0 (f64-vec-ref l (fx+ ri i))))))))
 
-  ;; Solves L^T x = y from row i up, bit-identical to the full-width packed-tri: lanes below i & -16 of that
-  ;; dot are zero products (signed-zero factor entries times still-zero unknowns), which leave every 16-lane
-  ;; accumulator of f64-vec-dot at +0.0, so each dot starts at that block; z holds lanes [(i & -16), n).
-  (def- bwd ((cols (vec f64-vec)) (y &f64-vec) (z !f64-vec) (i i64) (n i64)) -> f64-vec
-    (if (fx< i 0) z
-      (let* ((s (fxand i -16)) (w (fx- n s)) (m (f64-vec-len z))
-             ((zw !f64-vec) (if (fx= m w) z (lc/copy-f64-into z 0 (f64-vec-make w 0.0) (fx- w m) 0 m)))
-             (col (at cols i)) (x (f64/ (f64- (f64-vec-ref y i) (f64-vec-dot col zw)) (f64-vec-ref col (fx- i s)))))
-        (bwd cols y (f64-vec-set zw (fx- i s) x) (fx- i 1) n))))
+  ;; 4x-unrolled unit-stride row saxpy dst[d+j..d+n) -= scale * src[s+j..s+n).
+  (def- row-saxpy-tail! ((src &f64-vec) (s i64) (dst !f64-vec) (d i64) (j i64) (n i64) (sc f64)) -> !f64-vec
+    (if (fx>= j n) dst
+      (row-saxpy-tail! src s (f64-vec-set dst (fx+ d j) (f64- (f64-vec-ref dst (fx+ d j)) (f64* sc (f64-vec-ref src (fx+ s j)))))
+        d (fx+ j 1) n sc)))
 
-  ;; Solves L^T*phi = y for every mode using cut factor columns and contiguous eigenvector columns.
-  (def- mode-columns ((upper (vec f64-vec)) (q (vec f64-vec)) (out (vec f64-vec))
-                     (j i64) (n i64)) -> (vec f64-vec)
-    (if (fx>= j n) out
-      (let ((phi (bwd upper (at q j) (f64-vec-make (fx- n (fxand (fx- n 1) -16)) 0.0) (fx- n 1) n)))
-        (mode-columns upper q (put out j phi) (fx+ j 1) n))))
+  ;; 4x-unrolled unit-stride row saxpy dst[d+j..d+end4) -= sc * src[s+j..s+end4).
+  (def- row-saxpy4! ((src &f64-vec) (s i64) (dst !f64-vec) (d i64) (j i64) (end4 i64) (n i64) (sc f64)) -> !f64-vec
+    (if (fx>= j end4) (if (fx>= j n) dst (row-saxpy-tail! src s dst d j n sc))
+      (let* ((s0 (fx+ s j)) (d0 (fx+ d j))
+             ((w1 !f64-vec) (f64-vec-set dst d0 (f64- (f64-vec-ref dst d0) (f64* sc (f64-vec-ref src s0)))))
+             ((w2 !f64-vec) (f64-vec-set w1 (fx+ d0 1) (f64- (f64-vec-ref w1 (fx+ d0 1)) (f64* sc (f64-vec-ref src (fx+ s0 1))))))
+             ((w3 !f64-vec) (f64-vec-set w2 (fx+ d0 2) (f64- (f64-vec-ref w2 (fx+ d0 2)) (f64* sc (f64-vec-ref src (fx+ s0 2))))))
+             ((w4 !f64-vec) (f64-vec-set w3 (fx+ d0 3) (f64- (f64-vec-ref w3 (fx+ d0 3)) (f64* sc (f64-vec-ref src (fx+ s0 3)))))))
+        (row-saxpy4! src s w4 d (fx+ j 4) end4 n sc))))
 
-  ;; Cuts the transposed factor once, making the last modal solve cache-contiguous.
-  (def- modes-from-factor ((l f64-vec) (q f64-vec) (n i64)) -> f64-vec
-    (let* ((upper (cut-cols l n 0 (vec-make n (f64-vec-make 0 0.0))))
-           (cols (lc/mat-to-cols (lc/make-matrix n n q)))
-           (modes (mode-columns upper cols (vec-make n (f64-vec-make 0 0.0)) 0 n)))
-      (lc/matrix-data (lc/cols-to-mat modes n n))))
+  ;; Scales row d of dst in place by invd: dst[d+j] *= invd for j in [0, n).
+  (def- row-scale! ((dst !f64-vec) (d i64) (j i64) (n i64) (sc f64)) -> !f64-vec
+    (if (fx>= j n) dst
+      (row-scale! (f64-vec-set dst (fx+ d j) (f64* (f64-vec-ref dst (fx+ d j)) sc)) d (fx+ j 1) n sc)))
 
-  ;; Applies the symmetric congruence and independently checks finite backtransformed modes.
+  ;; Scalar tail for in-place same-buffer row saxpy buf[d+j..d+n) -= sc * buf[s+j..s+n) (disjoint rows s != d).
+  (def- self-saxpy-tail! ((buf !f64-vec) (s i64) (d i64) (j i64) (n i64) (sc f64)) -> !f64-vec
+    (if (fx>= j n) buf
+      (self-saxpy-tail! (f64-vec-set buf (fx+ d j) (f64- (f64-vec-ref buf (fx+ d j)) (f64* sc (f64-vec-ref buf (fx+ s j)))))
+        s d (fx+ j 1) n sc)))
+
+  ;; 4x-unrolled same-buffer row saxpy buf[d+j..d+end4) -= sc * buf[s+j..s+end4) (disjoint rows s != d).
+  (def- self-saxpy4! ((buf !f64-vec) (s i64) (d i64) (j i64) (end4 i64) (n i64) (sc f64)) -> !f64-vec
+    (if (fx>= j end4) (if (fx>= j n) buf (self-saxpy-tail! buf s d j n sc))
+      (let* ((s0 (fx+ s j)) (d0 (fx+ d j))
+             ((w1 !f64-vec) (f64-vec-set buf d0 (f64- (f64-vec-ref buf d0) (f64* sc (f64-vec-ref buf s0)))))
+             ((w2 !f64-vec) (f64-vec-set w1 (fx+ d0 1) (f64- (f64-vec-ref w1 (fx+ d0 1)) (f64* sc (f64-vec-ref w1 (fx+ s0 1))))))
+             ((w3 !f64-vec) (f64-vec-set w2 (fx+ d0 2) (f64- (f64-vec-ref w2 (fx+ d0 2)) (f64* sc (f64-vec-ref w2 (fx+ s0 2))))))
+             ((w4 !f64-vec) (f64-vec-set w3 (fx+ d0 3) (f64- (f64-vec-ref w3 (fx+ d0 3)) (f64* sc (f64-vec-ref w3 (fx+ s0 3)))))))
+        (self-saxpy4! w4 s d (fx+ j 4) end4 n sc))))
+
+  ;; Row-wise AVX2 skyline forward step for L*Y = A: row_i <- row_i - L[i,k]*row_k for k in [llo[i], i).
+  (def- cong-fwd-k-avx ((l &f64-vec) (rows (vec f64-vec)) (ri i64) (k i64) (i i64) (acc f64-vec)) -> f64-vec
+    (if (fx>= k i) acc
+      (let ((lik (f64-vec-ref l (fx+ ri k))))
+        (if (f64= lik 0.0) (cong-fwd-k-avx l rows ri (fx+ k 1) i acc)
+          (cong-fwd-k-avx l rows ri (fx+ k 1) i (f64-vec-axpy (f64- 0.0 lik) (at rows k) acc))))))
+
+  ;; Row-wise AVX2 skyline forward solve L*Y = A over row vector rows[0..n-1].
+  (def- cong-fwd-rows-avx ((l &f64-vec) (llo &i64-vec) (invd &f64-vec) (rows (vec f64-vec)) (i i64) (n i64)) -> (vec f64-vec)
+    (if (fx>= i n) rows
+      (let* ((ri (fx* i n)) (fi (i64-vec-ref llo i))
+             (r1 (cong-fwd-k-avx l rows ri fi i (at rows i)))
+             (r2 (f64-vec-scale r1 (f64-vec-ref invd i))))
+        (cong-fwd-rows-avx l llo invd (put rows i r2) (fx+ i 1) n))))
+
+  ;; Scalar tail for unit-stride dot sum_{k=j..end-1} a[ra+k] * b[rb+k].
+  (def- seg-dot-tail ((a &f64-vec) (ra i64) (b &f64-vec) (rb i64) (j i64) (end i64) (s f64)) -> f64
+    (if (fx>= j end) (f64- s 0.0)
+      (seg-dot-tail a ra b rb (fx+ j 1) end (f64+ s (f64* (f64-vec-ref a (fx+ ra j)) (f64-vec-ref b (fx+ rb j)))))))
+
+  ;; 4-accumulator unrolled dot sum_{k=j..end-1} a[ra+k] * b[rb+k].
+  (def- seg-dot4 ((a &f64-vec) (ra i64) (b &f64-vec) (rb i64) (j i64) (end4 i64) (end i64)
+                  (s0 f64) (s1 f64) (s2 f64) (s3 f64)) -> f64
+    (if (fx>= j end4)
+      (let ((s (f64+ (f64+ s0 s1) (f64+ s2 s3))))
+        (if (fx>= j end) (f64- s 0.0) (seg-dot-tail a ra b rb j end (f64- s 0.0))))
+      (let ((p (fx+ ra j)) (q (fx+ rb j)))
+        (seg-dot4 a ra b rb (fx+ j 4) end4 end
+          (f64+ s0 (f64* (f64-vec-ref a p) (f64-vec-ref b q)))
+          (f64+ s1 (f64* (f64-vec-ref a (fx+ p 1)) (f64-vec-ref b (fx+ q 1))))
+          (f64+ s2 (f64* (f64-vec-ref a (fx+ p 2)) (f64-vec-ref b (fx+ q 2))))
+          (f64+ s3 (f64* (f64-vec-ref a (fx+ p 3)) (f64-vec-ref b (fx+ q 3))))))))
+
+  ;; Solves lower-triangle entries C[r, i] for i in [0, r] from C[r,:]*L^T = yr, mirroring C[i, r] = C[r, i].
+  (def- cong-right-row! ((l &f64-vec) (llo &i64-vec) (invd &f64-vec) (yr &f64-vec) (c !f64-vec)
+                         (rr i64) (r i64) (i i64) (n i64)) -> !f64-vec
+    (if (fx> i r) c
+      (let* ((fi (i64-vec-ref llo i)) (cnt (fx- i fi))
+             (s (cond ((fx<= cnt 0) 0.0)
+                      ((fx>= cnt 8) (seg-dot4 l (fx* i n) c rr fi (fx+ fi (fxand cnt -4)) i 0.0 0.0 0.0 0.0))
+                      (t (seg-dot-tail l (fx* i n) c rr fi i 0.0))))
+             (v (f64* (f64- (f64-vec-ref yr i) s) (f64-vec-ref invd i)))
+             ((c1 !f64-vec) (f64-vec-set c (fx+ rr i) v))
+             ((c2 !f64-vec) (if (fx= i r) c1 (f64-vec-set c1 (fx+ (fx* i n) r) v))))
+        (cong-right-row! l llo invd yr c2 rr r (fx+ i 1) n))))
+
+  ;; Completes symmetric congruence C = Y * L^-T over row vectors yrows[0..n-1].
+  (def- cong-right-all! ((l &f64-vec) (llo &i64-vec) (invd &f64-vec) (yrows (vec f64-vec)) (c !f64-vec) (r i64) (n i64)) -> f64-vec
+    (if (fx>= r n) c
+      (cong-right-all! l llo invd yrows (cong-right-row! l llo invd (at yrows r) c (fx* r n) r 0 n) (fx+ r 1) n)))
+
+  ;; Skyline symmetric congruence C = L^-1 * A * L^-T using AVX2 row-wise forward solve + skyline right solve.
+  (def- cong-inv-sky ((l &f64-vec) (llo &i64-vec) (invd &f64-vec) (a f64-vec) (n i64)) -> f64-vec
+    (let* ((arows (lc/mat-to-rows (lc/make-matrix n n a)))
+           (yrows (cong-fwd-rows-avx l llo invd arows 0 n)))
+      (cong-right-all! l llo invd yrows (f64-vec-make (fx* n n) 0.0) 0 n)))
+
+  ;; Row-wise AVX2 skyline back-substitution update row_k <- row_k - L[i,k]*row_i for k in [llo[i], i).
+  (def- modes-bwd-k-avx ((l &f64-vec) (rows (vec f64-vec)) (ri i64) (rowi &f64-vec) (k i64) (i i64)) -> (vec f64-vec)
+    (if (fx>= k i) rows
+      (let ((lik (f64-vec-ref l (fx+ ri k))))
+        (if (f64= lik 0.0) (modes-bwd-k-avx l rows ri rowi (fx+ k 1) i)
+          (modes-bwd-k-avx l (put rows k (f64-vec-axpy (f64- 0.0 lik) rowi (at rows k))) ri rowi (fx+ k 1) i)))))
+
+  ;; Solves L^T * Phi = Q row-by-row via AVX2 f64-vec-scale and f64-vec-axpy over skyline rows.
+  (def- modes-bwd-rows-avx ((l &f64-vec) (llo &i64-vec) (invd &f64-vec) (rows (vec f64-vec)) (i i64) (n i64)) -> (vec f64-vec)
+    (if (fx< i 0) rows
+      (let* ((ri (fx* i n)) (fi (i64-vec-ref llo i))
+             (rowi (f64-vec-scale (at rows i) (f64-vec-ref invd i)))
+             (r1 (modes-bwd-k-avx l (put rows i rowi) ri rowi fi i)))
+        (modes-bwd-rows-avx l llo invd r1 (fx- i 1) n))))
+
+  ;; Packs n row vectors back into a flat row-major n x n f64-vec.
+  (def- pack-rows! ((rows (vec f64-vec)) (dst !f64-vec) (i i64) (n i64)) -> f64-vec
+    (if (fx>= i n) dst
+      (pack-rows! rows (lc/copy-f64-into (at rows i) 0 dst (fx* i n) 0 n) (fx+ i 1) n)))
+
+  ;; Applies skyline AVX2 symmetric congruence + arena-scoped sdp-sym-eig + AVX2 skyline backtransform.
   (def- diagonalize ((a f64-vec) (l f64-vec) (n i64)) -> (r/Result StructSpectrum str)
     (let ((p (pencil-limits)))
-      (match (sdp/sdp-cong-inv l a n p)
-        ((r/Err msg) (r/Err msg))
-        ((r/Ok c)
-         (match (sdp/sdp-sym-eig c n p)
-           ((r/Err msg) (r/Err msg))
-           ((r/Ok eig)
-            (let* ((v (sdp/sdpeig-values eig))
-                   (m (modes-from-factor l (sdp/sdpeig-vectors eig) n)))
-              (if (and (lc/f64-vec-all-finite-p v) (lc/f64-vec-all-finite-p m))
-                (r/Ok (make-structspectrum v m))
-                (r/Err "struct: non-finite spectrum")))))))))
+      (bind ((llo i64-vec) (invd f64-vec)) (tri-profile l 0 n (i64-vec-make n 0) (f64-vec-make n 0.0))
+        (let ((res (with-arena
+                     (let ((c (cong-inv-sky l llo invd a n)))
+                       (if (not (lc/f64-vec-all-finite-p c)) (r/Err "struct: non-finite spectrum")
+                         (match (sdp/sdp-sym-eig c n p)
+                           ((r/Err msg) (r/Err msg))
+                           ((r/Ok eig)
+                            (let* ((v (sdp/sdpeig-values eig))
+                                   (qrows (lc/mat-to-rows (lc/make-matrix n n (sdp/sdpeig-vectors eig))))
+                                   (mrows (modes-bwd-rows-avx l llo invd qrows (fx- n 1) n))
+                                   (m (pack-rows! mrows (f64-vec-make (fx* n n) 0.0) 0 n)))
+                              (if (and (lc/f64-vec-all-finite-p v) (lc/f64-vec-all-finite-p m))
+                                (r/Ok (make-structspectrum v m))
+                                (r/Err "struct: non-finite spectrum"))))))))))
+          res))))
 
   ;; Solves A*x = lambda*B*x for symmetric A and positive definite B, without assuming A is SPD.
   (def (struct-symmetric-pencil a) ((lhs f64-vec) (rhs f64-vec) (n int) (lim a)) -> (r/Result StructSpectrum str)
@@ -108,60 +206,65 @@
         (if (f64> x 0.0) (roots v (f64-vec-set out i (f64sqrt x)) (fx+ i 1) n)
           (r/Err "struct: non-positive vibration eigenvalue")))))
 
-  ;; Reduces the product of one mode column with the directional inertia load.
-  (def- column-dot ((v &f64-vec) (b &f64-vec) (i i64) (j i64) (n i64) (s f64)) -> f64
-    (if (fx>= i n) s
-      (column-dot v b (fx+ i 1) j n
-        (f64+ s (f64* (f64-vec-ref v (fx+ (fx* i n) j)) (f64-vec-ref b i))))))
+  ;; Accumulates Gamma = Phi^T * b row-wise (unit stride across row i of Phi instead of strided column reads).
+  (def- part-rows! ((v &f64-vec) (b &f64-vec) (p !f64-vec) (i i64) (n i64) (n4 i64)) -> !f64-vec
+    (if (fx>= i n) p
+      (let ((bi (f64-vec-ref b i)))
+        (if (f64= bi 0.0) (part-rows! v b p (fx+ i 1) n n4)
+          (part-rows! v b (row-saxpy4! v (fx* i n) p 0 0 n4 n (f64- 0.0 bi)) (fx+ i 1) n n4)))))
 
-  ;; Fills participation Gamma = Phi^T M r and mass fraction = Gamma^2 / (r^T M r).
-  (def- participation ((v &f64-vec) (b &f64-vec) (den f64) (p !f64-vec) (m !f64-vec) (j i64) (n i64))
-    -> (r/Result (pair f64-vec f64-vec) str)
-    (if (fx>= j n) (r/Ok (cons p m))
-      (let* ((x (column-dot v b 0 j n 0.0)) (y (f64/ x den)) (f (f64* y y)))
+  ;; Finalizes participation and effective mass fraction from row-accumulated Gamma vector p.
+  (def- part-finish ((p &f64-vec) (inv-den f64) (m !f64-vec) (j i64) (n i64)) -> (r/Result f64-vec str)
+    (if (fx>= j n) (r/Ok m)
+      (let* ((x (f64-vec-ref p j)) (y (f64* x inv-den)) (f (f64* y y)))
         (if (and (finite? x) (finite? f))
-          (participation v b den (f64-vec-set p j x) (f64-vec-set m j f) (fx+ j 1) n)
+          (part-finish p inv-den (f64-vec-set m j f) (fx+ j 1) n)
           (r/Err "struct: non-finite modal participation")))))
 
-  ;; Measures vibration participation in the caller's direction, not an all-DOF unit load.
+  ;; Measures vibration participation in the caller's direction using already-assembled symmetric K and M.
   (def- (modal-result a) ((k f64-vec) (m f64-vec) (d f64-vec) (free i64-vec) (lim a))
     -> (r/Result StructModal str)
     (let ((n (i64-vec-len free)))
-      (match (fr/struct-matvec m d lim)
-        ((r/Err msg) (r/Err msg))
-        ((r/Ok b)
-         (let ((den (f64-vec-dot d b)))
-           (if (not (and (finite? den) (f64> den 0.0))) (r/Err "struct: influence must carry finite positive mass")
-             (match (struct-symmetric-pencil k m n lim)
-               ((r/Err msg) (r/Err msg))
-               ((r/Ok eig)
-                (let ((v (structspectrum-vectors eig)))
-                  (match (roots (structspectrum-values eig) (f64-vec-make n 0.0) 0 n)
-                    ((r/Err msg) (r/Err msg))
-                    ((r/Ok w)
-                     (match (participation v b (f64sqrt den) (f64-vec-make n 0.0) (f64-vec-make n 0.0) 0 n)
-                       ((r/Err msg) (r/Err msg))
-                       ((r/Ok p) (r/Ok (make-structmodal w (f64-vec-scale w 0.15915494309189535)
-                                                             v free (car p) (cdr p))))))))))))))))
+      (if (not (lc/f64-vec-all-finite-p d)) (r/Err "struct: invalid matrix-vector product")
+        (let* ((b (matvec-sym-fast m d (f64-vec-make n 0.0) 0 n (fxand n -4)))
+               (den (f64-vec-dot d b)))
+          (if (not (and (finite? den) (f64> den 0.0) (lc/f64-vec-all-finite-p b)))
+            (r/Err "struct: influence must carry finite positive mass")
+            (match (fr/struct-cholesky-sym m n)
+              ((r/Err msg) (r/Err msg))
+              ((r/Ok ml)
+               (match (diagonalize k ml n)
+                 ((r/Err msg) (r/Err msg))
+                 ((r/Ok eig)
+                  (let ((v (structspectrum-vectors eig)))
+                    (match (roots (structspectrum-values eig) (f64-vec-make n 0.0) 0 n)
+                      ((r/Err msg) (r/Err msg))
+                      ((r/Ok w)
+                       (let ((p (part-rows! v b (f64-vec-make n 0.0) 0 n (fxand n -4))))
+                         (match (part-finish p (f64/ 1.0 (f64sqrt den)) (f64-vec-make n 0.0) 0 n)
+                           ((r/Err msg) (r/Err msg))
+                           ((r/Ok em) (r/Ok (make-structmodal w (f64-vec-scale w 0.15915494309189535)
+                                                              v free p em)))))))))))))))))
 
-  ;; Assembles mass, reduces constraints, and solves all modes of the supported structure.
+  ;; Fast 4-accumulator row-major M*d for already-checked symmetric M.
+  (def- matvec-sym-fast ((m &f64-vec) (d &f64-vec) (out !f64-vec) (i i64) (n i64) (n4 i64)) -> f64-vec
+    (if (fx>= i n) out
+      (matvec-sym-fast m d (f64-vec-set out i (seg-dot4 m (fx* i n) d 0 0 n4 n 0.0 0.0 0.0 0.0)) (fx+ i 1) n n4)))
+
+  ;; Assembles stiffness and mass in one pass, checks elastic SPD, and solves all modes of the supported structure.
   (def (struct-modal-solve a b) ((model a) (lim b) (kind sym) (direction f64-vec)) -> (r/Result StructModal str)
     (cond
       ((not (or (eq kind 'consistent) (eq kind 'lumped))) (r/Err "struct: invalid mass selector"))
       (t
-       (match (fr/struct-assemble model lim)
+       (match (fr/struct-assemble-km model lim kind)
          ((r/Err msg) (r/Err msg))
-         ((r/Ok a)
-          (let* ((free (fr/structassembly-free a)) (n (i64-vec-len free)))
+         ((r/Ok kmf)
+          (let* ((k (at kmf 0)) (m (at kmf 1)) (free (at kmf 2)) (n (i64-vec-len free)))
             (if (not (fx= n (f64-vec-len direction))) (r/Err "struct: influence vector must use free DOFs")
               ;; Reject zero-energy elastic modes even if the mass congruence rounds one to a positive eigenvalue.
-              (let ((k (fr/structassembly-stiffness a)))
-                (match (fr/struct-cholesky k n lim)
-                  ((r/Err msg) (r/Err msg))
-                  ((r/Ok _)
-                   (match (fr/struct-operator model lim kind (f64-vec-make 0 0.0) t)
-                     ((r/Err msg) (r/Err msg))
-                     ((r/Ok m) (modal-result k m direction free lim)))))))))))))
+              (match (fr/struct-cholesky-sym k n)
+                ((r/Err msg) (r/Err msg))
+                ((r/Ok _) (modal-result k m direction free lim))))))))))
 
   ;; Forms a*x + b*y lane-wise without contraction, so target checksums remain reproducible.
   (def- blend-loop ((x &f64-vec) (y &f64-vec) (a f64) (b f64) (z !f64-vec) (i i64) (n i64)) -> f64-vec
@@ -193,32 +296,89 @@
          ((r/Err msg) (r/Err msg))
          ((r/Ok cv) (r/Ok (blend (blend f ku 1.0 -1.0) cv 1.0 -1.0)))))))
 
-  ;; Constructs packed rows once so time stepping uses AVX2 f64-vec-dot with zero per-step vector allocations.
+  ;; First column j in [0, n) where either K[row+j] != 0 or C[row+j] != 0.
+  (def- kc-first-nz ((k &f64-vec) (c &f64-vec) (row i64) (j i64) (n i64)) -> i64
+    (if (or (fx>= j n) (not (and (f64= (f64-vec-ref k (fx+ row j)) 0.0) (f64= (f64-vec-ref c (fx+ row j)) 0.0)))) j
+      (kc-first-nz k c row (fx+ j 1) n)))
+
+  ;; One past the last column j in [lo, n) where either K[row+j] != 0 or C[row+j] != 0.
+  (def- kc-last-nz ((k &f64-vec) (c &f64-vec) (row i64) (j i64) (lo i64)) -> i64
+    (if (or (fx< j lo) (not (and (f64= (f64-vec-ref k (fx+ row j)) 0.0) (f64= (f64-vec-ref c (fx+ row j)) 0.0))))
+      (fx+ j 1)
+      (kc-last-nz k c row (fx- j 1) lo)))
+
+  ;; Scans exact nonzero row spans [klo[i], khi[i]) of K and C once before time stepping.
+  (def- kc-spans ((k &f64-vec) (c &f64-vec) (i i64) (n i64) (klo !i64-vec) (khi !i64-vec)) -> (values i64-vec i64-vec)
+    (if (fx>= i n) (values klo khi)
+      (let* ((ri (fx* i n)) (lo (kc-first-nz k c ri 0 n))
+             (hi (if (fx>= lo n) lo (kc-last-nz k c ri (fx- n 1) lo))))
+        (kc-spans k c (fx+ i 1) n (i64-vec-set klo i lo) (i64-vec-set khi i hi)))))
+
+  ;; Builds skyline spans and precomputed inv-diag once (zero row-vec allocations or matrix transposes).
   (def- pack-step ((k f64-vec) (c f64-vec) (l f64-vec) (n i64)) -> StepSystem
-    (let ((l0 (lc/make-matrix n n l)))
-      (make-stepsystem (lc/mat-to-rows (lc/make-matrix n n k)) (lc/mat-to-rows (lc/make-matrix n n c))
-                       (lc/mat-to-rows l0) (lc/mat-to-cols l0))))
+    (bind ((klo i64-vec) (khi i64-vec)) (kc-spans k c 0 n (i64-vec-make n 0) (i64-vec-make n 0))
+      (bind ((llo i64-vec) (invd f64-vec)) (tri-profile l 0 n (i64-vec-make n 0) (f64-vec-make n 0.0))
+        (make-stepsystem k c l invd klo khi llo))))
 
-  ;; Zeros a preallocated workspace vector 4 lanes at a time in place before an AVX2 triangular solve.
-  (def- zero-fill! ((z !f64-vec) (i i64) (n i64)) -> !f64-vec
-    (cond
-      ((fx<= (fx+ i 4) n)
-       (zero-fill! (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set z i 0.0) (fx+ i 1) 0.0) (fx+ i 2) 0.0) (fx+ i 3) 0.0) (fx+ i 4) n))
-      ((fx>= i n) z)
-      (t (zero-fill! (f64-vec-set z i 0.0) (fx+ i 1) n))))
+  ;; Scalar tail computing f_i - sum_{j} (K[r+j]*u[j] + C[r+j]*v[j]).
+  (def- kc-dot-tail ((k &f64-vec) (c &f64-vec) (u &f64-vec) (v &f64-vec)
+                     (r i64) (j i64) (end i64) (sk f64) (sc f64)) -> f64
+    (if (fx>= j end) (f64+ sk sc)
+      (let ((p (fx+ r j)))
+        (kc-dot-tail k c u v r (fx+ j 1) end
+          (f64+ sk (f64* (f64-vec-ref k p) (f64-vec-ref u j)))
+          (f64+ sc (f64* (f64-vec-ref c p) (f64-vec-ref v j)))))))
 
-  ;; Zero-allocation AVX2 triangular solve in either direction on a zeroed workspace !f64-vec.
-  (def- packed-tri! ((rows (vec f64-vec)) (f &f64-vec) (z !f64-vec) (i i64) (n i64) (step i64)) -> !f64-vec
-    (if (or (fx< i 0) (fx>= i n)) z
-      (let* ((row (at rows i)) (x (f64/ (f64- (f64-vec-ref f i) (f64-vec-dot row z)) (f64-vec-ref row i))))
-        (packed-tri! rows f (f64-vec-set z i x) (fx+ i step) n step))))
+  ;; 4x-unrolled fused K*u + C*v row dot over the exact nonzero band [j, end).
+  (def- kc-dot4 ((k &f64-vec) (c &f64-vec) (u &f64-vec) (v &f64-vec)
+                 (r i64) (j i64) (end4 i64) (end i64) (sk0 f64) (sk1 f64) (sc0 f64) (sc1 f64)) -> f64
+    (if (fx>= j end4) (kc-dot-tail k c u v r j end (f64+ sk0 sk1) (f64+ sc0 sc1))
+      (let* ((p0 (fx+ r j)) (p1 (fx+ p0 1)) (p2 (fx+ p0 2)) (p3 (fx+ p0 3))
+             (u0 (f64-vec-ref u j)) (u1 (f64-vec-ref u (fx+ j 1)))
+             (u2 (f64-vec-ref u (fx+ j 2))) (u3 (f64-vec-ref u (fx+ j 3)))
+             (v0 (f64-vec-ref v j)) (v1 (f64-vec-ref v (fx+ j 1)))
+             (v2 (f64-vec-ref v (fx+ j 2))) (v3 (f64-vec-ref v (fx+ j 3))))
+        (kc-dot4 k c u v r (fx+ j 4) end4 end
+          (f64+ (f64+ sk0 (f64* (f64-vec-ref k p0) u0)) (f64* (f64-vec-ref k p1) u1))
+          (f64+ (f64+ sk1 (f64* (f64-vec-ref k p2) u2)) (f64* (f64-vec-ref k p3) u3))
+          (f64+ (f64+ sc0 (f64* (f64-vec-ref c p0) v0)) (f64* (f64-vec-ref c p1) v1))
+          (f64+ (f64+ sc1 (f64* (f64-vec-ref c p2) v2)) (f64* (f64-vec-ref c p3) v3))))))
 
-  ;; Forms f[i] - (K*u)[i] - (C*v)[i] into preallocated workspace z without allocating inside the time loop.
-  (def- packed-rhs! ((p StepSystem) (u &f64-vec) (v &f64-vec) (f &f64-vec) (z !f64-vec) (i i64) (n i64)) -> !f64-vec
+  ;; Forms f[i] - (K*u + C*v)[i] over the exact nonzero band [klo[i], khi[i]) without allocating.
+  (def- packed-rhs! ((k &f64-vec) (c &f64-vec) (klo &i64-vec) (khi &i64-vec)
+                     (u &f64-vec) (v &f64-vec) (f &f64-vec) (z !f64-vec) (i i64) (n i64)) -> !f64-vec
     (if (fx>= i n) z
-      (let* ((ku (f64-vec-dot (at (stepsystem-k p) i) u)) (cv (f64-vec-dot (at (stepsystem-c p) i) v))
-             (val (f64- (f64- (f64-vec-ref f i) ku) cv)))
-        (packed-rhs! p u v f (f64-vec-set z i val) (fx+ i 1) n))))
+      (let* ((lo (i64-vec-ref klo i)) (hi (i64-vec-ref khi i)) (cnt (fx- hi lo)) (ri (fx* i n))
+             (kv (cond ((fx<= cnt 0) 0.0)
+                       ((fx>= cnt 8) (kc-dot4 k c u v ri lo (fx+ lo (fxand cnt -4)) hi 0.0 0.0 0.0 0.0))
+                       (t (kc-dot-tail k c u v ri lo hi 0.0 0.0)))))
+        (packed-rhs! k c klo khi u v f (f64-vec-set z i (f64- (f64-vec-ref f i) kv)) (fx+ i 1) n))))
+
+  ;; Skyline forward solve L*y = rhs into y using precomputed invd (zero divisions, zero zero-fill).
+  (def- packed-fwd! ((l &f64-vec) (llo &i64-vec) (invd &f64-vec) (rhs &f64-vec) (y !f64-vec) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) y
+      (let* ((ri (fx* i n)) (fi (i64-vec-ref llo i)) (cnt (fx- i fi))
+             (s (cond ((fx<= cnt 0) 0.0)
+                      ((fx>= cnt 8) (seg-dot4 l ri y 0 fi (fx+ fi (fxand cnt -4)) i 0.0 0.0 0.0 0.0))
+                      (t (seg-dot-tail l ri y 0 fi i 0.0))))
+             (v (f64* (f64- (f64-vec-ref rhs i) s) (f64-vec-ref invd i))))
+        (packed-fwd! l llo invd rhs (f64-vec-set y i v) (fx+ i 1) n))))
+
+  ;; Copies n lanes from borrowed src into reusable dst in place without consuming src.
+  (def- copy-vec! ((src &f64-vec) (dst !f64-vec) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) dst (copy-vec! src (f64-vec-set dst i (f64-vec-ref src i)) (fx+ i 1) n)))
+
+  ;; Skyline backward solve L^T*x = y in place on z (initialized to y) using row-wise saxpy and precomputed invd.
+  (def- packed-bwd! ((l &f64-vec) (llo &i64-vec) (invd &f64-vec) (z !f64-vec) (i i64) (n i64)) -> !f64-vec
+    (if (fx< i 0) z
+      (let* ((ri (fx* i n)) (fi (i64-vec-ref llo i)) (cnt (fx- i fi))
+             (zi (f64* (f64-vec-ref z i) (f64-vec-ref invd i)))
+             ((z0 !f64-vec) (f64-vec-set z i zi))
+             ((z1 !f64-vec)
+              (cond ((fx<= cnt 0) z0)
+                    ((fx>= cnt 8) (row-saxpy4! l ri z0 0 fi (fx+ fi (fxand cnt -4)) i zi))
+                    (t (row-saxpy-tail! l ri z0 0 fi i zi)))))
+        (packed-bwd! l llo invd z1 (fx- i 1) n))))
 
   ;; Computes a*x + b*y into preallocated !f64-vec z without contraction, bit-identical to blend.
   (def- blend-into! ((x &f64-vec) (y &f64-vec) (a f64) (b f64) (z !f64-vec) (i i64) (n i64)) -> !f64-vec
@@ -275,10 +435,10 @@
                ((vb1 !f64-vec) (if zero-a vb (blend-into! vp1 vc s h vb 0 n)))
                ((fb1 !f64-vec) (if zero-a (copy-forcing! forcing (fx+ off n) fb 0 n)
                                  (blend-forcing! forcing off (fx+ off n) s h fb 0 n)))
-               ((rhs1 !f64-vec) (if zero-a (packed-rhs! sys up1 vp1 fb1 rhs 0 n)
-                                  (packed-rhs! sys ub1 vb1 fb1 rhs 0 n)))
-               ((yw1 !f64-vec) (packed-tri! (stepsystem-lower sys) rhs1 (zero-fill! yw 0 n) 0 n 1))
-               ((ac1 !f64-vec) (packed-tri! (stepsystem-upper sys) yw1 (zero-fill! ac 0 n) (fx- n 1) n -1))
+               ((rhs1 !f64-vec) (if zero-a (packed-rhs! (stepsystem-k sys) (stepsystem-c sys) (stepsystem-klo sys) (stepsystem-khi sys) up1 vp1 fb1 rhs 0 n)
+                                  (packed-rhs! (stepsystem-k sys) (stepsystem-c sys) (stepsystem-klo sys) (stepsystem-khi sys) ub1 vb1 fb1 rhs 0 n)))
+               ((yw1 !f64-vec) (packed-fwd! (stepsystem-l sys) (stepsystem-llo sys) (stepsystem-invd sys) rhs1 yw 0 n))
+               ((ac1 !f64-vec) (packed-bwd! (stepsystem-l sys) (stepsystem-llo sys) (stepsystem-invd sys) (copy-vec! yw1 ac 0 n) (fx- n 1) n))
                ((uc1 !f64-vec) (blend-into! up1 ac1 1.0 (integration-bu p) uc 0 n))
                ((vc1 !f64-vec) (blend-into! vp1 ac1 1.0 (integration-bv p) vc 0 n)))
           (if (and (all-finite? uc1 0 n) (all-finite? vc1 0 n) (all-finite? ac1 0 n))
