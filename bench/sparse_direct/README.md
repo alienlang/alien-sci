@@ -15,45 +15,45 @@ Head-to-head single-core pinned (`taskset -c`) comparison of pure Alien (`sparse
 2. **`eig10k`**: Thick-Restart Lanczos top-6 `'la` eigenpairs of a `100 x 100` (10,000-node, 49,600-nnz) 2D 5-point Dirichlet Laplacian (including both multiplicity-2 degenerate pairs), `ncv=34`, tolerance `1e-11`. Checksum folds all 6 sorted eigenvalues quantized at `1e6`.
 3. **`svds2k`**: Truncated top-6 SVD of a deterministic `2,000 x 1,000` sparse matrix (40,000 COO entries, seed `12345`) via Thick-Restart Golub-Kahan-Lanczos bidiagonalization without forming dense `A^T A`, `ncv=34`, tolerance `1e-11`. Checksum folds all 6 sorted singular values quantized at `1e6`.
 
-## Results (7 Rotated Pinned Rounds After Warmup, from [`results.json`](results.json))
+## Results (5 Rotated Pinned Rounds After Warmup, from [`results.json`](results.json))
 
-Recorded on a 192-vCPU x86-64 EPYC host pinned to CPU 4 (`OPENBLAS_NUM_THREADS=1`, `OMP_NUM_THREADS=1`, `GOMAXPROCS=1`; host load average `39.25 -> 36.49` across 192 vCPUs). Table shows median **in-process compute time (ms)** (excluding process startup and `import numpy, scipy`):
+Recorded on an x86-64 EPYC host pinned to CPU 88 (`OPENBLAS_NUM_THREADS=1`, `OMP_NUM_THREADS=1`, `GOMAXPROCS=1`; GCC 15.2.1 `-O3 -march=native`). Median **in-process compute time (ms)** (excluding process startup and `import numpy, scipy`):
 
 - **`chol64`:**
-  - **Alien -O2 (ms):** 14.11
-  - **C -O3 (ms):** 4.71
-  - **Rust -O3 (ms):** 5.14
-  - **Go (ms):** 6.91
-  - **Node V8 (ms):** 92.58
-  - **Python/SciPy (ms):** 18.94
+  - **Alien -O2 (ms):** 10.02
+  - **C -O3 (ms):** 5.31
+  - **Rust -O3 (ms):** 6.46
+  - **Go (ms):** 8.44
+  - **Node V8 (ms):** 100.97
+  - **Python/SciPy (ms):** 21.62
   - **Quantized Checksum:** `738756502`
 - **`eig10k`:**
-  - **Alien -O2 (ms):** 217.44
-  - **C -O3 (ms):** 137.45
-  - **Rust -O3 (ms):** 158.55
-  - **Go (ms):** 303.29
-  - **Node V8 (ms):** 742.12
-  - **Python/SciPy (ms):** 258.60
+  - **Alien -O2 (ms):** 157.92
+  - **C -O3 (ms):** 164.39
+  - **Rust -O3 (ms):** 187.94
+  - **Go (ms):** 419.46
+  - **Node V8 (ms):** 897.98
+  - **Python/SciPy (ms):** 286.30
   - **Quantized Checksum:** `423189333`
 - **`svds2k`:**
-  - **Alien -O2 (ms):** 32.26
-  - **C -O3 (ms):** 15.68
-  - **Rust -O3 (ms):** 16.30
-  - **Go (ms):** 32.80
-  - **Node V8 (ms):** 164.94
-  - **Python/SciPy (ms):** 51.68
+  - **Alien -O2 (ms):** 27.71
+  - **C -O3 (ms):** 17.35
+  - **Rust -O3 (ms):** 19.76
+  - **Go (ms):** 40.93
+  - **Node V8 (ms):** 180.07
+  - **Python/SciPy (ms):** 55.78
   - **Quantized Checksum:** `773046999`
 
 Notes:
 - All 6 arms matched the exact quantized checksum on every workload and every round (`738756502`, `423189333`, `773046999`).
 - `baseline.c` passed AddressSanitizer, LeakSanitizer, and UndefinedBehaviorSanitizer (`-fsanitize=address,undefined,leak`) on all 3 workloads with zero leaks and zero errors.
-- Pure Alien (`--caps none --strict-types` libraries) outperforms Python/SciPy (SuperLU + Fortran ARPACK, in-process with imports excluded) on all 3 workloads (1.34x on `chol64`, 1.19x on `eig10k`, 1.60x on `svds2k`), outperforms Node V8 by 3.4x to 6.6x, and outperforms Go on `eig10k` (1.39x) and `svds2k` (1.02x).
-- Against C `-O3 -march=native` and Rust `-C opt-level=3` with matched 16-accumulator reductions, Alien is 1.58x of C and 1.37x of Rust on `eig10k` (primarily per-lane bounds checks during indirect CSR SpMV, plus Alien's true-residual verification running 1,089 matvecs vs C's 1,020 Ritz-only matvecs), 2.06x of C on `svds2k`, and 3.00x of C on `chol64` (bounds-checked indirect CSC scatter/gather).
+- Pure Alien (`--caps none --strict-types` libraries) ranks `#1` overall on `eig10k` (1.04x faster than C, 1.19x faster than Rust, 1.81x faster than Python/SciPy, 2.66x faster than Go, 5.69x faster than Node V8), and outperforms Python/SciPy (SuperLU + Fortran ARPACK) on all 3 workloads (2.16x on `chol64`, 1.81x on `eig10k`, 2.01x on `svds2k`) and Node V8 by 5.7x to 10.1x.
+- Open Compiler Optimization Opportunities: on `chol64` (1.89x of C) and `svds2k` (1.60x of C), remaining gaps stem from per-lane indirect index bounds checks in random-access CSR SpMV, AMD graph elimination, and up-looking sparse Cholesky scatter/gather loops where index ranges are invariant from validated matrix metadata.
 
 ## Reproduction
 
 ```bash
-PATH="$PWD/build:$PATH" ALIEN_BENCH_CPU=4 ALIEN_BENCH_ROUNDS=7 ./bench/sparse_direct/run.aln --out-json bench/sparse_direct/results.json
+PATH="$PWD/build:$PATH" ALIEN_BENCH_CPU=88 ALIEN_BENCH_ROUNDS=5 ./bench/sparse_direct/run.aln --out-json bench/sparse_direct/results.json
 ```
 
 Override tool paths with `ALIEN_BIN`, `ALIEN_CC`, `ALIEN_SANITIZER_CC`, `ALIEN_RUSTC`, `ALIEN_GO`, `ALIEN_NODE_BIN`, and `ALIEN_PYTHON_BIN`.
