@@ -20,8 +20,8 @@ C is timed with `-O3 -march=native -ffp-contract=fast`, Rust with `-C opt-level=
 
 ## Latest Results & Open Compiler Optimization Opportunities
 
-- **Pinned CPU 0 medians ([`results.json`](results.json), 5 rounds, 100% matched algorithm across all 6 arms, GCC 15.2.1, Rust 1.100.1, Go 1.27.3, Node v24.19.0, Python 3.14.10 / NumPy 2.5.5, Clang 21.1.0 C ASan+UBSan+LSan PASS):**
-  - **50k triangulation (Active WIP):** Alien `26.53 ms` (beats Go `31.48 ms`, Node `40.87 ms`, Python `1449.5 ms`; within 3.5% of Rust `25.64 ms` and C `25.66 ms`).
-  - **50k point location (Active WIP):** Alien `490.42 ms` (beats Go `548.60 ms`, Node `640.71 ms`, Python `13,403 ms`; within 2.7% of C `477.34 ms` and 4.2% of Rust `470.83 ms`, bit-exact checksum `50000:2896762643`).
-  - **2k Lloyd x10 (Active WIP):** Eliminating `(values f64 f64 f64 f64)` boxing in `fan-into!` puts Alien at `18.06 ms` vs C `13.51 ms`, Rust `14.47 ms`, Go `16.90 ms`, Node `44.89 ms`, Python `873.1 ms`.
-- **Disassembly & `perf` breakdown:** On `locate`, the matched visibility walk spends ~91% inside `walk` (per-step `3 * floor(k/3)` + separating half-edge orientation tests). On `lloyd_2000_x10`, `perf` shows 39% in `geo_tri` triangulation (`legalize` 22.7%, `insert-point` 4.9%, `find-visible` 4.4%, `walk-forward`/`backward` 5.1%), 27.0% in `clip-cell` (4-arm `!f64-vec` write-barrier/PWF split), and 5.3% in kernel page faults (`clear_page_erms` + `__alloc_frozen_pages`). Unboxed multi-value returns and multi-branch writable-BCE hoisting remain active compiler opportunities.
+- **Pinned CPU 64 medians ([`results.json`](results.json), 5 rounds, 100% matched algorithm across all 6 arms, GCC 15.2.1, Rust 1.100.1, Go 1.27.3, Node v24.19.0, Python 3.14.10 / NumPy 2.5.5, Clang 21.1.0 C ASan+UBSan+LSan PASS):**
+  - **50k point location (Active WIP):** Direct `ux*vy < uy*vx` comparison (zero `subsd` latency) and hoisted `nf` cap put Alien at `433.47 ms` (beats C `436.07 ms`, Go `488.65 ms`, Node `539.55 ms`, Python `10,491 ms`; within `1.010x` of Rust `428.95 ms`, bit-exact checksum `50000:2896762643`).
+  - **50k triangulation (Active WIP):** Alien `23.84 ms` (beats Go `27.53 ms`, Node `36.42 ms`, Python `1,246 ms`; within `1.05x` of C `22.65 ms` and `1.06x` of Rust `22.44 ms`).
+  - **2k Lloyd x10 (Active WIP):** Alien `16.26 ms` vs C `12.35 ms`, Rust `12.72 ms`, Go `15.16 ms`, Node `36.73 ms`, Python `754.8 ms`.
+- **Disassembly & `perf` breakdown:** On `locate`, the matched visibility walk spends ~91% inside `walk`; closing the final 1.0% (`4.5 ms`) to Rust requires 128-bit paired `(px, py)` `vmovupd` + `vsubpd` lowering (Active WIP). On `lloyd_2000_x10`, multi-branch writable-BCE hoisting in `clip-cell` remains an active compiler opportunity.
