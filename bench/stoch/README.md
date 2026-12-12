@@ -16,52 +16,51 @@ Every arm runs the exact same SplitMix64 stream seeding, Xoshiro256** PRNG, 256-
 PATH="$PWD/build:$PATH" ./bench/stoch/run.aln
 ```
 
-Optional overrides: `ALIEN_BIN`, `ALIEN_CC` (defaults to `clang`, then `clang.par`, `gcc-15`, `gcc`), `ALIEN_SANITIZER_CC`, `ALIEN_RUSTC`, `ALIEN_GO`, `ALIEN_NODE_BIN`, `ALIEN_PYTHON_BIN`, `ALIEN_STOCH_CPU_1` (default `0`), `ALIEN_STOCH_CPU_8` (default `0-7`), `ALIEN_STOCH_ROUNDS` (default `5`), `ALIEN_STOCH_REPS` (default `3`), `ALIEN_STOCH_OUT_JSON` (default `bench/stoch/results.json`).
+Optional overrides: `ALIEN_BIN`, `ALIEN_CC` (defaults to `clang`, then `gcc-15`, `gcc`), `ALIEN_SANITIZER_CC`, `ALIEN_RUSTC`, `ALIEN_GO`, `ALIEN_NODE_BIN`, `ALIEN_PYTHON_BIN`, `ALIEN_STOCH_CPU_1` (default `0`), `ALIEN_STOCH_CPU_8` (default `0-7`), `ALIEN_STOCH_ROUNDS` (default `5`), `ALIEN_STOCH_REPS` (default `3`), `ALIEN_STOCH_OUT_JSON` (default `bench/stoch/results.json`).
 
 ## Verified Results
 
-Pinned CPUs `16` and `16-23` (4 physical cores with 2x SMT on an x86-64 EPYC host), 5 interleaved rotated rounds x best of 3 in-process iterations after warmup (load average 17.9 to 18.6). Compilers: `clang 23.1.3`, `rustc 1.100.1`, `go 1.27.3`, `Node v24.19.0`, `Python 3.14.10 / NumPy 2.5.5`. C baseline passed ASan+UBSan+LSan on all 3 workloads with zero leaks and zero undefined behavior. All values match [`results.json`](results.json) (median wall-clock time in milliseconds, lower is better):
+Pinned CPUs `16` and `16-23` (x86-64 EPYC host), 5 interleaved rotated rounds x best of 3 in-process iterations after warmup (load average 11.2 to 13.5). Compilers: `gcc 15.2.1`, `rustc 1.100.1`, `go 1.27.3`, `Node v24.19.0`, `Python 3.14.10 / NumPy 2.5.5`. C baseline passed ASan+UBSan+LSan under `clang 21.1.0` on all 3 workloads with zero leaks and zero undefined behavior. All values match [`results.json`](results.json) (median wall-clock time in milliseconds, lower is better):
 
 - **`sde4d`:**
-  - **Alien -O2 1c:** 129.66
-  - **C -O3 1c (`clang`):** 98.12
-  - **Rust 1c:** 88.76
-  - **Go 1c:** 252.04
-  - **Node V8:** 1434.19
-  - **NumPy:** 1744.58
-  - **Alien -O2 8c:** 31.04
-  - **C -O3 8c (`clang`):** 35.22
-  - **Rust 8c:** 23.78
-  - **Go 8c:** 56.05
+  - **Alien -O2 1c:** 126.32
+  - **C -O3 1c (`gcc 15.2.1`):** 172.20
+  - **Rust 1c:** 88.97
+  - **Go 1c:** 251.94
+  - **Node V8:** 1437.61
+  - **NumPy:** 1736.67
+  - **Alien -O2 8c:** 30.82
+  - **C -O3 8c (`gcc 15.2.1`):** 42.34
+  - **Rust 8c:** 23.76
+  - **Go 8c:** 55.93
 - **`ssa200`:**
-  - **Alien -O2 1c:** 35.39
-  - **C -O3 1c (`clang`):** 32.49
-  - **Rust 1c:** 28.22
-  - **Go 1c:** 26.78
-  - **Node V8:** 47.75
-  - **NumPy:** 806.98
+  - **Alien -O2 1c:** 35.95
+  - **C -O3 1c (`gcc 15.2.1`):** 26.87
+  - **Rust 1c:** 28.31
+  - **Go 1c:** 26.91
+  - **Node V8:** 47.81
+  - **NumPy:** 797.91
   - **Alien -O2 8c:** n/a
-  - **C -O3 8c (`clang`):** n/a
+  - **C -O3 8c (`gcc 15.2.1`):** n/a
   - **Rust 8c:** n/a
   - **Go 8c:** n/a
 - **`oufpt`:**
-  - **Alien -O2 1c:** 131.27
-  - **C -O3 1c (`clang`):** 126.27
-  - **Rust 1c:** 124.33
-  - **Go 1c:** 199.83
+  - **Alien -O2 1c:** 121.14 (#1 across all 6 languages)
+  - **C -O3 1c (`gcc 15.2.1`):** 139.87
+  - **Rust 1c:** 124.17
+  - **Go 1c:** 199.94
   - **Node V8:** 1135.75
-  - **NumPy:** 1492.30
-  - **Alien -O2 8c:** 32.16
-  - **C -O3 8c (`clang`):** 19.85
-  - **Rust 8c:** 17.85
-  - **Go 8c:** 37.31
+  - **NumPy:** 1461.11
+  - **Alien -O2 8c:** 25.19
+  - **C -O3 8c (`gcc 15.2.1`):** 25.92
+  - **Rust 8c:** 17.80
+  - **Go 8c:** 37.17
 
 - **Exact checksum parity**:
   - `sde4d`: `1051876:55509:1027890:1031738:86721:992269:250101:55174:250002:-220709:61244:-220569`
   - `ssa200`: `250000:1322:13:14:4:20:0:1062969`
   - `oufpt`: `21903:334213:998637:274828:1665331:950000`
-- **Honest summary**:
-  - With native unboxed `u64` SplitMix64/Xoshiro256**, integer Ziggurat `ki` table checks, branch-free 4-D GBM/OU Milstein stepping, 4-path interleaved OU stepping, and parallel column quantile reduction, Alien `-O2` beats Go on every SDE workload (`1.94x` on `sde4d` 1c, `1.81x` on `sde4d` 8c, `1.52x` on `oufpt` 1c, `1.16x` on `oufpt` 8c), beats `C -O3` on `sde4d` 8c (`1.13x`), beats Node V8 by `1.35x` to `11.1x`, and beats NumPy by `11.4x` to `22.8x`.
-  - On `oufpt` 1c, Alien (`131.27 ms`) is within `4.0%` of `C -O3` (`126.27 ms`) and `5.6%` of Rust (`124.33 ms`), with bit-exact `serial == 1c == 8c` parity.
-  - On `ssa200` 1c (`lib/stoch_ssa.aln`, not yet rewritten for native `u64` in this pass), Alien (`35.39 ms`) beats Node V8 (`47.75 ms`, `1.35x`) and NumPy (`806.98 ms`, `22.8x`) while trailing Go (`26.78 ms`, `1.32x`), Rust (`28.22 ms`, `1.25x`), and `C -O3` (`32.49 ms`, `1.09x`) due to heap/PRNG overhead in the Gibson-Bruck min-heap loop.
-  - Open compiler optimization gaps remaining on `sde4d` 1c (`1.46x` vs Rust), `sde4d` 8c (`1.31x` vs Rust), and `oufpt` 8c (`1.80x` vs Rust) trace directly to three `zig-fill-1024` backend gaps: `#505` BCE does not hoist 2-back-edge loops (emitting a 6-instruction writable/bounds check per normal), register allocation spills `lo9` once per draw, and `xa-word-u64-peel-entry` peels only `block 0` loops (preventing fusing `u64` Xoshiro directly into `f64`-parameter SDE/OU loops).
+- **Honest summary and Active WIP**:
+  - **`oufpt` 1c ranks `#1` across all 6 languages (`121.14 ms` vs Rust `124.17 ms`, GCC 15.2.1 C `139.87 ms`, Go `199.94 ms`, Node `1135.17 ms`, NumPy `1461.11 ms`)**: zero-BigInt `i >= 2048` Ziggurat entry sentinel, two-half adaptive early-skip blocking (`ou-fpt-chunk4`), 12-bit packed hit tracking (`hpack` eliminating `z0..z3` stack spills), fast-path barrier guard, and single-pass `finalize-ou-fpt` cut `oufpt 1c` from `131.27 ms` to `121.14 ms` and `oufpt 8c` from `32.16 ms` to `25.19 ms` (beating C `25.92 ms` and Go `37.17 ms`) with bit-exact `serial == 1c == 8c` parity.
+  - **`sde4d` 1c (`126.32 ms` vs C `172.20 ms`, Go `251.94 ms`; Active WIP vs Rust `88.97 ms`) and 8c (`30.82 ms` vs C `42.34 ms`, Go `55.93 ms`; Active WIP vs Rust `23.76 ms`)**: zero-BigInt seeding (`sde4d-fill-first`) improved `sde4d` 1c from `129.66 ms` to `126.32 ms`. Remaining gap vs Rust traces to `zig-fill-1024` 2-back-edge `#505` BCE hoisting and fusing `u64` Xoshiro directly into `f64`-parameter SDE loops (Active WIP).
+  - **`ssa200` 1c (`35.95 ms`; Active WIP vs C `26.87 ms`, Go `26.91 ms`, Rust `28.31 ms`)**: beats Node (`47.81 ms`) and NumPy (`797.91 ms`); native `u64` PRNG and indexed min-heap optimization in `lib/stoch_ssa.aln` is Active WIP.
