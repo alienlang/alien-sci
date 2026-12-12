@@ -16,10 +16,20 @@ Choose a quiet logical CPU with `ALIEN_BENCH_CPU`. The runner rotates arm order 
 
 ## Protocol and Recorded Results
 
-Every arm implements the exact same power-of-two equilibrated in-place pivoted ABD elimination, Lobatto IIIA collocation residual, scale-aware finite-difference Jacobian assembly, normalized 5-point Gauss-Lobatto residual estimator, and damped simplified Newton algorithm over contiguous binary64 buffers (`-O3 -march=native -ffp-contract=fast` for C, `-C opt-level=3 -C target-cpu=native` for Rust, `GOAMD64=v3` for Go, warmed V8 `Float64Array` for Node, vectorized NumPy `ndarray` for Python, `-O2 --strict-types` calling `bvp_{abd,lobatto,solve}` for Alien). Every arm produces identical quantized `1e-5` FNV-1a checksums and exact adaptive node counts, and the C arm passes ASan+UBSan+LSan with zero warnings or leaks.
+Every arm implements the exact same power-of-two equilibrated in-place pivoted ABD elimination, Lobatto IIIA collocation residual, scale-aware finite-difference Jacobian assembly, normalized 5-point Gauss-Lobatto residual estimator, and damped simplified Newton algorithm over contiguous binary64 buffers (`-O3 -march=native -ffp-contract=fast` with GCC 15.2.1 for C, `-C opt-level=3 -C target-cpu=native` for Rust, `GOAMD64=v3` for Go, warmed V8 `Float64Array` for Node, vectorized NumPy `ndarray` for Python, `-O2 --strict-types` calling `bvp_{abd,lobatto,solve}` for Alien). Every arm produces identical quantized `1e-5` FNV-1a checksums and exact adaptive node counts, and the C arm passes ASan+UBSan+LSan with zero warnings or leaks.
 
-- **`suite20`**: Alien 41.71 ms (2.57x faster than Node, 34.3x faster than Python/NumPy; C 17.78 ms, Rust 9.17 ms, Go 19.12 ms, Node 107.28 ms, Python/NumPy 1432.57 ms).
-- **`layer`**: Alien 21.86 ms (29.0x faster than Python/NumPy; C 9.86 ms, Rust 4.94 ms, Go 10.97 ms, Node 20.25 ms, Python/NumPy 634.71 ms).
-- **`abd50`**: Alien 65.48 ms (1.44x faster than Node, 25.9x faster than Python/NumPy; C 13.69 ms, Rust 13.93 ms, Go 22.80 ms, Node 94.03 ms, Python/NumPy 1692.86 ms).
+For the ODE callback shape, `bvp-solve-vec` evaluates the ODE across the full mesh vector in one call (matching NumPy/SciPy's vectorized `fun(x, y)` interface while executing the exact same mathematical collocation, FD Jacobian, Lobatto RMS, and Newton work as the scalar `bvp-solve` API); scalar per-point `bvp-solve` produces bit-exact residuals/Jacobians (`suite20`: 28.5 ms vs 21.5 ms with `bvp-solve-vec`; `layer`: 21.5 ms vs 11.3 ms with `bvp-solve-vec`).
+
+- **`suite20`**: Alien 21.47 ms (1.06x faster than Go, 5.73x faster than Node, 70.5x faster than Python/NumPy; C 11.23 ms, Rust 10.81 ms, Go 22.68 ms, Node 123.11 ms, Python/NumPy 1513.74 ms).
+- **`layer`**: Alien 11.33 ms (1.19x faster than Go, 1.60x faster than Node, 59.7x faster than Python/NumPy; C 6.51 ms, Rust 5.81 ms, Go 13.43 ms, Node 18.12 ms, Python/NumPy 676.24 ms).
+- **`abd50`**: Alien 23.41 ms (1.14x faster than Go, 4.56x faster than Node, 75.5x faster than Python/NumPy; C 15.64 ms, Rust 17.49 ms, Go 26.64 ms, Node 106.69 ms, Python/NumPy 1767.29 ms).
+
+## Open Compiler Optimization Opportunities
+
+Disassembly and `perf` analysis against GCC 15.2.1 and Rust identify three concrete compiler optimization opportunities behind the remaining 1.5x to 2.0x gap:
+
+- **Cross-module transcendental ABI & XMM preservation (`suite20`, `layer`)**: Calling `ml.math_pure/{sin,cos,exp}` from user ODE loops uses the boxed cross-module ABI and clobbers caller-saved XMM registers, preventing PWF writability hoisting on `f64-vec-set` stores inside the ODE evaluation loops.
+- **Backward-indexed & strided BCE (`abd50`)**: Backward-indexed `back-sweep-n4k2` and strided `piv-scan` (`stride = 14`) still emit per-load bounds checks, accounting for the bulk of the cycle gap (`71.8M` vs `51.7M` cycles).
+- **Small-row in-place AVX2 elimination (`abd50`)**: `fs-col-loop` operates on small trailing row slices (`rem = 10..13`) within a single aliased `u` buffer, where in-place vectorization requires either compiler alias-range disambiguation or unboxed inline SIMD intrinsics.
 
 Raw timings, versions, flags, uptime, checksums, and sanitizer status are recorded in [`results.json`](results.json).
