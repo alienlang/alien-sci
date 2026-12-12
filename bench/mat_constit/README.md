@@ -21,3 +21,11 @@ The runner pins one logical CPU, sets single-thread library environment variable
 - Node: warmed with 500 kernel invocations per workload plus three full-size passes, using `Float64Array`, `Math.imul`, and `performance.now()` (zero `BigInt`).
 - Python/NumPy: vectorized across Gauss points and branches using the actual interpreter executable (`sys.executable`) rather than a launch wrapper.
 - Clang C11 separately verifies the C baseline under `-Wall -Wextra -Werror -fsanitize=address,undefined,leak -fno-sanitize-recover=all`.
+
+## Open Compiler Optimization Opportunities
+
+On the current compiler (`build/alien -O2`), Prony linear viscoelasticity ranks `#1` across all six arms (beating C, Rust, Go, Node, and Python/NumPy), while Ogden hyperelasticity (`~4.83 ms` vs C `3.37 ms` / Rust `4.07 ms`) and J2 plasticity (`~3.81 ms` vs C `2.19 ms` / Rust `2.44 ms`) retain clear compiler-level headroom verified in `--emit-air-l`:
+
+- **Multi-buffer PTW (`> 2` proven-writable `!f64-vec` parameters):** `xa-air-ptw-pick-params` currently specializes at most two mutable packed vectors per `__pwf` twin. Both `mat-hyper-eval-batch` (4 output arrays + workspace) and `mat-j2-history` (5 output arrays + workspace) must therefore pack intermediate per-point/per-step state into a scratch buffer and unpack in secondary passes, whereas C/Rust write directly to all output arrays in one pass.
+- **Hardware FMA (`vfmadd231sd`/`vfmadd231pd`) and 256-bit AVX2 fixed-size micro-kernel vectorization:** GCC 15.2.1 (`-O3 -march=native -ffp-contract=fast`) emits FMA across the 3x3 Jacobi eigensolver, Ogden spectral sums, and J2 return-mapping inner math, and vectorizes 6x6 tangent writes via 256-bit `vmovupd ymm` instead of 36 scalar `movsd` stores with variable-offset bounds checks.
+
