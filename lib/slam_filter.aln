@@ -6,12 +6,15 @@
           slamlimits-max-particles slamlimits-max-poses slamlimits-max-edges slamlimits-max-steps limits?
           EkfState make-ekfstate ekfstate-mean ekfstate-cov
           UkfState make-ukfstate ukfstate-mean ukfstate-cov
-          MerweParams make-merweparams ObserveFn ParticleMove ParticleLogLike
+          MerweParams make-merweparams ObserveFn BatchObserveFn ParticleMove ParticleLogLike
+          ParticleBatchMove ParticleBatchLogLike
           Innovation innovation-residual innovation-cov innovation-mahalanobis2 innovation-log-likelihood
           EkfUpdate ekfupdate-state ekfupdate-innovation UkfUpdate ukfupdate-state ukfupdate-innovation
           RtsLink make-rtslink rts-smooth ekf-predict ekf-update ukf-predict ukf-update
+          ukf-predict-batch ukf-update-batch ukf-step-batch
           PfState make-pfstate pfstate-particles pfstate-dim pfstate-weights pfstate-seed
-          PfStats pfstats-mean pfstats-cov pfstats-ess pf-step pf-ess pf-stats pf-resample-systematic
+          PfStats pfstats-mean pfstats-cov pfstats-ess pf-step pf-step-batch pf-bootstrap-step-batch
+          pf-ess pf-stats pf-resample-systematic
           finite? lanes-finite? wrap-angle spd3?)
 
   ;; Bounds individual buffers and externally controlled dimensions before any allocation.
@@ -28,6 +31,15 @@
 
   ;; Models a nonlinear state transition or observation, with size checked after each call.
   (type ObserveFn (fn (f64-vec) f64-vec))
+
+  ;; Models a batch nonlinear transition/observation over `rows` packed sigma points of dimension `in-d`.
+  (type BatchObserveFn (fn (f64-vec i64 i64) f64-vec))
+
+  ;; Models a batch particle transition over packed particles, `n` LCG uniforms in [0, 1), and dimension `d`.
+  (type ParticleBatchMove (fn (f64-vec f64-vec i64) f64-vec))
+
+  ;; Models a batch particle log-likelihood over packed particles and dimension `d`, returning `n` log weights.
+  (type ParticleBatchLogLike (fn (f64-vec i64) f64-vec))
 
   ;; Carries the innovation and its Gaussian log density (natural logarithm).
   (struct Innovation (residual f64-vec) (cov f64-vec) (mahalanobis2 f64) (log-likelihood f64))
@@ -121,8 +133,8 @@
                  8642167077490899607 4362409866909812206 8642214679217587520 13586858401655940077 8642262539416944148
                  4357102052301720989 8642310659492450520 4346824392926350473 8642359040855208433))
 
-  ;; Inline zero-boxing e^x for |x| < 88.0 using a hoisted table and literal constants (bit-identical to ml.math_pure/exp).
-  (defmacro sf-exp-win-m (tab x)
+  ;; Inline zero-boxing e^x for x in (-708.0, 0.0] using exact power-of-two scaling (bit-identical to ml.math_pure/exp).
+  (defmacro sf-exp-neg-m (tab x)
     `(let* ((ks# (f64+ (f64* ,x 184.6649652337873) 6755399441055744.0))
             (kd# (f64- ks# 6755399441055744.0))
             (k0# (f64->int kd#))
@@ -134,8 +146,14 @@
             (r2# (f64* r# r#))
             (tmp# (f64+ (f64+ (f64+ (bytes-f64-at ,tab j#) r#)
                               (f64* r2# (f64+ 0.4999999999999665 (f64* r# 0.16666666666665855))))
-                        (f64* (f64* r2# r2#) (f64+ 0.04166668112763277 (f64* r# 0.008333335903143963))))))
-       (f64* (f64+ sc# (f64* sc# tmp#)) (bits->f64 (fxshl (fx+ top# 128) 52)))))
+                        (f64* (f64* r2# r2#) (f64+ 0.04166668112763277 (f64* r# 0.008333335903143963)))))
+            (base# (f64+ sc# (f64* sc# tmp#))))
+       (cond
+         ((fx>= top# -127) (f64* base# (bits->f64 (fxshl (fx+ top# 128) 52))))
+         ((fx>= top# -381) (f64* (f64* base# (bits->f64 (fxshl (fx+ top# 382) 52))) 3.454467422037778e-77))
+         ((fx>= top# -635) (f64* (f64* base# (bits->f64 (fxshl (fx+ top# 636) 52))) 1.1933345170032844e-153))
+         ((fx>= top# -889) (f64* (f64* base# (bits->f64 (fxshl (fx+ top# 890) 52))) 4.122335224237164e-230))
+         (t (f64* (f64* base# (bits->f64 (fxshl (fx+ top# 1144) 52))) 1.4240472855131484e-306)))))
 
   ;; Checks range only after excluding wide integers.
   (def- cap? ((x int) (hi i64)) -> bool (and (fixnump x) (fx> x 0) (fx<= x hi)))
@@ -266,20 +284,26 @@
                     (f64+ acc1 (f64* ak (f64-vec-ref b (fx+ bk n))))))))
 
   ;; Fused 6-param single-leaf Cholesky into lower triangle of owned workspace l (bitpacked ij enables pwf writable hoisting).
-  (def- factor-into ((a f64-vec) (l !f64-vec) (n i64) (ij i64) (k i64) (sum f64)) -> !f64-vec
+  ;; Zero-alloc fused small-n Cholesky loop (signals failure by writing -1.0 into l[0], enabling __pwf hoisting).
+  (def- factor-into-loop ((a f64-vec) (l !f64-vec) (n i64) (ij i64) (k i64) (sum f64)) -> !f64-vec
     (let ((i (fxshr ij 20)) (j (fxand ij 1048575)))
       (cond
         ((fx>= i n) l)
-        ((fx> j i) (factor-into a l n (fxshl (fx+ i 1) 20) 0 0.0))
+        ((fx> j i) (factor-into-loop a l n (fxshl (fx+ i 1) 20) 0 0.0))
         ((fx< k j)
          (let ((ns (f64+ sum (f64* (f64-vec-ref l (fx+ (fx* i n) k)) (f64-vec-ref l (fx+ (fx* j n) k))))))
-           (factor-into a l n ij (fx+ k 1) ns)))
+           (factor-into-loop a l n ij (fx+ k 1) ns)))
         (t (let* ((off (fx+ (fx* i n) j))
                   (x (f64- (f64-vec-ref a off) sum))
                   (z (if (fx= i j) (f64sqrt x) (f64/ x (f64-vec-ref l (fx+ (fx* j n) j))))))
              (if (and (finite-m z) (or (fx> i j) (f64> z 0.0)))
-               (factor-into a (f64-vec-set l off z) n (fx+ ij 1) 0 0.0)
-               (f64-vec-make 0 0.0)))))))
+               (factor-into-loop a (f64-vec-set l off z) n (fx+ ij 1) 0 0.0)
+               (f64-vec-set l 0 -1.0)))))))
+
+  ;; Wrapper for small-n Cholesky converting the l[0] <= 0 sentinel into an empty buffer.
+  (def- factor-into ((a f64-vec) (l !f64-vec) (n i64) (ij i64) (k i64) (sum f64)) -> !f64-vec
+    (let (((r !f64-vec) (factor-into-loop a l n ij k sum)))
+      (if (and (fx> n 0) (not (f64> (f64-vec-ref r 0) 0.0))) (f64-vec-make 0 0.0) r)))
 
   ;; Inner Cholesky row dot product over k in [0..j) with tight 5-GPR loop and zero spills.
   (def- chol-dot ((l &f64-vec) (ri i64) (rj i64) (k i64) (j i64) (sum f64)) -> f64
@@ -798,30 +822,52 @@
         (outer-self xp n bi bj (fx+ k 1) cnt w
                     (f64+ sum (f64* w (f64* (f64-vec-ref xp (fx+ bi kn)) (f64-vec-ref xp (fx+ bj kn)))))))))
 
-  ;; Builds cross moment directly into owned workspace out (len >= nx*ny) using BCE-optimized outer-flat.
+  ;; Zero-call fused cross-moment accumulation into owned workspace out (triggers __pwf hoisting).
+  (def- moment-into-loop ((xp &f64-vec) (yp &f64-vec) (nx i64) (ny i64) (cnt i64) (wc f64) (wo f64)
+                          (i i64) (ri i64) (j i64) (k i64) (acc f64) (out !f64-vec)) -> !f64-vec
+    (cond
+      ((fx>= i nx) out)
+      ((fx< k 0)
+       (moment-into-loop xp yp nx ny cnt wc wo i ri j 0
+         (f64* wc (f64* (f64-vec-ref xp i) (f64-vec-ref yp j))) out))
+      ((fx< k cnt)
+       (let ((k1 (fx+ k 1)))
+         (moment-into-loop xp yp nx ny cnt wc wo i ri j k1
+           (f64+ acc (f64* wo (f64* (f64-vec-ref xp (fx+ i (fx* k1 nx))) (f64-vec-ref yp (fx+ j (fx* k1 ny)))))) out)))
+      (t (let* ((nj (fx+ j 1)) (wrap (fx>= nj ny)))
+           (moment-into-loop xp yp nx ny cnt wc wo (if wrap (fx+ i 1) i) (if wrap (fx+ ri ny) ri)
+             (if wrap 0 nj) -1 0.0 (f64-vec-set out (fx+ ri j) acc))))))
+
+  ;; Builds cross moment directly into owned workspace out (len >= nx*ny) with hoisted writability.
   (def- moment-into ((xp &f64-vec) (yp &f64-vec) (nx i64) (ny i64) (cnt i64) (wc f64) (wo f64)
                      (i i64) (ri i64) (j i64) (out !f64-vec)) -> !f64-vec
-    (if (fx>= i nx) out
-      (let* ((base (f64* wc (f64* (f64-vec-ref xp i) (f64-vec-ref yp j))))
-             (z (outer-flat xp yp nx ny (fx+ nx i) (fx+ ny j) 0 cnt wo base))
-             (nj (fx+ j 1)) (wrap (fx>= nj ny)))
-        (moment-into xp yp nx ny cnt wc wo (if wrap (fx+ i 1) i) (if wrap (fx+ ri ny) ri)
-                     (if wrap 0 nj) (f64-vec-set out (fx+ ri j) z)))))
+    (moment-into-loop xp yp nx ny cnt wc wo i ri j -1 0.0 out))
 
-  ;; Fuses symmetric self-moment + Q covariance reconstruction in half the outer products using BCE-optimized outer-self.
+  ;; Zero-call fused symmetric self-moment + Q covariance reconstruction (triggers __pwf hoisting).
+  (def- sym-moment-loop ((xp &f64-vec) (q f64-vec) (n i64) (cnt i64) (wc f64) (wo f64)
+                         (i i64) (ri i64) (j i64) (k i64) (acc f64) (out !f64-vec)) -> f64-vec
+    (cond
+      ((fx>= i n) out)
+      ((fx< k 0)
+       (sym-moment-loop xp q n cnt wc wo i ri j 0
+         (f64* wc (f64* (f64-vec-ref xp i) (f64-vec-ref xp j))) out))
+      ((fx< k cnt)
+       (let* ((k1 (fx+ k 1)) (kn (fx* k1 n)))
+         (sym-moment-loop xp q n cnt wc wo i ri j k1
+           (f64+ acc (f64* wo (f64* (f64-vec-ref xp (fx+ i kn)) (f64-vec-ref xp (fx+ j kn))))) out)))
+      (t (let* ((idx (fx+ ri j)) (rev (fx+ (fx* j n) i))
+                (x (f64+ acc (f64-vec-ref q idx))) (y (f64+ acc (f64-vec-ref q rev)))
+                (z (if (f64= x y) x (f64+ (f64* 0.5 x) (f64* 0.5 y))))
+                ((o1 !f64-vec) (f64-vec-set out idx z))
+                ((o2 !f64-vec) (if (fx= i j) o1 (f64-vec-set o1 rev z)))
+                (done-row (fx>= j i)))
+           (sym-moment-loop xp q n cnt wc wo (if done-row (fx+ i 1) i) (if done-row (fx+ ri n) ri)
+             (if done-row 0 (fx+ j 1)) -1 0.0 o2)))))
+
+  ;; Fuses symmetric self-moment + Q covariance reconstruction in half the outer products with hoisted writability.
   (def- sym-moment-into ((xp &f64-vec) (q f64-vec) (n i64) (cnt i64) (wc f64) (wo f64)
                          (i i64) (ri i64) (j i64) (out !f64-vec)) -> f64-vec
-    (if (fx>= i n) out
-      (let* ((base (f64* wc (f64* (f64-vec-ref xp i) (f64-vec-ref xp j))))
-             (mij (outer-self xp n (fx+ n i) (fx+ n j) 0 cnt wo base))
-             (k (fx+ ri j)) (p (fx+ (fx* j n) i))
-             (x (f64+ mij (f64-vec-ref q k))) (y (f64+ mij (f64-vec-ref q p)))
-             (z (if (f64= x y) x (f64+ (f64* 0.5 x) (f64* 0.5 y))))
-             ((o1 !f64-vec) (f64-vec-set out k z))
-             ((o2 !f64-vec) (if (fx= i j) o1 (f64-vec-set o1 p z)))
-             (done-row (fx>= j i)))
-        (sym-moment-into xp q n cnt wc wo (if done-row (fx+ i 1) i) (if done-row (fx+ ri n) ri)
-                         (if done-row 0 (fx+ j 1)) o2))))
+    (sym-moment-loop xp q n cnt wc wo i ri j -1 0.0 out))
 
   ;; Predicts under an additive process model, transforming and centering sigma points in place and reusing L for SPD check.
   (def ukf-predict ((o SlamLimits) (u UkfState) (p MerweParams) (f ObserveFn) (q f64-vec) (angle int)) -> (r/Result UkfState str)
@@ -924,6 +970,111 @@
                             ((fx= yl 1) (r/Err "slam: invalid transformed sigma point"))
                             (t (ukf-correct u l spts ypts off wc z noise state-angle obs-angle)))))))))))))
 
+  ;; Copies an immutable packed buffer into a fresh affine buffer for in-place centering.
+  (def- copy-flat ((src f64-vec) (i i64) (n i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= i n) out (copy-flat src (fx+ i 1) n (f64-vec-set out i (f64-vec-ref src i)))))
+
+  ;; Centers immutable packed Euclidean sigma rows directly into a fresh affine buffer in one pass (__pwf).
+  (def- center-copy-euclid ((src f64-vec) (avg f64-vec) (d i64) (i i64) (pos i64) (end i64) (out !f64-vec)) -> !f64-vec
+    (cond
+      ((fx>= i d) out)
+      ((fx>= pos end) (center-copy-euclid src avg d (fx+ i 1) (fx+ i 1) end out))
+      (t (center-copy-euclid src avg d i (fx+ pos d) end
+           (f64-vec-set out pos (f64- (f64-vec-ref src pos) (f64-vec-ref avg i)))))))
+
+  ;; Centers an immutable sigma slab directly into a fresh affine buffer (one pass for Euclidean, copy+wrap for angle).
+  (def- center-copy-own ((src f64-vec) (avg f64-vec) (d i64) (angle i64) (end i64)) -> !f64-vec
+    (if (fx< angle 0)
+      (center-copy-euclid src avg d 0 0 end (f64-vec-make end 0.0))
+      (center-rows-angle (copy-flat src 0 end (f64-vec-make end 0.0)) avg d angle 0 end)))
+
+  ;; Batch UKF prediction transforming all 2n+1 sigma points in one packed callback with zero per-point allocations.
+  (def ukf-predict-batch ((o SlamLimits) (u UkfState) (p MerweParams) (f BatchObserveFn)
+                          (q f64-vec) (angle int)) -> (r/Result UkfState str)
+    (let* ((x (ukfstate-mean u)) (n (f64-vec-len x)))
+      (if (not (and (limits? o) (sigma-space? o n n) (angle? angle n) (spd-ok? q n)))
+        (r/Err "slam: invalid UKF process noise, dimension, angle or limits")
+        (let* ((c0 (merwe-spread p n)) (off (f64/ 0.5 c0))
+               (wc (f64+ (f64- 1.0 (f64/ (f64 n) c0))
+                         (f64+ (f64- 1.0 (f64* (merweparams-alpha p) (merweparams-alpha p))) (merweparams-beta p)))))
+          (if (not (and (lanes-finite? x) (finite-m off) (finite-m wc)))
+            (r/Err "slam: invalid UKF state or spread")
+            (let (((l !f64-vec) (chol-own (ukfstate-cov u) n)))
+              (if (fx= (f64-vec-len l) 0) (r/Err "slam: invalid UKF covariance")
+                (let* ((ang (narrow angle))
+                       ((spts !f64-vec) (build-sigmas x l n c0 ang)))
+                  (if (fx= (f64-vec-len spts) 0) (r/Err "slam: non-finite sigma point")
+                    (let* ((cnt (fx* 2 n)) (rows (fx+ cnt 1)) (total (fx* rows n))
+                           (tpts-im (f spts rows n)))
+                      (if (not (and (fx= (f64-vec-len tpts-im) total) (lanes-finite? tpts-im)))
+                        (r/Err "slam: invalid transformed sigma point")
+                        (let* ((y (sigma-mean-pts tpts-im off ang 0 n total (f64-vec-make n 0.0)))
+                               ((dpts !f64-vec) (center-copy-own tpts-im y n ang total))
+                               (c (sym-moment-into dpts q n cnt wc off 0 0 0 (f64-vec-make (fx* n n) 0.0))))
+                          (if (gaussian-sym-ws? y c n l) (r/Ok (make-ukfstate y c))
+                            (r/Err "slam: invalid UKF prediction"))))))))))))))
+
+  ;; Batch UKF observation update transforming all 2n+1 sigma points in one packed callback with zero per-point allocations.
+  (def ukf-update-batch ((o SlamLimits) (u UkfState) (p MerweParams) (h BatchObserveFn) (z f64-vec) (noise f64-vec)
+                         (state-angle int) (obs-angle int)) -> (r/Result UkfUpdate str)
+    (let* ((x (ukfstate-mean u)) (n (f64-vec-len x)) (d (f64-vec-len z)))
+      (if (not (and (limits? o) (sigma-space? o n d) (angle? state-angle n) (angle? obs-angle d)
+                    (lanes-finite? z) (spd-ok? noise d))) (r/Err "slam: invalid UKF observation, noise or limits")
+        (let* ((c0 (merwe-spread p n)) (off (f64/ 0.5 c0))
+               (wc (f64+ (f64- 1.0 (f64/ (f64 n) c0))
+                         (f64+ (f64- 1.0 (f64* (merweparams-alpha p) (merweparams-alpha p))) (merweparams-beta p)))))
+          (if (not (and (lanes-finite? x) (finite-m off) (finite-m wc)))
+            (r/Err "slam: invalid UKF state or spread")
+            (let (((l !f64-vec) (chol-own (ukfstate-cov u) n)))
+              (if (fx= (f64-vec-len l) 0) (r/Err "slam: invalid UKF covariance")
+                (let* ((angx (narrow state-angle))
+                       (spts (build-sigmas x l n c0 angx)))
+                  (if (fx= (f64-vec-len spts) 0) (r/Err "slam: non-finite sigma point")
+                    (let* ((rows (fx+ (fx* 2 n) 1)) (ytot (fx* rows d))
+                           (yraw (h spts rows n)))
+                      (if (not (and (fx= (f64-vec-len yraw) ytot) (lanes-finite? yraw)))
+                        (r/Err "slam: invalid transformed sigma point")
+                        (let* (((spts2 !f64-vec) (copy-flat spts 0 (fx* rows n) (f64-vec-make (fx* rows n) 0.0)))
+                               ((ypts !f64-vec) (copy-flat yraw 0 ytot (f64-vec-make ytot 0.0))))
+                          (ukf-correct u l spts2 ypts off wc z noise state-angle obs-angle)))))))))))))
+
+  ;; Combined batch UKF predict+update sharing the predicted covariance's Cholesky factor L across validation and update.
+  (def ukf-step-batch ((o SlamLimits) (u UkfState) (p MerweParams) (f BatchObserveFn) (q f64-vec)
+                       (h BatchObserveFn) (z f64-vec) (noise f64-vec)
+                       (state-angle int) (obs-angle int)) -> (r/Result UkfUpdate str)
+    (let* ((x (ukfstate-mean u)) (n (f64-vec-len x)) (d (f64-vec-len z)))
+      (if (not (and (limits? o) (sigma-space? o n n) (sigma-space? o n d)
+                    (angle? state-angle n) (angle? obs-angle d)
+                    (lanes-finite? z) (spd-ok? q n) (spd-ok? noise d)))
+        (r/Err "slam: invalid UKF step inputs, noise or limits")
+        (let* ((c0 (merwe-spread p n)) (off (f64/ 0.5 c0))
+               (wc (f64+ (f64- 1.0 (f64/ (f64 n) c0))
+                         (f64+ (f64- 1.0 (f64* (merweparams-alpha p) (merweparams-alpha p))) (merweparams-beta p)))))
+          (if (not (and (lanes-finite? x) (finite-m off) (finite-m wc)))
+            (r/Err "slam: invalid UKF state or spread")
+            (let (((l0 !f64-vec) (chol-own (ukfstate-cov u) n)))
+              (if (fx= (f64-vec-len l0) 0) (r/Err "slam: invalid UKF covariance")
+                (let* ((angx (narrow state-angle)) (cnt (fx* 2 n)) (rows (fx+ cnt 1)) (stot (fx* rows n))
+                       (s0 (build-sigmas x l0 n c0 angx)))
+                  (if (fx= (f64-vec-len s0) 0) (r/Err "slam: non-finite sigma point")
+                    (let ((tpts (f s0 rows n)))
+                      (if (not (and (fx= (f64-vec-len tpts) stot) (lanes-finite? tpts)))
+                        (r/Err "slam: invalid transformed sigma point")
+                        (let* ((y (sigma-mean-pts tpts off angx 0 n stot (f64-vec-make n 0.0)))
+                               ((dpts !f64-vec) (center-copy-own tpts y n angx stot))
+                               (c (sym-moment-into dpts q n cnt wc off 0 0 0 (f64-vec-make (fx* n n) 0.0)))
+                               ((l1 !f64-vec) (if (and (lanes-finite? y) (lanes-finite? c))
+                                                (factor-any c l0 n) (f64-vec-make 0 0.0))))
+                          (if (fx= (f64-vec-len l1) 0) (r/Err "slam: invalid UKF prediction")
+                            (let ((s1 (build-sigmas y l1 n c0 angx)))
+                              (if (fx= (f64-vec-len s1) 0) (r/Err "slam: non-finite sigma point")
+                                (let* ((ytot (fx* rows d)) (yraw (h s1 rows n)))
+                                  (if (not (and (fx= (f64-vec-len yraw) ytot) (lanes-finite? yraw)))
+                                    (r/Err "slam: invalid transformed sigma point")
+                                    (let* (((s1m !f64-vec) (copy-flat s1 0 stot (f64-vec-make stot 0.0)))
+                                           ((ym !f64-vec) (copy-flat yraw 0 ytot (f64-vec-make ytot 0.0))))
+                                      (ukf-correct (make-ukfstate y c) l1 s1m ym off wc z noise state-angle obs-angle)))))))))))))))))))
+
   ;; Checks the supplied packed layout and random seed before any allocation or callbacks.
   (def- pf-layout? ((o SlamLimits) (s PfState)) -> bool
     (let ((d (pfstate-dim s)) (n (f64-vec-len (pfstate-weights s))) (seed (pfstate-seed s)))
@@ -990,35 +1141,53 @@
     (if (fx>= i d) out
       (row-into x base (fx+ i 1) d (f64-vec-set out (fx+ base i) (f64-vec-ref x i)))))
 
-  ;; Zero-branch leaf exp(w[i] - maximum) in place when all lanes are proven inside (-88, 0] (hoisted writability + BCE).
+  ;; Zero-call leaf exp(w[i] - maximum) in place for all non-subnormal negative offsets (hoisted writability + BCE).
   (def- exp-win-fast ((w !f64-vec) (tab str) (maximum f64) (i i64) (n i64)) -> !f64-vec
     (if (fx>= i n) w
-      (let* ((dx (f64- (f64-vec-ref w i) maximum)) (p (sf-exp-win-m tab dx)))
+      (let* ((dx (f64- (f64-vec-ref w i) maximum))
+             (p (if (f64> dx -708.0) (sf-exp-neg-m tab dx) 0.0)))
         (exp-win-fast (f64-vec-set w i p) tab maximum (fx+ i 1) n))))
 
-  ;; Cold fallback for exp-norm-u-slow when v is non-finite or |v - maximum| >= 88.0 (keeps hot loop compact).
+  ;; Zero-call leaf exp(src[i] - maximum) into fresh out[i] (1 pass, zero copy, __pwf hoisted writability).
+  (def- exp-from-src-fast ((src f64-vec) (tab str) (maximum f64) (i i64) (n i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= i n) out
+      (let* ((dx (f64- (f64-vec-ref src i) maximum))
+             (p (if (f64> dx -708.0) (sf-exp-neg-m tab dx) 0.0)))
+        (exp-from-src-fast src tab maximum (fx+ i 1) n (f64-vec-set out i p)))))
+
+  ;; Checks whether any lane of src falls in the rare IEEE subnormal strip (-745.1332191019412, -708.0].
+  (def- has-subnormal-dx? ((src f64-vec) (mx f64) (i i64) (n i64)) -> bool
+    (if (fx>= i n) nil
+      (let ((dx (f64- (f64-vec-ref src i) mx)))
+        (if (and (not (f64> dx -708.0)) (f64> dx -745.1332191019412)) t
+          (has-subnormal-dx? src mx (fx+ i 1) n)))))
+
+  ;; Cold fallback for exp-norm-u-slow when v is non-finite or dx lies in the subnormal strip.
   (def- exp-norm-u-cold ((w !f64-vec) (tab str) (maximum f64) (i i64) (n i64) (emx f64) (total f64)) -> (r/Result f64-vec str)
     (let* ((v (f64-vec-ref w i))
            (p (if (finite-m v) (m/exp (f64- v maximum)) 0.0)))
       (if (or (not (finite-m p)) (f64< p 0.0)) (r/Err "slam: invalid or all-zero particle weights")
         (exp-norm-u-slow (f64-vec-set w i p) tab maximum (fx+ i 1) n (if (f64> p emx) p emx) (f64+ total p)))))
 
-  ;; General exponentiation and normalization using inline sf-exp-win-m for |dx| < 88 and cold fallback otherwise.
+  ;; General exponentiation and normalization using inline sf-exp-neg-m for dx > -708 and exact 0.0 for <= -745.133.
   (def- exp-norm-u-slow ((w !f64-vec) (tab str) (maximum f64) (i i64) (n i64) (emx f64) (total f64)) -> (r/Result f64-vec str)
     (if (fx>= i n)
       (cond ((not (f64> emx 0.0)) (r/Err "slam: invalid or all-zero particle weights"))
             ((f64= emx 1.0) (r/Ok (scale-inplace-off w 0 0 n total)))
             (t (norm-scale-u w emx 0 n 0.0)))
       (let ((dx (f64- (f64-vec-ref w i) maximum)))
-        (if (f64< (f64* dx dx) 7744.0)
-          (let ((p (sf-exp-win-m tab dx)))
-            (exp-norm-u-slow (f64-vec-set w i p) tab maximum (fx+ i 1) n (if (f64> p emx) p emx) (f64+ total p)))
-          (exp-norm-u-cold w tab maximum i n emx total)))))
+        (cond
+          ((and (f64> dx -708.0) (not (f64> dx 0.0)))
+           (let ((p (sf-exp-neg-m tab dx)))
+             (exp-norm-u-slow (f64-vec-set w i p) tab maximum (fx+ i 1) n (if (f64> p emx) p emx) (f64+ total p))))
+          ((not (f64> dx -745.1332191019412))
+           (exp-norm-u-slow (f64-vec-set w i 0.0) tab maximum (fx+ i 1) n emx total))
+          (t (exp-norm-u-cold w tab maximum i n emx total))))))
 
-  ;; Dispatches exponentiation to zero-branch exp-win-fast when all finite lanes lie in (maximum - 88, maximum].
+  ;; Dispatches exponentiation to zero-call exp-win-fast whenever no lane lands in the subnormal strip.
   (def- exp-norm-u ((w !f64-vec) (maximum f64) (minimum f64) (n i64)) -> (r/Result f64-vec str)
     (let ((tab (sf-exp-tab)))
-      (if (and (finite-m minimum) (f64< (f64- maximum minimum) 88.0))
+      (if (and (finite-m minimum) (f64< (f64- maximum minimum) 708.0))
         (let* (((w1 !f64-vec) (exp-win-fast w tab maximum 0 n))
                (total (sum-lanes w1 0 n 0.0)))
           (r/Ok (scale-inplace-off w1 0 0 n total)))
@@ -1111,6 +1280,135 @@
                      ((w2 !f64-vec) (if ok w1 (f64-vec-set w1 i post))))
                 (move-from src prior-w move ll d n (fx+ i 1) ns (if (f64> post mx) post mx)
                            (if (f64< post mn) post mn) unif (row-into p base 0 d x) w2))))))))
+
+  ;; Zero-alloc loop filling `out[0..n)` with exact 32-bit LCG uniforms in [0, 1) (triggers __pwf hoisting).
+  (def- fill-lcg-uniforms ((seed i64) (i i64) (n i64) (out !f64-vec)) -> f64-vec
+    (if (fx>= i n) out
+      (let ((ns (fxand (fx+ (fx* seed 1664525) 1013904223) 4294967295)))
+        (fill-lcg-uniforms ns (fx+ i 1) n (f64-vec-set out i (f64* (f64 ns) 2.3283064365386963e-10))))))
+
+  ;; Scans immutable log-likelihoods for validity (finite or -inf) and returns (ok, mx) unboxed.
+  (def- ll-max-check ((ll f64-vec) (i i64) (n i64) (mx f64)) -> (values bool f64)
+    (if (fx>= i n) (values t mx)
+      (let ((v (f64-vec-ref ll i)))
+        (if (not (or (finite-m v) (f64< v 0.0))) (values nil mx)
+          (ll-max-check ll (fx+ i 1) n (if (f64> v mx) v mx))))))
+
+  ;; Copies and validates batch log-likelihoods into an affine buffer while tracking [mn, mx] on prior support.
+  (def- scan-ll-batch ((ll f64-vec) (prior-w f64-vec) (unif bool) (i i64) (n i64)
+                       (mx f64) (mn f64) (out !f64-vec)) -> (r/Result f64-vec str)
+    (if (fx>= i n)
+      (if (not (finite-m mx)) (r/Err "slam: all particles impossible")
+        (finish-weights prior-w out n mx mn unif))
+      (let ((v (f64-vec-ref ll i)))
+        (if (not (or (finite-m v) (f64< v 0.0)))
+          (r/Err "slam: invalid particle log likelihood")
+          (let* ((ok (or unif (f64> (f64-vec-ref prior-w i) 0.0)))
+                 (post (if ok v (f64/ -1.0 0.0))))
+            (scan-ll-batch ll prior-w unif (fx+ i 1) n
+              (if (f64> post mx) post mx) (if (f64< post mn) post mn)
+              (f64-vec-set out i post)))))))
+
+  ;; Fused exp(src[i] - mx) + prefix-sum CDF in a single zero-call pass (__pwf); signals subnormal dx via cdf[0] = -1.0.
+  (def- exp-cdf-fast ((src f64-vec) (tab str) (maximum f64) (i i64) (n i64) (acc f64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= i n) out
+      (let ((dx (f64- (f64-vec-ref src i) maximum)))
+        (cond
+          ((f64> dx -708.0)
+           (let ((nacc (f64+ acc (sf-exp-neg-m tab dx))))
+             (exp-cdf-fast src tab maximum (fx+ i 1) n nacc (f64-vec-set out i nacc))))
+          ((not (f64> dx -745.1332191019412))
+           (exp-cdf-fast src tab maximum (fx+ i 1) n acc (f64-vec-set out i acc)))
+          (t (f64-vec-set out 0 -1.0))))))
+
+  ;; Locates the last index whose CDF strictly increased (guaranteed >= 0 when total > 0).
+  (def- last-cdf-jump ((cdf &f64-vec) (i i64) (tot f64)) -> i64
+    (if (or (fx<= i 0) (f64< (f64-vec-ref cdf (fx- i 1)) tot)) i
+      (last-cdf-jump cdf (fx- i 1) tot)))
+
+  ;; Shared uniform-prior 2D bootstrap reweight + systematic resample given validated transitioned particles and log weights.
+  (def- pf-bootstrap-finish-2d ((o SlamLimits) (nx f64-vec) (ll f64-vec) (pw f64-vec) (first f64) (n i64) (ns i64))
+    -> (r/Result PfState str)
+    (if (not (fx= (f64-vec-len ll) n))
+      (r/Err "slam: invalid particle log likelihood")
+      (bind (ok mx) (ll-max-check ll 0 n (f64/ -1.0 0.0))
+        (cond
+          ((not ok) (r/Err "slam: invalid particle log likelihood"))
+          ((not (finite-m mx)) (r/Err "slam: all particles impossible"))
+          (t (let (((cdf0 !f64-vec) (exp-cdf-fast ll (sf-exp-tab) mx 0 n 0.0 (f64-vec-make n 0.0))))
+               (if (f64< (f64-vec-ref cdf0 0) 0.0)
+                 (match (scan-ll-batch ll pw t 0 n (f64/ -1.0 0.0) (f64/ 1.0 0.0) cdf0)
+                   ((r/Err e) (r/Err e))
+                   ((r/Ok norm) (pf-resample-systematic o (make-pfstate nx 2 norm ns))))
+                 (let ((total (f64-vec-ref cdf0 (fx- n 1))))
+                   (if (not (and (finite-m total) (f64> total 0.0)))
+                     (r/Err "slam: invalid or all-zero particle weights")
+                     (let* ((last (last-cdf-jump cdf0 (fx- n 1) total))
+                            ((cdf !f64-vec) (f64-vec-set cdf0 last (f64/ 1.0 0.0)))
+                            (rseed (fxand (fx+ (fx* ns 1664525) 1013904223) 4294967295))
+                            (u (f64* (f64 rseed) 2.3283064365386963e-10))
+                            (fn (f64 n)) (step (f64/ total fn))
+                            (out (resample-2d nx cdf (f64-vec-make (f64-vec-len nx) 0.0) 0 0 n u step (f64* u step)))
+                            (nw (if (f64= first (f64/ 1.0 fn)) pw (fill-const cdf (f64/ 1.0 fn) 0 n))))
+                       (r/Ok (make-pfstate out 2 nw rseed))))))))))))
+
+  ;; Combined bootstrap SMC step (propagate, reweight, and systematic resample) eliminating redundant passes and divisions.
+  (def pf-bootstrap-step-batch ((o SlamLimits) (s PfState) (move ParticleBatchMove) (like ParticleBatchLogLike))
+    -> (r/Result PfState str)
+    (let* ((pw (pfstate-weights s)) (n (f64-vec-len pw)))
+      (if (not (pf-layout? o s)) (r/Err "slam: invalid particle state")
+        (let* ((first (f64-vec-ref pw 0))
+               (unif (and (finite-m first) (f64> first 0.0) (uniform-prior? pw first 1 n))))
+          (if (not (and unif (fx= (narrow (pfstate-dim s)) 2)))
+            (match (pf-step-batch o s move like)
+              ((r/Err e) (r/Err e))
+              ((r/Ok st1) (pf-resample-systematic o st1)))
+            (let* ((src (pfstate-particles s)) (sd (narrow (pfstate-seed s)))
+                   (us (fill-lcg-uniforms sd 0 n (f64-vec-make n 0.0)))
+                   (ns (f64->int (f64* (f64-vec-ref us (fx- n 1)) 4294967296.0)))
+                   (nx (move src us 2)))
+              (if (not (and (fx= (f64-vec-len nx) (f64-vec-len src)) (lanes-finite? nx)))
+                (r/Err "slam: invalid particle transition")
+                (pf-bootstrap-finish-2d o nx (like nx 2) pw first n ns))))))))
+
+  ;; Batch particle propagation and reweighting over packed particle slabs with zero per-particle heap allocation.
+  (def pf-step-batch ((o SlamLimits) (s PfState) (move ParticleBatchMove) (like ParticleBatchLogLike)) -> (r/Result PfState str)
+    (let* ((pw (pfstate-weights s))
+           (n (f64-vec-len pw)))
+      (if (not (pf-layout? o s))
+        (r/Err "slam: invalid particle state")
+        (let* ((first (f64-vec-ref pw 0))
+               (unif (and (finite-m first) (f64> first 0.0) (uniform-prior? pw first 1 n))))
+          (if (and (not unif) (not (f64> (weight-max pw 0 n 0.0) 0.0)))
+            (r/Err "slam: invalid particle state")
+            (let* ((d (narrow (pfstate-dim s)))
+                   (src (pfstate-particles s))
+                   (sd (narrow (pfstate-seed s)))
+                   (us (fill-lcg-uniforms sd 0 n (f64-vec-make n 0.0)))
+                   (ns (f64->int (f64* (f64-vec-ref us (fx- n 1)) 4294967296.0)))
+                   (nx (move src us d)))
+              (if (not (and (fx= (f64-vec-len nx) (f64-vec-len src)) (lanes-finite? nx)))
+                (r/Err "slam: invalid particle transition")
+                (let ((ll (like nx d)))
+                  (cond
+                    ((not (fx= (f64-vec-len ll) n))
+                     (r/Err "slam: invalid particle log likelihood"))
+                    (unif
+                     (bind (ok mx) (ll-max-check ll 0 n (f64/ -1.0 0.0))
+                       (cond
+                         ((not ok) (r/Err "slam: invalid particle log likelihood"))
+                         ((not (finite-m mx)) (r/Err "slam: all particles impossible"))
+                         ((not (has-subnormal-dx? ll mx 0 n))
+                          (let* (((w1 !f64-vec) (exp-from-src-fast ll (sf-exp-tab) mx 0 n (f64-vec-make n 0.0)))
+                                 (tot (sum-lanes w1 0 n 0.0)))
+                            (r/Ok (make-pfstate nx d (scale-inplace-off w1 0 0 n tot) ns))))
+                         (t (match (scan-ll-batch ll pw t 0 n (f64/ -1.0 0.0) (f64/ 1.0 0.0) (f64-vec-make n 0.0))
+                              ((r/Err e) (r/Err e))
+                              ((r/Ok norm) (r/Ok (make-pfstate nx d norm ns))))))))
+                    (t
+                     (match (scan-ll-batch ll pw nil 0 n (f64/ -1.0 0.0) (f64/ 1.0 0.0) (f64-vec-make n 0.0))
+                       ((r/Err e) (r/Err e))
+                       ((r/Ok norm) (r/Ok (make-pfstate nx d norm ns))))))))))))))
 
   ;; Propagates and reweights the cloud. Resampling is explicit so callers can decide using ESS.
   (def pf-step ((o SlamLimits) (s PfState) (move ParticleMove) (like ParticleLogLike)) -> (r/Result PfState str)
@@ -1282,23 +1580,22 @@
       (let ((nacc (f64+ acc (f64-vec-ref buf i))))
         (prefix-to-cdf (f64-vec-set buf i nacc) (fx+ i 1) n nacc))))
 
-  ;; Advances index i until thresh < cdf[i] (sentinel +inf at last guarantees termination without a limit check).
-  (def- advance-cdf ((cdf &f64-vec) (i i64) (thresh f64)) -> i64
-    (if (f64< thresh (f64-vec-ref cdf i)) i (advance-cdf cdf (fx+ i 1) thresh)))
+  ;; Prefix-sums immutable nonnegative weights directly into a fresh CDF buffer (zero divisions, __pwf).
+  (def- prefix-from-src ((src f64-vec) (buf !f64-vec) (i i64) (n i64) (acc f64)) -> !f64-vec
+    (if (fx>= i n) buf
+      (let ((nacc (f64+ acc (f64-vec-ref src i))))
+        (prefix-from-src src (f64-vec-set buf i nacc) (fx+ i 1) n nacc))))
 
-  ;; Single-latch 2D systematic resampler with #505 BCE on out/cdf, 0/1/2-step inline fast path, and cdf borrow.
+  ;; Zero-call 2D systematic resampler with inline CDF advance (triggers __pwf hoisting, zero per-particle divisions).
   (def- resample-2d ((x f64-vec) (cdf &f64-vec) (out !f64-vec) (i i64) (j i64) (n i64)
-                     (fn f64) (u f64) (total f64) (thresh f64)) -> f64-vec
-    (if (fx>= j n) out
-      (let* ((i1 (cond
-                   ((f64< thresh (f64-vec-ref cdf i)) i)
-                   ((f64< thresh (f64-vec-ref cdf (fx+ i 1))) (fx+ i 1))
-                   ((f64< thresh (f64-vec-ref cdf (fx+ i 2))) (fx+ i 2))
-                   (t (advance-cdf cdf (fx+ i 3) thresh))))
-             (si (fx+ i1 i1)) (dj (fx+ j j)) (nj (fx+ j 1))
-             ((o1 !f64-vec) (f64-vec-set out dj (f64-vec-ref x si)))
-             (nt (if (fx< nj n) (f64* total (f64/ (f64+ (f64 nj) u) fn)) 0.0)))
-        (resample-2d x cdf (f64-vec-set o1 (fx+ dj 1) (f64-vec-ref x (fx+ si 1))) i1 nj n fn u total nt))))
+                     (u f64) (step f64) (thresh f64)) -> f64-vec
+    (cond
+      ((fx>= j n) out)
+      ((not (f64< thresh (f64-vec-ref cdf i)))
+       (resample-2d x cdf out (fx+ i 1) j n u step thresh))
+      (t (let* ((si (fxshl i 1)) (dj (fxshl j 1)) (nj (fx+ j 1))
+                ((o1 !f64-vec) (f64-vec-set (f64-vec-set out dj (f64-vec-ref x si)) (fx+ dj 1) (f64-vec-ref x (fx+ si 1)))))
+           (resample-2d x cdf o1 i nj n u step (f64* (f64+ (f64 nj) u) step))))))
 
   ;; Sweeps the empirical CDF once, producing systematic samples in order in O(n d).
   (def- resample-from ((x f64-vec) (w &f64-vec) (d i64) (n i64) (fn f64) (limit i64) (u f64) (total f64)
@@ -1310,23 +1607,33 @@
                     (nt (if (fx< nj n) (f64* total (f64/ (f64+ (f64 nj) u) fn)) 0.0)))
                (resample-from x w d n fn limit u total i nj cdf nt (copy-particle x (fx* i d) (fx* j d) d out))))))
 
-  ;; Resamples with one seeded draw and reuses the length-n CDF/weight buffer in place for equal probabilities.
+  ;; Resamples with one seeded draw; skips redundant normalization divisions when weights are already well-scaled.
   (def pf-resample-systematic ((o SlamLimits) (s PfState)) -> (r/Result PfState str)
     (if (not (pf-layout? o s)) (r/Err "slam: invalid particle layout")
       (let* ((pw (pfstate-weights s)) (n (f64-vec-len pw)) (d (narrow (pfstate-dim s)))
-             ((w !f64-vec) (normalize-own pw)))
-        (if (fx= (f64-vec-len w) 0) (r/Err "slam: invalid or all-zero particle weights")
+             (mx (weight-max pw 0 n 0.0)))
+        (if (not (f64> mx 0.0)) (r/Err "slam: invalid or all-zero particle weights")
           (let* ((x (pfstate-particles s)) (seed (next-seed (pfstate-seed s)))
-                 (u (f64* (f64 seed) 2.3283064365386963e-10)) (fn (f64 n))
-                 (last (last-positive w (fx- n 1))))
-            (if (fx= d 2)
-              (let* (((cdf0 !f64-vec) (prefix-to-cdf w 0 n 0.0))
+                 (u (f64* (f64 seed) 2.3283064365386963e-10)) (fn (f64 n)))
+            (if (and (fx= d 2) (f64> mx 1.0e-100) (f64< mx 1.0e100))
+              (let* ((last (last-positive pw (fx- n 1)))
+                     ((cdf0 !f64-vec) (prefix-from-src pw (f64-vec-make n 0.0) 0 n 0.0))
                      (total (f64-vec-ref cdf0 (fx- n 1)))
                      ((cdf !f64-vec) (f64-vec-set cdf0 last (f64/ 1.0 0.0)))
-                     (t0 (f64* total (f64/ u fn)))
-                     (out (resample-2d x cdf (f64-vec-make (f64-vec-len x) 0.0) 0 0 n fn u total t0)))
+                     (step (f64/ total fn))
+                     (out (resample-2d x cdf (f64-vec-make (f64-vec-len x) 0.0) 0 0 n u step (f64* u step))))
                 (r/Ok (make-pfstate out 2 (fill-const cdf (f64/ 1.0 fn) 0 n) seed)))
-              (let* ((total (sum-lanes w 0 n 0.0)) (t0 (f64* total (f64/ u fn)))
-                     (out (resample-from x w d n fn last u total 0 0 (f64-vec-ref w 0) t0
-                                         (f64-vec-make (f64-vec-len x) 0.0))))
-                (r/Ok (make-pfstate out d (fill-const w (f64/ 1.0 fn) 0 n) seed))))))))))
+              (let (((w !f64-vec) (normalize-own pw)))
+                (if (fx= (f64-vec-len w) 0) (r/Err "slam: invalid or all-zero particle weights")
+                  (let ((last (last-positive w (fx- n 1))))
+                    (if (fx= d 2)
+                      (let* (((cdf0 !f64-vec) (prefix-to-cdf w 0 n 0.0))
+                             (total (f64-vec-ref cdf0 (fx- n 1)))
+                             ((cdf !f64-vec) (f64-vec-set cdf0 last (f64/ 1.0 0.0)))
+                             (step (f64/ total fn))
+                             (out (resample-2d x cdf (f64-vec-make (f64-vec-len x) 0.0) 0 0 n u step (f64* u step))))
+                        (r/Ok (make-pfstate out 2 (fill-const cdf (f64/ 1.0 fn) 0 n) seed)))
+                      (let* ((total (sum-lanes w 0 n 0.0)) (t0 (f64* total (f64/ u fn)))
+                             (out (resample-from x w d n fn last u total 0 0 (f64-vec-ref w 0) t0
+                                                 (f64-vec-make (f64-vec-len x) 0.0))))
+                        (r/Ok (make-pfstate out d (fill-const w (f64/ 1.0 fn) 0 n) seed))))))))))))))

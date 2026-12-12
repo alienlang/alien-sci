@@ -19,3 +19,11 @@ Pass an existing scratch parent, an allowed Linux CPU index, and optionally the 
   - **Quantized checksum:** 1891996434
 
 All six arms use the same fixtures, scalar basis/derivative recurrence, separable homogeneous tensor evaluation, quotient rule, elimination order and projection algorithm. The Alien arm calls the checked public APIs; standalone references use the fixed benchmark dimensions. C, Rust and Go put the hot per-sample workspace in fixed-size stack arrays, and V8 reuses its tensor scratch across serial calls. The checksums accumulate `floor(x*100000+0.5)` in lane order with a rolling 32-bit hash. The runner rejects a missing arm, a timing or checksum mismatch, or a sanitizer finding. C uses `-O3 -march=native -ffp-contract=off`; Rust uses `-C opt-level=3 -C target-cpu=native`. All workloads run on one pinned CPU, including the warmed V8 sample.
+
+## Reference Results (5 Interleaved Rounds, Pinned Core)
+
+Fresh pinned medians are recorded in `bench/nurbs/results.json` (GCC 15.2.1, rustc 1.100.1, Go 1.27.3, Node v24.19.0, Python 3.14.10 / NumPy 2.5.5, C ASan+UBSan+LSan clean):
+
+- **Bicubic grid (128x128):** Alien `-O2` 7.20 ms (#1; C 9.14 ms, Rust 9.56 ms, Go 19.78 ms, Node 23.79 ms, Python 1,355.93 ms).
+- **Global cubic curve (4,096 pts + 16,384 evals):** Alien `-O2` 1.61 ms (beats C 1.64 ms, Go 2.54 ms, Node 5.34 ms, Python 179.99 ms; Rust 1.60 ms).
+- **Projections (1,000 queries):** Alien `-O2` 12.00 ms (#1; C 16.85 ms, Rust 18.63 ms, Go 38.38 ms, Node 47.90 ms, Python 2,643.49 ms).
