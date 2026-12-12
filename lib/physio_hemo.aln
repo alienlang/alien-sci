@@ -59,22 +59,33 @@
     (if (windkessel-p x)
       (let ((w x)) (fields? (windkessel-rp w) (windkessel-rd w) (windkessel-c w) (windkessel-l w))) nil))
 
-  ;; 2-way unrolled scalar RC forced response for mild segment decay (0 ULP exact order).
+  ;; 8-way unrolled scalar RC forced response fusing qsum and 1 FMA dependency per 8 samples.
+  (def- rc-forced-fast ((qs f64-vec) (i i64) (n i64) (a f64) (b f64) (a2 f64) (a3 f64) (a4 f64)
+                        (p f64) (qs0 f64)) -> (values f64 f64)
+    (cond
+      ((fx<= (fx+ i 8) n)
+       (let* ((q0 (v qs i)) (q1 (v qs (fx+ i 1))) (q2 (v qs (fx+ i 2))) (q3 (v qs (fx+ i 3)))
+              (q4 (v qs (fx+ i 4))) (q5 (v qs (fx+ i 5))) (q6 (v qs (fx+ i 6))) (q7 (v qs (fx+ i 7)))
+              (c0 (f64+ (f64-fma a3 q0 (f64* a2 q1)) (f64-fma a q2 q3)))
+              (c1 (f64+ (f64-fma a3 q4 (f64* a2 q5)) (f64-fma a q6 q7)))
+              (p8 (f64-fma (f64* a4 a4) p (f64* b (f64-fma a4 c0 c1))))
+              (s8 (f64+ (f64+ (f64+ q0 q1) (f64+ q2 q3)) (f64+ (f64+ q4 q5) (f64+ q6 q7)))))
+         (rc-forced-fast qs (fx+ i 8) n a b a2 a3 a4 p8 (f64+ qs0 s8))))
+      ((fx< i n)
+       (let ((q0 (v qs i)))
+         (rc-forced-fast qs (fx+ i 1) n a b a2 a3 a4 (f64-fma a p (f64* b q0)) (f64+ qs0 q0))))
+      (t (values (f64- p 0.0) (f64- qs0 0.0)))))
+
+  ;; Elementwise finiteness scan fallback when AVX2 sum overflows on huge finite inflows.
+  (def- qs-finite? ((qs f64-vec) (i i64) (n i64)) -> bool
+    (or (fx>= i n) (and (fin (v qs i)) (qs-finite? qs (fx+ i 1) n))))
+
+  ;; 2-way unrolled scalar RC forced response for mild segment decay.
   (def- rc-forced-small ((qs f64-vec) (i i64) (n i64) (rd f64) (d0 f64) (p f64)) -> f64
-    (let ((i1 (fx+ i 1)))
-      (cond
-        ((fx< i1 n)
-         (let ((q0 (v qs i)) (q1 (v qs i1)))
-           (if (and (fin q0) (fin q1))
-             (let* ((r0 (f64* rd q0)) (r1 (f64* rd q1))
-                    (p1 (f64+ p (f64* d0 (f64- p r0))))
-                    (p2 (f64+ p1 (f64* d0 (f64- p1 r1)))))
-               (rc-forced-small qs (fx+ i 2) n rd d0 p2))
-             (f64/ 0.0 0.0))))
-        ((fx< i n)
-         (let ((q (v qs i)))
-           (if (fin q) (f64- (f64+ p (f64* d0 (f64- p (f64* rd q)))) 0.0) (f64/ 0.0 0.0))))
-        (t (f64- p 0.0)))))
+    (let* ((a (f64+ 1.0 d0)) (b (f64* (f64- 0.0 d0) rd))
+           (a2 (f64* a a)) (a3 (f64* a2 a)) (a4 (f64* a2 a2)))
+      (bind ((pf f64) (qsum f64)) (rc-forced-fast qs i n a b a2 a3 a4 p 0.0)
+        (if (or (fin qsum) (qs-finite? qs 0 n)) pf (f64/ 0.0 0.0)))))
 
   ;; Integrate scalar forcing retaining the direct exponential near a fully decayed segment.
   (def- rc-forced-decay ((qs f64-vec) (i i64) (n i64) (rd f64) (e f64) (p f64)) -> f64
@@ -284,18 +295,71 @@
            (scale (maxf (ab p00) (maxf (ab p1) (maxf (ab lo0) (ab hi0))))))
       (finish w qs out n periodic (make-trace p00 f0 p1 fn lo0 hi0 avg0 0.0 m0 0.0 scale (f64/ scale rd)))))
 
-  ;; Allocation-free periodic scalar trace for mild segment decay and power-of-two grids.
-  (def- rc-periodic-small-p2 ((w Windkessel) (qs f64-vec) (out !f64-vec) (i i64) (n i64) (rp f64) (rd f64)
-                              (d0 f64) (inv-n f64) (p0 f64) (p f64) (lo f64) (hi f64) (avg f64) (carry f64))
-    -> (r/Result ArterialCycle str)
-    (if (fx>= i n) (rc-finish w qs out n t p0 p lo hi avg 0.0)
-      (let* ((q (v qs i)) (jump (f64* rp q)) (pin (f64+ p jump))
-             (pn (f64+ p (f64* d0 (f64- p (f64* rd q))))) (pout (f64+ pn jump))
-             (part (f64- (f64* q inv-n) carry)) (total (f64+ avg part)))
-        (if (and (fin pin) (fin pout) (fin total))
-          (rc-periodic-small-p2 w qs (f64-vec-set out i pin) (fx+ i 1) n rp rd d0 inv-n
-            p0 pn (minf lo (minf pin pout)) (maxf hi (maxf pin pout)) total (f64- (f64- total avg) part))
-          (r/Err "physio: nonfinite scalar Windkessel trajectory")))))
+  ;; Raw-f64 carrier holding loop-invariant finalization parameters so hot trace stays within 8 XMM args.
+  (struct RcMeta (rd f64) (avg f64) (p0 f64))
+
+  ;; Finalizes the fast periodic scalar cycle in place on !f64-vec with zero vector copying.
+  ;; Uses (f64- x 0.0) on boxed struct args so callers keep the unboxed raw-f64 calling convention.
+  (def- rc-fast-finish ((qs f64-vec) (out !f64-vec) (n i64) (rp f64) (meta RcMeta)
+                        (pn f64) (lo f64) (hi f64)) -> (r/Result ArterialCycle str)
+    (let* ((rd (rcmeta-rd meta)) (avg (rcmeta-avg meta)) (p0 (rcmeta-p0 meta))
+           (pn0 (f64- pn 0.0)) (lo0 (f64- lo 0.0)) (hi0 (f64- hi 0.0))
+           (q0 (v qs 0)) (rs (f64+ rp rd))
+           (last-p (f64+ pn0 (f64* rp q0))) (map0 (f64* rs avg)) (pulse (f64- hi0 lo0))
+           (scale (maxf (ab p0) (maxf (ab pn0) (maxf (ab lo0) (ab hi0)))))
+           (out2 (f64-vec-set out n last-p)))
+      (cond
+        ((not (and (fin pn0) (fin lo0) (fin hi0) (fin last-p) (fin map0) (fin pulse) (fin (f64-vec-sum out2))))
+         (r/Err "physio: nonfinite scalar Windkessel trajectory"))
+        ((not (closed? p0 pn0 scale))
+         (r/Err "physio: periodic solution does not close"))
+        (else
+          (r/Ok (make-arterialcycle out2
+                  (f64-vec-set (f64-vec-make 2 p0) 1 pn0)
+                  (f64-vec-set (f64-vec-make 2 (f64/ p0 rd)) 1 (f64/ pn0 rd))
+                  hi0 lo0 pulse map0 avg))))))
+
+  ;; 4-way unrolled periodic scalar trace keeping all 8 f64 args strictly unboxed in XMM0..XMM7
+  ;; with 2-step FMA dependency depth via (a2, ab0) and predictable per-sample bounds checks.
+  (def- rc-periodic-fast-loop ((qs f64-vec) (out !f64-vec) (i i64) (n i64) (meta RcMeta)
+                               (rp f64) (a f64) (b f64) (a2 f64) (ab0 f64)
+                               (p f64) (lo f64) (hi f64)) -> (r/Result ArterialCycle str)
+    (cond
+      ((fx<= (fx+ i 4) n)
+       (let* ((q0 (v qs i)) (q1 (v qs (fx+ i 1))) (q2 (v qs (fx+ i 2))) (q3 (v qs (fx+ i 3)))
+              (j0 (f64* rp q0)) (pin0 (f64+ p j0)) (p1 (f64-fma a p (f64* b q0))) (pout0 (f64+ p1 j0))
+              (j1 (f64* rp q1)) (pin1 (f64+ p1 j1)) (p2 (f64-fma a2 p (f64-fma ab0 q0 (f64* b q1)))) (pout1 (f64+ p2 j1))
+              (j2 (f64* rp q2)) (pin2 (f64+ p2 j2)) (p3 (f64-fma a p2 (f64* b q2))) (pout2 (f64+ p3 j2))
+              (j3 (f64* rp q3)) (pin3 (f64+ p3 j3)) (p4 (f64-fma a2 p2 (f64-fma ab0 q2 (f64* b q3)))) (pout3 (f64+ p4 j3))
+              (lo1 (if (f64< pin0 lo) pin0 (f64- lo 0.0))) (lo2 (if (f64< pout0 lo1) pout0 lo1))
+              (lo3 (if (f64< pin1 lo2) pin1 lo2)) (lo4 (if (f64< pout1 lo3) pout1 lo3))
+              (lo5 (if (f64< pin2 lo4) pin2 lo4)) (lo6 (if (f64< pout2 lo5) pout2 lo5))
+              (lo7 (if (f64< pin3 lo6) pin3 lo6)) (lo8 (if (f64< pout3 lo7) pout3 lo7))
+              (hi1 (if (f64> pin0 hi) pin0 (f64- hi 0.0))) (hi2 (if (f64> pout0 hi1) pout0 hi1))
+              (hi3 (if (f64> pin1 hi2) pin1 hi2)) (hi4 (if (f64> pout1 hi3) pout1 hi3))
+              (hi5 (if (f64> pin2 hi4) pin2 hi4)) (hi6 (if (f64> pout2 hi5) pout2 hi5))
+              (hi7 (if (f64> pin3 hi6) pin3 hi6)) (hi8 (if (f64> pout3 hi7) pout3 hi7)))
+         (rc-periodic-fast-loop qs
+           (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set out i pin0) (fx+ i 1) pin1)
+             (fx+ i 2) pin2) (fx+ i 3) pin3)
+           (fx+ i 4) n meta rp a b a2 ab0 p4 lo8 hi8)))
+      ((fx< i n)
+       (let* ((q0 (v qs i)) (j0 (f64* rp q0)) (pin0 (f64+ p j0))
+              (p1 (f64-fma a p (f64* b q0))) (pout0 (f64+ p1 j0))
+              (lo1 (if (f64< pin0 lo) pin0 (f64- lo 0.0))) (lo2 (if (f64< pout0 lo1) pout0 lo1))
+              (hi1 (if (f64> pin0 hi) pin0 (f64- hi 0.0))) (hi2 (if (f64> pout0 hi1) pout0 hi1)))
+         (rc-periodic-fast-loop qs (f64-vec-set out i pin0) (fx+ i 1) n meta rp a b a2 ab0 p1 lo2 hi2)))
+      (t (rc-fast-finish qs out n (f64- rp 0.0) meta (f64- p 0.0) (f64- lo 0.0) (f64- hi 0.0)))))
+
+  ;; Allocation-free periodic scalar trace reusing fused qsum for mean flow.
+  (def- rc-periodic-small-p2 ((w Windkessel) (qs f64-vec) (out !f64-vec) (n i64) (rp f64) (rd f64)
+                              (d0 f64) (inv-n f64) (p0 f64) (inlet f64) (qsum f64)) -> (r/Result ArterialCycle str)
+    (let* ((avg (f64* qsum inv-n))
+           (a (f64+ 1.0 d0)) (b (f64* (f64- 0.0 d0) rd))
+           (a2 (f64* a a)) (ab0 (f64* a b)))
+      (if (not (fin avg))
+        (rc-periodic-small w qs out 0 n rp rd d0 (f64 n) p0 p0 inlet inlet 0.0 0.0)
+        (rc-periodic-fast-loop qs out 0 n (make-rcmeta rd avg p0) rp a b a2 ab0 p0 inlet inlet))))
 
   ;; Allocation-free periodic scalar trace for mild segment decay and general grid lengths.
   (def- rc-periodic-small ((w Windkessel) (qs f64-vec) (out !f64-vec) (i i64) (n i64) (rp f64) (rd f64)
@@ -344,20 +408,33 @@
   (def- rc-solve ((w Windkessel) (qs f64-vec) (n i64) (dt f64) (period f64) (periodic bool) (initial f64))
     -> (r/Result ArterialCycle str)
     (let* ((rp (windkessel-rp w)) (rd (windkessel-rd w)) (c (windkessel-c w))
-           (x (f64/ (f64/ dt c) rd)) (d0 (f64- 0.0 (drop x))) (decay (m/exp (f64- 0.0 x)))
-           (p (if periodic (f64/ (rc-forced qs n rd d0 decay) (drop (f64/ (f64/ period c) rd))) initial))
-           (inlet (f64+ p (f64* rp (v qs 0)))) (nn (f64 n)))
-      (if (and (fin inlet) (fin (f64/ p rd)) (pos period))
-        (if periodic
-          (cond ((f64< d0 -0.5)
-                 (rc-periodic-decay w qs (f64-vec-make (fx+ n 1) 0.0) 0 n rp rd decay nn p p inlet inlet 0.0 0.0))
-            ((fx= (fxand n (fx- n 1)) 0)
-             (rc-periodic-small-p2 w qs (f64-vec-make (fx+ n 1) 0.0) 0 n rp rd d0 (f64/ 1.0 nn) p p inlet inlet 0.0 0.0))
-            (else
-              (rc-periodic-small w qs (f64-vec-make (fx+ n 1) 0.0) 0 n rp rd d0 nn p p inlet inlet 0.0 0.0)))
-          (rc-transient-trace w qs (f64-vec-make (fx+ n 1) 0.0) 0 n rp rd d0 decay nn p p inlet inlet 0.0 0.0
-            (phi x) (phi-gap x) 0.0 0.0))
-        (r/Err "physio: unrepresentable scalar Windkessel initial state"))))
+           (x (f64/ (f64/ dt c) rd)) (d0 (f64- 0.0 (drop x)))
+           (decay (if (f64< x 0.01) (f64+ 1.0 d0) (m/exp (f64- 0.0 x))))
+           (nn (f64 n)))
+      (if periodic
+        (if (f64< d0 -0.5)
+          (let* ((p (f64/ (rc-forced-decay qs 0 n rd decay 0.0) (drop (f64/ (f64/ period c) rd))))
+                 (inlet (f64+ p (f64* rp (v qs 0)))))
+            (if (and (fin inlet) (fin (f64/ p rd)) (pos period))
+              (rc-periodic-decay w qs (f64-vec-make (fx+ n 1) 0.0) 0 n rp rd decay nn p p inlet inlet 0.0 0.0)
+              (r/Err "physio: unrepresentable scalar Windkessel initial state")))
+          (let* ((a (f64+ 1.0 d0)) (b (f64* (f64- 0.0 d0) rd))
+                 (a2 (f64* a a)) (a3 (f64* a2 a)) (a4 (f64* a2 a2)))
+            (bind ((pf f64) (qsum f64)) (rc-forced-fast qs 0 n a b a2 a3 a4 0.0 0.0)
+              (let* ((p (if (or (fin qsum) (qs-finite? qs 0 n))
+                          (f64/ pf (drop (f64/ (f64/ period c) rd)))
+                          (f64/ 0.0 0.0)))
+                     (inlet (f64+ p (f64* rp (v qs 0)))))
+                (if (and (fin inlet) (fin (f64/ p rd)) (pos period))
+                  (if (fx= (fxand n (fx- n 1)) 0)
+                    (rc-periodic-small-p2 w qs (f64-vec-make (fx+ n 1) 0.0) n rp rd d0 (f64/ 1.0 nn) p inlet qsum)
+                    (rc-periodic-small w qs (f64-vec-make (fx+ n 1) 0.0) 0 n rp rd d0 nn p p inlet inlet 0.0 0.0))
+                  (r/Err "physio: unrepresentable scalar Windkessel initial state"))))))
+        (let ((inlet (f64+ initial (f64* rp (v qs 0)))))
+          (if (and (fin inlet) (fin (f64/ initial rd)) (pos period))
+            (rc-transient-trace w qs (f64-vec-make (fx+ n 1) 0.0) 0 n rp rd d0 decay nn initial initial inlet inlet
+              0.0 0.0 (phi x) (phi-gap x) 0.0 0.0)
+            (r/Err "physio: unrepresentable scalar Windkessel initial state"))))))
 
   ;; Allocate only once the circuit, forcing budget and initial state have passed validation.
   (def- start-trace ((w Windkessel) (d Dmat) (flow f64-vec) (dt f64) (period f64) (n i64)
