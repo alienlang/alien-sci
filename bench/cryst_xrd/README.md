@@ -16,11 +16,11 @@ Pick an available, lightly loaded logical CPU in place of `0`. The runner uses a
 
 All arms use binary64 and native indices; NumPy batches the same grid and quadrature operations. Build flags are recorded in [`results.json`](results.json). The runner excludes process startup and warmup, rotates the language order, and checks all three integer fingerprints in every sample. Node additionally warms each kernel with 500 short fixture calls. The Clang sanitizer run covers the complete C workloads. The JSON includes raw samples, medians, and uptime at each round boundary so timing variation is visible.
 
-## Latest Verified Results (CPU 32, C ASan+UBSan+LSan Clean)
+## Latest Verified Results (CPU 64, Clang 21.1.0 C ASan+UBSan+LSan Clean)
 
-- **Powder XRD synthesis (`w0`):** Alien **55.09 ms** (`#1` overall; 3.81x faster than Go `209.87 ms`, 4.60x faster than C `253.40 ms` and Rust `254.17 ms`).
-- **Reciprocal basis + 27-cell minimum image (`w1`):** Alien **1.551 ms** (pure-XMM `adj-col` and `abs-le?` avoiding GPR-XMM `movq` stalls; within 1.025x of C `1.513 ms`, 1.57x faster than Go `2.440 ms`; vs Rust `1.005 ms`).
-- **Tight-binding DOS + Debye heat capacity (`w2`):** Alien **8.447 ms** (nested `(k, j)` DOS loop matching C/Rust; 1.09x faster than Go `9.178 ms`; vs Rust `7.515 ms`, C `7.674 ms`).
+- **Powder XRD synthesis (`w0`):** Alien **54.94 ms** (`#1` overall; 3.84x faster than Go `211.13 ms`, 4.65x faster than C `255.72 ms` and Rust `256.71 ms`).
+- **Reciprocal basis + 27-cell minimum image (`w1`):** Alien **1.722 ms** (pure-XMM `adj-col` and `abs-le?` avoiding GPR-XMM `movq` stalls, exact `fxmod 1009` fixture indexing; 1.41x faster than Go `2.427 ms`; vs C `1.548 ms`, Rust `1.009 ms`).
+- **Tight-binding DOS + Debye heat capacity (`w2`):** Alien **8.558 ms** (nested `(k, j)` DOS loop with exact `(k*31+j*17) % n` and `(kx+ky)/3.0` matching C/Rust; 1.07x faster than Go `9.189 ms`; vs Rust `7.725 ms`, C `7.745 ms`).
 
 ## Open Compiler Optimization Opportunities (Active WIP)
 
