@@ -15,3 +15,10 @@ PATH="$PWD/build:$PATH" PROC_CPU=0 PROC_ROUNDS=5 ./bench/proc_eng/run.aln
 ```
 
 Choose a CPU in the current affinity mask. `PROC_CC`, `PROC_CLANG`, `PROC_RUSTC`, `PROC_GO`, `PROC_NODE`, and `PROC_PYTHON` override the tool paths. `PROC_SCRATCH` takes an existing private scratch directory; otherwise the runner uses a temporary directory. `PROC_RESULTS` overrides the output file. The runner writes results only after all six checksums match and the warning-clean Clang C11 ASan, UBSan and LSan passes complete.
+
+## Open Compiler Optimization Opportunities
+
+On the current compiler (`build/alien -O2`), MESH distillation (`~59.52 ms` vs Rust `74.98 ms` / C `84.20 ms`) and packed-bed correlations (`~1.94 ms` vs C `2.03 ms` / Rust `2.87 ms`) both rank `#1` across all six arms, while non-isothermal PBR RK4 (`~4.85 ms` vs C `4.83 ms` / Rust `5.35 ms`) sits within `0.4%` (`19 us`) of GCC 15.2.1 `-O3 -march=native`:
+
+- **Hardware FMA contraction (`vfmadd231sd`) on scalar polynomials and RK4 accumulations:** GCC 15.2.1 contracts `f64*` + `f64+` chains inside the Arrhenius polynomial evaluation and four RK4 substep updates into single-instruction FMAs, whereas Alien's x86-64 scalar backend emits separate `mulsd`/`addsd` instructions.
+

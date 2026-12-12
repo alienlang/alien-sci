@@ -23,7 +23,7 @@ The runner rotates arm order and records `uptime` around each round. One logical
 
 ## Open Compiler Optimization Opportunities
 
-On the current compiler (`build/alien -O2`), 64-bus AC Newton-Raphson ranks `#1` across all six arms (beating C by `~1.23x` and Rust by `~1.45x`), while DC PTDF/LODF (`~279 us` vs C `200 us` / Rust `266 us`) and short-circuit Zbus/fault sweep (`~1.18 ms` vs C `564 us` / Rust `749 us`) retain clear compiler-level headroom verified in `--emit-air-l`:
+On the current compiler (`build/alien -O2`), 64-bus AC Newton-Raphson ranks `#1` across all six arms (`~12.88 ms` vs C `15.13 ms` / Rust `18.23 ms`), while DC PTDF/LODF (`~261 us` vs C `191 us` / Rust `257 us`) and short-circuit Zbus/fault sweep (`~1.10 ms` vs C `548 us` / Rust `753 us`) retain clear compiler-level headroom verified in `--emit-air-l`:
 
 - **256-bit AVX2 + FMA complex 2-store SLP (`#641`):** `power_fault/zfuse2-soa` lowers to 128-bit SSE2 without FMA and carries CPS state across calls, whereas GCC 15.2.1 vectorizes `inverse_z` with 256-bit AVX2 + FMA (`vfmadd231pd`), achieving roughly 2x higher complex FMA throughput per cycle.
 - **Stack/arena-allocated temporary `f64-vec` buffers and gather bounds-check hoisting:** DC PTDF/LODF performs heap allocations for temporary work matrices (`augment`, `ptdf`, `lodf`) and 20,000 indexed endpoint gathers in `lodf-row-fused` (each with runtime bounds checks), whereas C keeps all 64-bus scratch matrices on the stack with unchecked indexing.
