@@ -23,12 +23,20 @@ The three workloads are:
   and a known mixture of active and inactive constraints.
 
 Alien uses homogeneous primal-dual interior-point steps with original-scale
-witness certification. The five comparison arms independently implement the
-same convex cone projection ADMM algorithm with fixed rho, over-relaxation,
-and a fresh dense factorization. NumPy uses an inverse of that fixed matrix;
-the other reference arms use triangular solves. The comparison is of solver
-implementations, not a language-only comparison or a Clarabel sparsity test.
-The reference arms are for feasible problems, not infeasibility detection.
+witness certification and a general-purpose automatic dense-to-CSR KKT solver
+path (enabled whenever matrix density `nnz <= 25%` of `rows * cols`, avoiding
+zero-entry work in matvec, symmetric rank-k Schur assembly, and KKT checks
+without changing the public dense API). The five comparison arms independently
+implement the same convex cone projection ADMM algorithm with fixed rho,
+over-relaxation, and a fresh dense factorization. NumPy uses an inverse of that
+fixed matrix; the other reference arms use triangular solves. The comparison is
+of solver implementations, not a language-only comparison or a Clarabel
+sparsity test. The reference arms are for feasible problems, not infeasibility
+detection.
+
+Pass `--out-json <path>` or set `ALIEN_OUT_JSON=<path>` to write structured
+schema-1 results (median timings, tool versions, sanitizer status, and exact
+SHA-256 fingerprints) to `bench/cone/results.json`.
 
 Each process warms up with one discarded solve, then measures the full requested
 batch without warm starts. Times exclude process startup, fixture parsing and
