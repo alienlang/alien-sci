@@ -18,4 +18,4 @@ The digest folds every reconstructed/output lane or coefficient after five-decim
 
 ## Open Compiler Optimization Opportunities
 
-- **Exact DMD (`12.00 ms` Alien vs `10.96 ms` C / `12.01 ms` Rust, Active WIP):** SINDy (`5.76 ms`) and Subspace (`3.59 ms`) rank `#1`, and DMD beats Rust on matched full 64-column Householder QR plus full one-sided Jacobi. Closing the remaining `1.09x` gap to GCC C is a compiler opportunity: auto-vectorizing `rot-pair-wm!` paired column Givens rotations with 256-bit AVX2+FMA3 (`vfmadd231pd %ymm`) and eliminating bounds checks on dual-column indexed slices.
+- **Exact DMD (`11.13 ms` Alien vs `10.80 ms` C / `12.00 ms` Rust, Active WIP):** SINDy (`5.71 ms`, #1) and Subspace (`3.44 ms`, #1) lead all six arms, and DMD beats Rust cleanly (`11.13 ms` vs `12.00 ms`) on matched full 64-column Householder QR plus full one-sided Jacobi. Closing the remaining `1.03x` gap to GCC 15.2.1 C is a compiler opportunity: auto-vectorizing `rot-pair-wm!` paired column Givens rotations with 256-bit AVX2+FMA3 (`vfmadd231pd %ymm`) and eliminating bounds checks on dual-column indexed slices.
