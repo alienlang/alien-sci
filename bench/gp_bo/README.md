@@ -25,23 +25,23 @@ Timings are median in-process millisecond samples on the same pinned CPU, with o
 ## Latest Results (`results.json`, 5 Interleaved Rounds, Median Compute ms)
 
 - **`exact` (`-2618:533:15`):**
-  - **Alien `-O2` (ms):** **92.79** (#1, 6.55x faster than C)
-  - **C `-O3` (ms):** 608.10
-  - **Rust `-O3` (ms):** 647.53
-  - **Go (ms):** 764.44
-  - **Node V8 (ms):** 749.80
-  - **Python/NumPy (ms):** 1253.50
+  - **Alien `-O2` (ms):** **95.57** (#1, 6.45x faster than C)
+  - **C `-O3` (ms):** 616.73
+  - **Rust `-O3` (ms):** 643.21
+  - **Go (ms):** 765.76
+  - **Node V8 (ms):** 753.92
+  - **Python/NumPy (ms):** 1265.97
 - **`sparse` (`-5226694233:34406827:15634780`):**
-  - **Alien `-O2` (ms):** **8.83** (#1, 2.24x faster than C)
-  - **C `-O3` (ms):** 19.75
-  - **Rust `-O3` (ms):** 22.93
-  - **Go (ms):** 27.72
-  - **Node V8 (ms):** 40.37
-  - **Python/NumPy (ms):** 54.01
+  - **Alien `-O2` (ms):** **8.87** (#1, 2.20x faster than C)
+  - **C `-O3` (ms):** 19.52
+  - **Rust `-O3` (ms):** 22.85
+  - **Go (ms):** 27.67
+  - **Node V8 (ms):** 37.15
+  - **Python/NumPy (ms):** 53.47
 - **`branin` (`39789:35`):**
-  - **Alien `-O2` (ms):** **5.47** (#1 across all 6 arms)
-  - **C `-O3` (ms):** 5.66
-  - **Rust `-O3` (ms):** 5.92
-  - **Go (ms):** 9.21
-  - **Node V8 (ms):** 13.79
-  - **Python/NumPy (ms):** 499.59
+  - **Alien `-O2` (ms):** **5.52** (#1 across all 6 arms)
+  - **C `-O3` (ms):** 5.67
+  - **Rust `-O3` (ms):** 5.94
+  - **Go (ms):** 9.29
+  - **Node V8 (ms):** 13.76
+  - **Python/NumPy (ms):** 500.41
