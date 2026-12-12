@@ -20,44 +20,48 @@ Optional overrides: `ALIEN_BIN`, `ALIEN_CC` (defaults to `clang`, then `clang.pa
 
 ## Verified Results
 
-Pinned CPUs `0` and `0-7`, 5 interleaved rotated rounds x best of 3 in-process iterations after warmup, on a 192-vCPU x86-64 host (load average 46.6 to 50.3). Compilers: `clang 23.1.3`, `rustc 1.99.1`, `go 1.27.3`, `Node v24.19.0`, `Python 3.12.16 / NumPy 2.5.5`. C baseline passed ASan+UBSan+LSan on all 3 workloads with zero leaks and zero undefined behavior. All values match [`results.json`](results.json) (median wall-clock time in milliseconds, lower is better):
+Pinned CPUs `16` and `16-23` (4 physical cores with 2x SMT on an x86-64 EPYC host), 5 interleaved rotated rounds x best of 3 in-process iterations after warmup (load average 17.9 to 18.6). Compilers: `clang 23.1.3`, `rustc 1.100.1`, `go 1.27.3`, `Node v24.19.0`, `Python 3.14.10 / NumPy 2.5.5`. C baseline passed ASan+UBSan+LSan on all 3 workloads with zero leaks and zero undefined behavior. All values match [`results.json`](results.json) (median wall-clock time in milliseconds, lower is better):
 
 - **`sde4d`:**
-  - **Alien -O2 1c:** 442.84
-  - **C -O3 1c (`clang`):** 79.88
-  - **Rust 1c:** 71.39
-  - **Go 1c:** 271.25
-  - **Node V8:** 1340.15
-  - **NumPy:** 1628.13
-  - **Alien -O2 8c:** 77.99
-  - **C -O3 8c (`clang`):** 28.85
-  - **Rust 8c:** 12.93
-  - **Go 8c:** 48.48
+  - **Alien -O2 1c:** 129.66
+  - **C -O3 1c (`clang`):** 98.12
+  - **Rust 1c:** 88.76
+  - **Go 1c:** 252.04
+  - **Node V8:** 1434.19
+  - **NumPy:** 1744.58
+  - **Alien -O2 8c:** 31.04
+  - **C -O3 8c (`clang`):** 35.22
+  - **Rust 8c:** 23.78
+  - **Go 8c:** 56.05
 - **`ssa200`:**
-  - **Alien -O2 1c:** 41.71
-  - **C -O3 1c (`clang`):** 30.64
-  - **Rust 1c:** 27.93
-  - **Go 1c:** 24.34
-  - **Node V8:** 43.99
-  - **NumPy:** 659.57
+  - **Alien -O2 1c:** 35.39
+  - **C -O3 1c (`clang`):** 32.49
+  - **Rust 1c:** 28.22
+  - **Go 1c:** 26.78
+  - **Node V8:** 47.75
+  - **NumPy:** 806.98
   - **Alien -O2 8c:** n/a
   - **C -O3 8c (`clang`):** n/a
   - **Rust 8c:** n/a
   - **Go 8c:** n/a
 - **`oufpt`:**
-  - **Alien -O2 1c:** 303.50
-  - **C -O3 1c (`clang`):** 112.42
-  - **Rust 1c:** 109.82
-  - **Go 1c:** 219.23
-  - **Node V8:** 1040.33
-  - **NumPy:** 1367.57
-  - **Alien -O2 8c:** 47.98
-  - **C -O3 8c (`clang`):** 16.81
-  - **Rust 8c:** 14.73
-  - **Go 8c:** 30.11
+  - **Alien -O2 1c:** 131.27
+  - **C -O3 1c (`clang`):** 126.27
+  - **Rust 1c:** 124.33
+  - **Go 1c:** 199.83
+  - **Node V8:** 1135.75
+  - **NumPy:** 1492.30
+  - **Alien -O2 8c:** 32.16
+  - **C -O3 8c (`clang`):** 19.85
+  - **Rust 8c:** 17.85
+  - **Go 8c:** 37.31
 
 - **Exact checksum parity**:
   - `sde4d`: `1051876:55509:1027890:1031738:86721:992269:250101:55174:250002:-220709:61244:-220569`
   - `ssa200`: `250000:1322:13:14:4:20:0:1062969`
   - `oufpt`: `21903:334213:998637:274828:1665331:950000`
-- **Honest summary**: Alien `-O2` beats warmed Node V8 on all 3 workloads (`3.03x` on `sde4d`, `1.05x` on `ssa200`, `3.43x` on `oufpt`) and Python/NumPy by `3.68x` to `15.8x` single-core (`20.9x` to `28.5x` on 8 cores). Eight-core `pmap-vec` scales `5.68x` on `sde4d` and `6.33x` on `oufpt` with bit-exact `serial == 1c == 8c` parity. Against `clang 23.1.3` (`-O3 -march=native`) and Rust, Alien is `1.36x` (`ssa200`), `2.70x` (`oufpt` 1c, `2.85x` 8c), and `5.54x` (`sde4d` 1c, `2.70x` 8c) behind, and `1.38x` to `1.71x` behind Go on 1c (`1.59x` to `1.61x` on 8c). The remaining gap to native C/Rust/Go stems from emulating 64-bit unsigned Xoshiro256** as two 32-bit halves in Alien's 61-bit fixnums, lack of LLVM-level auto-vectorization/unrolling, and cross-module boxed `ml.math_pure/log` calls in `ssa200`.
+- **Honest summary**:
+  - With native unboxed `u64` SplitMix64/Xoshiro256**, integer Ziggurat `ki` table checks, branch-free 4-D GBM/OU Milstein stepping, 4-path interleaved OU stepping, and parallel column quantile reduction, Alien `-O2` beats Go on every SDE workload (`1.94x` on `sde4d` 1c, `1.81x` on `sde4d` 8c, `1.52x` on `oufpt` 1c, `1.16x` on `oufpt` 8c), beats `C -O3` on `sde4d` 8c (`1.13x`), beats Node V8 by `1.35x` to `11.1x`, and beats NumPy by `11.4x` to `22.8x`.
+  - On `oufpt` 1c, Alien (`131.27 ms`) is within `4.0%` of `C -O3` (`126.27 ms`) and `5.6%` of Rust (`124.33 ms`), with bit-exact `serial == 1c == 8c` parity.
+  - On `ssa200` 1c (`lib/stoch_ssa.aln`, not yet rewritten for native `u64` in this pass), Alien (`35.39 ms`) beats Node V8 (`47.75 ms`, `1.35x`) and NumPy (`806.98 ms`, `22.8x`) while trailing Go (`26.78 ms`, `1.32x`), Rust (`28.22 ms`, `1.25x`), and `C -O3` (`32.49 ms`, `1.09x`) due to heap/PRNG overhead in the Gibson-Bruck min-heap loop.
+  - Open compiler optimization gaps remaining on `sde4d` 1c (`1.46x` vs Rust), `sde4d` 8c (`1.31x` vs Rust), and `oufpt` 8c (`1.80x` vs Rust) trace directly to three `zig-fill-1024` backend gaps: `#505` BCE does not hoist 2-back-edge loops (emitting a 6-instruction writable/bounds check per normal), register allocation spills `lo9` once per draw, and `xa-word-u64-peel-entry` peels only `block 0` loops (preventing fusing `u64` Xoshiro directly into `f64`-parameter SDE/OU loops).
