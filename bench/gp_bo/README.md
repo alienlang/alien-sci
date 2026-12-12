@@ -21,3 +21,27 @@ Select an available logical CPU with `ALIEN_GP_CPU` and 3 to 15 interleaved repe
 The six arms use the same fixtures, kernels, noise, optimization budgets, and numerical objectives. The exact fixture depends on all eight coordinates and includes deterministic bounded observation noise, keeping the tuning workload away from degenerate infinitely long lengthscales. C, Rust, Go and V8 compile or execute a shared scalar reference emitted to scratch; Python uses the same reference, with NumPy implementations of dense primitives. The Alien arm uses the package APIs. The checksum is exact after rounding, not a claim of identical floating-point arithmetic across implementations. The numerical oracle suite independently checks predictions, gradients and tail accuracy at tighter tolerances.
 
 Timings are median in-process millisecond samples on the same pinned CPU, with one numerical thread, no compiler or interpreter startup in the measurement, and two additional in-process V8 warmups. The runner records `uptime` before and after timing. Each workload first runs under C ASan, UBSan, and LSan; every measured sample must match that run's checksum. C uses `-O3 -march=native -ffp-contract=off`; Rust uses `-C opt-level=3 -C target-cpu=native`.
+
+## Latest Results (`results.json`, 5 Interleaved Rounds, Median Compute ms)
+
+- **`exact` (`-2618:533:15`):**
+  - **Alien `-O2` (ms):** **92.79** (#1, 6.55x faster than C)
+  - **C `-O3` (ms):** 608.10
+  - **Rust `-O3` (ms):** 647.53
+  - **Go (ms):** 764.44
+  - **Node V8 (ms):** 749.80
+  - **Python/NumPy (ms):** 1253.50
+- **`sparse` (`-5226694233:34406827:15634780`):**
+  - **Alien `-O2` (ms):** **8.83** (#1, 2.24x faster than C)
+  - **C `-O3` (ms):** 19.75
+  - **Rust `-O3` (ms):** 22.93
+  - **Go (ms):** 27.72
+  - **Node V8 (ms):** 40.37
+  - **Python/NumPy (ms):** 54.01
+- **`branin` (`39789:35`):**
+  - **Alien `-O2` (ms):** **5.47** (#1 across all 6 arms)
+  - **C `-O3` (ms):** 5.66
+  - **Rust `-O3` (ms):** 5.92
+  - **Go (ms):** 9.21
+  - **Node V8 (ms):** 13.79
+  - **Python/NumPy (ms):** 499.59
