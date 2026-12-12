@@ -64,7 +64,7 @@ and Certified Weighted MaxSAT solves all 30 cases in `16.18 ms` (min `15.27 ms`,
   - **CDCL (ms):** 4,357.76
 
 All six entrants matched the CDCL and DLX answer transcripts. The Alien-only weighted MaxSAT batch took
-52.97 ms and matched all 30 exhaustive optima.
+16.18 ms (min 15.27 ms) and matched all 30 exhaustive optima.
 
 ```sh
 # Full suite: 3 timed rounds, pinned to CPU 9, with the legacy engine at a baseline revision as "before".
