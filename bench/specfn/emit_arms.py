@@ -280,6 +280,13 @@ class Emitter:
             return (f'[{vs}]' if self.lang == 'js' else f'({vs})'), ty
         if op in MATH:
             return self.hmath(MATH[op], v), F
+        if op == 'inv-k' or op.endswith('/inv-k'):
+            idx = v[0]
+            if self.lang == 'c':
+                return f'INV_K[(size_t)({idx})]', F
+            if self.lang == 'rs':
+                return f'INV_K[({idx}) as usize]', F
+            return f'INV_K[{idx}]', F
         fn = self.target(op)
         if fn not in self.defs:
             raise ValueError(f'{self.func}: unsupported call {op}')
@@ -366,26 +373,30 @@ class Emitter:
         return HEADER[self.lang] + '\n'.join([*data, '', *self.lines]) + DRIVER[self.lang]
 
 
+INV_K_LIST = ', '.join(['0.0'] + [repr(1.0 / k) for k in range(1, 65)])
 HEADER = {
-    'c': '''#include <inttypes.h>
+    'c': f'''#include <inttypes.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <math.h>
 #include <stdio.h>
 #include <time.h>
+static const double INV_K[65] = {{{INV_K_LIST}}};
 ''',
-    'go': 'package main\nimport ("fmt"; "math"; "time")\n',
-    'rs': '''#![allow(unused_mut, unused_variables, dead_code)]
+    'go': f'package main\nimport ("fmt"; "math"; "time")\nvar INV_K = [65]float64{{{INV_K_LIST}}}\n',
+    'rs': f'''#![allow(unused_mut, unused_variables, dead_code)]
 use std::time::Instant;
+const INV_K: [f64; 65] = [{INV_K_LIST}];
 // The matching workload calls erfcx only for x >= 0.5. This arm is unreachable.
-fn small_erf(_: f64) -> f64 { panic!("erf outside benchmark domain") }
-fn ldexp_f64(v: f64, d: i64) -> f64 {
-    if (-1022..=1023).contains(&d) { v * f64::from_bits(((d + 1023) as u64) << 52) }
-    else { v * 2.0_f64.powi(d.clamp(-2200, 2200) as i32) }
-}
+fn small_erf(_: f64) -> f64 {{ panic!("erf outside benchmark domain") }}
+fn ldexp_f64(v: f64, d: i64) -> f64 {{
+    if (-1022..=1023).contains(&d) {{ v * f64::from_bits(((d + 1023) as u64) << 52) }}
+    else {{ v * 2.0_f64.powi(d.clamp(-2200, 2200) as i32) }}
+}}
 ''',
-    'js': '"use strict";\nfunction small_erf() { throw Error("erf outside benchmark domain"); }\nfunction ldexp_f64(v, d) { return v * Math.pow(2, d); }\n',
-    'py': 'import math\nimport time\nimport numpy as np\n',
+    'js': f'"use strict";\nconst INV_K = [{INV_K_LIST}];\nfunction small_erf() {{ throw Error("erf outside benchmark domain"); }}\nfunction ldexp_f64(v, d) {{ return v * Math.pow(2, d); }}\n',
+    'py': f'import math\nimport time\nimport numpy as np\nINV_K = ({INV_K_LIST})\n',
 }
 DRIVER = {
     'c': '''
