@@ -14,6 +14,7 @@ The defaults are five rotated rounds and `bench/rheo_poly/results.json`. The run
 
 The Alien arm invokes the checked public library paths; the foreign arms specialize the same numerical methods to these input families. Scalar binary64 kernels retain the same ordered reductions. Node reuses small `Float64Array` workspaces without `BigInt`; Go passes only small fixed-size records; Python uses NumPy for quantization, not a different vectorized integrator. The runner checks each workload's quantized weighted sum in every sample and runs the complete C baseline under Clang C11 with `-Wall -Wextra -Werror` and ASan, UBSan, and LSan before writing a result. The benchmark compares execution time for these fixtures, not general rheology throughput or accuracy.
 
-## Open Compiler Optimization Opportunities
+## Open Compiler Optimization Opportunities (Active WIP)
 
-- **Flow (`27.87 ms` vs Rust `11.99 ms`; faster than C `31.55 ms`)**: Alien beats GCC 15.2.1 on the matched adaptive 8-point Gauss-Legendre quadrature, while Rust gains roughly 2.3x from LLVM SLP auto-vectorization of the symmetric quadrature nodes into 4-wide AVX2 `vsqrtpd`. Adding 4-wide `f64` SLP auto-vectorization in AIR-L would close the gap to Rust on the identical GL8 algorithm.
+- **Chain (`34.99 ms` vs C `41.39 ms`, Rust `76.46 ms`) and Startup (`4.57 ms` vs Rust `4.94 ms`, C `8.84 ms`)**: Alien ranks #1 across all six arms.
+- **Flow (`27.95 ms` vs Rust `11.99 ms`; faster than C `31.53 ms` and Go `33.87 ms`)**: Alien beats GCC 15.2.1 on the matched adaptive 8-point Gauss-Legendre quadrature (with zero-Wall `dp-root` and `gauss-cy25-k2` on geometric knee panels), while disassembly of `baseline.rs` confirms Rust gains roughly 2.3x from LLVM SLP auto-vectorization of the eight straight-line GL8 nodes into 4-wide AVX2 `vsqrtpd %ymm` / `vdivpd %ymm`. Adding straight-line 4-wide `f64` SLP auto-vectorization in AIR-L is Active WIP.

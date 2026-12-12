@@ -32,3 +32,9 @@ are the accuracy gate.
 
 See [results.json](results.json) for tool versions, flags, load averages,
 checksums, raw per-process samples and median nanoseconds.
+
+## Open Compiler Optimization Opportunities (Active WIP)
+
+- **Pekeris trapped modes and TL (`3.61 ms` vs Rust `3.78 ms`, C `3.89 ms`)**: Alien ranks #1 across all six arms.
+- **Mackenzie and Francois-Garrison (`2.60 ms` vs C `1.81 ms`, Rust `2.16 ms`)**: L1-resident 256-cell `sonar-seawater-batch-into` halved heap allocations (`19.4 MB` to `9.8 MB`) and reduced runtime from `3.03 ms` to `2.60 ms` (1.30x faster than Go `3.39 ms`). Profiling shows 150,000 `ml.math_pure/exp` calls take `0.72 ms`; remaining gap vs C is per-element `f64-vec-set` checks in tile packing and `rt_b_f64_to_int` in `quant`, which are Active WIP.
+- **16-layer Munk fan (`0.46 ms` vs C `0.31 ms`, Rust `0.35 ms`)**: `march-fan` carries 8 `f64` parameters (spilling 2 beyond the 6-register `f64` ABI) and per-step `f64-vec-ref` bounds checks; widening the internal `f64` register ABI and hoisting invariant profile bounds checks are Active WIP.
