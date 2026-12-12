@@ -12,12 +12,12 @@ C, Rust, Go and Node use translations of the same reference loops in `baseline.p
 
 Each workload reduces all output lanes in a fixed weighted order, then truncates the sum at `10^-6`. The IK reduction uses the realized end-effector pose rather than the nonunique redundant joint solution. The runner rejects any disagreement in these quantized checksums. The exact-precision numerical tests are separate from the timings.
 
-## Latest Verified Results (CPU 32, C ASan+UBSan+LSan Clean)
+## Latest Verified Results (CPU 64, Clang 21.1.0 C ASan+UBSan+LSan Clean)
 
-- **18-DOF ABA + RK4 rollout (`w1`):** Alien **85.38 ms** (`#1` overall; beats C `91.85 ms`, Rust `130.62 ms`, Go `187.57 ms`, Node `414.40 ms`, Python `28,455 ms`) via exact pure-translation (`tadd-id!`) and single-axis rotation (`tadd-rx!`/`tadd-ry!`/`tadd-rz!`) spatial inertia transforms.
-- **18-DOF RNEA + CRBA (`w0`):** Alien **71.70 ms** (vs C `59.89 ms`, Rust `72.78 ms`, Go `108.16 ms`).
-- **7-DOF damped least-squares IK (`w2`):** Alien **1.166 ms** (single-workspace zero-per-iteration-allocation LM solver, branchless 4-lane IEEE-754 finiteness check; vs Rust `0.642 ms`, C `0.765 ms`, Go `1.124 ms`).
+- **18-DOF ABA + RK4 rollout (`w1`):** Alien **129.04 ms** (beats Rust `129.87 ms`, Go `189.88 ms`, Node `418.29 ms`, Python `29,441 ms`; vs C `91.74 ms`) using the matched generic `tadd-inplace!` Featherstone spatial inertia transform.
+- **18-DOF RNEA + CRBA (`w0`):** Alien **95.15 ms** (beats Go `108.13 ms`, Node `228.18 ms`; vs C `60.14 ms`, Rust `73.22 ms`).
+- **7-DOF damped least-squares IK (`w2`):** Alien **1.172 ms** (single-workspace zero-per-iteration-allocation LM solver, branchless 4-lane IEEE-754 finiteness check; vs Rust `0.631 ms`, C `0.773 ms`, Go `1.115 ms`).
 
 ## Open Compiler Optimization Opportunities (Active WIP)
 
-- **Multi-buffer PTW and XMM register pressure (`w0`, `w2`):** remaining gaps vs C/Rust on `w0` and `w2` stem from per-store bounds checks across flat 6x6 Gram / 3x3 inertia updates and stack spilling in large unrolled 6x6 Cholesky blocks. Compiler bounds-check elimination on fixed-offset scratch accesses and live-range splitting are Active WIP.
+- **Multi-buffer PTW and XMM register pressure (`w0`, `w1`, `w2`):** remaining gaps vs C/Rust on the generic 3x3 inertia transform (`tadd-inplace!`), 6x6 Gram accumulation, and 6x6 Cholesky blocks stem from per-store bounds checks on flat scratch arrays and XMM register spilling across large unrolled blocks. Compiler bounds-check elimination on fixed-offset scratch accesses, hardware FMA3 lowering, and live-range splitting are Active WIP.
