@@ -44,11 +44,11 @@ Clang C11 ASan, UBSan and LSan enabled. The separate
 [`oracle.py`](oracle.py) computes the high-precision broadcast and atmosphere
 unit-test references without using the timed kernels or Alien.
 
-## Latest Verified Results (CPU 32, C ASan+UBSan+LSan Clean)
+## Latest Verified Results (CPU 64, Clang 21.1.0 C ASan+UBSan+LSan Clean)
 
-- **32,000 GPS LNAV ephemeris propagations (`ephemeris`):** Alien **9.316 ms** (single shared `(sin, cos)` evaluation per Kepler Newton step reusing final `(sin E, cos E)` in `sat-ecef-mono`; 1.45x faster than Go, 3.55x faster than Node; vs C `6.351 ms`).
-- **2,000 12-SV WLS/DOP/RAIM epochs (`spp_raim`):** Alien **41.101 ms** (`#1` overall; 1.32x faster than Go `54.18 ms`, 1.66x faster than C).
-- **10,000 IMU + 1,000 GNSS ESKF steps (`eskf`):** Alien **11.172 ms** (within 1.01x of C `11.051 ms`, 3.3x faster than Go).
+- **32,000 GPS LNAV ephemeris propagations (`ephemeris`):** Alien **9.464 ms** (single shared `(sin, cos)` evaluation per Kepler Newton step reusing final `(sin E, cos E)` in `sat-ecef-mono`; 1.26x faster than Go `11.95 ms`; vs C `6.329 ms`, Rust `7.293 ms`).
+- **2,000 12-SV WLS/DOP/RAIM epochs (`spp_raim`):** Alien **41.515 ms** (`#1` overall; 1.31x faster than Go `54.36 ms`, 1.34x faster than Rust `55.69 ms`, 1.56x faster than C `64.72 ms`).
+- **10,000 IMU + 1,000 GNSS ESKF steps (`eskf`):** Alien **11.009 ms** (`#1` overall; beats Rust `11.045 ms`, C `11.616 ms`, Go `30.35 ms`).
 
 ## Open Compiler Optimization Opportunities (Active WIP)
 
