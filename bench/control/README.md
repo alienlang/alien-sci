@@ -21,28 +21,28 @@ C (`-O3 -march=native -ffp-contract=off`, verified under ASan+UBSan+LSan), Rust 
 Sample 5-round pinned medians on an x86-64 Linux host (`results.json`, single pinned CPU, process wall time including ELF startup, verified under Clang ASan+UBSan+LSan):
 
 - **`dare`:**
-  - **Alien -O2 (ms):** 10.69
-  - **C -O3 (ms):** 5.04
-  - **Rust -O3 (ms):** 7.75
-  - **Go (ms):** 10.77
-  - **Node V8 (ms):** 69.26
-  - **Python/NumPy (ms):** 124.86
+  - **Alien -O2 (ms):** 10.46
+  - **C -O3 (ms):** 5.79
+  - **Rust -O3 (ms):** 7.67
+  - **Go (ms):** 11.01
+  - **Node V8 (ms):** 72.92
+  - **Python/NumPy (ms):** 127.54
   - **Checksum:** `64219031`
 - **`mpc`:**
-  - **Alien -O2 (ms):** 8.94
-  - **C -O3 (ms):** 6.69
-  - **Rust -O3 (ms):** 6.99
-  - **Go (ms):** 8.80
-  - **Node V8 (ms):** 103.95
-  - **Python/NumPy (ms):** 130.90
+  - **Alien -O2 (ms):** 9.12
+  - **C -O3 (ms):** 6.60
+  - **Rust -O3 (ms):** 7.69
+  - **Go (ms):** 8.82
+  - **Node V8 (ms):** 107.92
+  - **Python/NumPy (ms):** 130.82
   - **Checksum:** `1998891979`
 - **`bode`:**
-  - **Alien -O2 (ms):** 6.92
-  - **C -O3 (ms):** 4.88
-  - **Rust -O3 (ms):** 5.13
-  - **Go (ms):** 5.89
-  - **Node V8 (ms):** 93.28
-  - **Python/NumPy (ms):** 104.95
+  - **Alien -O2 (ms):** 6.93
+  - **C -O3 (ms):** 4.87
+  - **Rust -O3 (ms):** 4.58
+  - **Go (ms):** 5.55
+  - **Node V8 (ms):** 89.40
+  - **Python/NumPy (ms):** 101.87
   - **Checksum:** `1280334034`
 
 Open Compiler Optimization Opportunities:
