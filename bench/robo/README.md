@@ -20,4 +20,4 @@ Each workload reduces all output lanes in a fixed weighted order, then truncates
 
 ## Open Compiler Optimization Opportunities (Active WIP)
 
-- **Multi-buffer PTW, hardware FMA3, and fixed-offset scratch BCE (`w1`, `w2`):** remaining gaps vs C on `w1` (`92.62 ms` vs `91.60 ms`) and `w2` (`1.56 ms` vs `0.64 ms`) stem from per-store bounds checks on flat scratch buffers and lack of hardware FMA3 contraction on scalar 3x3 / 6x6 blocks. Compiler bounds-check elimination on fixed-offset scratch accesses and direct hardware FMA3 lowering remain Active WIP.
+- **Multi-buffer PTW, hardware FMA3, and fixed-offset scratch BCE (`w1`, `w2`):** remaining gaps on `w1` (`92.62 ms` vs C `91.60 ms`) and `w2` (`1.56 ms` vs Rust `0.64 ms` and C `0.77 ms`) stem from per-store bounds checks on flat scratch buffers and lack of hardware FMA3 contraction on scalar 3x3 / 6x6 blocks. Compiler bounds-check elimination on fixed-offset scratch accesses and direct hardware FMA3 lowering remain Active WIP.

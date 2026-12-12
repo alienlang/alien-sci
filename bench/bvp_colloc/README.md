@@ -20,11 +20,11 @@ Every arm implements the exact same power-of-two equilibrated in-place pivoted A
 
 For the ODE callback shape, `bvp-solve-vec` evaluates the ODE across the full mesh vector in one call (matching NumPy/SciPy's vectorized `fun(x, y)` interface while executing the exact same mathematical collocation, FD Jacobian, Lobatto RMS, and Newton work as the scalar `bvp-solve` API); scalar per-point `bvp-solve` produces bit-exact residuals/Jacobians (`suite20`: 28.5 ms vs 21.5 ms with `bvp-solve-vec`; `layer`: 21.5 ms vs 11.3 ms with `bvp-solve-vec`).
 
-- **`suite20`**: Alien 21.47 ms (1.06x faster than Go, 5.73x faster than Node, 70.5x faster than Python/NumPy; C 11.23 ms, Rust 10.81 ms, Go 22.68 ms, Node 123.11 ms, Python/NumPy 1513.74 ms).
-- **`layer`**: Alien 11.33 ms (1.19x faster than Go, 1.60x faster than Node, 59.7x faster than Python/NumPy; C 6.51 ms, Rust 5.81 ms, Go 13.43 ms, Node 18.12 ms, Python/NumPy 676.24 ms).
-- **`abd50`**: Alien 23.41 ms (1.14x faster than Go, 4.56x faster than Node, 75.5x faster than Python/NumPy; C 15.64 ms, Rust 17.49 ms, Go 26.64 ms, Node 106.69 ms, Python/NumPy 1767.29 ms).
+- **`suite20` (`Active WIP` vs C/Rust):** Alien 21.47 ms (1.06x faster than Go, 5.73x faster than Node, 70.5x faster than Python/NumPy; C 11.23 ms, Rust 10.81 ms, Go 22.68 ms, Node 123.11 ms, Python/NumPy 1513.74 ms).
+- **`layer` (`Active WIP` vs C/Rust):** Alien 11.33 ms (1.19x faster than Go, 1.60x faster than Node, 59.7x faster than Python/NumPy; C 6.51 ms, Rust 5.81 ms, Go 13.43 ms, Node 18.12 ms, Python/NumPy 676.24 ms).
+- **`abd50` (`Active WIP` vs C/Rust):** Alien 23.41 ms (1.14x faster than Go, 4.56x faster than Node, 75.5x faster than Python/NumPy; C 15.64 ms, Rust 17.49 ms, Go 26.64 ms, Node 106.69 ms, Python/NumPy 1767.29 ms).
 
-## Open Compiler Optimization Opportunities
+## Open Compiler Optimization Opportunities (Active WIP)
 
 Disassembly and `perf` analysis against GCC 15.2.1 and Rust identify three concrete compiler optimization opportunities behind the remaining 1.5x to 2.0x gap:
 
