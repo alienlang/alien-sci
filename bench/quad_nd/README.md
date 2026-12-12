@@ -26,31 +26,31 @@ Pass an idle CPU index in place of `0` and an optional round count (`1..15`, def
 Every arm runs on one pinned CPU with compilation and checksum computation excluded from timings. Output agreement is enforced via 32-bit FNV-1a over every result rounded to the nearest `2^-20` (`2881116386`, `224762120`, `922268640`). Tighter `< 1e-12` / `< 1e-8` analytical and SciPy reference oracles plus bit-exact SHA-256 cross-target parity run in `./tests/run_pkg_test.aln quad_nd`.
 
 <details>
-<summary>Recorded median timings from results.json (milliseconds, single pinned CPU)</summary>
+<summary>Recorded median timings from results.json (milliseconds, single pinned CPU 88, 5 rounds)</summary>
 
 - **Alien (`-O2`):**
-  - **`qags_500`:** 8.92 ms
-  - **`qawo_200`:** 1.52 ms
-  - **`hcubature_3d4d`:** 27.53 ms
-- **C (`clang -O3`):**
-  - **`qags_500`:** 3.04 ms
-  - **`qawo_200`:** 1.24 ms
-  - **`hcubature_3d4d`:** 22.07 ms
+  - **`qags_500`:** 5.12 ms
+  - **`qawo_200`:** 0.92 ms
+  - **`hcubature_3d4d`:** 7.47 ms
+- **C (`gcc 15.2.1 -O3`):**
+  - **`qags_500`:** 3.33 ms
+  - **`qawo_200`:** 0.96 ms
+  - **`hcubature_3d4d`:** 9.93 ms
 - **Rust (`-O3`):**
-  - **`qags_500`:** 2.92 ms
-  - **`qawo_200`:** 0.89 ms
-  - **`hcubature_3d4d`:** 12.70 ms
+  - **`qags_500`:** 3.19 ms
+  - **`qawo_200`:** 1.13 ms
+  - **`hcubature_3d4d`:** 13.35 ms
 - **Go (`GOAMD64=v3`):**
-  - **`qags_500`:** 7.17 ms
-  - **`qawo_200`:** 1.53 ms
-  - **`hcubature_3d4d`:** 11.27 ms
+  - **`qags_500`:** 8.83 ms
+  - **`qawo_200`:** 1.86 ms
+  - **`hcubature_3d4d`:** 12.68 ms
 - **Node (warmed):**
-  - **`qags_500`:** 7.96 ms
-  - **`qawo_200`:** 3.00 ms
-  - **`hcubature_3d4d`:** 22.94 ms
+  - **`qags_500`:** 8.92 ms
+  - **`qawo_200`:** 3.27 ms
+  - **`hcubature_3d4d`:** 25.83 ms
 - **Python/NumPy:**
-  - **`qags_500`:** 94.57 ms
-  - **`qawo_200`:** 26.90 ms
-  - **`hcubature_3d4d`:** 685.81 ms
+  - **`qags_500`:** 99.57 ms
+  - **`qawo_200`:** 29.15 ms
+  - **`hcubature_3d4d`:** 746.81 ms
 
 </details>
