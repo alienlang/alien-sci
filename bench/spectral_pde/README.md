@@ -3,10 +3,10 @@
 From the repository root, with the native tools built:
 
 ```sh
-PATH="$PWD/build:$PATH" ALIEN_SPDE_CPU=0 ./bench/spectral_pde/run.aln
+PATH="$PWD/build:$PATH" ALIEN_SPDE_CPU=0 ./bench/spectral_pde/run.aln --out-json bench/spectral_pde/results.json
 ```
 
-Use `ALIEN_SPDE_CPU` to select an available idle logical CPU. Set `ALIEN_SPDE_ROUNDS` to change the number of timed rounds (default 5, range 3–30). The runner requires `taskset`, a sanitizer-enabled C compiler, Rust, Go, Node, and Python with NumPy. Override commands with `ALIEN_BIN`, `ALIEN_CC`, `ALIEN_SANITIZER_CC`, `ALIEN_RUSTC`, `ALIEN_NODE_BIN`, and `ALIEN_PYTHON_BIN`. For Node and Python, point directly to the runtime executables rather than wrapper scripts.
+Use `ALIEN_SPDE_CPU` to select an available idle logical CPU. Set `ALIEN_SPDE_ROUNDS` to change the number of timed rounds (default 5, range 3-30). The runner requires `taskset`, a sanitizer-enabled C compiler, Rust, Go, Node, and Python with NumPy. Override commands with `ALIEN_BIN`, `ALIEN_CC`, `ALIEN_GCC`, `ALIEN_SANITIZER_CC`, `ALIEN_RUSTC`, `ALIEN_GO`, `ALIEN_NODE_BIN`, `ALIEN_PYTHON_BIN`, and `ALIEN_OUT_JSON`. For Node and Python, point directly to the runtime executables rather than wrapper scripts. Checked-in pinned measurements live in [`results.json`](results.json).
 
 - **`ns`:**
   - **Workload:** 150 ETDRK4 steps on a 128 × 128 grid, viscosity 0.01, dt 0.01, period 2π in both directions, two interacting vorticity modes
@@ -23,3 +23,7 @@ All arms integrate the same discrete equations and initial fields. Alien also ap
 Reported times are median in-process wall milliseconds: initial sampling, FFT/ETD or split-phase setup, stepping, and the final inverse transform. Process startup, compilation, and diagnostics are excluded. Each program runs on the same logical CPU with numerical libraries restricted to one thread; the first measured arm rotates between rounds. One preliminary checksum round primes the environment; each sample is still a fresh process (including Node's per-process JIT). The harness records `uptime` and runs C under ASan, UBSan, and LSan before timing.
 
 Every sample must match the same field fingerprint and energy. Each physical sample is rounded to the nearest multiple of `1e-6` (ties away from zero), then accumulated modulo 2^32 by `h = h*16777619 + sample`, starting at `2166136261`. NLS interleaves real and imaginary samples. Energy is separately rounded on the same grid. These are cross-language numerical checks, not a claim of bit-identical fields across different FFT implementations. The [library oracles](../../tests/spectral_pde_test.aln) separately check analytical errors and Alien raw-field SHA-256 parity across optimization modes and ISAs.
+
+## Latest Results
+
+- **Pinned medians ([`results.json`](results.json)):** Alien ranks #1 on all three workloads: `ns` (`281.29 ms` vs NumPy `484.02 ms`, C `581.47 ms`, Rust `637.70 ms`), `ks` (`20.72 ms` vs C `36.53 ms`, Rust `42.14 ms`), and `nls` (`71.55 ms` vs Rust `88.43 ms`, C `91.84 ms`).
