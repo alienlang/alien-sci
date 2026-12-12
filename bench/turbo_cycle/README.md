@@ -20,3 +20,7 @@ ALIEN_PYTHON_BIN=python3 \
 ```
 
 Optional overrides: `ALIEN_CC` for GCC, `ALIEN_SANITIZER_CC` for a Clang with sanitizer runtimes, `ALIEN_NODE_BIN` for a direct Node executable, `ALIEN_TURBO_ROUNDS` (default 7), and `ALIEN_TURBO_OUT` (default `bench/turbo_cycle/results.json`). Use Python with NumPy installed. The runner uses GCC `-O3 -march=native -ffp-contract=fast`, Rust `-C opt-level=3 -C target-cpu=native`, and `GOAMD64=v3`. It builds C separately with Clang's address, undefined-behavior, and leak sanitizers. The result records every sample and host uptime before and after the pinned measurement rounds.
+
+## Open Compiler Optimization Opportunities
+
+- **Turbofan (`5.12 ms` Alien vs `3.89 ms` Rust / `3.90 ms` C, Active WIP):** Axial stack (`1.24 ms`) and nozzle map (`16.51 ms`) rank `#1`. On turbofan, Alien evaluates the matched five-`pow` scalar cycle with pure Alien `exp`/`ln` helpers rather than platform libm `pow`. Closing the remaining `1.31x` gap is a compiler/runtime opportunity: direct inline `exp`/`ln` table lowering with AVX2/FMA3 polynomial evaluation and fused `pow(x, y)` intrinsic codegen without per-call frame overhead.
