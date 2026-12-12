@@ -25,13 +25,13 @@ Override tool paths via `SPATIAL_CC`, `SPATIAL_SAN_CC`, `SPATIAL_RUSTC`, `SPATIA
 
 All six arms implement the same flat SoA STR R-Tree (fanout 16), best-first binary min-heap Euclidean 10-NN, and planar segment overlay + winding classification + sharpest-left-turn ring extraction pipeline. The five non-Alien reference baselines use fast binary64 orientation without input/output polygon validation, exact rational fallback, snap-rounding, or canonical ring simplification, whereas the Alien arm runs the full validated exact-predicate `spatial` public API (including input and post-output self-intersection validation and canonical ring sorting on every boolean call), making Alien's measured boolean times conservative. These benchmark guards complement the exhaustive exact oracles, review regressions, and 51,200-trial edge suite in `tests/spatial_test.aln`, `tests/spatial_review_test.aln`, and `tests/spatial_edge_test.aln`.
 
-## Reference Results (5 Interleaved Rounds, Pinned Core)
+## Reference Results (7 Interleaved Rounds, Pinned Core)
 
 Fresh runner-generated medians live in [`results.json`](results.json) (pass `--out-json <path>` or set `ALIEN_OUT_JSON`; CPU 32, GCC 15.2.1, rustc 1.100.1, Go 1.27.3, Node v24.19.0, Python 3.14.10 / NumPy 2.5.5, C ASan+UBSan+LSan clean, exact checksum parity across all 6 arms):
 
-- **STR 50k + 2k Box (Active WIP vs C/Rust):** Alien `-O2` 12.20 ms (within 1.06x of Rust 11.46 ms and 1.04x of C 11.68 ms; beats Go 13.40 ms, Node 16.91 ms, Python 47.83 ms).
-- **STR 2k 10-NN:** Alien `-O2` **8.69 ms (`#1` overall)** (beats Go 8.82 ms, C 9.28 ms, Rust 9.50 ms, Node 10.06 ms, Python 85.31 ms) via full-4-child lazy-tag `fheap-sift-down` and `fheap-sift-batch` in `lib/spatial_rtree.aln`.
-- **200x 64-v Bool U+I+D (Active WIP vs C/Rust):** Alien `-O2` 109.99 ms (down from 119.58 ms via zero-boxing <=6-f64 sweep loops in `lib/spatial_bool.aln` and degree-2 half-edge fast path in `lib/spatial_bool_snap.aln`; beats Go 124.58 ms, Node 133.22 ms, Python 1,422.06 ms; trails Rust 72.02 ms, C 92.30 ms).
+- **STR 50k + 2k Box (Active WIP vs C/Rust):** Alien `-O2` 12.24 ms (within 1.07x of Rust 11.41 ms and 1.06x of C 11.57 ms; beats Go 13.49 ms, Node 27.20 ms, Python 48.43 ms).
+- **STR 2k 10-NN:** Alien `-O2` **8.75 ms (`#1` overall across 7 interleaved rounds, 6/7 samples below Go median)** (beats Go 8.84 ms, C 9.31 ms, Rust 9.45 ms, Node 21.35 ms, Python 87.48 ms) via full-4-child lazy-tag `fheap-sift-down` and `fheap-sift-batch` in `lib/spatial_rtree.aln`.
+- **200x 64-v Bool U+I+D (Active WIP vs C/Rust):** Alien `-O2` 109.53 ms (down from 119.58 ms via zero-boxing <=5-XMM sweep loops in `lib/spatial_bool.aln` and degree-2 half-edge fast path in `lib/spatial_bool_snap.aln`; beats Go 125.01 ms, Node 134.60 ms, Python 1,423.43 ms; trails Rust 72.45 ms, C 92.26 ms).
 
 ## Open Compiler Optimization Opportunities (Active WIP)
 
