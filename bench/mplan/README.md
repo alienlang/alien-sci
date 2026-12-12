@@ -22,3 +22,11 @@ Choose a CPU in your current affinity mask. The runner uses `taskset`, `timeout`
 GCC uses `-O3 -march=native -ffp-contract=fast`, Rust uses `-C opt-level=3 -C target-cpu=native`, and Go uses `GOAMD64=v3`. All arms share one pinned CPU and the first arm rotates by round. The Clang C11 build (`-Wall -Wextra -Werror`) runs the entire input with AddressSanitizer, UndefinedBehaviorSanitizer, and LeakSanitizer before timing begins.
 
 The runner checks the exact FNV-1a digest of signed lanes rounded to the nearest `2^-14`. This allows native libm rounding differences without hiding route, sample, or solver changes. See [`results.json`](results.json) for medians, individual nanosecond samples, the fixture SHA-256, and load before and after each round. Separately, `./tests/run_pkg_test.aln mplan` checks raw output parity across opt levels, heap modes, and targets.
+
+## Latest Results & Open Compiler Optimization Opportunities
+
+- **Pinned CPU 0 medians ([`results.json`](results.json), 5 rounds, GCC 15.2.1, Rust 1.100.1, Go 1.27.3, Node v24.19.0, Python 3.14.10 / NumPy 2.5.5, Clang 21.1.0 C ASan+UBSan+LSan PASS):**
+  - **Reeds-Shepp 20,000 queries (#1 overall):** Alien `56.24 ms` (beats Rust `56.58 ms`, C `66.53 ms`, Go `66.80 ms`, Node `112.69 ms`, Python `1127.33 ms`).
+  - **Informed RRT\* 1,500 draws (#1 overall):** Alien `1.15 ms` (beats Rust `2.70 ms` by 2.36x, Go `3.04 ms`, C `3.99 ms` by 3.48x, Node `4.02 ms`, Python `139.73 ms`).
+  - **Minimum snap 3D 12 waypoints / 1,000 samples (Active WIP):** Alien `76.1 us` (`53.8-54.9 us` under lower host load) vs C `45.1 us`, Rust `47.2 us`, Go `66.5 us`, Node `139.2 us`, Python `6414.8 us`.
+- **Disassembly & `perf` breakdown (`min_snap_3d_12_1000`):** Hoisted segment length invariants and XMM register-passed `(t0, t1, dts, h)` in `eval-half-loop`, 4-wide `batch-times-f64?`, and zero-div `c0/c1/c2` in `fill-cur3-axes` preserved exact bit-for-bit `mplan-traj-eval` parity. `perf` shows `eval-half-loop` accounts for 49% (`4,011` instructions across the 5-branch `case j` Horner dispatch with 765 stack ops because unboxed multi-value returns `(values f64 f64 f64)` currently box on call boundaries). Unboxed multi-value XMM returns and PWF/BCE across multi-branch `store3` joins remain active compiler targets.

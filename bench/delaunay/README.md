@@ -17,3 +17,11 @@ All six arms use the same radial hull insertion and legalization, a packed half-
 C is timed with `-O3 -march=native -ffp-contract=fast`, Rust with `-C opt-level=3 -C target-cpu=native`, Go with `GOAMD64=v3`, and Alien with `-O2`. An additional untimed C run must pass ASan, UBSan, and LSan before the runner publishes results. Set `DELAUNAY_SAN_CC` if the timing compiler lacks sanitizer libraries.
 
 `python3 bench/delaunay/fractions_oracle.py` regenerates the independent `fractions.Fraction` sign fixtures used by the pure package suites. Their adversarial inputs and the constrained/refinement, exact dual, and interpolation oracles are not included in the timings.
+
+## Latest Results & Open Compiler Optimization Opportunities
+
+- **Pinned CPU 0 medians ([`results.json`](results.json), 5 rounds, GCC 15.2.1, Rust 1.100.1, Go 1.27.3, Node v24.19.0, Python 3.14.10 / NumPy 2.5.5, Clang 21.1.0 C ASan+UBSan+LSan PASS):**
+  - **50k point location (#1 overall):** Pre-mapping half-edges to face bases (`face-map`, inside the timed window) cut Alien from `510.7 ms` to `481.0 ms` (beating C `502.9 ms`, Rust `512.6 ms`, Go `585.1 ms`, Node `706.0 ms`, Python `14,393 ms`, bit-exact checksum `50000:2896762643`).
+  - **50k triangulation:** Alien `26.87 ms` (beats Rust `27.89 ms`, Go `34.11 ms`, Node `45.83 ms`, Python `1468.5 ms`; within 0.8% of C `26.66 ms`).
+  - **2k Lloyd x10 (Active WIP):** Eliminating `(values f64 f64 f64 f64)` boxing in `fan-into!` leaves Alien at `18.14 ms` vs C `13.42 ms`, Rust `14.82 ms`, Go `16.88 ms`, Node `43.08 ms`, Python `886.8 ms`.
+- **Disassembly & `perf` breakdown (`lloyd_2000_x10`):** `perf` shows 39% in `geo_tri` triangulation (`legalize` 22.7%, `insert-point` 4.9%, `find-visible` 4.4%, `walk-forward`/`backward` 5.1%), 27.0% in `clip-cell` (4-arm `!f64-vec` write-barrier/PWF split), and 5.3% in kernel page faults (`clear_page_erms` + `__alloc_frozen_pages`). Unboxed multi-value returns and multi-branch writable-BCE hoisting remain active compiler opportunities.
