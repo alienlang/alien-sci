@@ -22,6 +22,7 @@
           render-image render-image-par render-png render-png-par)
   (import result :as res)
   (import bvh :as bvh)
+  (import bvh_build :as bb)
   (import mesh_core :as mc)
   (import raytrace_scene :as rs)
   (import image :as img)
@@ -58,29 +59,185 @@
   ;; 16..18 throughput, 19..21 path radiance, 22 alive flag (constant 1.0 except on rare metal absorption).
   ;; ---------------------------------------------------------------------------
 
-  ;; Unpacked read-only scene references and scalar constants carried once per band (immutable l.load.imm).
+  ;; Unpacked read-only scene and BVH references carried once per band (hoistable immutable loads).
   (struct RenderCtx
-    (bvh bvh/Bvh) (tv f64-vec) (tmat i32-vec) (mats f64-vec) (lights f64-vec) (cdf f64-vec) (cam f64-vec)
+    (bvh bvh/Bvh) (nb f64-vec) (nm i32-vec) (te f64-vec) (tb f64-vec) (ids i32-vec) (sk i32-vec)
+    (tnorms f64-vec) (nnodes i64) (ntris i64)
+    (tmat i32-vec) (mats f64-vec) (lights f64-vec) (cdf f64-vec) (cam f64-vec)
     (nl i64) (w i64) (h i64) (spp i64) (maxd i64) (seed i64)
     (fw f64) (fh f64) (light-area f64) (eps f64) (bg-r f64) (bg-g f64) (bg-b f64) (exposure f64) (clamp f64))
 
-  ;; Packs scene references and constants once per render-rows band so inner loops use hoistable immutable loads.
+  ;; Packs scene and BVH arrays once per render so inner loops use hoistable immutable loads (zero allocation).
   (def- make-render-ctx ((sc rs/Scene)) -> RenderCtx
     (let* ((b (rs/scene-bvh sc)) (o (rs/scene-opts sc)) (cdf (rs/scene-light-cdf sc))
            (w (rs/renderopts-width o)) (h (rs/renderopts-height o)))
-      (make-renderctx b (bvh/bvh-tri-verts b) (rs/scene-tri-mat sc) (rs/scene-mats sc) (rs/scene-lights sc) cdf
+      (make-renderctx b (bvh/bvh-node-bounds b) (bvh/bvh-node-meta b) (rs/scene-tri-edges sc)
+        (bvh/bvh-tri-bounds b) (bvh/bvh-tri-ids b) (bb/bvh-skips b) (rs/scene-tri-norms sc)
+        (bvh/bvh-node-count b) (bvh/bvh-tri-count b)
+        (rs/scene-tri-mat sc) (rs/scene-mats sc) (rs/scene-lights sc) cdf
         (rs/scene-camera sc) (f64-vec-len cdf) w h (rs/renderopts-spp o) (rs/renderopts-max-depth o)
         (rs/renderopts-seed o) (f64 w) (f64 h) (rs/scene-light-area sc) (rs/scene-eps sc)
         (rs/renderopts-bg-r o) (rs/renderopts-bg-g o) (rs/renderopts-bg-b o)
         (rs/renderopts-exposure o) (rs/renderopts-clamp o))))
 
+  ;; NaN-safe float comparisons (false when either operand is NaN).
+  (defmacro f64<= (a b) `(let ((a# ,a) (b# ,b)) (or (f64< a# b#) (f64= a# b#))))
+  ;; Inline binary64 greater-than-or-equal predicate used in ray-box slab tests.
+  (defmacro f64>= (a b) `(let ((a# ,a) (b# ,b)) (or (f64> a# b#) (f64= a# b#))))
+
+  ;; Branchless octant near offset (0 or 3) unpacked from bits 0..2 of code.
+  (defmacro code-near (code ax)
+    `(fx* 3 (fxand (fxshr ,code ,ax) 1)))
+
+  ;; Skip target of node for the ray octant encoded in code.
+  (defmacro code-skip (sk code node)
+    `(i32-vec-ref ,sk (fx+ (fxshr ,code 3) ,node)))
+
+  ;; Near child of interior node with left child a and negative split code c = -(axis + 1).
+  (defmacro near-child (code a c)
+    `(fx+ ,a (fxand (fxshr ,code (fx- -1 ,c)) 1)))
+
+  ;; Branchless 6-op maxsd/minsd slab overlap test using octant near offsets (1 branch, exact NaN semantics).
+  (defmacro slab-overlaps-m (box o ox oy oz ix iy iz nxo nyo nzo lo hi)
+    `(let* ((o# ,o) (nxo# ,nxo) (nyo# ,nyo) (nzo# ,nzo)
+            (tnx# (f64* (f64- (f64-vec-ref ,box (fx+ o# nxo#)) ,ox) ,ix))
+            (tfx# (f64* (f64- (f64-vec-ref ,box (fx+ o# (fx- 3 nxo#))) ,ox) ,ix))
+            (tny# (f64* (f64- (f64-vec-ref ,box (fx+ o# (fx+ 1 nyo#))) ,oy) ,iy))
+            (tfy# (f64* (f64- (f64-vec-ref ,box (fx+ o# (fx- 4 nyo#))) ,oy) ,iy))
+            (tnz# (f64* (f64- (f64-vec-ref ,box (fx+ o# (fx+ 2 nzo#))) ,oz) ,iz))
+            (tfz# (f64* (f64- (f64-vec-ref ,box (fx+ o# (fx- 5 nzo#))) ,oz) ,iz))
+            (t1# (if (f64> tnx# ,lo) tnx# ,lo))
+            (t2# (if (f64> tny# t1#) tny# t1#))
+            (t3# (if (f64> tnz# t2#) tnz# t2#))
+            (f1# (if (f64< tfx# ,hi) tfx# ,hi))
+            (f2# (if (f64< tfy# f1#) tfy# f1#))
+            (f3# (if (f64< tfz# f2#) tfz# f2#)))
+       (not (f64> t3# f3#))))
+
+  ;; Branchless 6-op maxsd/minsd triangle padded-box containment test (exact NaN semantics).
+  (defmacro slab-contains-m (box o ox oy oz ix iy iz nxo nyo nzo th)
+    `(let* ((o# ,o) (nxo# ,nxo) (nyo# ,nyo) (nzo# ,nzo)
+            (tnx# (f64* (f64- (f64-vec-ref ,box (fx+ o# nxo#)) ,ox) ,ix))
+            (tfx# (f64* (f64- (f64-vec-ref ,box (fx+ o# (fx- 3 nxo#))) ,ox) ,ix))
+            (tny# (f64* (f64- (f64-vec-ref ,box (fx+ o# (fx+ 1 nyo#))) ,oy) ,iy))
+            (tfy# (f64* (f64- (f64-vec-ref ,box (fx+ o# (fx- 4 nyo#))) ,oy) ,iy))
+            (tnz# (f64* (f64- (f64-vec-ref ,box (fx+ o# (fx+ 2 nzo#))) ,oz) ,iz))
+            (tfz# (f64* (f64- (f64-vec-ref ,box (fx+ o# (fx- 5 nzo#))) ,oz) ,iz))
+            (t1# (if (f64> tnx# ,th) tnx# ,th))
+            (t2# (if (f64> tny# t1#) tny# t1#))
+            (t3# (if (f64> tnz# t2#) tnz# t2#))
+            (f1# (if (f64< tfx# ,th) tfx# ,th))
+            (f2# (if (f64< tfy# f1#) tfy# f1#))
+            (f3# (if (f64< tfz# f2#) tfz# f2#)))
+       (and (not (f64> t3# ,th)) (not (f64> ,th f3#)))))
+
+  ;; Sequential 9-lane Moller-Trumbore macro over precomputed (v0, e1, e2): loads te[o..o+8] first so BCE merges all 9
+  ;; loads into 1 single window check before reading dx/dy/dz from st[3..5].
+  (defmacro mt-hit-m (te o st ox oy oz th on-hit on-miss)
+    `(let* ((o# ,o)
+            (v0x# (f64-vec-ref ,te o#)) (v0y# (f64-vec-ref ,te (fx+ o# 1))) (v0z# (f64-vec-ref ,te (fx+ o# 2)))
+            (e1x# (f64-vec-ref ,te (fx+ o# 3))) (e1y# (f64-vec-ref ,te (fx+ o# 4))) (e1z# (f64-vec-ref ,te (fx+ o# 5)))
+            (e2x# (f64-vec-ref ,te (fx+ o# 6))) (e2y# (f64-vec-ref ,te (fx+ o# 7))) (e2z# (f64-vec-ref ,te (fx+ o# 8)))
+            (dx# (f64-vec-ref ,st 3)) (dy# (f64-vec-ref ,st 4)) (dz# (f64-vec-ref ,st 5))
+            (px# (f64- (f64* dy# e2z#) (f64* dz# e2y#)))
+            (py# (f64- (f64* dz# e2x#) (f64* dx# e2z#)))
+            (pz# (f64- (f64* dx# e2y#) (f64* dy# e2x#)))
+            (det# (f64+ (f64+ (f64* e1x# px#) (f64* e1y# py#)) (f64* e1z# pz#))))
+       (if (f64= det# 0.0) ,on-miss
+         (let ((inv# (f64/ 1.0 det#)))
+           (if (not (f64= (f64- inv# inv#) 0.0)) ,on-miss
+             (let* ((sx# (f64- ,ox v0x#)) (sy# (f64- ,oy v0y#)) (sz# (f64- ,oz v0z#))
+                    (u# (f64* (f64+ (f64+ (f64* sx# px#) (f64* sy# py#)) (f64* sz# pz#)) inv#)))
+               (if (or (f64< u# 0.0) (f64> u# 1.0)) ,on-miss
+                 (let* ((qx# (f64- (f64* sy# e1z#) (f64* sz# e1y#)))
+                        (qy# (f64- (f64* sz# e1x#) (f64* sx# e1z#)))
+                        (qz# (f64- (f64* sx# e1y#) (f64* sy# e1x#)))
+                        (v# (f64* (f64+ (f64+ (f64* dx# qx#) (f64* dy# qy#)) (f64* dz# qz#)) inv#)))
+                   (if (or (f64< v# 0.0) (f64> (f64+ u# v#) 1.0)) ,on-miss
+                     (let ((,th (f64* (f64+ (f64+ (f64* e2x# qx#) (f64* e2y# qy#)) (f64* e2z# qz#)) inv#)))
+                       ,on-hit))))))))))
+
+  ;; Stackless near-first BVH closest-hit traversal (single-return -> all 7 f64 params including best stay 100% unboxed!).
+  ;; Writes best into st[11] and bk into st[12] once on exit (0 allocations, 0 writes inside loop).
+  (def- rt-trav-closest ((nb f64-vec) (nm i32-vec) (te f64-vec) (tb f64-vec) (ids i32-vec) (sk i32-vec) (st !f64-vec)
+                         (code i64) (node i64) (ti i64) (tend i64) (bk i64)
+                         (ox f64) (oy f64) (oz f64) (ix f64) (iy f64) (iz f64) (best f64)) -> !f64-vec
+    (cond
+      ((fx< ti tend)
+       (mt-hit-m te (fx* ti 9) st ox oy oz th
+         (if (and (not (f64< th 0.0)) (not (f64> th best))
+                  (or (f64< th best) (fx< bk 0) (fx< (i32-vec-ref ids ti) (i32-vec-ref ids bk)))
+                  (slab-contains-m tb (fx* ti 6) ox oy oz ix iy iz (code-near code 0) (code-near code 1) (code-near code 2) th))
+           (rt-trav-closest nb nm te tb ids sk st code node (fx+ ti 1) tend ti ox oy oz ix iy iz th)
+           (rt-trav-closest nb nm te tb ids sk st code node (fx+ ti 1) tend bk ox oy oz ix iy iz best))
+         (rt-trav-closest nb nm te tb ids sk st code node (fx+ ti 1) tend bk ox oy oz ix iy iz best)))
+      ((fx>= node 0)
+       (if (slab-overlaps-m nb (fx* node 6) ox oy oz ix iy iz (code-near code 0) (code-near code 1) (code-near code 2) 0.0 best)
+         (let* ((n2 (fxshl node 1)) (a (i32-vec-ref nm n2)) (c (i32-vec-ref nm (fx+ n2 1))))
+           (if (fx>= c 0)
+             (rt-trav-closest nb nm te tb ids sk st code (code-skip sk code node) a (fx+ a c) bk ox oy oz ix iy iz best)
+             (rt-trav-closest nb nm te tb ids sk st code (near-child code a c) ti tend bk ox oy oz ix iy iz best)))
+         (rt-trav-closest nb nm te tb ids sk st code (code-skip sk code node) ti tend bk ox oy oz ix iy iz best)))
+      (t (f64-vec-set (f64-vec-set st 11 best) 12 (f64 bk)))))
+
+  ;; Read-only stackless near-first BVH any-hit shadow traversal (7 unboxed f64 params, 1-branch maxsd/minsd).
+  (def- rt-trav-any ((nb f64-vec) (nm i32-vec) (te f64-vec) (tb f64-vec) (sk i32-vec) (st &f64-vec)
+                     (code i64) (node i64) (ti i64) (tend i64)
+                     (ox f64) (oy f64) (oz f64) (ix f64) (iy f64) (iz f64) (tmax f64)) -> bool
+    (cond
+      ((fx< ti tend)
+       (mt-hit-m te (fx* ti 9) st ox oy oz th
+         (if (and (not (f64< th 0.0)) (not (f64> th tmax))
+                  (slab-contains-m tb (fx* ti 6) ox oy oz ix iy iz (code-near code 0) (code-near code 1) (code-near code 2) th))
+           t
+           (rt-trav-any nb nm te tb sk st code node (fx+ ti 1) tend ox oy oz ix iy iz tmax))
+         (rt-trav-any nb nm te tb sk st code node (fx+ ti 1) tend ox oy oz ix iy iz tmax)))
+      ((fx>= node 0)
+       (if (slab-overlaps-m nb (fx* node 6) ox oy oz ix iy iz (code-near code 0) (code-near code 1) (code-near code 2) 0.0 tmax)
+         (let* ((n2 (fxshl node 1)) (a (i32-vec-ref nm n2)) (c (i32-vec-ref nm (fx+ n2 1))))
+           (if (fx>= c 0)
+             (rt-trav-any nb nm te tb sk st code (code-skip sk code node) a (fx+ a c) ox oy oz ix iy iz tmax)
+             (rt-trav-any nb nm te tb sk st code (near-child code a c) ti tend ox oy oz ix iy iz tmax)))
+         (rt-trav-any nb nm te tb sk st code (code-skip sk code node) ti tend ox oy oz ix iy iz tmax)))
+      (t nil)))
+
+  ;; Closest-hit query for the ray in st[0..5], writing t into st[11] and slot (or -1.0) into st[12].
+  (def- rt-trace-ray ((ctx RenderCtx) (st !f64-vec)) -> !f64-vec
+    (let* ((ox (f64-vec-ref st 0)) (oy (f64-vec-ref st 1)) (oz (f64-vec-ref st 2))
+           (dx (f64-vec-ref st 3)) (dy (f64-vec-ref st 4)) (dz (f64-vec-ref st 5)))
+      (if (or (fx= (renderctx-ntris ctx) 0)
+              (not (and (f64= (f64- ox ox) 0.0) (f64= (f64- oy oy) 0.0) (f64= (f64- oz oz) 0.0)
+                        (f64= (f64- dx dx) 0.0) (f64= (f64- dy dy) 0.0) (f64= (f64- dz dz) 0.0)))
+              (and (f64= dx 0.0) (f64= dy 0.0) (f64= dz 0.0)))
+        (f64-vec-set (f64-vec-set st 11 0.0) 12 -1.0)
+        (let* ((ix (f64/ 1.0 dx)) (iy (f64/ 1.0 dy)) (iz (f64/ 1.0 dz))
+               (oct (fx+ (fx+ (if (f64< ix 0.0) 1 0) (if (f64< iy 0.0) 2 0)) (if (f64< iz 0.0) 4 0)))
+               (code (fx+ (fxshl (fx* oct (renderctx-nnodes ctx)) 3) oct)))
+          (rt-trav-closest (renderctx-nb ctx) (renderctx-nm ctx) (renderctx-te ctx) (renderctx-tb ctx)
+                           (renderctx-ids ctx) (renderctx-sk ctx) st code 0 0 0 -1 ox oy oz ix iy iz (f64/ 1.0 0.0))))))
+
+  ;; Shadow occlusion query for (ox..oz, ux..uz, tmax), writing 1.0 or 0.0 into st[11].
+  (def- rt-occluded-ray ((ctx RenderCtx) (st !f64-vec)
+                         (ox f64) (oy f64) (oz f64) (ux f64) (uy f64) (uz f64) (tmax f64)) -> !f64-vec
+    (if (or (fx= (renderctx-ntris ctx) 0) (not (f64>= tmax 0.0))
+            (not (and (f64= (f64- ox ox) 0.0) (f64= (f64- oy oy) 0.0) (f64= (f64- oz oz) 0.0)
+                      (f64= (f64- ux ux) 0.0) (f64= (f64- uy uy) 0.0) (f64= (f64- uz uz) 0.0)))
+            (and (f64= ux 0.0) (f64= uy 0.0) (f64= uz 0.0)))
+      (f64-vec-set st 11 0.0)
+      (let* ((ix (f64/ 1.0 ux)) (iy (f64/ 1.0 uy)) (iz (f64/ 1.0 uz))
+             (oct (fx+ (fx+ (if (f64< ix 0.0) 1 0) (if (f64< iy 0.0) 2 0)) (if (f64< iz 0.0) 4 0)))
+             (code (fx+ (fxshl (fx* oct (renderctx-nnodes ctx)) 3) oct))
+             ((s1 !f64-vec) (set3 st 3 ux uy uz)))
+        (f64-vec-set s1 11 (if (rt-trav-any (renderctx-nb ctx) (renderctx-nm ctx) (renderctx-te ctx) (renderctx-tb ctx)
+                                            (renderctx-sk ctx) s1 code 0 0 0 ox oy oz ix iy iz tmax) 1.0 0.0)))))
+
   ;; Writes 3 lanes at o.
   (defmacro set3 (st o x y z)
     `(f64-vec-set (f64-vec-set (f64-vec-set ,st ,o ,x) (fx+ ,o 1) ,y) (fx+ ,o 2) ,z))
 
-  ;; Writes ray origin, direction and tmax = +inf (6 f64 params: unboxed, compact code).
+  ;; Writes ray origin and direction into lanes 0..5 (6 f64 params: unboxed, compact code; tmax is implicit +inf).
   (def- set-ray-inf ((st !f64-vec) (ox f64) (oy f64) (oz f64) (dx f64) (dy f64) (dz f64)) -> !f64-vec
-    (f64-vec-set (set3 (set3 st 0 ox oy oz) 3 dx dy dz) 7 (f64/ 1.0 0.0)))
+    (set3 (set3 st 0 ox oy oz) 3 dx dy dz))
 
   ;; Writes ray origin, direction and explicit tmax (7 f64 params: unboxed, compact code).
   (def- set-ray-max ((st !f64-vec) (ox f64) (oy f64) (oz f64) (dx f64) (dy f64) (dz f64) (tmax f64)) -> !f64-vec
@@ -130,8 +287,7 @@
            (eps (renderctx-eps ctx)))
       (if (not (and (f64> cs 0.0) (f64> cl 0.0) (f64> dist (f64* 4.0 eps)))) st
         (let* ((ox (f64+ px (f64* nx eps))) (oy (f64+ py (f64* ny eps))) (oz (f64+ pz (f64* nz eps)))
-               ((s1 !f64-vec) (bvh/bvh-occluded-scratch (renderctx-bvh ctx)
-                                (set-ray-max st ox oy oz ux uy uz (f64- dist (f64* 2.0 eps))))))
+               ((s1 !f64-vec) (rt-occluded-ray ctx st ox oy oz ux uy uz (f64- dist (f64* 2.0 eps)))))
           (if (f64= (f64-vec-ref s1 11) 1.0) s1
             (let* ((mats (renderctx-mats ctx))
                    (g (f64* (f64* (f64/ (f64* cs cl) d2) la) 0.3183098861837907))
@@ -298,32 +454,21 @@
   ;; One path from the ray in lanes 0..7 at depth: traces, computes hit point and unit normal in XMM registers.
   (def- path-loop ((ctx RenderCtx) (st !f64-vec) (ss i64) (depth i64) (maxd i64) (spec bool)) -> !f64-vec
     (if (fx>= depth maxd) st
-      (let* (((s1 !f64-vec) (bvh/bvh-trace-scratch (renderctx-bvh ctx) st))
-             (k (f64->int (f64-vec-ref s1 12))))
+      (let* (((s1 !f64-vec) (rt-trace-ray ctx st))
+             (raw (f64->int (f64-vec-ref s1 12)))
+             (k (if (fixnump raw) (fx+ raw 0) -1)))
         (if (fx< k 0)
           (add-radiance s1 (renderctx-bg-r ctx) (renderctx-bg-g ctx) (renderctx-bg-b ctx))
-          (let* ((tv (renderctx-tv ctx)) (thit (f64-vec-ref s1 11)) (o (fx* k 9))
+          (let* ((tn (renderctx-tnorms ctx)) (thit (f64-vec-ref s1 11)) (no (fx* k 3))
                  (dx (f64-vec-ref s1 3)) (dy (f64-vec-ref s1 4)) (dz (f64-vec-ref s1 5))
                  (px (f64+ (f64-vec-ref s1 0) (f64* thit dx)))
                  (py (f64+ (f64-vec-ref s1 1) (f64* thit dy)))
                  (pz (f64+ (f64-vec-ref s1 2) (f64* thit dz)))
-                 (v0x (f64-vec-ref tv o)) (v0y (f64-vec-ref tv (fx+ o 1))) (v0z (f64-vec-ref tv (fx+ o 2)))
-                 (e1x (f64- (f64-vec-ref tv (fx+ o 3)) v0x)) (e1y (f64- (f64-vec-ref tv (fx+ o 4)) v0y))
-                 (e1z (f64- (f64-vec-ref tv (fx+ o 5)) v0z))
-                 (e2x (f64- (f64-vec-ref tv (fx+ o 6)) v0x)) (e2y (f64- (f64-vec-ref tv (fx+ o 7)) v0y))
-                 (e2z (f64- (f64-vec-ref tv (fx+ o 8)) v0z))
-                 (nx (f64- (f64* e1y e2z) (f64* e1z e2y)))
-                 (ny (f64- (f64* e1z e2x) (f64* e1x e2z)))
-                 (nz (f64- (f64* e1x e2y) (f64* e1y e2x)))
-                 (nsq (f64+ (f64+ (f64* nx nx) (f64* ny ny)) (f64* nz nz))))
-            (if (and (f64> nsq 1.0e-300) (f64< nsq 1.0e300))
-              (let* ((inv (f64/ 1.0 (f64sqrt nsq)))
-                     (ux (f64* nx inv)) (uy (f64* ny inv)) (uz (f64* nz inv))
-                     (front (f64< (f64+ (f64+ (f64* dx ux) (f64* dy uy)) (f64* dz uz)) 0.0)))
-                (if front
-                  (shade-hit ctx s1 ss depth maxd spec k t px py pz ux uy uz)
-                  (shade-hit ctx s1 ss depth maxd spec k nil px py pz (f64* ux -1.0) (f64* uy -1.0) (f64* uz -1.0))))
-              (shade-hit-cold ctx s1 ss depth maxd spec k px py pz dx dy dz nx ny nz)))))))
+                 (ux (f64-vec-ref tn no)) (uy (f64-vec-ref tn (fx+ no 1))) (uz (f64-vec-ref tn (fx+ no 2)))
+                 (front (f64< (f64+ (f64+ (f64* dx ux) (f64* dy uy)) (f64* dz uz)) 0.0)))
+            (if front
+              (shade-hit ctx s1 ss depth maxd spec k t px py pz ux uy uz)
+              (shade-hit ctx s1 ss depth maxd spec k nil px py pz (f64* ux -1.0) (f64* uy -1.0) (f64* uz -1.0))))))))
 
   ;; Cold path of camera-ray for subnormal or huge direction vectors: rescales by 2^+-1000 for unit precision.
   (def- camera-ray-cold ((st !f64-vec) (ox f64) (oy f64) (oz f64) (dx f64) (dy f64) (dz f64)) -> !f64-vec
@@ -392,16 +537,21 @@
                 (r (tonemap-byte-raw (f64* (f64-vec-ref s1 19) inv) ex))
                 (g (tonemap-byte-raw (f64* (f64-vec-ref s1 20) inv) ex))
                 (bl (tonemap-byte-raw (f64* (f64-vec-ref s1 21) inv) ex))
-                ((sb1 !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sb r) g) bl) 255)))
+                (rgba (fxor r (fxor (fxshl g 8) (fxor (fxshl bl 16) 4278190080))))
+                ((sb1 !strbuf) (strbuf-push-u32! sb rgba)))
            (band-loop ctx s1 sb1 (fx+ x 1) y y1 inv)))))
 
-  ;; RGBA bytes (4 per pixel, row-major, top row first) of rows [y0, y1) clamped to the image.
-  (def render-rows ((sc rs/Scene) (y0 i64) (y1 i64)) -> str
-    (let* ((ctx (make-render-ctx sc)) (h (renderctx-h ctx)) (w (renderctx-w ctx))
+  ;; Renders rows [y0, y1) using a pre-built RenderCtx (shared across bands in render-rgba-par).
+  (def- render-rows-ctx ((ctx RenderCtx) (y0 i64) (y1 i64)) -> str
+    (let* ((h (renderctx-h ctx)) (w (renderctx-w ctx))
            (a (cond ((fx< y0 0) 0) ((fx> y0 h) h) (t y0))) (e (cond ((fx< y1 a) a) ((fx> y1 h) h) (t y1)))
            (inv (f64/ 1.0 (f64 (renderctx-spp ctx)))))
       (strbuf-to-str (band-loop ctx (f64-vec-set (f64-vec-make 24 0.0) 22 1.0)
                        (strbuf-new (fx+ 16 (fx* (fx* 4 w) (fx- e a)))) 0 a e inv))))
+
+  ;; RGBA bytes (4 per pixel, row-major, top row first) of rows [y0, y1) clamped to the image.
+  (def render-rows ((sc rs/Scene) (y0 i64) (y1 i64)) -> str
+    (render-rows-ctx (make-render-ctx sc) y0 y1))
 
   ;; Serial render: RGBA bytes of the whole image.
   (def render-rgba ((sc rs/Scene)) -> str
@@ -420,9 +570,9 @@
   ;; Multi-core render: rows split into nbands bands (clamped to 1..1024) rendered by pmap-vec; byte-for-byte equal
   ;; to render-rgba for every band count and core count.
   (def render-rgba-par ((sc rs/Scene) (nbands i64)) -> str
-    (let* ((h (rs/renderopts-height (rs/scene-opts sc))) (w (rs/renderopts-width (rs/scene-opts sc)))
+    (let* ((ctx (make-render-ctx sc)) (h (renderctx-h ctx)) (w (renderctx-w ctx))
            (n (cond ((fx< nbands 1) 1) ((fx> nbands 1024) 1024) ((fx> nbands h) h) (t nbands)))
-           (parts (pmap-vec (lambda ((rg (pair i64 i64))) -> str (render-rows sc (car rg) (cdr rg)))
+           (parts (pmap-vec (lambda ((rg (pair i64 i64))) -> str (render-rows-ctx ctx (car rg) (cdr rg)))
                             (apply vec (bands h n 0 nil)))))
       (join-bands parts 0 (strbuf-new (fx+ 16 (fx* (fx* 4 w) h))))))
 
