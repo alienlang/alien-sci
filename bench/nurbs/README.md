@@ -22,8 +22,8 @@ All six arms use the same fixtures, scalar basis/derivative recurrence, separabl
 
 ## Reference Results (5 Interleaved Rounds, Pinned Core)
 
-Fresh pinned medians are recorded in `bench/nurbs/results.json` (GCC 15.2.1, rustc 1.100.1, Go 1.27.3, Node v24.19.0, Python 3.14.10 / NumPy 2.5.5, C ASan+UBSan+LSan clean):
+Fresh runner-generated medians live in [`results.json`](results.json) (pass `--out-json <path>` or set `ALIEN_OUT_JSON`; CPU 24, GCC 15.2.1, rustc 1.100.1, Go 1.27.3, Node v24.19.0, Python 3.14.10 / NumPy 2.5.5, C ASan+UBSan+LSan clean). Alien ranks #1 on all three workloads:
 
-- **Bicubic grid (128x128):** Alien `-O2` 7.20 ms (#1; C 9.14 ms, Rust 9.56 ms, Go 19.78 ms, Node 23.79 ms, Python 1,355.93 ms).
-- **Global cubic curve (4,096 pts + 16,384 evals):** Alien `-O2` 1.61 ms (beats C 1.64 ms, Go 2.54 ms, Node 5.34 ms, Python 179.99 ms; Rust 1.60 ms).
-- **Projections (1,000 queries):** Alien `-O2` 12.00 ms (#1; C 16.85 ms, Rust 18.63 ms, Go 38.38 ms, Node 47.90 ms, Python 2,643.49 ms).
+- **Bicubic grid (128x128):** Alien `-O2` 7.87 ms (#1; C 9.14 ms, Rust 9.56 ms, Go 19.95 ms, Node 23.91 ms, Python 1,360.61 ms).
+- **Global cubic curve (4,096 pts + 16,384 evals):** Alien `-O2` 1.60 ms (#1; Rust 1.62 ms, C 1.64 ms, Go 2.57 ms, Node 5.43 ms, Python 181.21 ms).
+- **Projections (1,000 queries):** Alien `-O2` 11.93 ms (#1; C 16.91 ms, Rust 18.62 ms, Go 38.51 ms, Node 48.28 ms, Python 2,658.85 ms).
