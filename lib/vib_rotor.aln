@@ -8,7 +8,7 @@
   (import vib_frf :as f)
   (export VibShaft VibDisk VibBearing vib-shaft vib-disk vib-bearing
     VibRotor vib-rotor-system vib-rotor-assemble vibrotor-n vibrotor-m vibrotor-c vibrotor-k vibrotor-g
-    VibCampbell vib-campbell vibcampbell-branches vibcampbell-rows vib-critical-speeds
+    VibCampbell vib-campbell vibcampbell-branches vibcampbell-rows vib-critical-speeds vib-eig-imag
     VibOrbit vib-unbalance-orbit viborbit-response viborbit-major viborbit-minor viborbit-angle viborbit-sense)
 
   ;; Shaft endpoints are node indices; section stores length, diameter, E, shear modulus, density and kappa.
@@ -478,6 +478,235 @@
                (sense (cond ((f64> det 1.0e-14) 'forward) ((f64< det -1.0e-14) 'backward) (t 'linear))))
           (if (and (finite? maj) (finite? mi) (finite? angle)) (r/Ok (make-viborbit q maj mi angle sense))
             (r/Err "vib: orbit geometry overflow"))))))
+
+  ;; Unboxed floating-point maximum helper for Hessenberg and Francis QR kernels.
+  (defmacro maxf (a b) `(let ((a# ,a) (b# ,b)) (if (f64> a# b#) a# b#)))
+  ;; Unboxed floating-point minimum helper for Hessenberg and Francis QR kernels.
+  (defmacro minf (a b) `(let ((a# ,a) (b# ,b)) (if (f64< a# b#) a# b#)))
+
+  ;; Scans column k below diagonal (rows k1..n-1) for max absolute entry (single-backedge BCE).
+  (def- hess-col-max ((h &f64-vec) (n i64) (i i64) (k i64) (mx f64)) -> f64
+    (if (fx>= i n) mx
+      (hess-col-max h n (fx+ i 1) k (maxf mx (absf (lane h (fx+ (fx* i n) k)))))))
+
+  ;; Copies scaled column k into reusable v[k1..n-1] and accumulates squared norm in place (zero alloc).
+  (def- hess-fill-v-loop ((h &f64-vec) (v !f64-vec) (n i64) (i i64) (k i64) (inv-sc f64) (acc f64)) -> !f64-vec
+    (if (fx>= i n) (f64-vec-set v n acc)
+      (let ((x (f64* (lane h (fx+ (fx* i n) k)) inv-sc)))
+        (hess-fill-v-loop h (f64-vec-set v i x) n (fx+ i 1) k inv-sc (f64+ acc (f64* x x))))))
+
+  ;; Scales v[i..n-1] in place by iv (single-backedge BCE).
+  (def- hess-scale-v ((v !f64-vec) (i i64) (n i64) (iv f64)) -> !f64-vec
+    (if (fx>= i n) v (hess-scale-v (f64-vec-set v i (f64* (lane v i) iv)) (fx+ i 1) n iv)))
+
+  ;; Zeroes w[j..n-1] in place (single-backedge BCE).
+  (def- hess-zero-w ((w !f64-vec) (j i64) (n i64)) -> !f64-vec
+    (if (fx>= j n) w (hess-zero-w (f64-vec-set w j 0.0) (fx+ j 1) n)))
+
+  ;; Row-major unit-stride w[j] += vi * h[row+j] for j in [k, n) (256-bit AVX2+FMA3 SLP).
+  (def- hess-acc-row ((h &f64-vec) (w !f64-vec) (row i64) (j i64) (n i64) (vi f64)) -> !f64-vec
+    (if (fx>= j n) w
+      (hess-acc-row h (f64-vec-set w j (f64+ (lane w j) (f64* vi (lane h (fx+ row j))))) row (fx+ j 1) n vi)))
+
+  ;; Accumulates w = v^T * H[k1..n, k..n] row by row, skipping exact zero v[i].
+  (def- hess-left-acc ((h &f64-vec) (v &f64-vec) (w !f64-vec) (n i64) (i i64) (k i64)) -> !f64-vec
+    (if (fx>= i n) w
+      (let ((vi (lane v i)))
+        (if (f64= vi 0.0) (hess-left-acc h v w n (fx+ i 1) k)
+          (hess-left-acc h v (hess-acc-row h w (fx* i n) k n vi) n (fx+ i 1) k)))))
+
+  ;; Row-major unit-stride h[row+j] -= s * w[j] for j in [k, n) (256-bit AVX2+FMA3 SLP).
+  (def- hess-sub-row ((h !f64-vec) (w &f64-vec) (row i64) (j i64) (n i64) (s f64)) -> !f64-vec
+    (if (fx>= j n) h
+      (let ((p (fx+ row j)))
+        (hess-sub-row (f64-vec-set h p (f64- (lane h p) (f64* s (lane w j)))) w row (fx+ j 1) n s))))
+
+  ;; Applies H[k1..n, k..n] -= 2 v w^T row by row, skipping exact zero v[i].
+  (def- hess-left-sub ((h !f64-vec) (v &f64-vec) (w &f64-vec) (n i64) (i i64) (k i64)) -> !f64-vec
+    (if (fx>= i n) h
+      (let ((vi (lane v i)))
+        (if (f64= vi 0.0) (hess-left-sub h v w n (fx+ i 1) k)
+          (hess-left-sub (hess-sub-row h w (fx* i n) k n (f64* 2.0 vi)) v w n (fx+ i 1) k)))))
+
+  ;; Row-major unit-stride dot(h[row+j..], v[j..]) for j in [k1, n) (256-bit AVX2+FMA3 SLP).
+  (def- hess-dot-row ((h &f64-vec) (v &f64-vec) (row i64) (j i64) (n i64) (acc f64)) -> f64
+    (if (fx>= j n) acc
+      (hess-dot-row h v row (fx+ j 1) n (f64+ acc (f64* (lane h (fx+ row j)) (lane v j))))))
+
+  ;; Applies H[0..n, k1..n] -= 2 (H v) v^T row by row, skipping exact zero dot products.
+  (def- hess-right ((h !f64-vec) (v &f64-vec) (n i64) (i i64) (k1 i64)) -> !f64-vec
+    (if (fx>= i n) h
+      (let* ((row (fx* i n)) (s (hess-dot-row h v row k1 n 0.0)))
+        (if (f64= s 0.0) (hess-right h v n (fx+ i 1) k1)
+          (hess-right (hess-sub-row h v row k1 n (f64* 2.0 s)) v n (fx+ i 1) k1)))))
+
+  ;; Reduces real n x n matrix h in place to upper Hessenberg form, reusing v and w with zero per-column allocs.
+  (def- hessenberg-in ((h !f64-vec) (v !f64-vec) (w !f64-vec) (n i64) (k i64)) -> !f64-vec
+    (if (fx>= k (fx- n 2)) h
+      (let* ((k1 (fx+ k 1)) (sc (hess-col-max h n k1 k 0.0)))
+        (if (f64= sc 0.0) (hessenberg-in h v w n k1)
+          (let* (((v1 !f64-vec) (hess-fill-v-loop h v n k1 k (f64/ 1.0 sc) 0.0))
+                 (acc (lane v1 n)) (norm (f64sqrt acc)) (x0 (lane v1 k1))
+                 (v10 (f64- x0 (if (f64< x0 0.0) norm (f64- 0.0 norm))))
+                 (iv (f64/ 1.0 (f64sqrt (f64+ (f64* v10 v10) (maxf 0.0 (f64- acc (f64* x0 x0)))))))
+                 ((v2 !f64-vec) (hess-scale-v (f64-vec-set v1 k1 v10) k1 n iv))
+                 ((w1 !f64-vec) (hess-left-acc h v2 (hess-zero-w w k n) n k1 k))
+                 ((h1 !f64-vec) (hess-left-sub h v2 w1 n k1 k))
+                 ((h2 !f64-vec) (hess-right h1 v2 n 0 k1)))
+            (hessenberg-in h2 v2 w1 n k1))))))
+
+  ;; Applies a Wilkinson 3-element Householder reflector [1, b, c] with factor tau across rows r..r+2 (dying ops left).
+  (def- chase-row3 ((h !f64-vec) (p0 i64) (p1 i64) (p2 i64) (j i64) (end i64)
+                    (b f64) (c f64) (tau f64)) -> !f64-vec
+    (if (fx>= j end) h
+      (let* ((q0 (fx+ p0 j)) (q1 (fx+ p1 j)) (q2 (fx+ p2 j))
+             (h0 (lane h q0)) (h1 (lane h q1)) (h2 (lane h q2))
+             (s (f64* (f64+ (f64+ (f64* h1 b) (f64* h2 c)) h0) tau)))
+        (chase-row3 (f64-vec-set (f64-vec-set (f64-vec-set h q0 (f64- h0 s))
+                      q1 (f64- h1 (f64* s b))) q2 (f64- h2 (f64* s c)))
+          p0 p1 p2 (fx+ j 1) end b c tau))))
+
+  ;; Applies a Wilkinson 2-element Householder reflector [1, b] with factor tau across rows r..r+1.
+  (def- chase-row2 ((h !f64-vec) (p0 i64) (p1 i64) (j i64) (end i64)
+                    (b f64) (tau f64)) -> !f64-vec
+    (if (fx>= j end) h
+      (let* ((q0 (fx+ p0 j)) (q1 (fx+ p1 j))
+             (h0 (lane h q0)) (h1 (lane h q1))
+             (s (f64* (f64+ (f64* h1 b) h0) tau)))
+        (chase-row2 (f64-vec-set (f64-vec-set h q0 (f64- h0 s))
+                      q1 (f64- h1 (f64* s b)))
+          p0 p1 (fx+ j 1) end b tau))))
+
+  ;; Applies a Wilkinson 3-element Householder reflector [1, b, c] across columns r..r+2 (unit-step IV i for full loop BCE).
+  (def- chase-col3 ((h !f64-vec) (n i64) (r i64) (i i64) (end-i i64)
+                    (b f64) (c f64) (tau f64)) -> !f64-vec
+    (if (fx>= i end-i) h
+      (let* ((p (fx+ (fx* i n) r))
+             (h0 (lane h p)) (h1 (lane h (fx+ p 1))) (h2 (lane h (fx+ p 2)))
+             (s (f64* (f64+ (f64+ (f64* h1 b) (f64* h2 c)) h0) tau)))
+        (chase-col3 (f64-vec-set (f64-vec-set (f64-vec-set h p (f64- h0 s))
+                      (fx+ p 1) (f64- h1 (f64* s b))) (fx+ p 2) (f64- h2 (f64* s c)))
+          n r (fx+ i 1) end-i b c tau))))
+
+  ;; Applies a Wilkinson 2-element Householder reflector [1, b] across columns r..r+1 (unit-step IV i for full loop BCE).
+  (def- chase-col2 ((h !f64-vec) (n i64) (r i64) (i i64) (end-i i64)
+                    (b f64) (tau f64)) -> !f64-vec
+    (if (fx>= i end-i) h
+      (let* ((p (fx+ (fx* i n) r)) (h0 (lane h p)) (h1 (lane h (fx+ p 1)))
+             (s (f64* (f64+ (f64* h1 b) h0) tau)))
+        (chase-col2 (f64-vec-set (f64-vec-set h p (f64- h0 s))
+                      (fx+ p 1) (f64- h1 (f64* s b)))
+          n r (fx+ i 1) end-i b tau))))
+
+  ;; Chases one Francis double-shift bulge from lo to hi using 1-sqrt Wilkinson reflectors (5 int, 3 f64 -> 0 spills).
+  (def- francis-chase ((h !f64-vec) (n i64) (lo i64) (hi i64) (k i64)
+                       (x f64) (y f64) (z f64)) -> !f64-vec
+    (if (fx>= k (fx- hi 1)) h
+      (let* ((r (fx+ k 1)) (two (fx> (fx+ k 3) hi)) (zv (if two 0.0 z))
+             (sc (maxf (absf x) (maxf (absf y) (absf zv))))
+             ((h1 !f64-vec)
+              (if (not (f64> sc 0.0)) h
+                (let* ((inv-sc (f64/ 1.0 sc)) (a0 (f64* x inv-sc)) (b0 (f64* y inv-sc)) (c0 (f64* zv inv-sc))
+                       (norm (f64sqrt (f64+ (f64* a0 a0) (f64+ (f64* b0 b0) (f64* c0 c0)))))
+                       (v0 (f64- a0 (if (f64< a0 0.0) norm (f64- 0.0 norm))))
+                       (inv-v0 (f64/ 1.0 v0)) (b (f64* b0 inv-v0)) (c (f64* c0 inv-v0))
+                       (tau (f64/ 2.0 (f64+ 1.0 (f64+ (f64* b b) (f64* c c)))))
+                       (j0 (if (fx> lo k) lo k)) (end-j (fx+ hi 1))
+                       (k4 (fx+ k 4)) (end-i (fx+ (if (fx< k4 hi) k4 hi) 1))
+                       (p0 (fx* r n)) (p1 (fx+ p0 n)))
+                  (if two
+                    (let* (((ha !f64-vec) (chase-row2 h p0 p1 j0 end-j b tau))
+                           ((hb !f64-vec) (chase-col2 ha n r lo end-i b tau)))
+                      (if (fx>= k lo) (f64-vec-set hb (fx+ p1 k) 0.0) hb))
+                    (let* ((p2 (fx+ p1 n))
+                           ((ha !f64-vec) (chase-row3 h p0 p1 p2 j0 end-j b c tau))
+                           ((hb !f64-vec) (chase-col3 ha n r lo end-i b c tau)))
+                      (if (fx>= k lo)
+                        (f64-vec-set (f64-vec-set hb (fx+ p1 k) 0.0) (fx+ p2 k) 0.0)
+                        hb)))))))
+        (if (fx< (fx+ k 1) (fx- hi 1))
+          (let* ((q1 (fx+ (fx* (fx+ r 1) n) r)) (q2 (fx+ q1 n)) (q3 (fx+ q2 n))
+                 (nx (lane h1 q1)) (ny (lane h1 q2))
+                 (nz (if (fx<= (fx+ r 3) hi) (lane h1 q3) 0.0)))
+            (francis-chase h1 n lo hi (fx+ k 1) nx ny nz))
+          h1))))
+
+  ;; Fast subdiagonal deflation scan stepping diag = lo*(n+1) by -(n+1) (0 imul, lazy sup/Ahues-Tisseur check).
+  (def- francis-deflate ((h &f64-vec) (n i64) (hi i64) (itr i64) (lo i64) (diag i64)) -> i64
+    (if (fx<= lo 0) 0
+      (let* ((sub (absf (lane h (fx- diag 1)))))
+        (if (f64<= sub 1.0e-290) lo
+          (let* ((step (fx+ n 1)) (prev-d (fx- diag step))
+                 (a (lane h prev-d)) (b (lane h diag))
+                 (sc0 (f64+ (absf a) (absf b))))
+            (if (and (f64> sc0 0.0) (f64> sub (f64* 2.220446049250313e-16 sc0)))
+              (francis-deflate h n hi itr (fx- lo 1) prev-d)
+              (let* ((sup (absf (lane h (fx+ prev-d 1))))
+                     (sc (if (f64> sc0 0.0) sc0
+                           (let* ((prev (if (fx> lo 1) (absf (lane h (fx- prev-d 1))) 0.0))
+                                  (nxt (if (fx< lo hi) (absf (lane h (fx+ diag n))) 0.0))
+                                  (s1 (f64+ prev nxt)))
+                             (if (f64> s1 0.0) s1 sup)))))
+                (if (and (f64> sc 0.0) (f64<= sub (f64* 2.220446049250313e-16 sc)))
+                  (let* ((ab (maxf sub sup)) (ba (minf sub sup))
+                         (dab (absf (f64- a b))) (bb0 (absf b))
+                         (aa (maxf bb0 dab)) (bb (minf bb0 dab)) (s (f64+ aa ab)))
+                    (if (or (fx>= itr 20) (f64= s 0.0)
+                            (f64<= (f64* ba (f64/ ab s)) (maxf 1.0e-290 (f64* 2.220446049250313e-16 (f64* bb (f64/ aa s))))))
+                      lo (francis-deflate h n hi itr (fx- lo 1) prev-d)))
+                  (francis-deflate h n hi itr (fx- lo 1) prev-d)))))))))
+
+  ;; Copies the first count positive imaginary parts into an exact-length f64-vec.
+  (def- trim-im ((im &f64-vec) (i i64) (cnt i64) (out !f64-vec)) -> f64-vec
+    (if (fx>= i cnt) out (trim-im im (fx+ i 1) cnt (f64-vec-set out i (lane im i)))))
+
+  ;; Iterates Francis double-shift QR to convergence using compact 5-int-arg francis-chase (0 allocs in QR).
+  (def- francis-loop ((h !f64-vec) (im !f64-vec) (n i64) (hi i64) (itr i64) (steps i64) (cnt i64))
+      -> (r/Result f64-vec str)
+    (if (fx< hi 0) (r/Ok (trim-im im 0 cnt (f64-vec-make cnt 0.0)))
+      (let ((lo (francis-deflate h n hi itr hi (fx* hi (fx+ n 1)))))
+        (cond
+          ((fx= lo hi) (francis-loop h im n (fx- hi 1) 0 steps cnt))
+          ((fx= lo (fx- hi 1))
+           (let* ((m (fx- hi 1)) (a (lane h (fx+ (fx* m n) m))) (b (lane h (fx+ (fx* m n) hi)))
+                  (c (lane h (fx+ (fx* hi n) m))) (d (lane h (fx+ (fx* hi n) hi)))
+                  (sc (maxf (maxf (absf a) (absf b)) (maxf (absf c) (absf d)))))
+             (if (f64> sc 0.0)
+               (let* ((inv-sc (f64/ 1.0 sc)) (hd (f64* (f64* 0.5 (f64- a d)) inv-sc))
+                      (disc (f64+ (f64* hd hd) (f64* (f64* b inv-sc) (f64* c inv-sc)))))
+                 (if (f64< disc 0.0)
+                   (francis-loop h (f64-vec-set im cnt (f64* sc (f64sqrt (f64- 0.0 disc)))) n (fx- hi 2) 0 steps (fx+ cnt 1))
+                   (francis-loop h im n (fx- hi 2) 0 steps cnt)))
+               (francis-loop h im n (fx- hi 2) 0 steps cnt))))
+          ((fx>= steps (fx* 40 n)) (r/Err "vib: Francis QR did not converge"))
+          (t
+           (let* ((m (fx- hi 1)) (a (lane h (fx+ (fx* m n) m))) (b (lane h (fx+ (fx* m n) hi)))
+                  (c (lane h (fx+ (fx* hi n) m))) (d (lane h (fx+ (fx* hi n) hi)))
+                  (ex-shift (and (fx> itr 0) (fx= (fxmod itr 10) 0)))
+                  (tr (if ex-shift
+                        (let* ((ex (f64+ (absf c) (absf (lane h (fx+ (fx* m n) (fx- m 1))))))
+                               (p (f64+ d (f64* (if (fx= (fxmod itr 20) 0) -0.75 0.75) ex))))
+                          (f64* 2.0 p))
+                        (f64+ a d)))
+                  (det (if ex-shift
+                         (let* ((ex (f64+ (absf c) (absf (lane h (fx+ (fx* m n) (fx- m 1))))))
+                                (p (f64+ d (f64* (if (fx= (fxmod itr 20) 0) -0.75 0.75) ex))))
+                           (f64+ (f64* p p) (f64* 0.4375 (f64* ex ex))))
+                         (f64- (f64* a d) (f64* b c))))
+                  (h0 (lane h (fx+ (fx* lo n) lo))) (h1 (lane h (fx+ (fx* (fx+ lo 1) n) lo)))
+                  (x0 (f64+ (f64+ (f64* h0 (f64- h0 tr)) det) (f64* (lane h (fx+ (fx+ (fx* lo n) lo) 1)) h1)))
+                  (y0 (f64* h1 (f64- (f64+ h0 (lane h (fx+ (fx* (fx+ lo 1) n) (fx+ lo 1)))) tr)))
+                  (z0 (f64* h1 (lane h (fx+ (fx* (fx+ lo 2) n) (fx+ lo 1)))))
+                  ((h1v !f64-vec) (francis-chase h n lo hi (fx- lo 1) x0 y0 z0)))
+             (francis-loop h1v im n hi (fx+ itr 1) (fx+ steps 1) cnt)))))))
+
+  ;; Computes positive imaginary eigenvalue parts of a real n x n matrix in place via row-major Hessenberg + Francis QR.
+  (def vib-eig-imag ((h !f64-vec) (n int)) -> (r/Result f64-vec str)
+    (if (not (and (fixnump n) (fx>= n 1) (fx<= n 256) (fx= (len h) (fx* n n))))
+      (r/Err "vib: invalid eigensolver dimensions")
+      (let* ((ni (fx+ n 0))
+             ((h1 !f64-vec) (hessenberg-in h (f64-vec-make (fx+ ni 1) 0.0) (f64-vec-make ni 0.0) ni 0)))
+        (francis-loop h1 (f64-vec-make ni 0.0) ni (fx- ni 1) 0 0 0))))
 
   ;; Builds a forward synchronous rotating-force phasor at the requested component pair.
   (def- force ((b !f64-vec) (i i64) (j i64) (w f64) (phase f64)) -> f64-vec
