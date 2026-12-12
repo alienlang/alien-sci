@@ -41,10 +41,18 @@
         (let ((q (f64/ (minf a b) m))) (f64* m (f64sqrt (f64+ 1.0 (f64* q q))))))))
 
   ;; Leave headroom for differences, forward/adjoint reductions and squared objectives.
-  (def- data-bounded? ((x f64-vec) (i i64) (n i64)) -> bool
+  ;; Fast-paths via one AVX2 dot product: sum(x_i^2) <= 1e240 guarantees every lane is finite and |x_i| <= 1e120.
+  (def- data-bounded-scan? ((x f64-vec) (i i64) (n i64)) -> bool
     (or (fx>= i n)
         (let ((a (absf (f64-vec-ref x i))))
-          (and (not (f64> a 1.0e120)) (f64= a a) (data-bounded? x (fx+ i 1) n)))))
+          (and (not (f64> a 1.0e120)) (f64= a a) (data-bounded-scan? x (fx+ i 1) n)))))
+
+  ;; Validates finite data within [-1e120, 1e120] using AVX2 sum-of-squares fast path with exact fallback.
+  (def- data-bounded? ((x f64-vec) (i i64) (n i64)) -> bool
+    (if (and (fx= i 0) (fx>= n 16))
+      (let ((s (f64-vec-dot x x)))
+        (if (and (f64-finite? s) (not (f64> s 1.0e240))) t (data-bounded-scan? x 0 n)))
+      (data-bounded-scan? x i n)))
 
   ;; The dual is packed as horizontal and vertical planes with absent edges equal to zero.
   (struct RofFit (u f64-vec) (dual f64-vec) (gap f64) (iterations int))
@@ -116,19 +124,49 @@
                           (f64-vec-set ph e 0.0) (f64-vec-set pv e (f64-vec-ref edge r))
                           u ubar rsq edge)))
 
-  ;; Fused branchless 128-bit SSE2 dual step + isotropic projection (sqrtpd + maxpd + divpd) for dense-active sweeps.
-  (def- dual-iso-int ((env RofEnv) (iter i64) (w i64) (i i64) (stop i64) (radius f64)
-                      (ph !f64-vec) (pv !f64-vec) (u !f64-vec) (ubar !f64-vec)
-                      (rsq !f64-vec) (edge !f64-vec)) -> (r/Result RofFit str)
-    (if (fx>= i stop)
-      (dual-iso-right-put env iter w (rofenv-n env) 0 (fx- w 1) ph pv u ubar rsq edge)
-      (let* ((x (f64-vec-ref ubar i))
-             (a (f64+ (f64-vec-ref ph i) (f64* 0.35 (f64- (f64-vec-ref ubar (fx+ i 1)) x))))
-             (b (f64+ (f64-vec-ref pv i) (f64* 0.35 (f64- (f64-vec-ref ubar (fx+ i w)) x))))
-             (r (f64sqrt (f64+ (f64* a a) (f64* b b))))
-             (k (f64/ radius (if (f64> r radius) r radius))))
-        (dual-iso-int env iter w (fx+ i 1) stop radius
-                      (f64-vec-set ph i (f64* k a)) (f64-vec-set pv i (f64* k b)) u ubar rsq edge))))
+  ;; Clamps tile squared-norms in place to r2_ceil (1-cycle SSE2 maxpd over L1-hot rsq) so Pass 2 is pure 256-bit AVX2.
+  (def- dual-iso-clamp ((rsq !f64-vec) (r2 f64) (j i64) (cnt i64)) -> !f64-vec
+    (if (fx>= j cnt) rsq
+      (let ((sq (f64-vec-ref rsq j)))
+        (dual-iso-clamp (f64-vec-set rsq j (if (f64> sq r2) sq r2)) r2 (fx+ j 1) cnt))))
+
+  ;; Dense 256-bit AVX2 projection pass (vsqrtpd + vdivpd + vmulpd %ymm, 0 branches) over one L1-hot tile [base, base+cnt).
+  (def- dual-iso-scale ((env RofEnv) (iter i64) (base i64) (radius f64) (j i64) (cnt i64)
+                        (ph !f64-vec) (pv !f64-vec) (u !f64-vec) (ubar !f64-vec)
+                        (rsq !f64-vec) (edge !f64-vec)) -> (r/Result RofFit str)
+    (if (fx>= j cnt)
+      (dual-iso-dense-tiles env iter (fx+ base cnt) ph pv u ubar rsq edge)
+      (let* ((idx (fx+ base j))
+             (k (f64/ radius (f64sqrt (f64-vec-ref rsq j)))))
+        (dual-iso-scale env iter base radius (fx+ j 1) cnt
+                        (f64-vec-set ph idx (f64* k (f64-vec-ref ph idx)))
+                        (f64-vec-set pv idx (f64* k (f64-vec-ref pv idx)))
+                        u ubar rsq edge))))
+
+  ;; Dense 256-bit AVX2 candidate pass over one L1-resident tile [base, base + cnt), chaining into clamp + scale.
+  (def- dual-iso-dense-cand ((env RofEnv) (iter i64) (base i64) (w i64) (j i64) (cnt i64)
+                             (ph !f64-vec) (pv !f64-vec) (u !f64-vec) (ubar !f64-vec)
+                             (rsq !f64-vec) (edge !f64-vec)) -> (r/Result RofFit str)
+    (if (fx>= j cnt)
+      (let (((rsq1 !f64-vec) (dual-iso-clamp rsq (rofenv-r2 env) 0 cnt)))
+        (dual-iso-scale env iter base (rofenv-radius env) 0 cnt ph pv u ubar rsq1 edge))
+      (let* ((idx (fx+ base j))
+             (x (f64-vec-ref ubar idx))
+             (a (f64+ (f64-vec-ref ph idx) (f64* 0.35 (f64- (f64-vec-ref ubar (fx+ idx 1)) x))))
+             (b (f64+ (f64-vec-ref pv idx) (f64* 0.35 (f64- (f64-vec-ref ubar (fx+ idx w)) x)))))
+        (dual-iso-dense-cand env iter base w (fx+ j 1) cnt
+                             (f64-vec-set ph idx a) (f64-vec-set pv idx b) u ubar
+                             (f64-vec-set rsq j (f64+ (f64* a a) (f64* b b))) edge))))
+
+  ;; Steps through L1-resident tiles for dense-active sweeps using 256-bit AVX2 candidate + clamp + projection.
+  (def- dual-iso-dense-tiles ((env RofEnv) (iter i64) (base i64)
+                              (ph !f64-vec) (pv !f64-vec) (u !f64-vec) (ubar !f64-vec)
+                              (rsq !f64-vec) (edge !f64-vec)) -> (r/Result RofFit str)
+    (let* ((w (rofenv-w env)) (n (rofenv-n env)) (stop (fx- n w)))
+      (if (fx>= base stop)
+        (dual-iso-right-put env iter w n 0 (fx- w 1) ph pv u ubar rsq edge)
+        (let* ((rem (fx- stop base)) (tcap (rofenv-tcap env)) (cnt (if (fx< rem tcap) rem tcap)))
+          (dual-iso-dense-cand env iter base w 0 cnt ph pv u ubar rsq edge)))))
 
   ;; Counts active lanes (rsq[j] > r2) in one L1-hot tile (run once per 16 sweeps -> <0.1% overhead, zero inner spills).
   (def- count-active ((rsq &f64-vec) (r2 f64) (j i64) (cnt i64) (acc i64)) -> i64
@@ -143,7 +181,7 @@
       (let (((edge1 !f64-vec)
              (if (and (fx= base 0) (fx= (fxand iter 15) 0))
                (let ((act (count-active rsq (rofenv-r2 env) 0 cnt 0)))
-                 (f64-vec-set edge (rofenv-mode-idx env) (if (fx>= (fx* act 5) cnt) 1.0 0.0)))
+                 (f64-vec-set edge (rofenv-mode-idx env) (if (fx>= (fx* act 10) cnt) 1.0 0.0)))
                edge)))
         (dual-iso-proj env iter base (rofenv-radius env) (rofenv-r2 env) 0 cnt ph pv u ubar rsq edge1))
       (let* ((idx (fx+ base j))
@@ -160,7 +198,7 @@
                        (rsq !f64-vec) (edge !f64-vec)) -> (r/Result RofFit str)
     (if (fx>= j cnt)
       (if (and (fx= base 0) (not (f64= (f64-vec-ref edge (rofenv-mode-idx env)) 0.0)))
-        (dual-iso-int env iter (rofenv-w env) cnt (fx- (rofenv-n env) (rofenv-w env)) radius ph pv u ubar rsq edge)
+        (dual-iso-dense-tiles env iter cnt ph pv u ubar rsq edge)
         (dual-iso-tiles env iter (fx+ base cnt) ph pv u ubar rsq edge))
       (let ((sq (f64-vec-ref rsq j)))
         (if (f64> sq r2)
@@ -202,7 +240,7 @@
                            (not (f64= (f64-vec-ref edge (rofenv-mode-idx env)) 0.0))))
                ((edge1 !f64-vec) (dual-iso-right-save w n radius (rofenv-r2 env) 0 (fx- w 1) pv ubar edge)))
           (if dense
-            (dual-iso-int env iter w 0 (fx- n w) radius ph pv u ubar rsq edge1)
+            (dual-iso-dense-tiles env iter 0 ph pv u ubar rsq edge1)
             (dual-iso-tiles env iter 0 ph pv u ubar rsq edge1)))
         (dual-step env iter w n lam iso radius 0 0 ph pv u ubar rsq edge))))
 
@@ -244,17 +282,25 @@
            ((b0 !f64-vec) (f64-vec-set ubar 0 (f64+ v0 (f64- v0 x0)))))
       (primal-row0 env iter y c 1 (rofenv-w env) ph pv u0 b0 rsq edge)))
 
-  ;; Packs horizontal and vertical dual planes into one contiguous 2n output vector at termination.
-  (def- pack-dual ((ph f64-vec) (pv f64-vec) (n i64) (i i64) (out !f64-vec)) -> f64-vec
+  ;; Copies src[0..n) into out[off..off+n) in one straight-line 256-bit AVX2 loop.
+  (def- copy-plane ((src f64-vec) (out !f64-vec) (off i64) (i i64) (n i64)) -> !f64-vec
     (if (fx>= i n) out
-      (pack-dual ph pv n (fx+ i 1)
-                 (f64-vec-set (f64-vec-set out i (f64-vec-ref ph i)) (fx+ n i) (f64-vec-ref pv i)))))
+      (copy-plane src (f64-vec-set out (fx+ off i) (f64-vec-ref src i)) off (fx+ i 1) n)))
+
+  ;; Packs horizontal and vertical dual planes into one contiguous 2n output vector via two AVX2 loops.
+  (def- pack-dual ((ph f64-vec) (pv f64-vec) (n i64) (i i64) (out !f64-vec)) -> f64-vec
+    (copy-plane pv (copy-plane ph out 0 i n) n i n))
 
   ;; Guard and publish the final witness without copying the primal buffer.
   (def- rof-result ((ph f64-vec) (pv f64-vec) (u f64-vec) (n i64) (gap f64) (iter i64)) -> (r/Result RofFit str)
     (let ((p (pack-dual ph pv n 0 (f64-vec-make (fx* 2 n) 0.0))))
       (if (and (vec-all-finite? u) (vec-all-finite? p)) (r/Ok (make-roffit u p gap iter))
         (r/Err "prox: nonfinite ROF iterate"))))
+
+  ;; Fast Euclidean 2-norm avoiding division for normal magnitudes while preserving exact hypot for extremes.
+  (def- hypot-fast ((x f64) (y f64)) -> f64
+    (let ((sq (f64+ (f64* x x) (f64* y y))))
+      (if (and (f64> sq 1.0e-280) (f64< sq 1.0e280)) (f64sqrt sq) (hypot x y))))
 
   ;; Evaluates the compensated primal-dual gap over [i, n) on split planes without consuming workspaces.
   (def- rof-gap-sum ((y f64-vec) (ph &f64-vec) (pv &f64-vec) (u &f64-vec) (w i64) (n i64) (lam f64) (iso bool)
@@ -263,7 +309,7 @@
       (let* ((c1 (fx+ col 1)) (end (fx= c1 w)) (x (f64-vec-ref u i))
              (a (if end 0.0 (f64- (f64-vec-ref u (fx+ i 1)) x)))
              (b (if (fx>= (fx+ i w) n) 0.0 (f64- (f64-vec-ref u (fx+ i w)) x)))
-             (term (f64* lam (if iso (hypot a b) (f64+ (absf a) (absf b)))))
+             (term (f64* lam (if iso (hypot-fast a b) (f64+ (absf a) (absf b)))))
              (pa (f64-vec-ref ph i)) (pb (f64-vec-ref pv i))
              (left (if (fx= col 0) 0.0 (f64-vec-ref ph (fx- i 1))))
              (up (if (fx< i w) 0.0 (f64-vec-ref pv (fx- i w))))
@@ -300,7 +346,7 @@
              (f64-finite? tol) (data-bounded? y 0 (f64-vec-len y)))
       (let* ((n (f64-vec-len y))
              (radius (f64* 0.9999999999999991 lambda))
-             (tcap (if (fx< n 1024) n 1024))
+             (tcap (if (fx< n 4096) n 4096))
              (env (make-rofenv y cols n lambda iso tol steps radius (f64* radius radius) tcap (fx- rows 1))))
         (rof-seed env y n 0 (f64-vec-make n 0.0) (f64-vec-make n 0.0)
                   (f64-vec-make n 0.0) (f64-vec-make n 0.0) (f64-vec-make tcap 0.0) (f64-vec-make rows 0.0)))
