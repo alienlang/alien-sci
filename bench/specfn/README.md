@@ -16,9 +16,9 @@ The comparison arms are emitted from the same [Alien workload loops](alien_arm.a
 
 ## Latest Verified Results (CPU 64, Clang 21.1.0 C ASan+UBSan+LSan Clean)
 
-- **Bessel (`100000 J/Y/K rows`):** Alien **47.02 ms** (down from `51.05 ms`; beats Go `49.23 ms`, Node `113.50 ms`, Python `2,255 ms`; within `1.13x` of matched Rust `41.44 ms` and C `41.54 ms`) with all six arms running the identical single-pass fused `hankel-pq` and 65-entry `INV_K` table algorithm.
-- **Elliptic (`100000 RF/RD/RJ/F/E/sn/cn/dn rows`):** Alien **146.90 ms** (beats Node `226.48 ms`, Python `4,151 ms`; vs C `128.85 ms`, Rust `131.33 ms`, Go `140.23 ms`).
-- **Other (`200000 W0/W-1/erfcx/Dawson/zeta rows`):** Alien **116.09 ms** (beats Node `161.86 ms`, Go `201.56 ms`, Python `1,869 ms`; vs C `87.16 ms`, Rust `91.89 ms`).
+- **Bessel (`100000 J/Y/K rows`, Active WIP vs C/Rust):** Alien **47.02 ms** (down from `51.05 ms`; beats Go `49.23 ms`, Node `113.50 ms`, Python `2,255 ms`; within `1.13x` of matched Rust `41.44 ms` and C `41.54 ms`) with all six arms running the identical single-pass fused `hankel-pq` and 65-entry `INV_K` table algorithm.
+- **Elliptic (`100000 RF/RD/RJ/F/E/sn/cn/dn rows`, Active WIP vs C/Rust/Go):** Alien **146.90 ms** (beats Node `226.48 ms`, Python `4,151 ms`; vs C `128.85 ms`, Rust `131.33 ms`, Go `140.23 ms`).
+- **Other (`200000 W0/W-1/erfcx/Dawson/zeta rows`, Active WIP vs C/Rust):** Alien **116.09 ms** (beats Node `161.86 ms`, Go `201.56 ms`, Python `1,869 ms`; vs C `87.16 ms`, Rust `91.89 ms`).
 
 ## Open Compiler Optimization Opportunities (Active WIP)
 
