@@ -22,17 +22,17 @@ Recorded across 5 interleaved rotated rounds x 15 inner reps with CPU pinning (`
 
 - **`dm_noisy6` (6q noisy DM, 1c, `#1` across all 6 languages!):**
   - **Alien (`-O2`):** 3.55 ms (`#1`!)
-  - **C (`-O3 native`):** 3.69 ms (`1.04x` slower than Alien)
-  - **Rust (`-O3 native`):** 5.77 ms (`1.62x` slower)
+  - **C (`-O3 native`):** 3.67 ms (`1.03x` slower than Alien)
+  - **Rust (`-O3 native`):** 5.81 ms (`1.64x` slower)
   - **Go (`v3`):** 6.38 ms (`1.80x` slower)
   - **Node (V8):** 9.67 ms (`2.72x` slower)
-  - **Python/NumPy:** 56.26 ms (`15.84x` slower)
+  - **Python/NumPy:** 56.39 ms (`15.89x` slower)
 - **`stab_512` (512q CHP, 1c, Active WIP vs C/Rust):**
-  - **Alien (`-O2`):** 5.19 ms (beats Go `5.90 ms`, Node `11.29 ms`, Python `111.84 ms`; C `3.78 ms`, Rust `4.34 ms`)
+  - **Alien (`-O2`):** 5.17 ms (beats Go `5.89 ms`, Node `11.24 ms`, Python `111.42 ms`; C `3.78 ms`, Rust `4.34 ms`)
 - **`sv_qft18` (18q SV, 1c, Active WIP vs C/Rust/Go/Node):**
-  - **Alien (`-O2`):** 46.11 ms (beats Python `126.48 ms`; C `21.30 ms`, Rust `29.17 ms`, Go `31.43 ms`, Node `43.78 ms`)
+  - **Alien (`-O2`):** 46.35 ms (beats Python `134.91 ms`; C `21.54 ms`, Rust `29.18 ms`, Go `39.38 ms`, Node `43.76 ms`)
 - **`sv_qft18_8c` (18q SV, 8c, Active WIP vs C/Go/Rust):**
-  - **Alien (`-O2`):** 20.02 ms (C `11.60 ms`, Go `12.10 ms`, Rust `15.16 ms`)
+  - **Alien (`-O2`):** 19.74 ms (C `11.80 ms`, Go `12.02 ms`, Rust `15.30 ms`)
 
 ### Optimization Summary and Active WIP
 
