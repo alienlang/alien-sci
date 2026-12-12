@@ -27,12 +27,12 @@ All six arms implement the same flat SoA STR R-Tree (fanout 16), best-first bina
 
 ## Reference Results (5 Interleaved Rounds, Pinned Core)
 
-Fresh pinned medians are recorded in `bench/spatial/results.json` (GCC 15.2.1, rustc 1.100.1, Go 1.27.3, Node v24.19.0, Python 3.14.10 / NumPy 2.5.5, C ASan+UBSan+LSan clean, exact checksum parity across all 6 arms):
+Fresh runner-generated medians live in [`results.json`](results.json) (pass `--out-json <path>` or set `ALIEN_OUT_JSON`; CPU 24, GCC 15.2.1, rustc 1.100.1, Go 1.27.3, Node v24.19.0, Python 3.14.10 / NumPy 2.5.5, C ASan+UBSan+LSan clean, exact checksum parity across all 6 arms):
 
-- **STR 50k + 2k Box:** Alien `-O2` 12.85 ms (beats Go 13.36 ms, Node 17.17 ms, Python 48.34 ms; C 11.79 ms, Rust 11.61 ms).
-- **STR 2k 10-NN:** Alien `-O2` 9.29 ms (beats C 9.35 ms, Rust 9.60 ms, Node 10.02 ms, Python 86.68 ms; Go 8.85 ms).
-- **200x 64-v Bool U+I+D:** Alien `-O2` 119.16 ms (beats Go 125.74 ms, Node 133.94 ms, Python 1,428.79 ms; C 92.33 ms, Rust 72.04 ms).
+- **STR 50k + 2k Box (Active WIP vs C/Rust):** Alien `-O2` 12.58 ms (beats Go 13.28 ms, Node 17.77 ms, Python 47.89 ms; trails Rust 11.39 ms, C 11.50 ms).
+- **STR 2k 10-NN (Active WIP vs Go):** Alien `-O2` 9.19 ms (beats C 9.27 ms, Rust 9.48 ms, Node 10.10 ms, Python 85.73 ms; trails Go 8.87 ms).
+- **200x 64-v Bool U+I+D (Active WIP vs C/Rust):** Alien `-O2` 119.58 ms (beats Go 124.53 ms, Node 133.62 ms, Python 1,416.41 ms; trails Rust 71.26 ms, C 92.15 ms).
 
 ## Open Compiler Optimization Opportunities
 
-- **Small `def-` helper inlining and inter-procedural `pwf`/BCE:** Small private `def-` helpers in `lib/spatial_rtree.aln` and `lib/spatial_bool.aln` (4-ary heap sift, segment-intersection predicate, DCEL face trace) still incur per-call `pwf` writability and bounds checks that compiler-level inter-procedural `pwf` propagation and helper inlining will eliminate.
+- **Small `def-` helper inlining and inter-procedural `pwf`/BCE (Active WIP):** Small private `def-` helpers in `lib/spatial_rtree.aln` and `lib/spatial_bool.aln` (4-ary heap sift, segment-intersection predicate, DCEL face trace) still incur per-call `pwf` writability and bounds checks that compiler-level inter-procedural `pwf` propagation and helper inlining will eliminate.
