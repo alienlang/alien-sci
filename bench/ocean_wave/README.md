@@ -17,3 +17,8 @@ The driver requires Linux `taskset`, `timeout` and `uptime`, GCC, Clang, Rust, G
 Every baseline uses the same numerical algorithms, fixture constants and output order. Alien calls the checked public APIs; the reference arms use their own native binary64 math and NumPy batches the same quadrature and synthesis operations. The normalization and moment quadratures split at the JONSWAP peak; the moment rule also splits between the high-frequency tail and the peak shoulder. Each checked lane uses `trunc(10000*(lane+100)+0.5)` followed by a rolling hash modulo `1000000007`. The maximal intermediate stays below `2^53`, so the Node arm needs no `BigInt`.
 
 [`results.json`](results.json) records exact quantized checksums, all measured samples, medians, compiler flags and the load snapshots. These are workload-specific timings, not a blanket comparison of the languages or their numerical libraries.
+
+## Open Compiler Optimization Opportunities
+
+- **`rays` (`14.62 ms` vs C `11.65 ms`, Rust `12.79 ms`)**: Cross-module inlining and scalar replacement (SROA) for `(r/Result OceanWave str)` returns would eliminate per-ray result and struct allocation overhead across the two dispersion calls and Snell projection.
+- **`pile` (`3.03 ms` vs Rust `2.15 ms`, C `2.23 ms`)**: Straight-line SLP auto-vectorization of the 32-point Gauss-Legendre depth loop (4-wide AVX2 `exp` and drag/inertia lanes) would close the remaining gap to LLVM and GCC.
