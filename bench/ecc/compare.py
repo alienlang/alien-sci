@@ -236,12 +236,17 @@ def build(work):
         (work / f'arm.{ext}').write_text(headers[ext] + Renderer(src, ext).render() + mains[ext])
     run([cc, *C_FLAGS, work/'arm.c', '-o', work/'c'])
     sancc = tool('gcc', 'SAN_CC')
-    san_call = subprocess.run(
-        [sancc, '-std=c11', '-Wall', '-Wextra', '-Werror', '-O1', '-g', '-fno-omit-frame-pointer',
-         '-fsanitize=address,undefined', '-fno-sanitize-recover=all', '-no-pie', work/'arm.c', '-o', work/'san'],
+    probe_c = work/'san_probe.c'
+    probe_c.write_text('int main(void) { return 0; }\n')
+    probe_call = subprocess.run(
+        [sancc, '-std=c11', '-O1', '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
+         '-no-pie', probe_c, '-o', work/'san_probe'],
         capture_output=True, text=True)
-    has_san = san_call.returncode == 0
-    if not has_san:
+    has_san = probe_call.returncode == 0
+    if has_san:
+        run([sancc, '-std=c11', '-Wall', '-Wextra', '-Werror', '-O1', '-g', '-fno-omit-frame-pointer',
+             '-fsanitize=address,undefined', '-fno-sanitize-recover=all', '-no-pie', work/'arm.c', '-o', work/'san'])
+    else:
         print('[SKIP] C ASan+UBSan+LSan check: no compiler links -fsanitize=address,undefined', flush=True)
     run([rust, *RUST_FLAGS, work/'arm.rs', '-o', work/'rust'])
     go_env = dict(os.environ, GO111MODULE='off', GOAMD64='v3', CGO_ENABLED='0')
