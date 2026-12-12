@@ -20,8 +20,8 @@ C is timed with `-O3 -march=native -ffp-contract=fast`, Rust with `-C opt-level=
 
 ## Latest Results & Open Compiler Optimization Opportunities
 
-- **Pinned CPU 64 medians ([`results.json`](results.json), 5 rounds, 100% matched algorithm across all 6 arms, GCC 15.2.1, Rust 1.100.1, Go 1.27.3, Node v24.19.0, Python 3.14.10 / NumPy 2.5.5, Clang 21.1.0 C ASan+UBSan+LSan PASS):**
-  - **50k point location (Active WIP):** Direct `ux*vy < uy*vx` comparison (zero `subsd` latency) and hoisted `nf` cap put Alien at `433.47 ms` (beats C `436.07 ms`, Go `488.65 ms`, Node `539.55 ms`, Python `10,491 ms`; within `1.010x` of Rust `428.95 ms`, bit-exact checksum `50000:2896762643`).
-  - **50k triangulation (Active WIP):** Alien `23.84 ms` (beats Go `27.53 ms`, Node `36.42 ms`, Python `1,246 ms`; within `1.05x` of C `22.65 ms` and `1.06x` of Rust `22.44 ms`).
-  - **2k Lloyd x10 (Active WIP):** Alien `16.26 ms` vs C `12.35 ms`, Rust `12.72 ms`, Go `15.16 ms`, Node `36.73 ms`, Python `754.8 ms`.
-- **Disassembly & `perf` breakdown:** On `locate`, the matched visibility walk spends ~91% inside `walk`; closing the final 1.0% (`4.5 ms`) to Rust requires 128-bit paired `(px, py)` `vmovupd` + `vsubpd` lowering (Active WIP). On `lloyd_2000_x10`, multi-branch writable-BCE hoisting in `clip-cell` remains an active compiler opportunity.
+- **Pinned CPU 129 medians ([`results.json`](results.json), 5 rounds, 100% matched algorithm across all 6 arms, GCC 15.2.1, Rust 1.100.1, Go 1.27.3, Node v24.19.0, Python 3.14.10 / NumPy 2.5.5, Clang 21.1.0 C ASan+UBSan+LSan PASS):**
+  - **50k point location (`#1` overall):** Entry-edge register caching (`walk-step` reusing the crossed half-edge's translated coordinates in XMM registers and skipping the strictly positive entry edge while preserving exact `0, 1, 2` face-slot traversal order) puts Alien at **`385.60 ms`**, beating Rust `429.94 ms` (**1.11x** faster), C `442.57 ms` (**1.15x** faster), Go `493.47 ms` (**1.28x** faster), Node `540.89 ms` (**1.40x** faster), and Python `10,795 ms` (**28.0x** faster), bit-exact checksum `50000:2896762643`.
+  - **50k triangulation (`Active WIP` vs C/Rust):** Alien `23.78 ms` beats Go `27.56 ms`, Node `41.36 ms`, and Python `1,260 ms`; within `1.04x` of C `22.97 ms` and `1.06x` of Rust `22.43 ms`.
+  - **2k Lloyd x10 (`Active WIP` vs C/Rust/Go):** Alien `16.28 ms` beats Node `42.32 ms` and Python `765.2 ms`, trailing C `12.55 ms`, Rust `12.87 ms`, and Go `15.12 ms`.
+- **Disassembly & `perf` breakdown:** On `lloyd_2000_x10`, multi-branch writable-BCE hoisting in `clip-cell` remains an active compiler opportunity (`Active WIP`).
