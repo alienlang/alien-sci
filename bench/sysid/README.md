@@ -18,8 +18,8 @@ The digest folds every reconstructed/output lane or coefficient after five-decim
 
 ## Latest Results (#1 Overall Across All Three Workloads)
 
-- **Pinned CPU 0 medians ([`results.json`](results.json), 5 rounds, GCC 15.2.1, Rust 1.100.1, Go 1.27.3, Node v24.19.0, Python 3.14.10 / NumPy 2.5.5, Clang 21.1.0 C ASan+UBSan+LSan pass):**
-  - **Exact DMD (#1 overall):** Alien `10.67 ms` (beats C `11.50 ms`, Rust `12.80 ms`, Go `21.66 ms`, Node `40.95 ms`, Python/NumPy `695.90 ms`).
-  - **SINDy (#1 overall):** Alien `6.67 ms` (beats C `43.16 ms` by 6.47x, Rust `45.04 ms`, Go `64.23 ms`, Node `135.22 ms`, Python/NumPy `850.04 ms`).
-  - **Subspace (#1 overall):** Alien `3.40 ms` (beats C `4.69 ms` by 1.38x, Rust `5.47 ms`, Go `8.31 ms`, Node `37.69 ms`, Python/NumPy `246.35 ms`).
+- **Pinned CPU 0 medians ([`results.json`](results.json), 7 rounds, GCC 15.2.1, Rust 1.100.1, Go 1.27.3, Node v24.19.0, Python 3.14.10 / NumPy 2.5.5, Clang 21.1.0 C ASan+UBSan+LSan pass):**
+  - **Exact DMD (#1 overall):** Alien `10.52 ms` (beats C `11.41 ms`, Rust `12.66 ms`, Go `20.79 ms`, Node `38.94 ms`, Python/NumPy `688.74 ms`).
+  - **SINDy (#1 overall):** Alien `6.19 ms` (beats Rust `40.26 ms` by 6.51x, C `40.55 ms` by 6.55x, Go `56.41 ms`, Node `116.53 ms`, Python/NumPy `793.96 ms`).
+  - **Subspace (#1 overall):** Alien `3.31 ms` (beats C `4.48 ms` by 1.35x, Rust `5.31 ms` by 1.60x, Go `7.97 ms`, Node `30.31 ms`, Python/NumPy `241.95 ms`).
 - **Optimizations landed (`lib/sysid_dmd.aln`):** Interleaved square W+V single-buffer Jacobi (`lean-sq-flat` + `jacobi-sq` + `rot-pair-wv!`, halving rotation loops, calls, and BCE preheaders), 8-way 4-accumulator `self-dot8` + 4-accumulator `ext-dot4`, sqrt-free squared-norm threshold testing, and exact 0-ULP 1-division small-angle shear (`|aqq - app| > 3e8 |apq|`) flipped Exact DMD ahead of GCC 15.2.1 `-O3 -march=native` while keeping full 64-column Householder QR + one-sided Jacobi parity. Auto-vectorizing paired column Givens rotations with 256-bit AVX2+FMA3 would widen the lead further.
