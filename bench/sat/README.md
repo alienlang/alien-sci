@@ -39,28 +39,29 @@ build suffixes) and uptime before and after the run.
 
 ### Recorded results
 
-From [`results.json`](results.json) (refreshed on compiler commit `4d7d80011`, pinned to CPU 40), in milliseconds.
+From [`results.json`](results.json) (refreshed on compiler commit `dcf60c308`, pinned to CPU 0), in milliseconds.
 CDCL sums the per-instance medians for all 41 cases (40 `rand3-n120-m510` + `php-6`); DLX reports the median
-batch time for one 12-Queens count and 50 AI Escargot Sudoku counts (measured on the same build, 51/51 exact
-counts), and Certified Weighted MaxSAT solves all 30 cases in `14.61 ms` (down from `58.21 ms`):
+of 9 interleaved pinned rounds for one 12-Queens count and 50 AI Escargot Sudoku counts (measured on the same
+build, 51/51 exact counts), and Certified Weighted MaxSAT solves all 30 cases in `16.18 ms` (min `15.27 ms`,
+down from `58.21 ms`):
 
 - **Alien:**
-  - **CDCL (ms):** 133.19 (`1.28x` total and median vs C `-O3`, `1.13x` vs Rust, **`1.12x` faster than Go**; `1.4 MiB` RSS tied with C/Rust)
-  - **DLX (ms):** 111.94 (`1.02x` vs C `-O3`, **`1.03x` faster than Go**, **`1.16x` faster than Rust**, `3.47x` faster than Node.js)
+  - **CDCL (ms):** 137.97 (`1.27x` total / `1.29x` median vs C `-O3`, `1.09x` vs Rust, **`1.13x` faster than Go**; `1.4 MiB` RSS tied with Rust/Go; `php-6` `1.30x` vs C `-O3`)
+  - **DLX (ms):** **102.98 (#1)** (min `94.48 ms`; **`1.07x` faster than C `-O3`**, **`1.17x` faster than Go**, **`1.29x` faster than Rust**, `4.40x` faster than Node.js; `325.6M` vs C `354.2M` cycles = `1.09x` fewer cycles and `17%` fewer L1-dcache loads than C `-O3`)
 - **C `-O3`:**
-  - **CDCL (ms):** 104.04
-  - **DLX (ms):** 109.29
+  - **CDCL (ms):** 109.04
+  - **DLX (ms):** 110.28 (min `104.84 ms`)
 - **Rust:**
-  - **CDCL (ms):** 118.31
-  - **DLX (ms):** 129.78
+  - **CDCL (ms):** 127.07
+  - **DLX (ms):** 133.12 (min `122.70 ms`)
 - **Go:**
-  - **CDCL (ms):** 148.95
-  - **DLX (ms):** 115.73
+  - **CDCL (ms):** 156.10
+  - **DLX (ms):** 120.01 (min `114.14 ms`)
 - **Node.js:**
-  - **CDCL (ms):** 311.00
-  - **DLX (ms):** 388.11
+  - **CDCL (ms):** 315.74
+  - **DLX (ms):** 453.22 (min `422.35 ms`)
 - **Python:**
-  - **CDCL (ms):** 4,595.29
+  - **CDCL (ms):** 5,237.63
 
 All six entrants matched the CDCL and DLX answer transcripts. The Alien-only weighted MaxSAT batch took
 52.97 ms and matched all 30 exhaustive optima.
