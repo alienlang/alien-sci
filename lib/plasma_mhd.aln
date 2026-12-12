@@ -4,7 +4,7 @@
   (import result :as r)
   (import plasma_orbit :as pl)
   (export plasma-mhd-speeds plasma-mhd-conserved plasma-mhd-primitive plasma-mhd-physical-flux
-          plasma-mhd-hlld-flux plasma-mhd-init-1d plasma-mhd-step-1d plasma-mhd-solve-1d)
+          plasma-mhd-hlld-flux plasma-mhd-init-1d plasma-mhd-step-1d plasma-mhd-steps-1d plasma-mhd-solve-1d)
 
   ;; Cell arrays and face fluxes use the same contiguous seven-lane layout.
   (defmacro lane (buf i) `(f64-vec-ref ,buf ,i))
@@ -514,6 +514,12 @@
            (rw0 (hlld (reconstruct q li n periodic 1.0) (reconstruct q ri n periodic -1.0) bx g)))
       (if (finite? rw0 0 7) (store fb (fx* i 7) rw0) (f64-vec-make 0 0.0))))
 
+  ;; Single-check fast finiteness guard with exact fallback on sum overflow.
+  (defmacro fast-fin (&rest xs)
+    (let ((add-all (lambda (self ys) (if (null (cdr ys)) (car ys) `(f64+ ,(car ys) ,(self self (cdr ys)))))))
+      `(let ((s# ,(add-all add-all xs)))
+         (or (f64= (f64- s# s#) 0.0) (all-fin ,@xs)))))
+
   ;; Reconstructs the 7 left/right MUSCL lanes reusing already-loaded center cells b0..b6 and c0..c6.
   (defmacro with-face-pair (ls pl rs pr q ja jd bad on-eq body)
     (let ((step (lambda (self c acc)
@@ -525,7 +531,7 @@
                           (cons `(,d (lane ,q (fx+ ,jd ,c))) (cons `(,a (lane ,q (fx+ ,ja ,c))) acc))))))))))
       `(let* (,@(step step 0 nil) (,pl fl-6) (,pr fr-6))
          (if (not (and (f64> fl-0 0.0) (f64> ,pl 0.0) (f64> fr-0 0.0) (f64> ,pr 0.0)
-                       (all-fin fl-0 fl-1 fl-2 fl-3 fl-4 fl-5 ,pl fr-0 fr-1 fr-2 fr-3 fr-4 fr-5 ,pr))) ,bad
+                       (fast-fin fl-0 fl-1 fl-2 fl-3 fl-4 fl-5 ,pl fr-0 fr-1 fr-2 fr-3 fr-4 fr-5 ,pr))) ,bad
            (if (and (f64= fl-0 fr-0) (f64= fl-1 fr-1) (f64= fl-2 fr-2) (f64= fl-3 fr-3)
                     (f64= fl-4 fr-4) (f64= fl-5 fr-5) (f64= ,pl ,pr))
              ,on-eq
@@ -598,17 +604,63 @@
                    (inv-gm1 f64) (abx f64)) -> !f64-vec
     (face-loop-k q fb i n periodic bx g inv-gm1 abx nil))
 
-  ;; First SSP-RK2 stage: the conservative face difference u + lambda (f[i] - f[i+7]).
+  ;; First SSP-RK2 stage (single-latch 256-bit AVX2): conservative face difference u + lambda (f[i] - f[i+7]).
   (def- euler-into ((u &f64-vec) (f &f64-vec) (lam f64) (i i64) (n i64) (out !f64-vec)) -> !f64-vec
     (if (fx>= i n) out
-      (euler-into u f lam (fx+ i 1) n (f64-vec-set out i (f64+ (lane u i) (f64* lam (f64- (lane f i) (lane f (fx+ i 7)))))))))
+      (euler-into u f lam (fx+ i 1) n (f64-vec-set out i (f64-fma lam (f64- (lane f i) (lane f (fx+ i 7))) (lane u i))))))
 
-  ;; Second SSP-RK2 stage in place over the stage-1 cells: 0.5 base + 0.5 (mid + lambda (f[i] - f[i+7])).
-  (def- average-into ((base &f64-vec) (f &f64-vec) (lam f64) (i i64) (n i64) (out !f64-vec)) -> f64-vec
+  ;; Second SSP-RK2 stage in place (single-latch 256-bit AVX2), keeping out unique for multi-step buffer reuse.
+  (def- average-into! ((base &f64-vec) (f &f64-vec) (lam f64) (i i64) (n i64) (out !f64-vec)) -> !f64-vec
     (if (fx>= i n) out
       (let* ((e (f64-fma lam (f64- (lane f i) (lane f (fx+ i 7))) (lane out i)))
              (v (f64* 0.5 (f64+ (lane base i) e))))
-        (average-into base f lam (fx+ i 1) n (f64-vec-set out i v)))))
+        (average-into! base f lam (fx+ i 1) n (f64-vec-set out i v)))))
+
+  ;; Second SSP-RK2 stage returning an immutable f64-vec.
+  (def- average-into ((base &f64-vec) (f &f64-vec) (lam f64) (i i64) (n i64) (out !f64-vec)) -> f64-vec
+    (average-into! base f lam i n out))
+
+  ;; Loop-invariant configuration for fixed-dt multi-step SSP-RK2 integration.
+  (struct MhdCfg (cells i64) (periodic bool) (bx f64) (g f64) (gm1 f64) (inv-gm1 f64) (abx f64) (lam f64))
+
+  ;; Runs left fixed-dt SSP-RK2 steps reusing (u, mid, q, fb) in place (6 GPR params: zero TLS spills).
+  (def- steps-reuse! ((cfg MhdCfg) (u !f64-vec) (mid !f64-vec) (q !f64-vec) (fb !f64-vec)
+                      (left i64)) -> (r/Result f64-vec str)
+    (let* ((cells (mhdcfg-cells cfg)) (n (fx* cells 7)) (bx (mhdcfg-bx cfg)) (g (mhdcfg-g cfg))
+           (gm1 (mhdcfg-gm1 cfg)) (inv-gm1 (mhdcfg-inv-gm1 cfg)) (abx (mhdcfg-abx cfg))
+           (lam (mhdcfg-lam cfg)) (periodic (mhdcfg-periodic cfg))
+           ((q1 !f64-vec) (decode-loop u 0 n bx g gm1 0.0 nil q))
+           (rc0 (lane q1 n)))
+      (cond
+        ((f64= rc0 -1.0) (r/Err "plasma MHD: invalid density"))
+        ((f64< rc0 0.0) (r/Err "plasma MHD: invalid or unresolvable pressure"))
+        ((fx= left 0) (r/Ok u))
+        (t
+         (let (((f0 !f64-vec) (face-loop q1 fb 0 cells periodic bx g inv-gm1 abx)))
+           (if (fx= (len f0) 0) (r/Err "plasma MHD: face flux overflow")
+             (let* (((m1 !f64-vec) (euler-into u f0 lam 0 n mid))
+                    ((qm !f64-vec) (decode-loop m1 0 n bx g gm1 0.0 nil q1))
+                    (rc1 (lane qm n)))
+               (cond
+                 ((f64= rc1 -1.0) (r/Err "plasma MHD: invalid density"))
+                 ((f64< rc1 0.0) (r/Err "plasma MHD: invalid or unresolvable pressure"))
+                 (t
+                  (let (((f1 !f64-vec) (face-loop qm f0 0 cells periodic bx g inv-gm1 abx)))
+                    (if (fx= (len f1) 0) (r/Err "plasma MHD: face flux overflow")
+                      (let (((nxt !f64-vec) (average-into! u f1 lam 0 n m1)))
+                        (steps-reuse! cfg nxt u qm f1 (fx- left 1))))))))))))))
+
+  ;; Advances k explicit fixed-dt SSP-RK2 steps reusing workspace buffers in place (zero per-step buffer allocations).
+  (def (plasma-mhd-steps-1d a) ((u f64-vec) (n int) (bx f64) (g f64) (dx f64) (dt f64) (bc sym)
+                                (steps int) (lim a)) -> (r/Result f64-vec str)
+    (let ((cap (pl/plasma-step-limit lim)))
+      (if (and (controls? bx g) (grid? u n lim) (boundary? bc) (fin dx) (fin dt)
+               (f64> dx 0.0) (f64> dt 0.0) (fixnump steps) (fixnump cap) (fx>= steps 0) (fx<= steps cap))
+        (let* ((sz (len u)) (cells (fx/ sz 7)) (gm1 (f64- g 1.0))
+               (cfg (make-mhdcfg cells (eq bc 'periodic) bx g gm1 (f64/ 1.0 gm1) (ab bx) (f64/ dt dx))))
+          (steps-reuse! cfg (f64-vec-scale u 1.0) (f64-vec-make sz 0.0)
+            (f64-vec-make (fx+ sz 1) 0.0) (f64-vec-make (fx+ sz 8) 0.0) steps))
+        (r/Err "plasma MHD: invalid step controls"))))
 
   ;; Net stage-1 boundary flux lanes f[i] - f[n+i], saved before the flux buffer is reused by stage 2.
   (def- edge-diff ((f &f64-vec) (n i64) (i i64) (out !f64-vec)) -> f64-vec
