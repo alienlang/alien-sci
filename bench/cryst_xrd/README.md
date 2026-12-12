@@ -15,3 +15,13 @@ Pick an available, lightly loaded logical CPU in place of `0`. The runner uses a
 3. **Bands and phonons.** Bin five tight-binding channels on a 200 × 200 mesh in each model's primitive reciprocal cell. For the cubic models the third fractional component is a deterministic stride through the two-dimensional mesh. Add a 10,000-state Debye heat-capacity sweep over eight decades using the same Bernoulli, Gauss-Legendre, and low-temperature branches. The checksum weights all 320 DOS bins and adds the rounded, scaled heat-capacity sum.
 
 All arms use binary64 and native indices; NumPy batches the same grid and quadrature operations. Build flags are recorded in [`results.json`](results.json). The runner excludes process startup and warmup, rotates the language order, and checks all three integer fingerprints in every sample. Node additionally warms each kernel with 500 short fixture calls. The Clang sanitizer run covers the complete C workloads. The JSON includes raw samples, medians, and uptime at each round boundary so timing variation is visible.
+
+## Latest Verified Results (CPU 32, C ASan+UBSan+LSan Clean)
+
+- **Powder XRD synthesis (`w0`):** Alien **55.09 ms** (`#1` overall; 3.81x faster than Go `209.87 ms`, 4.60x faster than C `253.40 ms` and Rust `254.17 ms`).
+- **Reciprocal basis + 27-cell minimum image (`w1`):** Alien **1.551 ms** (pure-XMM `adj-col` and `abs-le?` avoiding GPR-XMM `movq` stalls; within 1.025x of C `1.513 ms`, 1.57x faster than Go `2.440 ms`; vs Rust `1.005 ms`).
+- **Tight-binding DOS + Debye heat capacity (`w2`):** Alien **8.447 ms** (nested `(k, j)` DOS loop matching C/Rust; 1.09x faster than Go `9.178 ms`; vs Rust `7.515 ms`, C `7.674 ms`).
+
+## Open Compiler Optimization Opportunities (Active WIP)
+
+- **Per-call `Result` / `f64-vec` allocation on scalar public APIs (`w1`, `w2`):** `cryst-reciprocal` allocates a fresh 9-lane `f64-vec` and `Result` wrapper per call, and `cryst-min-image` / `cryst-cubic-band` return boxed `Result` values across 25,000-40,000 scalar calls. Escape-analyzed `Result` unboxing and scalar-replacement across module boundaries are Active WIP.

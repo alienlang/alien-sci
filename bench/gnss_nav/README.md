@@ -43,3 +43,13 @@ runner derives the expected hashes by running the full C workloads with
 Clang C11 ASan, UBSan and LSan enabled. The separate
 [`oracle.py`](oracle.py) computes the high-precision broadcast and atmosphere
 unit-test references without using the timed kernels or Alien.
+
+## Latest Verified Results (CPU 32, C ASan+UBSan+LSan Clean)
+
+- **32,000 GPS LNAV ephemeris propagations (`ephemeris`):** Alien **9.316 ms** (single shared `(sin, cos)` evaluation per Kepler Newton step reusing final `(sin E, cos E)` in `sat-ecef-mono`; 1.45x faster than Go, 3.55x faster than Node; vs C `6.351 ms`).
+- **2,000 12-SV WLS/DOP/RAIM epochs (`spp_raim`):** Alien **41.101 ms** (`#1` overall; 1.32x faster than Go `54.18 ms`, 1.66x faster than C).
+- **10,000 IMU + 1,000 GNSS ESKF steps (`eskf`):** Alien **11.172 ms** (within 1.01x of C `11.051 ms`, 3.3x faster than Go).
+
+## Open Compiler Optimization Opportunities (Active WIP)
+
+- **Per-call `GnssOrbit` / `f64-vec` allocation and scalar trig (`ephemeris`):** every broadcast evaluation allocates a validated 15-lane `GnssOrbit` plus a 10-lane output `f64-vec` wrapped in `Result` across 32,000 calls, and runs per-field bounds checks against forged vectors. Escape-analyzed struct/vector allocation elision and native multi-value unboxed `f64` returns are Active WIP.
