@@ -219,6 +219,18 @@ def python_arm(mode, path):
     print(f'RESULT {time.perf_counter_ns()-start} {checksum}')
 
 
+def clean_ver(line):
+    i = line.find('(')
+    if i >= 0:
+        rest = line[i:]
+        if '://' in rest or '/' in rest:
+            line = line[:i].strip()
+    p = line.find('+')
+    if p >= 0:
+        line = line[:p].strip()
+    return line
+
+
 def build(work):
     import numpy as np
     cc = os.environ.get('ALIEN_CC') or os.environ.get('ALIEN_GCC') or tool('gcc', 'CC')
@@ -244,6 +256,7 @@ def build(work):
          '-no-pie', probe_c, '-o', work/'san_probe'],
         capture_output=True, text=True)
     has_san = probe_call.returncode == 0
+    san_ver = clean_ver(run([sancc, '--version']).splitlines()[0]) if has_san else ""
     if has_san:
         run([sancc, '-std=c11', '-Wall', '-Wextra', '-Werror', '-O1', '-g', '-fno-omit-frame-pointer',
              '-fsanitize=address,undefined', '-fno-sanitize-recover=all', '-no-pie', work/'arm.c', '-o', work/'san'])
@@ -257,10 +270,13 @@ def build(work):
     arms = {'Alien': [work/'alien'], 'C': [work/'c'], 'Rust': [work/'rust'], 'Go': [work/'go'],
             'Node': [node, work/'arm.js'], 'Python': [sys.executable, '-B', __file__, '--arm']}
     versions = {'Alien': 'native compiler sha256 ' + hashlib.sha256(Path(alien).read_bytes()).hexdigest(),
-                'C': run([cc, '--version']).splitlines()[0], 'Rust': run([rust, '--version']),
-                'Go': run([go, 'version']), 'Node': run([node, '--version']),
+                'C': clean_ver(run([cc, '--version']).splitlines()[0]),
+                'Rust': clean_ver(run([rust, '--version'])),
+                'Go': clean_ver(run([go, 'version'])), 'Node': clean_ver(run([node, '--version'])),
                 'Python': sys.version.split()[0].split('+')[0], 'NumPy': np.__version__.split('+')[0]}
-    return arms, versions, has_san
+    if has_san:
+        versions['C_sanitizer'] = san_ver
+    return arms, versions, has_san, san_ver
 
 
 def sample(argv, mode, work, taskset, core, **options):
@@ -272,7 +288,7 @@ def sample(argv, mode, work, taskset, core, **options):
 
 def compare(work, repeats):
     digests, rs_expected = fixtures(work)
-    arms, versions, has_san = build(work)
+    arms, versions, has_san, san_ver = build(work)
     uptime = tool('uptime')
     taskset = tool('taskset')
     core = os.environ.get('ECC_BENCH_CPU', str(min(os.sched_getaffinity(0))))
@@ -295,7 +311,8 @@ def compare(work, repeats):
                 print(f'{mode:8} {name:8} {ns/1e6:9.3f} ms checksum={checksum}', flush=True)
         results[mode] = {"frames": frames, "input_lanes": width, "checksum": checked[mode], "fixture_sha256": digests[mode],
                          "samples_ns": times, "median_ns": {a: int(statistics.median(t)) for a, t in times.items()}}
-    san_status = "passed all three complete fixtures" if has_san else "[SKIP] no compiler links -fsanitize=address,undefined"
+    san_status = (f"passed all three complete fixtures ({san_ver})" if has_san
+                  else "[SKIP] no compiler links -fsanitize=address,undefined")
     return {"versions": versions, "flags": {"C": C_FLAGS, "Rust": RUST_FLAGS, "Go": "GOAMD64=v3 CGO_ENABLED=0", "Alien": "-O2 --strict-types"},
             "pinned_cpu": int(core), "warmup_frames": [16, 16], "uptime_before": start, "uptime_after": run([uptime]),
             "C_ASan_UBSan_LSan": san_status, "workloads": results}
