@@ -315,24 +315,48 @@
   ;; Reuse association across the three RK4 lanes when dt varies per bin.
   (defmacro rk (s dt a b c d) `(advance ,s (f64/ ,dt 6.0) (f64+ (f64+ ,a ,d) (f64* 2.0 (f64+ ,b ,c)))))
 
-  ;; Evaluate one RK4 substep overlapping independent tr, sqrt(p2)/tr, and theta/temp divisions before rx-exp-fast
-  ;; so out-of-order execution hides divsd/sqrtsd latency behind the polynomial exp evaluation.
-  (defmacro rk-sub-fast (tab cfg x u p2 gas ord temp-in ra rb rc on-slow body)
-    `(let ((temp# ,(if temp-in temp-in `(f64+ (f64+ (v ,cfg 0) (f64* (v ,cfg 1) ,x)) ,u))))
-       (if ,(if temp-in 'nil
-              `(not (and (pos-fin ,tab temp#) (f64> ,p2 0.0) (unit-fin ,tab ,x))))
+  ;; Degree-5 Estrin Taylor polynomial for exp(da) - 1 on |da| < 0.006 using only 2 live XMMs (d#, d2#).
+  (defmacro rx-expm1-e5 (da)
+    `(let* ((d# ,da) (d2# (f64* d# d#)))
+       (f64* d# (f64+ (f64+ 1.0 (f64* d# 0.5))
+                  (f64* d2# (f64+ (f64+ 0.16666666666666666 (f64* d# 0.041666666666666664))
+                              (f64* d2# 0.008333333333333333)))))))
+
+  ;; Evaluate RK4 substep 1 via rx-exp-fast, sharing inv_t=1/temp with gas c# and capturing (th0, k0) for substeps 2..4.
+  (defmacro rk-sub1-fast (tab cfg x u p2 gas ord temp-in th0 k0 ra rb rc on-slow body)
+    `(let* ((temp# ,temp-in)
+            (inv-t# (f64/ 1.0 temp#))
+            (,th0 (f64* (v ,cfg 5) inv-t#))
+            (arg# (f64- (v ,cfg 4) ,th0))
+            (tr# (f64* temp# (v ,cfg 11)))
+            (fuel# (f64- 1.0 ,x))
+            (c# (if ,gas (f64* (f64* fuel# (f64* (v ,cfg 0) (f64sqrt ,p2))) inv-t#) fuel#))
+            (cp# (if (fx= ,ord 1) c# (f64* c# c#)))
+            (,rb (f64* (v ,cfg 3) (f64- (v ,cfg 2) temp#)))
+            (,rc (f64* (v ,cfg 6) tr#)))
+       (rx-exp-fast ,tab arg# ,k0
+         (let ((,ra (f64* ,k0 cp#)))
+           ,body)
+         ,on-slow)))
+
+  ;; Evaluate RK4 substeps 2..4 with ONE divsd (inv_t=1/temp) overlapping sqrt(p2) + Estrin-6 Taylor on |da|<0.02.
+  (defmacro rk-sub-inc (tab cfg x u p2 gas ord th0 k0 ra rb rc on-slow body)
+    `(let ((temp# (f64+ (f64+ (v ,cfg 0) (f64* (v ,cfg 1) ,x)) ,u)))
+       (if (not (and (pos-fin ,tab temp#) (f64> ,p2 0.0) (unit-fin ,tab ,x)))
          (r/Err "proc: RK4 left physical domain; increase steps or lower pressure loss")
-         (let* ((arg# (f64- (v ,cfg 4) (f64/ (v ,cfg 5) temp#)))
-                (tr# (f64/ temp# (v ,cfg 0)))
-                (fuel# (f64- 1.0 ,x))
-                (c# (if ,gas (f64* fuel# (f64/ (f64sqrt ,p2) tr#)) fuel#))
-                (cp# (if (fx= ,ord 1) c# (f64* c# c#)))
-                (,rb (f64* (v ,cfg 3) (f64- (v ,cfg 2) temp#)))
-                (,rc (f64* (v ,cfg 6) tr#)))
-           (rx-exp-fast ,tab arg# k#
-             (let ((,ra (f64* k# cp#)))
-               ,body)
-             ,on-slow)))))
+         (let* ((inv-t# (f64/ 1.0 temp#))
+                (da# (f64- ,th0 (f64* (v ,cfg 5) inv-t#))))
+           (if (not (f64< (f64* da# da#) 3.6e-5))
+             ,on-slow
+             (let* ((tr# (f64* temp# (v ,cfg 11)))
+                    (fuel# (f64- 1.0 ,x))
+                    (c# (if ,gas (f64* (f64* fuel# (f64* (v ,cfg 0) (f64sqrt ,p2))) inv-t#) fuel#))
+                    (cp# (if (fx= ,ord 1) c# (f64* c# c#)))
+                    (,rb (f64* (v ,cfg 3) (f64- (v ,cfg 2) temp#)))
+                    (,rc (f64* (v ,cfg 6) tr#))
+                    (k# (f64+ ,k0 (f64* ,k0 (rx-expm1-e5 da#))))
+                    (,ra (f64* k# cp#)))
+               ,body))))))
 
   ;; Evaluate one RK4 substep using full ml.math_pure/exp for extreme Arrhenius arguments |arg| >= 88.
   (defmacro rk-sub-slow (cfg x u p2 gas ord checked ra rb rc body)
@@ -399,30 +423,31 @@
                    (integrate-scalar ode p0 dt
                      (rk6 x dt6 a d g j) (rk6 u dt6 b e h k) (rk6 p2 dt6 c f i l) (fx- left 1)))))))))))
 
-  ;; One complete call-free classical RK4 step on the hot |arg| < 88 path, keeping live XMM pressure low
-  ;; and reading cfg[10] first so one dominating check proves all cfg[0..10] loads in bounds.
+  ;; Call-free L1I-resident RK4 step accumulating running sums (sx, su, sp) to keep peak live XMMs <= 10 (zero spills).
   (defmacro rk-loop-body (self cfg x u p2 left gas ord)
-    `(let* ((tab# (rx-exp-tab)) (dt6# (v ,cfg 10))
+    `(let* ((tab# (rx-exp-tab)) (_b# (v ,cfg 11))
             (temp# (f64+ (f64+ (v ,cfg 0) (f64* (v ,cfg 1) ,x)) ,u)))
        (cond
          ((not (and (pos-fin tab# temp#) (pos-fin tab# ,p2) (unit-fin tab# ,x)))
           (r/Err "proc: RK4 left physical domain; increase steps or lower pressure loss"))
          ((fx= ,left 0) (r/Ok (make-procpfr (f64+ ,x 0.0) temp# (f64* (v ,cfg 7) (f64sqrt ,p2)))))
          (t
-          (rk-sub-fast tab# ,cfg ,x ,u ,p2 ,gas ,ord temp# a# b# c#
+          (rk-sub1-fast tab# ,cfg ,x ,u ,p2 ,gas ,ord temp# arg0# k0# a# b# c#
             (integrate-slow ,cfg ,x ,u ,p2 ,left ,gas ,ord)
-            (rk-sub-fast tab# ,cfg (advance ,x (v ,cfg 9) a#) (advance ,u (v ,cfg 9) b#) (advance ,p2 (v ,cfg 9) c#) ,gas ,ord nil d# e# f#
+            (rk-sub-inc tab# ,cfg (advance ,x (v ,cfg 9) a#) (advance ,u (v ,cfg 9) b#) (advance ,p2 (v ,cfg 9) c#) ,gas ,ord arg0# k0# d# e# f#
               (integrate-slow ,cfg ,x ,u ,p2 ,left ,gas ,ord)
-              (rk-sub-fast tab# ,cfg (advance ,x (v ,cfg 9) d#) (advance ,u (v ,cfg 9) e#) (advance ,p2 (v ,cfg 9) f#) ,gas ,ord nil g# h# i#
-                (integrate-slow ,cfg ,x ,u ,p2 ,left ,gas ,ord)
-                (let ((dg# (f64* 2.0 (f64+ d# g#))) (eh# (f64* 2.0 (f64+ e# h#))) (fi# (f64* 2.0 (f64+ f# i#))))
-                  (rk-sub-fast tab# ,cfg (advance ,x (v ,cfg 8) g#) (advance ,u (v ,cfg 8) h#) (advance ,p2 (v ,cfg 8) i#) ,gas ,ord nil j# k# l#
-                    (integrate-slow ,cfg ,x ,u ,p2 ,left ,gas ,ord)
-                    (,self ,cfg
-                      (advance ,x dt6# (f64+ (f64+ a# j#) dg#))
-                      (advance ,u dt6# (f64+ (f64+ b# k#) eh#))
-                      (advance ,p2 dt6# (f64+ (f64+ c# l#) fi#))
-                      (fx- ,left 1)))))))))))
+              (let ((sx1# (f64+ a# (f64* 2.0 d#))) (su1# (f64+ b# (f64* 2.0 e#))) (sp1# (f64+ c# (f64* 2.0 f#))))
+                (rk-sub-inc tab# ,cfg (advance ,x (v ,cfg 9) d#) (advance ,u (v ,cfg 9) e#) (advance ,p2 (v ,cfg 9) f#) ,gas ,ord arg0# k0# g# h# i#
+                  (integrate-slow ,cfg ,x ,u ,p2 ,left ,gas ,ord)
+                  (let ((sx2# (f64+ sx1# (f64* 2.0 g#))) (su2# (f64+ su1# (f64* 2.0 h#))) (sp2# (f64+ sp1# (f64* 2.0 i#))))
+                    (rk-sub-inc tab# ,cfg (advance ,x (v ,cfg 8) g#) (advance ,u (v ,cfg 8) h#) (advance ,p2 (v ,cfg 8) i#) ,gas ,ord arg0# k0# j# k# l#
+                      (integrate-slow ,cfg ,x ,u ,p2 ,left ,gas ,ord)
+                      (let ((dt6# (v ,cfg 10)))
+                        (,self ,cfg
+                          (advance ,x dt6# (f64+ sx2# j#))
+                          (advance ,u dt6# (f64+ su2# k#))
+                          (advance ,p2 dt6# (f64+ sp2# l#))
+                          (fx- ,left 1)))))))))))))
 
   ;; Unboxed call-free RK4 loop for a first-order ideal-gas packed-bed reactor with Ergun pressure loss.
   (def- integrate-pbr1 ((cfg f64-vec) (x f64) (u f64) (p2 f64) (left i64)) -> (r/Result ProcPfr str)
@@ -440,12 +465,12 @@
   (def- integrate-pfr2 ((cfg f64-vec) (x f64) (u f64) (p2 f64) (left i64)) -> (r/Result ProcPfr str)
     (rk-loop-body integrate-pfr2 cfg x u p2 left nil 2))
 
-  ;; Pack invariant RK4 coefficients into one small contiguous vector without allocating a list.
+  ;; Pack invariant RK4 coefficients (including 1/t0 at slot 11) into one small contiguous vector.
   (def- make-cfg ((t0 f64) (rise f64) (jacket f64) (cool f64) (ld f64) (theta f64) (drop f64) (p0 f64) (dt f64)) -> f64-vec
-    (let* (((w !f64-vec) (f64-vec-make 11 0.0))
+    (let* (((w !f64-vec) (f64-vec-make 12 0.0))
            ((w !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set w 0 t0) 1 rise) 2 jacket) 3 cool))
            ((w !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set w 4 ld) 5 theta) 6 drop) 7 p0)))
-      (f64-vec-set (f64-vec-set (f64-vec-set w 8 dt) 9 (f64* dt 0.5)) 10 (f64/ dt 6.0))))
+      (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set w 8 dt) 9 (f64* dt 0.5)) 10 (f64/ dt 6.0)) 11 (f64/ 1.0 t0))))
 
   ;; Integrate an isochoric PFR (nil bed) or ideal-gas PBR. For order two, A includes inlet concentration.
   ;; Residence is inlet space time in seconds; cooling is inverse seconds. Bed length is meters.
@@ -469,7 +494,7 @@
               ((or (not (fin cool)) (not (fin drop))) (r/Err "proc: PFR coefficients out of range"))
               ((and (null bed) (f64= rise 0.0) (f64= cool 0.0))
                (r/Ok (make-procpfr (pfr-isothermal (m/exp (f64- ld (f64/ theta t0))) k) t0 0.0)))
-              ((fx< lanes 11)
+              ((fx< lanes 12)
                (integrate-scalar (make-ode k t0 rise (procrate-jacket z) cool ld theta drop (not (null bed)))
                  p0 (f64/ 1.0 (f64 n)) 0.0 0.0 1.0 n))
               (t
