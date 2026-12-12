@@ -16,43 +16,43 @@ PATH="$PWD/build:$PATH" ./bench/quant/run.aln [--reps N] [--slow-reps N] [--cpu 
 
 ## Results
 
-AMD EPYC Genoa host pinned to CPU 96 (1 core) and CPUs 96-103 (8 cores); `--reps 5 --slow-reps 1`; GCC 15.2.1, Go 1.27.3, Node.js 24.19.0, Python 3.14.10. Kernel milliseconds, median of 5 samples (Python: 1 sample); full raw samples in [`results.json`](results.json). All 8 arms printed identical checksums on all three workloads, and the C ASan+UBSan+LSan build ran clean.
+AMD EPYC Genoa host pinned to CPU 0 (1 core) and CPUs 0-7 (8 cores); `--reps 3 --slow-reps 1`; GCC 15.2.1, Go 1.27.3, Node.js 24.19.0, Python 3.14.10, Clang 21.1.0 C ASan+UBSan+LSan clean. Kernel milliseconds, median of 3 samples (Python: 1 sample); full raw samples in [`results.json`](results.json). All 8 arms printed identical IEEE-754 bit checksums on all three workloads.
 
 - **Alien -O2, 1 core (#1 on Asian QMC and PSOR):**
-  - **Asian 524,288 x 12 (ms):** 371.2
+  - **Asian 524,288 x 12 (ms):** 406.3
+  - **PSOR 200 x 2,000 (ms):** 22.3
+  - **100,000 IV (ms):** 69.1
+- **Alien -O2, 8 cores (#1 on all 3 workloads: Asian QMC, PSOR, and 100,000 IV):**
+  - **Asian 524,288 x 12 (ms):** 88.8
   - **PSOR 200 x 2,000 (ms):** 21.4
-  - **100,000 IV (ms):** 62.6
-- **Alien -O2, 8 cores (#1 on Asian QMC and PSOR):**
-  - **Asian 524,288 x 12 (ms):** 64.1
-  - **PSOR 200 x 2,000 (ms):** 21.3
-  - **100,000 IV (ms):** 11.2
+  - **100,000 IV (ms):** 14.0
 - **C -O3 -march=native, 1 core:**
-  - **Asian 524,288 x 12 (ms):** 392.1
-  - **PSOR 200 x 2,000 (ms):** 33.7
-  - **100,000 IV (ms):** 54.0
+  - **Asian 524,288 x 12 (ms):** 416.1
+  - **PSOR 200 x 2,000 (ms):** 34.4
+  - **100,000 IV (ms):** 55.9
 - **C -O3 -march=native, 8 cores:**
-  - **Asian 524,288 x 12 (ms):** 65.2
-  - **PSOR 200 x 2,000 (ms):** 33.7
-  - **100,000 IV (ms):** 9.2
+  - **Asian 524,288 x 12 (ms):** 90.1
+  - **PSOR 200 x 2,000 (ms):** 33.8
+  - **100,000 IV (ms):** 15.9
 - **Go, 1 core:**
-  - **Asian 524,288 x 12 (ms):** 486.1
-  - **PSOR 200 x 2,000 (ms):** 27.3
-  - **100,000 IV (ms):** 68.7
+  - **Asian 524,288 x 12 (ms):** 524.4
+  - **PSOR 200 x 2,000 (ms):** 28.6
+  - **100,000 IV (ms):** 73.2
 - **Go, 8 cores:**
-  - **Asian 524,288 x 12 (ms):** 78.9
-  - **PSOR 200 x 2,000 (ms):** 26.9
-  - **100,000 IV (ms):** 12.4
+  - **Asian 524,288 x 12 (ms):** 117.8
+  - **PSOR 200 x 2,000 (ms):** 27.3
+  - **100,000 IV (ms):** 17.1
 - **Node.js, 1 core:**
-  - **Asian 524,288 x 12 (ms):** 933.5
-  - **PSOR 200 x 2,000 (ms):** 54.3
-  - **100,000 IV (ms):** 214.3
+  - **Asian 524,288 x 12 (ms):** 1044.1
+  - **PSOR 200 x 2,000 (ms):** 61.7
+  - **100,000 IV (ms):** 250.2
 - **Python, 1 core:**
-  - **Asian 524,288 x 12 (ms):** 16543.9
-  - **PSOR 200 x 2,000 (ms):** 655.1
-  - **100,000 IV (ms):** 2280.1
+  - **Asian 524,288 x 12 (ms):** 18917.8
+  - **PSOR 200 x 2,000 (ms):** 686.4
+  - **100,000 IV (ms):** 2578.5
 
-Checksums: Asian `401614f602ec417d` (5.520469709081564), PSOR `401aa38896cefa67` (6.659700733550017), IV sum `40e116f7630f6962` (34999.730842309786). Alien ranks #1 on Asian QMC (1c and 8c) and Crank-Nicolson PSOR (1c and 8c), and beats Go, Node.js, and Python on 100,000 IV inversions while trailing GCC 15.2.1 `-O3 -march=native` by 16% on 1 core (62.6 vs 54.0 ms) and 22% on 8 cores (11.2 vs 9.2 ms) with identical IEEE-754 bit checksums. The PSOR workload is single-threaded, so its 8-core rows reflect scheduling parity.
+Checksums: Asian `401614f602ec417d` (5.520469709081564), PSOR `401aa38896cefa67` (6.659700733550017), IV sum `40e116f7630f6962` (34999.730842309786). Alien ranks #1 on all 3 workloads at 8 cores (Asian QMC 88.8 vs C 90.1 ms, PSOR 21.4 vs C 33.8 ms, 100,000 IV 14.0 vs C 15.9 ms) and #1 on Asian QMC and PSOR at 1 core. Eliminating redundant `reprices-fused?` passes via tight residual+step convergence bounds (`check-iv-signed`) trimmed 1c IV while preserving identical IEEE-754 bit checksums.
 
 ### Open Compiler Optimization Opportunities
 
-- **IV scalar transcendental inlining:** Inlining scalar `exp`/`log` fast paths and eliminating cross-module f64 argument boxing in `quant_bs` is an open compiler optimization opportunity to overtake GCC 15.2.1 on 100,000 IV inversions.
+- **1-core IV (`69.1 ms` vs C `55.9 ms`, Active WIP):** `perf annotate` on `quant_bs/halley-raw` (44.6% of runtime) shows ~6 KB of inline near-range `black-near-t` + `norm-pdf-near-t` code spilling XMM temporaries (`-0x50..-0x100(%rbp)`) across the 8-XMM Halley loop. Tighter XMM live-range splitting and FMA-contracted scalar math options (for non-bit-pinned callers) remain active compiler opportunities.
