@@ -20,9 +20,9 @@ The runner checks that the Go arm uses the same branch-based min, max, and clamp
 
 ## Latest Verified Results (CPU 64, Clang 21.1.0 C ASan+UBSan+LSan Clean)
 
-- **Gaussian, Clayton and Gumbel MLE (`copula_mle`):** Alien **483.03 ms** (`#1` overall; beats Rust `499.05 ms`, C `547.79 ms`, Node `842.48 ms`, Go `965.26 ms`, Python `5,874 ms`) via zero-`divsd`, frameless, 64-entry Sterbenz table `quant_math/qk-log1p` (<= 1 ULP across all IEEE-754 boundaries).
-- **8D Gaussian boxes (`mvn`):** Alien **538.93 ms** (beats Rust `577.50 ms`, C `577.73 ms`, Node `631.31 ms`, Python `14,419 ms`; within `1.038x` of Go `519.27 ms`) via fused `b_points` recurrence and branchless `maxsd`/`minsd` `quant_math/clamp-f`.
-- **GEV and GPD MLE (`evt_mle`):** Alien **403.25 ms** (beats Go `503.83 ms`, Node `722.40 ms`, Python `5,176 ms`; vs Rust `313.11 ms`, C `318.39 ms`).
+- **Gaussian, Clayton and Gumbel MLE (`copula_mle`):** Alien **482.05 ms** (`#1` overall; beats Rust `498.77 ms`, C `549.08 ms`, Node `842.69 ms`, Go `967.10 ms`, Python `5,854 ms`) via zero-`divsd`, frameless, 64-entry Sterbenz table `quant_math/qk-log1p` (<= 1.1 ULP across IEEE-754 inputs, max 1.07 ULP across 162,412 points vs 110-digit Decimal).
+- **8D Gaussian boxes (`mvn`):** Alien **541.33 ms** (beats C `576.95 ms`, Rust `577.64 ms`, Node `632.39 ms`, Python `14,394 ms`; within `1.042x` of Go `519.64 ms`) via fused `b_points` recurrence.
+- **GEV and GPD MLE (`evt_mle`):** Alien **400.26 ms** (beats Go `504.27 ms`, Node `721.25 ms`, Python `5,274 ms`; vs Rust `314.00 ms`, C `318.67 ms`).
 
 ## Open Compiler Optimization Opportunities (Active WIP)
 
