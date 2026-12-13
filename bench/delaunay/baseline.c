@@ -32,15 +32,35 @@ static void locate_batch(const double *p,const int *f,const int *h,int nf,const 
   int start=0;
   for(int i=0;i<n;i++) {
     int e=start, left=nf; Pt x=point(q,i);
-    while(e>=0 && left--) {
-      int side=-1;
-      for(int j=e;j<e+3;j++) {
-        if(det(subp(point(p,f[j]),x),subp(point(p,f[after(j)]),x))<0) {side=j;break;}
+    if(e>=0) {
+      if(left--==0) abort();
+      Pt v0=subp(point(p,f[e]),x), v1=subp(point(p,f[e+1]),x), v2=subp(point(p,f[e+2]),x);
+      int side=-1; Pt ax, bx;
+      if(det(v0,v1)<0) { side=e; ax=v0; bx=v1; }
+      else if(det(v1,v2)<0) { side=e+1; ax=v1; bx=v2; }
+      else if(det(v2,v0)<0) { side=e+2; ax=v2; bx=v0; }
+      while(side>=0) {
+        int entry=h[side];
+        if(entry<0) { e=-1; break; }
+        if(left--==0) abort();
+        int r=entry%3; e=entry-r;
+        int w=r==0?e+2:(r==1?e:e+1);
+        Pt cx=subp(point(p,f[w]),x);
+        if(r==0) {
+          if(det(ax,cx)<0) { side=e+1; bx=cx; }
+          else if(det(cx,bx)<0) { side=e+2; ax=cx; }
+          else { side=-1; }
+        } else if(r==1) {
+          if(det(cx,bx)<0) { side=e; ax=cx; }
+          else if(det(ax,cx)<0) { side=e+2; bx=cx; }
+          else { side=-1; }
+        } else {
+          if(det(ax,cx)<0) { side=e; bx=cx; }
+          else if(det(cx,bx)<0) { side=e+1; ax=cx; }
+          else { side=-1; }
+        }
       }
-      if(side<0) break;
-      int next=h[side]; e=next<0?-1:next-next%3;
     }
-    if(left<0) abort();
     ids[i]=e; if(e>=0) start=e;
   }
 }
