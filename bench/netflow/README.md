@@ -17,7 +17,12 @@ Choose a quiet logical CPU with `ALIEN_BENCH_CPU`. The runner rotates arm order 
 
 Every arm implements the same contiguous CSR/array core algorithm directly without calling external C/SciPy solvers: C (`-std=c11 -O3 -march=native`), Rust (`-C opt-level=3 -C target-cpu=native`), Go (`CGO_ENABLED=0 GOAMD64=v3`), warmed Node (`Int32Array` / `Float64Array`), Python/NumPy, and Alien (`-O2 --strict-types --caps io`). Foreign baselines verify Dinic min-cut, Min-Cost complementary slackness, JV duals, and HK Konig cover while omitting input validation and Blossom Tutte-Berge certification; the Alien arm calls the full `netflow_{max,mincost,match}` library APIs including all wide-integer input validation and certificates. An untimed C build with `-fsanitize=address,undefined,leak -fno-sanitize-recover=all` verifies zero memory errors and exact checksum parity on every workload. Measured timings, versions, uptime, and checksums are recorded in [`results.json`](results.json).
 
-## Open Compiler Optimization Opportunities (Active WIP)
+## Verified Results & Open Compiler Optimization Opportunities (Active WIP)
 
-- Alien ranks #1 on `mincost` (`45.56 ms` vs C `74.87 ms`, 1.64x faster) and `jv` (`3.32 ms` vs C `4.46 ms`, 1.34x faster), and ties C on `match` (`7.32 ms` vs C `7.31 ms` / Rust `8.02 ms`).
-- On `dinic` (`17.74 ms` vs C `13.03 ms`), `hk` (`3.86 ms` vs C `2.71 ms`), and `blossom` (`0.16 ms` vs C `0.05 ms`), disassembly shows 10-11 parameter tail-recursive BFS/DFS loops (`dinic-bfs-u1`, `dinic-dfs-u1`, `hk-bfs`, `hk-scan`) spilling 4-5 arguments to stack slots and emitting per-store `i32` range/writability checks (`rt_err_i32_rng`, `rt_fbip_i32_vec_set`) inside `blos-scan-arcs`, plus Alien's full input validation and Tutte-Berge certificate pass. Eliminating `i32` range checks and loop-invariant stack spills on >6-arg self-tail loops is Active WIP.
+- **Pinned CPU 151 medians (`results.json`, 5 rounds, GCC 15.2.1, Clang 21.1.0 ASan+UBSan+LSan clean):** Alien sweeps **5/6 `#1`** across all six languages:
+  - `dinic`: **12.30 ms (`#1`)** vs C `13.28 ms` (`1.08x`), Rust `13.54 ms`, Go `14.06 ms`, Node `22.58 ms`, Python `248.88 ms`.
+  - `mincost`: **47.88 ms (`#1`)** vs C `75.24 ms` (`1.57x`), Rust `76.14 ms`, Go `81.76 ms`, Node `130.80 ms`, Python `1232.90 ms`.
+  - `jv`: **3.27 ms (`#1`)** vs Rust `4.23 ms` (`1.30x`), C `4.50 ms` (`1.38x`), Go `6.85 ms`, Node `9.57 ms`, Python `132.79 ms`.
+  - `blossom`: **0.040 ms (`#1`)** vs C `0.054 ms` (`1.37x`), Rust `0.076 ms`, Go `0.102 ms`, Node `1.092 ms` (`med/min = 1.183`), Python `2.735 ms`.
+  - `match`: **6.11 ms (`#1`)** vs C `7.43 ms` (`1.22x`), Rust `7.85 ms`, Go `10.80 ms`, Node `24.70 ms`, Python `238.33 ms`.
+- **`hk` (Active WIP, `2.90 ms` vs C `2.79 ms` = `1.04x`; beats Rust `3.46 ms`, Go `3.72 ms`, Node `7.82 ms`, Python `96.32 ms`):** Closing the remaining `0.11 ms` gap to C for a 6/6 clean sweep is Active WIP (eliminating remaining `i32` range checks and loop-invariant spills in the BFS/DFS loops).
