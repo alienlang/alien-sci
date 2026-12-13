@@ -20,9 +20,9 @@ Every arm implements the exact same power-of-two equilibrated in-place pivoted A
 
 For the ODE callback shape, `bvp-solve-vec` evaluates the ODE across the full mesh vector in one call (matching NumPy/SciPy's vectorized `fun(x, y)` interface while executing the exact same mathematical collocation, FD Jacobian, Lobatto RMS, and Newton work as the scalar `bvp-solve` API); scalar per-point `bvp-solve` produces bit-exact residuals/Jacobians (`suite20`: 28.5 ms vs 21.5 ms with `bvp-solve-vec`; `layer`: 21.5 ms vs 11.3 ms with `bvp-solve-vec`).
 
-- **`suite20` (`Active WIP` vs C/Rust):** Alien 21.51 ms (1.07x faster than Go, 5.37x faster than Node, 70.8x faster than Python/NumPy; C 11.20 ms, Rust 10.76 ms, Go 23.12 ms, Node 115.52 ms, Python/NumPy 1522.92 ms; CPU 144, 5 rounds, Clang 21.1.0 C ASan+UBSan+LSan clean).
-- **`layer` (`Active WIP` vs C/Rust):** Alien 11.40 ms (1.14x faster than Go, 2.14x faster than Node, 59.6x faster than Python/NumPy; C 6.52 ms, Rust 5.74 ms, Go 13.02 ms, Node 24.42 ms, Python/NumPy 679.34 ms).
-- **`abd50` (`Active WIP` vs C/Rust):** Alien 23.45 ms (1.15x faster than Go, 4.22x faster than Node, 75.6x faster than Python/NumPy; C 16.02 ms, Rust 17.54 ms, Go 26.87 ms, Node 98.88 ms, Python/NumPy 1772.71 ms).
+- **`abd50` (`#1` overall):** Alien **14.91 ms** (1.08x faster than C `16.07 ms`, 1.20x faster than Rust `17.93 ms`, 1.84x faster than Go `27.46 ms`, 7.39x faster than Node `110.20 ms`, 124.0x faster than Python/NumPy `1849.39 ms`; CPU 153, 5 rounds, GCC 15.2.1, Rust 1.99.1, Python 3.12.15 / NumPy 2.5.5, Clang 21.1.0 C ASan+UBSan+LSan clean).
+- **`suite20` (`Active WIP` vs Rust/C):** Alien **11.88 ms** (2.02x faster than Go `24.02 ms`, 9.87x faster than Node `117.34 ms`, 135.9x faster than Python/NumPy `1615.45 ms`; vs C `11.44 ms` and Rust `10.85 ms`).
+- **`layer` (`Active WIP` vs Rust/C):** Alien **7.18 ms** (1.89x faster than Go `13.60 ms`, 2.58x faster than Node `18.52 ms`, 97.9x faster than Python/NumPy `703.49 ms`; vs C `6.78 ms` and Rust `5.93 ms`).
 
 ## Open Compiler Optimization Opportunities (Active WIP)
 

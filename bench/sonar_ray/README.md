@@ -35,6 +35,6 @@ checksums, raw per-process samples and median nanoseconds.
 
 ## Open Compiler Optimization Opportunities (Active WIP)
 
-- **Pekeris trapped modes and TL (`3.60 ms` vs Rust `3.78 ms`, C `3.90 ms`)**: Alien ranks #1 across all six arms.
-- **Mackenzie and Francois-Garrison (`2.96 ms` vs C `1.85 ms`, Rust `2.16 ms`, Go `3.39 ms`)**: L1-resident 256-cell `sonar-seawater-batch-into` halved heap allocations (`19.4 MB` to `9.8 MB`) and reduced runtime from `3.03 ms` to `2.96 ms` with identical `fxmod` fixture generation. Profiling shows 150,000 `ml.math_pure/exp` calls take `0.72 ms`; remaining gap vs C is per-element `f64-vec-set` checks in tile packing and `rt_b_f64_to_int` in `quant`, which are Active WIP.
-- **16-layer Munk fan (`0.47 ms` vs C `0.32 ms`, Rust `0.36 ms`)**: `march-fan` carries 8 `f64` parameters (spilling 2 beyond the 6-register `f64` ABI) and per-step `f64-vec-ref` bounds checks; widening the internal `f64` register ABI and hoisting invariant profile bounds checks are Active WIP.
+- **16-layer Munk fan (`0.242 ms` vs C `0.312 ms`, Rust `0.345 ms`, CPU 153, 5 rounds, GCC 15.2.1, Python 3.12.15 / NumPy 2.5.5, Clang 21.1.0 C ASan+UBSan+LSan clean)**: Alien ranks #1 across all six arms (1.29x faster than C, 1.42x faster than Rust).
+- **Pekeris trapped modes and TL (`3.87 ms` vs Rust `3.89 ms`, C `3.92 ms`)**: Alien ranks #1 across all six arms (1.01x faster than Rust, 1.01x faster than C).
+- **Mackenzie and Francois-Garrison (`2.99 ms` vs C `1.80 ms`, Rust `2.18 ms`, Go `3.41 ms`, Active WIP)**: L1-resident 256-cell `sonar-seawater-batch-into` halved heap allocations (`19.4 MB` to `9.8 MB`); remaining gap vs C is `ml.math_pure/exp` calls, per-element `f64-vec-set` checks in tile packing, and `rt_b_f64_to_int` in `quant`, which are Active WIP.
