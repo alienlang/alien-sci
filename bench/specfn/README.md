@@ -16,9 +16,9 @@ The comparison arms are emitted from the same [Alien workload loops](alien_arm.a
 
 ## Latest Verified Results (CPU 131, 5 Rounds, GCC 15.2.1, Rust 1.100.1, Go 1.27.3, Node v24.19.0, Python 3.14.10 / NumPy 2.5.5, Clang 21.1.0 C ASan+UBSan+LSan Clean)
 
-- **Bessel (`100000 J/Y/K rows`, Active WIP vs C/Rust):** Alien **46.83 ms** (beats Go `49.47 ms`, Node `113.57 ms`, Python `2,289 ms`; within `1.12x` of matched C `41.93 ms` and `1.13x` of Rust `41.43 ms`) with all six arms running the identical single-pass `hankel-pq`, 65-entry `INV_K` table, and 1-division Montgomery Lentz CF1 (`cf1-val-neg`).
-- **Elliptic (`100000 RF/RD/RJ/F/E/sn/cn/dn rows`, Active WIP vs C/Rust/Go):** Alien **146.61 ms** (down from `149.8 ms` via zero-call `rf-dup`/`rd-dup` threshold screens, normal-range `s=1.0` fast path, and unboxed `atan2-fast` in `jacobi-phase-into`; beats Node `227.41 ms`, Python `3,463 ms`; vs C `129.32 ms`, Rust `129.83 ms`, Go `137.82 ms`).
-- **Other (`200000 W0/W-1/erfcx/Dawson/zeta rows`, Active WIP vs C/Rust):** Alien **116.81 ms** (beats Node `164.95 ms`, Go `202.10 ms`, Python `1,894 ms`; vs C `87.72 ms`, Rust `92.66 ms`).
+- **Bessel (`100000 J/Y/K rows`, Active WIP vs C/Rust):** Alien **45.53 ms** (beats Go `49.28 ms`, Node `112.94 ms`, Python `2,334 ms`; within `1.09x` of matched C `41.83 ms` and `1.10x` of Rust `41.46 ms`) with all six arms running the identical single-pass `hankel-pq`, 65-entry `INV_K` table, and exact 2-division Lentz CF1 (`specfn-jy` bitwise-identical to `specfn-jv`/`specfn-yv`).
+- **Elliptic (`100000 RF/RD/RJ/F/E/sn/cn/dn rows`, Active WIP vs C/Rust/Go):** Alien **146.87 ms** (beats Node `228.02 ms`, Python `3,525 ms`; vs C `129.62 ms`, Rust `129.95 ms`, Go `136.63 ms`).
+- **Other (`200000 W0/W-1/erfcx/Dawson/zeta rows`, Active WIP vs C/Rust):** Alien **117.88 ms** (beats Node `163.31 ms`, Go `202.41 ms`, Python `1,958 ms`; vs C `87.72 ms`, Rust `92.02 ms`).
 
 ## Open Compiler Optimization Opportunities (Active WIP)
 
