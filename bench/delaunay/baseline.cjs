@@ -15,15 +15,35 @@ function locate(p,f,h,q,ids) {
   let start=0;
   for (let i=0;i<ids.length;i++) {
     const x=q[2*i],y=q[2*i+1];let e=start,left=f.length/3;
-    while (e>=0) {
+    if (e>=0) {
       if (left--===0) throw Error('cycle');
-      let side=-1;
-      for(let j=e;j<e+3;j++) {
-        const a=2*f[j],b=2*f[after(j)];
-        if ((p[a]-x)*(p[b+1]-y)-(p[a+1]-y)*(p[b]-x)<0) {side=j;break;}
+      const a0=2*f[e],a1=2*f[e+1],a2=2*f[e+2];
+      const v0x=p[a0]-x,v0y=p[a0+1]-y,v1x=p[a1]-x,v1y=p[a1+1]-y,v2x=p[a2]-x,v2y=p[a2+1]-y;
+      let side=-1,ax=0,ay=0,bx=0,by=0;
+      if (v0x*v1y<v0y*v1x) {side=e;ax=v0x;ay=v0y;bx=v1x;by=v1y;}
+      else if (v1x*v2y<v1y*v2x) {side=e+1;ax=v1x;ay=v1y;bx=v2x;by=v2y;}
+      else if (v2x*v0y<v2y*v0x) {side=e+2;ax=v2x;ay=v2y;bx=v0x;by=v0y;}
+      while (side>=0) {
+        const entry=h[side];
+        if (entry<0) {e=-1;break;}
+        if (left--===0) throw Error('cycle');
+        const r=entry%3;e=entry-r;
+        const wc=2*f[r===0?e+2:(r===1?e:e+1)];
+        const cx=p[wc]-x,cy=p[wc+1]-y;
+        if (r===0) {
+          if (ax*cy<ay*cx) {side=e+1;bx=cx;by=cy;}
+          else if (cx*by<cy*bx) {side=e+2;ax=cx;ay=cy;}
+          else side=-1;
+        } else if (r===1) {
+          if (cx*by<cy*bx) {side=e;ax=cx;ay=cy;}
+          else if (ax*cy<ay*cx) {side=e+2;bx=cx;by=cy;}
+          else side=-1;
+        } else {
+          if (ax*cy<ay*cx) {side=e;bx=cx;by=cy;}
+          else if (cx*by<cy*bx) {side=e+1;ax=cx;ay=cy;}
+          else side=-1;
+        }
       }
-      if (side<0) break;
-      e=h[side];if(e>=0)e-=e%3;
     }
     ids[i]=e;if(e>=0)start=e;
   }
