@@ -21,6 +21,6 @@ The timed region includes the checksums, excludes process startup and one full w
 
 ## Open Compiler Optimization Opportunities (Active WIP)
 
-- **Planar 16x16 array factor (`3.45 ms` vs C `4.04 ms`, Rust `4.63 ms`)**: Alien ranks #1 across all six arms.
-- **10-stage lossy Redheffer cascade (`1.86 ms` vs Rust `1.53 ms`, C `1.73 ms`, Go `3.10 ms`)**: `rf-cascade-repeat` (3x-unrolled sequential Redheffer star products in registers) reduced cascade latency from `1.96 ms` to `1.86 ms` with identical `ieee/f64-floor` checksums; remaining ~0.33 ms vs Rust is per-bin `rf-line-s` cross-module float boxing and separate `cos`/`sin` calls, which is Active WIP.
-- **Four-port S-Z-Y-S + renormalization (`4.90 ms` vs C `3.07 ms`, Rust `3.11 ms`, Go `6.27 ms`)**: Remaining gap vs C/Rust is per-write `f64-vec-set` nursery/bounds checks inside the 4x4 Gauss-Jordan inversion plus `ieee/f64-floor` and `rt_b_f64_to_int` quantization in `checksum`; coalesced constant-index store checks and unboxed `roundsd`/`cvttsd2si` are Active WIP.
+- **10-stage lossy Redheffer cascade (`1.02 ms` vs Rust `1.68 ms`, C `1.74 ms`, Go `3.09 ms`, CPU 153, 5 rounds, GCC 15.2.1, Python 3.12.15 / NumPy 2.5.5, Clang 21.1.0 C ASan+UBSan+LSan clean)**: Alien ranks #1 across all six arms (1.64x faster than Rust, 1.70x faster than C).
+- **Planar 16x16 array factor (`3.49 ms` vs C `4.06 ms`, Rust `4.12 ms`)**: Alien ranks #1 across all six arms (1.16x faster than C, 1.18x faster than Rust).
+- **Four-port `S -> Z -> Y -> S` + renormalization (`2.93 ms` vs Rust `2.66 ms`, C `3.07 ms`, Go `6.33 ms`, Active WIP vs Rust)**: Alien beats C by 1.05x and trails Rust by 1.10x; remaining gap vs Rust is per-write `f64-vec-set` nursery/bounds checks inside the 4x4 Gauss-Jordan inversion plus `ieee/f64-floor` and `rt_b_f64_to_int` quantization in `checksum`, which are Active WIP.
