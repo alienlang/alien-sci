@@ -33,24 +33,67 @@ func locate(p []float64, f, h []int32, q []float64, ids []int32) {
 	for i := range ids {
 		x := atPt(q, int32(i))
 		e, left := start, len(f)/3
-		for e >= 0 {
+		if e >= 0 {
 			if left == 0 {
 				panic("cycle")
 			}
 			left--
+			v0 := atPt(p, f[e]).minus(x)
+			v1 := atPt(p, f[e+1]).minus(x)
+			v2 := atPt(p, f[e+2]).minus(x)
 			side := -1
-			for j := e; j < e+3; j++ {
-				if atPt(p, f[j]).minus(x).cross(atPt(p, f[after(j)]).minus(x)) < 0 {
-					side = j
+			var ax, bx xy
+			if v0.cross(v1) < 0 {
+				side, ax, bx = e, v0, v1
+			} else if v1.cross(v2) < 0 {
+				side, ax, bx = e+1, v1, v2
+			} else if v2.cross(v0) < 0 {
+				side, ax, bx = e+2, v2, v0
+			}
+			for side >= 0 {
+				entry := int(h[side])
+				if entry < 0 {
+					e = -1
 					break
 				}
-			}
-			if side < 0 {
-				break
-			}
-			e = int(h[side])
-			if e >= 0 {
-				e -= e % 3
+				if left == 0 {
+					panic("cycle")
+				}
+				left--
+				r := entry % 3
+				e = entry - r
+				w := e + 1
+				if r == 0 {
+					w = e + 2
+				} else if r == 1 {
+					w = e
+				}
+				cx := atPt(p, f[w]).minus(x)
+				if r == 0 {
+					if ax.cross(cx) < 0 {
+						side, bx = e+1, cx
+					} else if cx.cross(bx) < 0 {
+						side, ax = e+2, cx
+					} else {
+						side = -1
+					}
+				} else if r == 1 {
+					if cx.cross(bx) < 0 {
+						side, ax = e, cx
+					} else if ax.cross(cx) < 0 {
+						side, bx = e+2, cx
+					} else {
+						side = -1
+					}
+				} else {
+					if ax.cross(cx) < 0 {
+						side, bx = e, cx
+					} else if cx.cross(bx) < 0 {
+						side, ax = e+1, cx
+					} else {
+						side = -1
+					}
+				}
 			}
 		}
 		ids[i] = int32(e)

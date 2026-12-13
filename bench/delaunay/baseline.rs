@@ -27,14 +27,41 @@ fn fingerprint(f: &[i32]) -> u32 {
     a.wrapping_mul(2654435761).wrapping_add(b.wrapping_mul(2246822519)).wrapping_add(c.wrapping_mul(3266489917))
 }
 fn locate(p: &[f64], f: &[i32], h: &[i32], q: &[f64], out: &mut [i32]) {
-    let mut start=0;
+    let mut start=0i32;
     for (i, slot) in out.iter_mut().enumerate() {
         let x=Pt::at(q,i);let mut e=start;let mut remaining=f.len()/3;
-        while e>=0 {
+        if e>=0 {
             assert!(remaining>0);remaining-=1;
             let j=e as usize;
-            let side=(j..j+3).find(|&k| Pt::at(p,f[k] as usize).sub(x).cross(Pt::at(p,f[after(k)] as usize).sub(x))<0.0);
-            match side {Some(k)=>{let k=h[k];e=if k<0 {-1} else {k-k%3};}, None=>break}
+            let v0=Pt::at(p,f[j] as usize).sub(x);
+            let v1=Pt::at(p,f[j+1] as usize).sub(x);
+            let v2=Pt::at(p,f[j+2] as usize).sub(x);
+            let (mut side, mut ax, mut bx) = if v0.cross(v1)<0.0 {(j as i32,v0,v1)}
+                else if v1.cross(v2)<0.0 {((j+1) as i32,v1,v2)}
+                else if v2.cross(v0)<0.0 {((j+2) as i32,v2,v0)}
+                else {(-1,v0,v1)};
+            while side>=0 {
+                let entry=h[side as usize];
+                if entry<0 { e=-1; break; }
+                assert!(remaining>0);remaining-=1;
+                let r=entry%3; e=entry-r;
+                let eu=e as usize;
+                let w=if r==0 {eu+2} else if r==1 {eu} else {eu+1};
+                let cx=Pt::at(p,f[w] as usize).sub(x);
+                if r==0 {
+                    if ax.cross(cx)<0.0 { side=e+1; bx=cx; }
+                    else if cx.cross(bx)<0.0 { side=e+2; ax=cx; }
+                    else { side=-1; }
+                } else if r==1 {
+                    if cx.cross(bx)<0.0 { side=e; ax=cx; }
+                    else if ax.cross(cx)<0.0 { side=e+2; bx=cx; }
+                    else { side=-1; }
+                } else {
+                    if ax.cross(cx)<0.0 { side=e; bx=cx; }
+                    else if cx.cross(bx)<0.0 { side=e+1; ax=cx; }
+                    else { side=-1; }
+                }
+            }
         }
         *slot=e;if e>=0 {start=e;}
     }

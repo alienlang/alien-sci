@@ -209,19 +209,48 @@ def fingerprint(f,e):
 
 def locate(p,f,h,q,ids):
     start=0
+    nf=len(f)//3
     for i in range(len(ids)):
         x,y=q[2*i],q[2*i+1]
-        e,left=start,len(f)//3
-        while e>=0:
+        e,left=start,nf
+        if e>=0:
             assert left>0
             left-=1
-            for j in range(e,e+3):
-                a,b=2*f[j],2*f[after(j)]
-                if (p[a]-x)*(p[b+1]-y)-(p[a+1]-y)*(p[b]-x)<0:
-                    k=h[j];e=k-k%3 if k>=0 else -1
-                    break
+            a0,a1,a2=2*f[e],2*f[e+1],2*f[e+2]
+            v0x,v0y=p[a0]-x,p[a0+1]-y
+            v1x,v1y=p[a1]-x,p[a1+1]-y
+            v2x,v2y=p[a2]-x,p[a2+1]-y
+            if v0x*v1y<v0y*v1x:
+                side,ax,ay,bx,by=e,v0x,v0y,v1x,v1y
+            elif v1x*v2y<v1y*v2x:
+                side,ax,ay,bx,by=e+1,v1x,v1y,v2x,v2y
+            elif v2x*v0y<v2y*v0x:
+                side,ax,ay,bx,by=e+2,v2x,v2y,v0x,v0y
             else:
-                break
+                side=-1
+            while side>=0:
+                entry=h[side]
+                if entry<0:
+                    e=-1
+                    break
+                assert left>0
+                left-=1
+                r=entry%3
+                e=entry-r
+                wc=2*f[e+2 if r==0 else (e if r==1 else e+1)]
+                cx,cy=p[wc]-x,p[wc+1]-y
+                if r==0:
+                    if ax*cy<ay*cx: side,bx,by=e+1,cx,cy
+                    elif cx*by<cy*bx: side,ax,ay=e+2,cx,cy
+                    else: side=-1
+                elif r==1:
+                    if cx*by<cy*bx: side,ax,ay=e,cx,cy
+                    elif ax*cy<ay*cx: side,bx,by=e+2,cx,cy
+                    else: side=-1
+                else:
+                    if ax*cy<ay*cx: side,bx,by=e,cx,cy
+                    elif cx*by<cy*bx: side,ax,ay=e+1,cx,cy
+                    else: side=-1
         ids[i]=e
         if e>=0:
             start=e
