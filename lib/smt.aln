@@ -16,11 +16,11 @@
   ;; Public limits are exact integers; the parser validates them before reserving memory.
   (struct SmtLimits (max-vars int) (max-clauses int) (max-pivots int) (max-rounds int) (max-nodes int))
 
-  ;; A raw token or form, independent of the host Lisp reader and symbol table.
-  (data Sx (Atom (text str) (quoted bool)) (Form (items (list Sx))))
+  ;; Result of streaming one term or command directly into SmtProgram (zero Sx/Atom/Form allocations!).
+  (struct PRes (prog SmtProgram) (pos i64) (toks i64))
 
-  ;; A bounded scanner cursor and its remaining token quota.
-  (struct Scan (text str) (pos i64) (tokens i64))
+  ;; Result of scanning one atom token when parsing command headers or declarations.
+  (struct TokRes (text str) (quoted bool) (pos i64) (toks i64))
 
   ;; Function signatures carry nominal sorts, including the two built-ins.
   (struct Decl (name str) (inputs (list str)) (output str))
@@ -31,11 +31,29 @@
   ;; Assertions and queries preserve command order for running a script.
   (data Command (Assert (node i64)) (Check (nodes i64)) (GetModel) (Invalidate))
 
-  ;; AST and symbol tables are sealed: declarations and nodes accumulate in reversed lists then freeze flat.
-  (struct SmtProgram (limits SmtLimits) (logic str) (sorts (map str bool)) (names (map str (pair i64 Decl)))
-    (drev (list Decl)) (dlen i64) (nrev (list Node)) (nlen i64)
-    (const-ids (map i64 i64)) (num-ids (map i64 i64)) (ids (map (tuple sym i64 (list i64) int int) i64))
-    (commands (list Command)) (recent i64) (recent-sort str) (dvec (vec Decl)) (nvec (vec Node)))
+  ;; Cold parser metadata (declarations, logic, sorts, fallback AST map, frozen vectors), shared untouched by intern.
+  (struct ParseMeta (limits SmtLimits) (logic str) (sorts (map str bool)) (names (map str (pair i64 Decl)))
+    (drev (list Decl)) (dlen i64) (ids (map (tuple sym i64 (list i64) int int) i64)) (dvec (vec Decl)) (nvec (vec Node)))
+
+  ;; Compact 8-field sealed AST builder (80 B vs 168 B!): nmeta = (nlen<<32)|(indexed-n<<16)|(recent+1).
+  ;; used-args tracks node IDs < 60 used as children of any compound node for lazy ids indexing.
+  (struct SmtProgram (nmeta i64) (used-args i64) (nrev (list Node))
+    (const-ids (map i64 i64)) (num-ids (map i64 i64)) (recent-sort str) (commands (list Command)) (meta ParseMeta))
+
+  ;; Packs nlen, indexed-n, and recent+1 into SmtProgram nmeta.
+  (defmacro pack-nm (nl ixn rec) `(fxor (fxshl ,nl 32) (fxor (fxshl ,ixn 16) (fx+ ,rec 1))))
+
+  ;; Extracts node count nlen from SmtProgram.
+  (defmacro smtprogram-nlen (p) `(fxshr (smtprogram-nmeta ,p) 32))
+
+  ;; Extracts indexed node watermark from SmtProgram.
+  (defmacro smtprogram-indexed-n (p) `(fxand (fxshr (smtprogram-nmeta ,p) 16) 65535))
+
+  ;; Extracts most-recently-interned node ID from SmtProgram.
+  (defmacro smtprogram-recent (p) `(fx- (fxand (smtprogram-nmeta ,p) 65535) 1))
+
+  ;; Extracts limits from SmtProgram cold ParseMeta.
+  (defmacro smtprogram-limits (p) `(parsemeta-limits (smtprogram-meta ,p)))
 
   ;; Each ground application is assigned a value of the appropriate sort.
   (data SmtValue (BoolValue (value bool)) (RealValue (value q/Rat)) (DomainValue (id int)))
@@ -76,45 +94,51 @@
   ;; ASCII SMT-LIB whitespace; no host-locale behavior.
   (def- space? ((b i64)) -> bool (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13)))
 
-  ;; Scans comments in geometrically growing chunks for LF or CR in strict O(n) worst-case time.
+  ;; Scans comments in geometrically growing SIMD chunks for LF or CR in strict O(n) worst-case time.
   (def- comment-end-chunk ((s str) (i i64) (n i64) (step i64)) -> i64
     (if (fx>= i n) n
-      (let* ((h0 (fx+ i step)) (hi (if (fx< h0 n) h0 n))
-             (lf (bytes-find-byte-in s i hi 10))
-             (end (if (fx< lf 0) hi lf))
-             (cr (bytes-find-byte-in s i end 13)))
-        (cond
-          ((fx>= cr 0) cr)
-          ((fx>= lf 0) lf)
-          (t (comment-end-chunk s hi n (if (fx< step 4096) (fxshl step 1) 4096)))))))
+      (let* ((h0 (fx+ i step)) (hi (if (fx< h0 n) h0 n)) (lf (bytes-find-byte-in s i hi 10))
+             (end (if (fx< lf 0) hi lf)) (cr (bytes-find-byte-in s i end 13)))
+        (cond ((fx>= cr 0) cr) ((fx>= lf 0) lf) (t (comment-end-chunk s hi n (if (fx< step 4096) (fxshl step 1) 4096)))))))
 
-  ;; Scans up to 48 bytes inline for LF or CR so short comment lines pay zero SIMD call overhead.
-  (def- comment-end-short ((s str) (i i64) (stop i64) (n i64)) -> i64
-    (if (fx>= i stop)
-      (comment-end-chunk s i n 64)
-      (let ((b (byte s i)))
-        (if (or (fx= b 10) (fx= b 13)) i (comment-end-short s (fx+ i 1) stop n)))))
+  ;; Skips comments to the next LF or CR in strict O(n) time.
+  (def- comment-end ((s str) (i i64)) -> i64 (comment-end-chunk s i (len s) 64))
 
-  ;; Skips comments to the next LF or CR in strict O(n) time, inline for short lines and vectorized for long tails.
-  (def- comment-end ((s str) (i i64)) -> i64
-    (let* ((n (len s)) (s48 (fx+ i 48)))
-      (comment-end-short s i (if (fx< s48 n) s48 n) n)))
-
-  ;; Moves to the next potentially significant character or the end of input.
+  ;; Moves to the next potentially significant character or the end of input (fast-paths space & > 59 bytes).
   (def- skip-space ((s str) (i i64)) -> i64
-    (if (fx= i (len s)) i
+    (if (fx>= i (len s)) i
       (let ((b (byte s i)))
-        (cond ((space? b) (skip-space s (fx+ i 1)))
-          ((fx= b 59) (skip-space s (comment-end s (fx+ i 1)))) (t i)))))
+        (cond
+          ((fx= b 32) (skip-space s (fx+ i 1)))
+          ((or (fx> b 59) (fx= b 40) (fx= b 41)) i)
+          ((space? b) (skip-space s (fx+ i 1)))
+          ((fx= b 59) (skip-space s (comment-end s (fx+ i 1))))
+          (t i)))))
 
   ;; Delimiters cannot be embedded in ordinary symbol or numeral tokens.
   (def- delimiter? ((b i64)) -> bool (or (space? b) (fx= b 40) (fx= b 41) (fx= b 59)))
 
-  ;; Finds an unquoted token boundary, rejecting early if the bounded scan exhausts.
+  ;; Finds an unquoted token boundary, rejecting early if the bounded scan exhausts (fast-paths a..z / 0..9 / A..Z).
   (def- atom-end ((s str) (i i64) (left i64)) -> i64
-    (cond ((or (fx= i (len s)) (delimiter? (byte s i))) i)
-      ((or (fx= left 0) (fx= (byte s i) 124)) -1)
-      (t (atom-end s (fx+ i 1) (fx- left 1)))))
+    (if (fx>= i (len s)) i
+      (let ((b (byte s i)))
+        (cond
+          ((or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 65) (fx<= b 90)))
+           (if (fx= left 0) -1 (atom-end s (fx+ i 1) (fx- left 1))))
+          ((delimiter? b) i)
+          ((or (fx= left 0) (fx= b 124)) -1)
+          (t (atom-end s (fx+ i 1) (fx- left 1)))))))
+
+  ;; Fused scanner+validator for simple symbol tails s[i..): returns end index if valid symbol, -1 if oversized/invalid.
+  (def- scan-sym-tail ((s str) (i i64) (left i64)) -> i64
+    (if (fx>= i (len s)) i
+      (let ((b (byte s i)))
+        (cond
+          ((or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 65) (fx<= b 90)))
+           (if (fx= left 0) -1 (scan-sym-tail s (fx+ i 1) (fx- left 1))))
+          ((or (fx= b 32) (fx= b 41) (fx= b 40) (fx= b 10) (fx= b 9) (fx= b 13) (fx= b 59)) i)
+          ((or (fx= left 0) (not (letter? b))) -1)
+          (t (scan-sym-tail s (fx+ i 1) (fx- left 1)))))))
 
   ;; Validates that every byte inside a quoted symbol slice s[i..end) is printable ASCII and not backslash.
   (def- quote-bytes-ok? ((s str) (i i64) (end i64)) -> bool
@@ -128,42 +152,55 @@
            (j (bytes-find-byte-in s i hi 124)))
       (if (and (fx>= j 0) (quote-bytes-ok? s i j)) j -1)))
 
-  ;; Consumes one form with bounded recursion and a token quota charged before constructing a node.
-  (def- read-sx ((c Scan) (depth i64)) -> (r/Result (pair Sx Scan) str)
-    (let* ((s (scan-text c)) (i (skip-space s (scan-pos c))) (n (scan-tokens c)))
+  ;; Maps 1-byte ASCII token (0..127) to a static 1-char string without calling sub.
+  (def- ascii1-str ((b i64)) -> str
+    (case b
+      ((43) "+") ((45) "-") ((42) "*") ((60) "<") ((61) "=") ((62) ">")
+      ((48) "0") ((49) "1") ((50) "2") ((51) "3") ((52) "4")
+      ((53) "5") ((54) "6") ((55) "7") ((56) "8") ((57) "9")
+      ((97) "a") ((98) "b") ((99) "c") ((100) "d") ((102) "f") ((103) "g")
+      ((104) "h") ((112) "p") ((113) "q") ((114) "r") ((115) "s") ((116) "t")
+      ((117) "u") ((118) "v") ((120) "x") ((121) "y") ((122) "z") (else "")))
+
+  ;; Returns a static string for common 1-char atoms, built-in sorts, and logics (zero sub allocation!).
+  (def- intern-tok ((s str) (i i64) (j i64)) -> str
+    (let ((ln (fx- j i)))
+      (cond
+        ((fx= ln 1)
+         (let ((st (ascii1-str (byte s i)))) (if (fx> (len st) 0) st (sub s i j))))
+        ((fx= ln 4)
+         (cond ((string-eq-at s i "Bool") "Bool") ((string-eq-at s i "Real") "Real")
+           ((string-eq-at s i "true") "true") (t (sub s i j))))
+        ((and (fx= ln 5) (string-eq-at s i "QF_UF")) "QF_UF")
+        ((and (fx= ln 6) (string-eq-at s i "QF_LRA")) "QF_LRA")
+        ((and (fx= ln 8) (string-eq-at s i "QF_UFLRA")) "QF_UFLRA")
+        (t (sub s i j)))))
+
+  ;; Reads one atom token (quoted or bare) from s[pos..), rejecting parentheses and bounds violations.
+  (def- scan-atom ((s str) (pos i64) (n i64)) -> (r/Result TokRes str)
+    (let ((i (skip-space s pos)))
       (cond
         ((fx= i (len s)) (r/Err "SMT: unexpected end of input"))
-        ((or (fx= n 0) (fx>= depth 64)) (r/Err "SMT: token or nesting limit"))
-        ((fx= (byte s i) 40) (read-list (make-scan s (fx+ i 1) (fx- n 1)) (fx+ depth 1) nil 0))
+        ((fx<= n 0) (r/Err "SMT: token limit"))
+        ((fx= (byte s i) 40) (r/Err "SMT: expected atom"))
         ((fx= (byte s i) 41) (r/Err "SMT: unexpected closing parenthesis"))
         ((fx= (byte s i) 124)
          (let ((j (quote-end s (fx+ i 1) 256)))
            (if (or (fx<= j (fx+ i 1)) (and (fx< (fx+ j 1) (len s)) (not (delimiter? (byte s (fx+ j 1))))))
              (r/Err "SMT: invalid quoted symbol")
-             (r/Ok (cons (Atom (sub s (fx+ i 1) j) t) (make-scan s (fx+ j 1) (fx- n 1)))))))
+             (r/Ok (make-tokres (sub s (fx+ i 1) j) t (fx+ j 1) (fx- n 1))))))
         (t (let ((j (atom-end s i 256)))
              (if (fx< j 0) (r/Err "SMT: invalid or oversized token")
-               (r/Ok (cons (Atom (sub s i j) nil) (make-scan s j (fx- n 1))))))))))
+               (r/Ok (make-tokres (intern-tok s i j) nil j (fx- n 1)))))))))
 
-  ;; Charges the arity budget before allocating another child or list cell.
-  (def- read-list ((c Scan) (depth i64) (out (list Sx)) (arity i64)) -> (r/Result (pair Sx Scan) str)
-    (let* ((s (scan-text c)) (i (skip-space s (scan-pos c))) (n (scan-tokens c)))
+  ;; Consumes one expected closing parenthesis ')' directly from s[pos..), checking token budget.
+  (def- expect-close ((s str) (pos i64) (n i64) (p SmtProgram)) -> (r/Result PRes str)
+    (let ((i (skip-space s pos)))
       (cond
         ((fx= i (len s)) (r/Err "SMT: missing closing parenthesis"))
-        ((fx= n 0) (r/Err "SMT: token limit"))
-        ((fx= (byte s i) 41) (r/Ok (cons (Form (reverse out)) (make-scan s (fx+ i 1) (fx- n 1)))))
-        ((fx= arity 65) (r/Err "SMT: argument list limit"))
-        (t (ok-let ((got (read-sx (make-scan s i n) depth)))
-             (read-list (cdr got) depth (cons (car got) out) (fx+ arity 1)))))))
-
-  ;; Sort and command lookup do not coerce strings through Alien's case-folded symbols.
-  (def- text-of ((v Sx)) -> str (match v ((Atom s quoted) s) (_ "")))
-
-  ;; Returns the raw name only where unquoted syntax is required.
-  (def- keyword-of ((v Sx)) -> str (match v ((Atom s quoted) (if quoted "" s)) (_ "")))
-
-  ;; Returns the argument sequence or nil for an atom (shape checks still use match).
-  (def- items-of ((v Sx)) -> (list Sx) (match v ((Form xs) xs) (_ nil)))
+        ((fx<= n 0) (r/Err "SMT: token limit"))
+        ((fx= (byte s i) 41) (r/Ok (make-pres p (fx+ i 1) (fx- n 1))))
+        (t (r/Err "SMT: unsupported or malformed command")))))
 
   ;; Numerals are parsed as whole exact tokens, never via the host Lisp reader.
   (def- digit? ((b i64)) -> bool (and (fx>= b 48) (fx<= b 57)))
@@ -173,75 +210,163 @@
     (or (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122))
       (case b ((126 33 64 36 37 94 38 42 95 45 43 61 60 62 46 63 47) t) (else nil))))
 
-  ;; Validates simple symbol tails without normalizing spelling.
-  (def- name-tail? ((s str) (i i64)) -> bool
-    (or (fx= i (len s)) (and (or (digit? (byte s i)) (letter? (byte s i))) (name-tail? s (fx+ i 1)))))
+  ;; Validates simple symbol tails over slice s[i..end) without allocating a substring.
+  (def- name-tail-span? ((s str) (i i64) (end i64)) -> bool
+    (or (fx>= i end) (and (or (digit? (byte s i)) (letter? (byte s i))) (name-tail-span? s (fx+ i 1) end))))
 
-  ;; Nonempty quoted symbols have already been checked by the scanner.
-  (def- name? ((v Sx)) -> bool
-    (match v ((Atom s quoted) (or quoted (and (fx> (len s) 0) (letter? (byte s 0)) (name-tail? s 1)))) (_ nil)))
+  ;; Validates a non-quoted simple symbol slice s[i..end) or string (quoted tokens are pre-validated).
+  (def- valid-name-str? ((s str) (quoted bool)) -> bool
+    (or quoted (and (fx> (len s) 0) (letter? (byte s 0)) (name-tail-span? s 1 (len s)))))
 
-  ;; Scans decimal numeral tail: returns 0 invalid, 1 pure integer, 2 decimal with point.
-  (def- numeral-tail-kind ((s str) (i i64) (point bool)) -> i64
-    (if (fx= i (len s)) (if point 2 1)
+  ;; Scans decimal numeral tail over slice s[i..end): returns 0 invalid, 1 pure integer, 2 decimal with point.
+  (def- numeral-tail-span ((s str) (i i64) (end i64) (point bool)) -> i64
+    (if (fx>= i end) (if point 2 1)
       (let ((b (byte s i)))
-        (cond ((digit? b) (numeral-tail-kind s (fx+ i 1) point))
-          ((and (not point) (fx= b 46) (fx< (fx+ i 1) (len s))) (numeral-tail-kind s (fx+ i 1) t))
+        (cond ((digit? b) (numeral-tail-span s (fx+ i 1) end point))
+          ((and (not point) (fx= b 46) (fx< (fx+ i 1) end)) (numeral-tail-span s (fx+ i 1) end t))
           (t 0)))))
 
-  ;; Classifies strict SMT-LIB decimal numerals: 0 invalid, 1 unsigned integer, 2 fractional decimal.
-  (def- numeral-kind ((s str)) -> i64
-    (if (and (fx> (len s) 0) (digit? (byte s 0))
-          (or (not (fx= (byte s 0) 48)) (fx= (len s) 1) (fx= (byte s 1) 46)))
-      (numeral-tail-kind s 1 nil) 0))
+  ;; Classifies strict SMT-LIB decimal numerals directly over s[i..end) (zero sub allocation!).
+  (def- numeral-kind-span ((s str) (i i64) (end i64)) -> i64
+    (let ((ln (fx- end i)))
+      (if (and (fx> ln 0) (digit? (byte s i))
+            (or (not (fx= (byte s i) 48)) (fx= ln 1) (fx= (byte s (fx+ i 1)) 46)))
+        (numeral-tail-span s (fx+ i 1) end nil) 0)))
 
-  ;; Parses a validated 1..17 digit unsigned decimal string directly into an i64 without strbuf overhead.
+  ;; Parses a validated 1..17 digit unsigned decimal slice s[i..n) directly into an i64 without strbuf overhead.
   (def- parse-small-uint ((s str) (i i64) (n i64) (acc i64)) -> i64
     (if (fx>= i n) acc (parse-small-uint s (fx+ i 1) n (fx+ (fx* acc 10) (fx- (byte s i) 48)))))
 
-  ;; Reserved expression operators cannot be reused as declarations.
-  (def- opcode ((name str)) -> sym
-    (cond
-      ((equal name "true") 'yes) ((equal name "false") 'no)
-      ((equal name "not") 'not) ((equal name "and") 'and) ((equal name "or") 'or)
-      ((equal name "=>") 'implies) ((equal name "xor") 'xor) ((equal name "ite") 'ite)
-      ((equal name "=") 'eq) ((equal name "distinct") 'distinct)
-      ((equal name "<") 'lt) ((equal name "<=") 'le) ((equal name ">") 'gt) ((equal name ">=") 'ge)
-      ((equal name "+") 'add) ((equal name "-") 'sub) ((equal name "*") 'mul) ((equal name "/") 'div)
-      (t 'app)))
+  ;; Maps a string to its reserved expression operator symbol, or 'app for user symbols.
+  (def- opcode ((name str)) -> sym (opcode-span name 0 (len name)))
+
+  ;; Maps an unquoted slice s[i..j) directly to its reserved opcode symbol with ZERO sub allocation!
+  (def- opcode-span ((s str) (i i64) (j i64)) -> sym
+    (let ((ln (fx- j i)))
+      (cond
+        ((fx= ln 1)
+         (case (byte s i)
+           ((61) 'eq) ((60) 'lt) ((62) 'gt) ((43) 'add) ((45) 'sub) ((42) 'mul) ((47) 'div) (else 'app)))
+        ((fx= ln 2)
+         (cond ((string-eq-at s i "<=") 'le) ((string-eq-at s i ">=") 'ge)
+           ((string-eq-at s i "=>") 'implies) ((string-eq-at s i "or") 'or) (t 'app)))
+        ((fx= ln 3)
+         (cond ((string-eq-at s i "and") 'and) ((string-eq-at s i "not") 'not)
+           ((string-eq-at s i "ite") 'ite) ((string-eq-at s i "xor") 'xor) (t 'app)))
+        ((and (fx= ln 4) (string-eq-at s i "true")) 'yes)
+        ((and (fx= ln 5) (string-eq-at s i "false")) 'no)
+        ((and (fx= ln 8) (string-eq-at s i "distinct")) 'distinct)
+        (t 'app))))
 
   ;; Direct O(1) lookup on frozen post-parse AST nodes.
-  (def- node-at ((p SmtProgram) (i i64)) -> Node (at (smtprogram-nvec p) i))
+  (defmacro node-at (p i) `(at (parsemeta-nvec (smtprogram-meta ,p)) ,i))
 
   ;; Direct O(1) lookup on frozen post-parse declarations.
-  (def- decl-at ((p SmtProgram) (i i64)) -> Decl (at (smtprogram-dvec p) i))
+  (defmacro decl-at (p i) `(at (parsemeta-dvec (smtprogram-meta ,p)) ,i))
 
-  ;; Interns structurally identical nodes using unboxed i64 maps for constants/fixnum numerals.
-  (def- intern ((p SmtProgram) (tag sym) (sort str) (d i64) (args (list i64)) (n q/Rat)) -> (r/Result SmtProgram str)
-    (if (and (equal sort "Real") (equal (smtprogram-logic p) "QF_UF")) (r/Err "SMT: Real outside selected logic")
-      (let* ((is-const (and (eq tag 'app) (null args)))
-             (is-fnum (and (eq tag 'number) (fixnump (q/rat-num n)) (fixnump (q/rat-den n)) (fx= (ix (q/rat-den n)) 1)))
-             (old
-               (cond
-                 (is-const (get (smtprogram-const-ids p) d))
-                 (is-fnum (get (smtprogram-num-ids p) (ix (q/rat-num n))))
-                 (t (get (smtprogram-ids p) (vec tag d args (q/rat-num n) (q/rat-den n))))))
-             (next (smtprogram-nlen p)))
+  ;; Returns true iff any child id < 60 in xs has not yet appeared in used-args (provably fresh compound node).
+  (def- args-fresh? ((xs (list i64)) (used i64)) -> bool
+    (and (pairp xs)
+      (let ((c (car xs)))
+        (or (and (fx< c 60) (fx= (fxand used (fxshl 1 c)) 0))
+          (args-fresh? (cdr xs) used)))))
+
+  ;; Marks all child node IDs < 60 in xs into the 60-bit used-args mask.
+  (def- mark-args ((xs (list i64)) (used i64)) -> i64
+    (if (null xs) used
+      (let ((c (car xs)))
+        (mark-args (cdr xs) (if (fx< c 60) (fxor used (fxshl 1 c)) used)))))
+
+  ;; Maps AST node tag symbols to compact 5-bit IDs (1..19) for unboxed i64 compound hash-consing.
+  (def- tag-code ((tag sym)) -> i64
+    (case tag
+      ((yes) 1) ((no) 2) ((not) 3) ((and) 4) ((or) 5) ((implies) 6) ((xor) 7) ((ite) 8)
+      ((eq) 9) ((distinct) 10) ((le) 11) ((lt) 12) ((ge) 13) ((gt) 14)
+      ((add) 15) ((sub) 16) ((mul) 17) ((app) 18) (else 0)))
+
+  ;; Packs compound (tag, d, args) of arity 1..3 with small IDs into one positive 59-bit i64 key, or -1 if general.
+  (def- pack-ast-key ((tag sym) (d i64) (args (list i64))) -> i64
+    (let ((tc (tag-code tag)) (d1 (fx+ d 1)))
+      (if (or (fx= tc 0) (fx< d1 0) (fx>= d1 2048) (null args)) -1
+        (let ((a0 (car args)) (r1 (cdr args)))
+          (cond
+            ((or (fx< a0 0) (fx>= a0 32768)) -1)
+            ((null r1) (fxor (fxshl 1 55) (fxor (fxshl tc 50) (fxor (fxshl d1 39) a0))))
+            (t (let ((a1 (car r1)) (r2 (cdr r1)))
+                 (cond
+                   ((or (fx< a1 0) (fx>= a1 32768)) -1)
+                   ((null r2) (if (fx>= d1 512) -1 (fxor (fxshl 2 55) (fxor (fxshl tc 50) (fxor (fxshl d1 30) (fxor (fxshl a0 15) a1))))))
+                   ((and (null (cdr r2)) (fx= d1 0) (fx>= (car r2) 0) (fx< (car r2) 32768))
+                    (fxor (fxshl 3 55) (fxor (fxshl tc 50) (fxor (fxshl a0 30) (fxor (fxshl a1 15) (car r2))))))
+                   (t -1)))))))))
+
+  ;; Fast linear scan over reversed AST list for small scripts (next <= 32, zero generic equal on 0/1-arg nodes!).
+  (def- find-node-rev ((ns (list Node)) (id i64) (tag sym) (d i64) (args (list i64)) (n q/Rat)) -> i64
+    (if (null ns) -1
+      (let ((nd (car ns)))
+        (if (and (eq (node-tag nd) tag) (fx= (node-decl nd) d)
+              (let ((na (node-args nd)))
+                (cond ((null args) (null na))
+                  ((null (cdr args)) (and (pairp na) (null (cdr na)) (fx= (car args) (car na))))
+                  (t (equal na args))))
+              (or (not (eq tag 'number)) (equal (node-num nd) n)))
+          id (find-node-rev (cdr ns) (fx- id 1) tag d args n)))))
+
+  ;; Lazily indexes the cnt most-recent unindexed AST nodes into const-ids, num-ids, and fallback ids.
+  (def- flush-node-ids ((ns (list Node)) (id i64) (cnt i64) (cids (map i64 i64)) (nids (map i64 i64))
+                        (ids (map (tuple sym i64 (list i64) int int) i64)))
+    -> (tuple (map i64 i64) (map i64 i64) (map (tuple sym i64 (list i64) int int) i64))
+    (if (or (fx<= cnt 0) (null ns)) (vec cids nids ids)
+      (let* ((nd (car ns)) (tag (node-tag nd)) (args (node-args nd)) (num (node-num nd)) (id1 (fx- id 1)) (c1 (fx- cnt 1)))
         (cond
-          ((not (null old))
-           (r/Ok (make-smtprogram (smtprogram-limits p) (smtprogram-logic p) (smtprogram-sorts p)
-                   (smtprogram-names p) (smtprogram-drev p) (smtprogram-dlen p) (smtprogram-nrev p) next
-                   (smtprogram-const-ids p) (smtprogram-num-ids p) (smtprogram-ids p)
-                   (smtprogram-commands p) old sort (smtprogram-dvec p) (smtprogram-nvec p))))
-          ((>= next (smtlimits-max-nodes (smtprogram-limits p))) (r/Err "SMT: AST node limit"))
-          (t (r/Ok (make-smtprogram (smtprogram-limits p) (smtprogram-logic p) (smtprogram-sorts p) (smtprogram-names p)
-                     (smtprogram-drev p) (smtprogram-dlen p)
-                     (cons (make-node tag sort d args n) (smtprogram-nrev p)) (fx+ next 1)
-                     (if is-const (put (smtprogram-const-ids p) d next) (smtprogram-const-ids p))
-                     (if is-fnum (put (smtprogram-num-ids p) (ix (q/rat-num n)) next) (smtprogram-num-ids p))
-                     (if (or is-const is-fnum) (smtprogram-ids p)
-                       (put (smtprogram-ids p) (vec tag d args (q/rat-num n) (q/rat-den n)) next))
-                     (smtprogram-commands p) next sort (smtprogram-dvec p) (smtprogram-nvec p))))))))
+          ((and (eq tag 'app) (null args)) (flush-node-ids (cdr ns) id1 c1 (put cids (node-decl nd) id) nids ids))
+          ((and (eq tag 'number) (fixnump (q/rat-num num)) (fixnump (q/rat-den num)) (fx= (ix (q/rat-den num)) 1))
+           (flush-node-ids (cdr ns) id1 c1 cids (put nids (ix (q/rat-num num)) id) ids))
+          (t (let ((pk (pack-ast-key tag (node-decl nd) args)))
+               (if (fx>= pk 0) (flush-node-ids (cdr ns) id1 c1 (put cids pk id) nids ids)
+                 (flush-node-ids (cdr ns) id1 c1 cids nids (put ids (vec tag (node-decl nd) args (q/rat-num num) (q/rat-den num)) id)))))))))
+
+  ;; Interns structurally identical nodes: O(1) args-fresh, linear scan for next <= 32, lazy HAMT flush for larger scripts.
+  (def- intern ((p SmtProgram) (tag sym) (sort str) (d i64) (args (list i64)) (n q/Rat)) -> (r/Result SmtProgram str)
+    (let ((mt (smtprogram-meta p)))
+      (if (and (equal sort "Real") (equal (parsemeta-logic mt) "QF_UF")) (r/Err "SMT: Real outside selected logic")
+        (let* ((next (smtprogram-nlen p)) (used (smtprogram-used-args p)) (idxn (smtprogram-indexed-n p))
+               (lim (smtlimits-max-nodes (parsemeta-limits mt))))
+          (cond
+            ((and (pairp args) (args-fresh? args used))
+             (if (>= next lim) (r/Err "SMT: AST node limit")
+               (r/Ok (make-smtprogram (pack-nm (fx+ next 1) idxn next) (mark-args args used) (cons (make-node tag sort d args n) (smtprogram-nrev p))
+                       (smtprogram-const-ids p) (smtprogram-num-ids p) sort (smtprogram-commands p) mt))))
+            ((and (fx<= next 32) (fx= idxn 0))
+             (let ((hit (find-node-rev (smtprogram-nrev p) (fx- next 1) tag d args n)))
+               (cond
+                 ((fx>= hit 0) (r/Ok (make-smtprogram (pack-nm next 0 hit) used (smtprogram-nrev p) (smtprogram-const-ids p) (smtprogram-num-ids p) sort (smtprogram-commands p) mt)))
+                 ((>= next lim) (r/Err "SMT: AST node limit"))
+                 (t (r/Ok (make-smtprogram (pack-nm (fx+ next 1) 0 next) (mark-args args used) (cons (make-node tag sort d args n) (smtprogram-nrev p))
+                            (smtprogram-const-ids p) (smtprogram-num-ids p) sort (smtprogram-commands p) mt))))))
+            (t
+             (let* ((is-const (and (eq tag 'app) (null args)))
+                    (is-fnum (and (eq tag 'number) (fixnump (q/rat-num n)) (fixnump (q/rat-den n)) (fx= (ix (q/rat-den n)) 1)))
+                    (unidx (fx- next idxn))
+                    (fl (if (fx> unidx 0) (flush-node-ids (smtprogram-nrev p) (fx- next 1) unidx (smtprogram-const-ids p) (smtprogram-num-ids p) (parsemeta-ids mt))
+                          (vec (smtprogram-const-ids p) (smtprogram-num-ids p) (parsemeta-ids mt))))
+                    (cids2 (at fl 0)) (nids2 (at fl 1)) (ids2 (at fl 2))
+                    (pk (cond (is-const d) (is-fnum -2) (t (pack-ast-key tag d args))))
+                    (old (cond (is-const (get cids2 d)) (is-fnum (get nids2 (ix (q/rat-num n))))
+                           ((fx>= pk 0) (get cids2 pk)) (t (get ids2 (vec tag d args (q/rat-num n) (q/rat-den n)))))))
+               (cond
+                 ((not (null old))
+                  (let ((mt2 (if (fx> unidx 0) (make-parsemeta (parsemeta-limits mt) (parsemeta-logic mt) (parsemeta-sorts mt) (parsemeta-names mt) (parsemeta-drev mt) (parsemeta-dlen mt) ids2 (parsemeta-dvec mt) (parsemeta-nvec mt)) mt)))
+                    (r/Ok (make-smtprogram (pack-nm next next old) used (smtprogram-nrev p) cids2 nids2 sort (smtprogram-commands p) mt2))))
+                 ((>= next lim) (r/Err "SMT: AST node limit"))
+                 (t
+                  (let* ((cids3 (if (or is-const (fx>= pk 0)) (put cids2 (if is-const d pk) next) cids2))
+                         (nids3 (if is-fnum (put nids2 (ix (q/rat-num n)) next) nids2))
+                         (ids3 (if (or is-const is-fnum (fx>= pk 0)) ids2 (put ids2 (vec tag d args (q/rat-num n) (q/rat-den n)) next)))
+                         (mt2 (if (or (fx> unidx 0) (and (not is-const) (not is-fnum) (fx< pk 0)))
+                                (make-parsemeta (parsemeta-limits mt) (parsemeta-logic mt) (parsemeta-sorts mt) (parsemeta-names mt) (parsemeta-drev mt) (parsemeta-dlen mt) ids3 (parsemeta-dvec mt) (parsemeta-nvec mt)) mt)))
+                    (r/Ok (make-smtprogram (pack-nm (fx+ next 1) (fx+ next 1) next) (mark-args args used) (cons (make-node tag sort d args n) (smtprogram-nrev p))
+                            cids3 nids3 sort (smtprogram-commands p) mt2))))))))))))
 
   ;; Checks that parsed argument sorts match the declared nominal input sorts.
   (def- sorts-match? ((as (list str)) (bs (list str))) -> bool
@@ -252,9 +377,23 @@
   (def- all-sorts? ((ss (list str)) (s str)) -> bool
     (or (null ss) (and (equal (car ss) s) (all-sorts? (cdr ss) s))))
 
-  ;; Only declared functions can produce fresh uninterpreted applications (single map lookup yields id + Decl).
-  (def- parse-app ((p SmtProgram) (head Sx) (args (list i64)) (asorts (list str))) -> (r/Result SmtProgram str)
-    (let ((found (get (smtprogram-names p) (text-of head))))
+  ;; Linear scan over reversed declaration list for small scripts (dlen <= 16: zero HAMT string hashing!).
+  (def- find-decl-rev ((ds (list Decl)) (d i64) (nm str)) -> (? (pair i64 Decl))
+    (cond
+      ((null ds) nil)
+      ((equal (decl-name (car ds)) nm) (cons d (car ds)))
+      (t (find-decl-rev (cdr ds) (fx- d 1) nm))))
+
+  ;; Populates the HAMT names map lazily only when a script exceeds 16 declarations.
+  (def- flush-decl-names ((ds (list Decl)) (d i64) (m (map str (pair i64 Decl)))) -> (map str (pair i64 Decl))
+    (if (null ds) m
+      (flush-decl-names (cdr ds) (fx- d 1) (put m (decl-name (car ds)) (cons d (car ds))))))
+
+  ;; Only declared functions can produce fresh uninterpreted applications (avoids HAMT lookup when dlen <= 16).
+  (def- parse-app-s ((p SmtProgram) (hname str) (args (list i64)) (asorts (list str))) -> (r/Result SmtProgram str)
+    (let* ((mt (smtprogram-meta p)) (dlen (parsemeta-dlen mt))
+           (found (if (fx<= dlen 16) (find-decl-rev (parsemeta-drev mt) (fx- dlen 1) hname)
+                    (get (parsemeta-names mt) hname))))
       (if (null found) (r/Err "SMT: undeclared symbol")
         (let ((d (car found)) (f (cdr found)))
           (if (sorts-match? asorts (decl-inputs f)) (intern p 'app (decl-output f) d args (q/rat-zero))
@@ -285,122 +424,203 @@
         ((add mul div) (if (and (fx>= n 2) (all-sorts? ss "Real")) "Real" ""))
         (else ""))))
 
-  ;; Resolves a syntactically valid application after all children are interned.
-  (def- typed-app ((p SmtProgram) (head Sx) (args (list i64)) (asorts (list str))) -> (r/Result SmtProgram str)
-    (let ((tag (opcode (keyword-of head))))
-      (if (eq tag 'app) (parse-app p head args asorts)
-        (let ((s (builtin-sort tag asorts)))
-          (if (fx= (len s) 0) (r/Err "SMT: incorrect operator arity or sort")
-            (intern p tag s -1 args (q/rat-zero)))))))
+  ;; Resolves a syntactically valid application from pre-classified opcode tag and head name.
+  (def- typed-app-s ((p SmtProgram) (tag sym) (hname str) (args (list i64)) (asorts (list str))) -> (r/Result SmtProgram str)
+    (if (eq tag 'app) (parse-app-s p hname args asorts)
+      (let ((s (builtin-sort tag asorts)))
+        (if (fx= (len s) 0) (r/Err "SMT: incorrect operator arity or sort")
+          (intern p tag s -1 args (q/rat-zero))))))
 
-  ;; Parses an atom or recursively types a call, with the scanner having bounded the nesting.
-  (def- term ((p SmtProgram) (v Sx)) -> (r/Result SmtProgram str)
-    (match v
-      ((Atom s quoted)
-        (let ((nk (if quoted 0 (numeral-kind s))))
-          (cond
-            ((fx= nk 1)
-             (if (fx<= (len s) 17)
-               (intern p 'number "Real" -1 nil (q/rat-from-int (parse-small-uint s 0 (len s) 0)))
-               (ok-let ((n (q/rat-from-str (q/rat-limits 256) s))) (intern p 'number "Real" -1 nil n))))
-            ((fx= nk 2)
-             (ok-let ((n (q/rat-from-str (q/rat-limits 256) s))) (intern p 'number "Real" -1 nil n)))
-            ((name? v) (typed-app p v nil nil))
-            (t (r/Err "SMT: invalid symbol or numeral")))))
-      ((Form xs)
-       (if (or (null xs) (not (name? (car xs))) (fx> (len xs) 65)) (r/Err "SMT: invalid application")
-         (term-args p (car xs) (cdr xs) nil nil)))))
-
-  ;; Performs a single left-to-right traversal of call arguments, carrying child sorts directly.
-  (def- term-args ((p SmtProgram) (head Sx) (xs (list Sx)) (out (list i64)) (sorts (list str))) -> (r/Result SmtProgram str)
-    (if (null xs) (typed-app p head (reverse out) (reverse sorts))
-      (ok-let ((next (term p (car xs))))
-        (term-args next head (cdr xs) (cons (smtprogram-recent next) out) (cons (smtprogram-recent-sort next) sorts)))))
-
-  ;; Ensures both the spelling and selected logic permit the sort.
-  (def- sort-ok? ((p SmtProgram) (s str)) -> bool
-    (and (has (smtprogram-sorts p) s)
-      (not (and (equal s "Real") (equal (smtprogram-logic p) "QF_UF")))))
-
-  ;; Validates every sort in a function signature before publishing it.
-  (def- input-sorts ((p SmtProgram) (xs (list Sx)) (out (list str))) -> (r/Result (list str) str)
-    (if (null xs) (r/Ok (reverse out))
-      (let ((s (text-of (car xs))))
-        (if (sort-ok? p s) (input-sorts p (cdr xs) (cons s out)) (r/Err "SMT: unknown input sort")))))
-
-  ;; Nullary declarations introduce a ground node even when unused by an assertion.
-  (def- declare-fun ((p SmtProgram) (name Sx) (in (list Sx)) (out Sx)) -> (r/Result SmtProgram str)
-    (let* ((s (text-of name)) (ret (text-of out)) (d (smtprogram-dlen p)))
+  ;; Streams arguments of a compound application directly from s[pos..) until ')' with zero Sx allocations!
+  (def- stream-term-args ((s str) (pos i64) (toks i64) (depth i64) (p SmtProgram) (tag sym) (hname str)
+                          (out (list i64)) (sorts (list str)) (arity i64)) -> (r/Result PRes str)
+    (let ((i (skip-space s pos)))
       (cond
-        ((or (not (name? name)) (not (eq (opcode s) 'app)) (has (smtprogram-names p) s)) (r/Err "SMT: invalid or repeated declaration"))
-        ((or (not (sort-ok? p ret)) (fx> (len in) 64)
-             (and (pairp in) (equal (smtprogram-logic p) "QF_LRA"))) (r/Err "SMT: invalid function signature"))
-        ((>= d (smtlimits-max-nodes (smtprogram-limits p))) (r/Err "SMT: declaration limit"))
-        (t (ok-let ((ins (input-sorts p in nil)))
-             (let* ((decl (make-decl s ins ret))
-                    (next (make-smtprogram (smtprogram-limits p) (smtprogram-logic p) (smtprogram-sorts p)
-                            (put (smtprogram-names p) s (cons d decl))
-                            (cons decl (smtprogram-drev p)) (fx+ d 1)
-                            (smtprogram-nrev p) (smtprogram-nlen p)
-                            (smtprogram-const-ids p) (smtprogram-num-ids p) (smtprogram-ids p) (smtprogram-commands p)
-                            (smtprogram-recent p) (smtprogram-recent-sort p) (smtprogram-dvec p) (smtprogram-nvec p))))
-               (if (null ins) (intern next 'app ret d nil (q/rat-zero)) (r/Ok next))))))))
+        ((fx= i (len s)) (r/Err "SMT: missing closing parenthesis"))
+        ((fx<= toks 0) (r/Err "SMT: token limit"))
+        ((fx= (byte s i) 41)
+         (ok-let ((next (typed-app-s p tag hname (reverse out) (reverse sorts))))
+           (r/Ok (make-pres next (fx+ i 1) (fx- toks 1)))))
+        ((fx= arity 64) (r/Err "SMT: argument list limit"))
+        (t (ok-let ((got (stream-term s i toks depth p)))
+             (let ((np (pres-prog got)))
+               (stream-term-args s (pres-pos got) (pres-toks got) depth np tag hname
+                 (cons (smtprogram-recent np) out) (cons (smtprogram-recent-sort np) sorts) (fx+ arity 1))))))))
+
+  ;; Streams one term directly from s[pos..) into SmtProgram (ZERO Sx/Atom/Form allocations!).
+  (def- stream-term ((s str) (pos i64) (toks i64) (depth i64) (p SmtProgram)) -> (r/Result PRes str)
+    (let ((i (skip-space s pos)))
+      (cond
+        ((fx= i (len s)) (r/Err "SMT: unexpected end of input"))
+        ((or (fx<= toks 0) (fx>= depth 64)) (r/Err "SMT: token or nesting limit"))
+        ((fx= (byte s i) 41) (r/Err "SMT: unexpected closing parenthesis"))
+        ((fx= (byte s i) 40)
+         (let* ((d1 (fx+ depth 1)) (t1 (fx- toks 1)) (ih (skip-space s (fx+ i 1))))
+           (cond
+             ((fx= ih (len s)) (r/Err "SMT: missing closing parenthesis"))
+             ((or (fx<= t1 0) (fx>= d1 64)) (r/Err "SMT: token or nesting limit"))
+             ((or (fx= (byte s ih) 41) (fx= (byte s ih) 40)) (r/Err "SMT: invalid application"))
+             ((fx= (byte s ih) 124)
+              (let ((jh (quote-end s (fx+ ih 1) 256)))
+                (if (or (fx<= jh (fx+ ih 1)) (and (fx< (fx+ jh 1) (len s)) (not (delimiter? (byte s (fx+ jh 1))))))
+                  (r/Err "SMT: invalid quoted symbol")
+                  (stream-term-args s (fx+ jh 1) (fx- t1 1) d1 p 'app (sub s (fx+ ih 1) jh) nil nil 0))))
+             (t (if (not (letter? (byte s ih))) (r/Err "SMT: invalid application")
+                  (let ((jh (scan-sym-tail s (fx+ ih 1) 255)))
+                    (if (fx< jh 0) (r/Err "SMT: invalid or oversized token")
+                      (let* ((tag (opcode-span s ih jh)) (hn (if (eq tag 'app) (intern-tok s ih jh) "")))
+                        (stream-term-args s jh (fx- t1 1) d1 p tag hn nil nil 0)))))))))
+        ((fx= (byte s i) 124)
+         (let ((j (quote-end s (fx+ i 1) 256)))
+           (if (or (fx<= j (fx+ i 1)) (and (fx< (fx+ j 1) (len s)) (not (delimiter? (byte s (fx+ j 1))))))
+             (r/Err "SMT: invalid quoted symbol")
+             (ok-let ((next (parse-app-s p (sub s (fx+ i 1) j) nil nil))) (r/Ok (make-pres next (fx+ j 1) (fx- toks 1)))))))
+        (t (let ((b0 (byte s i)))
+             (cond
+               ((digit? b0)
+                (let ((j (atom-end s (fx+ i 1) 255)))
+                  (if (fx< j 0) (r/Err "SMT: invalid or oversized token")
+                    (let ((nk (numeral-kind-span s i j)))
+                      (cond
+                        ((and (fx= nk 1) (fx<= (fx- j i) 17))
+                         (ok-let ((next (intern p 'number "Real" -1 nil (q/rat-from-int (parse-small-uint s i j 0)))))
+                           (r/Ok (make-pres next j (fx- toks 1)))))
+                        ((or (fx= nk 1) (fx= nk 2))
+                         (ok-let ((nv (q/rat-from-str (q/rat-limits 256) (sub s i j))) (next (intern p 'number "Real" -1 nil nv)))
+                           (r/Ok (make-pres next j (fx- toks 1)))))
+                        (t (r/Err "SMT: invalid symbol or numeral")))))))
+               ((letter? b0)
+                (let ((j (scan-sym-tail s (fx+ i 1) 255)))
+                  (if (fx< j 0) (r/Err "SMT: invalid or oversized token")
+                    (let* ((tag (opcode-span s i j)) (hn (if (eq tag 'app) (intern-tok s i j) "")))
+                      (ok-let ((next (typed-app-s p tag hn nil nil))) (r/Ok (make-pres next j (fx- toks 1))))))))
+               (t (r/Err "SMT: invalid symbol or numeral"))))))))
+
+  ;; Ensures both the spelling and selected logic permit the sort (Bool and Real are built in).
+  (def- sort-ok? ((mt ParseMeta) (s str)) -> bool
+    (and (or (equal s "Bool") (equal s "Real") (has (parsemeta-sorts mt) s))
+      (not (and (equal s "Real") (equal (parsemeta-logic mt) "QF_UF")))))
+
+  ;; Streams input sort list inside declare-fun directly until ')'.
+  (def- stream-input-sorts ((s str) (pos i64) (toks i64) (mt ParseMeta) (out (list str)) (cnt i64)) -> (r/Result (tuple (list str) i64 i64) str)
+    (let ((i (skip-space s pos)))
+      (cond
+        ((fx= i (len s)) (r/Err "SMT: missing closing parenthesis"))
+        ((fx<= toks 0) (r/Err "SMT: token limit"))
+        ((fx= (byte s i) 41) (r/Ok (vec (reverse out) (fx+ i 1) (fx- toks 1))))
+        ((fx= cnt 64) (r/Err "SMT: invalid function signature"))
+        (t (ok-let ((tk (scan-atom s i toks)))
+             (if (sort-ok? mt (tokres-text tk))
+               (stream-input-sorts s (tokres-pos tk) (tokres-toks tk) mt (cons (tokres-text tk) out) (fx+ cnt 1))
+               (r/Err "SMT: unknown input sort")))))))
+
+  ;; Nullary declarations introduce a ground node even when unused (defers HAMT names map until dlen > 16).
+  (def- declare-fun-s ((p SmtProgram) (nm str) (nm-q bool) (ins (list str)) (ret str)) -> (r/Result SmtProgram str)
+    (let* ((mt (smtprogram-meta p)) (d (parsemeta-dlen mt))
+           (dup (if (fx<= d 16) (not (null (find-decl-rev (parsemeta-drev mt) (fx- d 1) nm))) (has (parsemeta-names mt) nm))))
+      (cond
+        ((or (not (valid-name-str? nm nm-q)) (not (eq (opcode nm) 'app)) dup)
+         (r/Err "SMT: invalid or repeated declaration"))
+        ((or (not (sort-ok? mt ret)) (and (pairp ins) (equal (parsemeta-logic mt) "QF_LRA")))
+         (r/Err "SMT: invalid function signature"))
+        ((>= d (smtlimits-max-nodes (parsemeta-limits mt))) (r/Err "SMT: declaration limit"))
+        (t (let* ((decl (make-decl nm ins ret))
+                  (nm2 (cond ((fx< d 16) (parsemeta-names mt))
+                         ((fx= d 16) (put (flush-decl-names (parsemeta-drev mt) 15 (parsemeta-names mt)) nm (cons d decl)))
+                         (t (put (parsemeta-names mt) nm (cons d decl)))))
+                  (mt2 (make-parsemeta (parsemeta-limits mt) (parsemeta-logic mt) (parsemeta-sorts mt)
+                         nm2 (cons decl (parsemeta-drev mt)) (fx+ d 1)
+                         (parsemeta-ids mt) (parsemeta-dvec mt) (parsemeta-nvec mt)))
+                  (next (make-smtprogram (smtprogram-nmeta p) (smtprogram-used-args p) (smtprogram-nrev p)
+                          (smtprogram-const-ids p) (smtprogram-num-ids p) (smtprogram-recent-sort p) (smtprogram-commands p) mt2)))
+             (if (null ins) (intern next 'app ret d nil (q/rat-zero)) (r/Ok next)))))))
 
   ;; User sorts are nominal, infinite, and restricted to zero arity.
-  (def- declare-sort ((p SmtProgram) (name Sx) (arity Sx)) -> (r/Result SmtProgram str)
-    (let ((s (text-of name)))
-      (if (or (not (name? name)) (not (equal (keyword-of arity) "0")) (has (smtprogram-sorts p) s)
-            (equal (smtprogram-logic p) "QF_LRA") (>= (len (smtprogram-sorts p)) (+ 2 (smtlimits-max-nodes (smtprogram-limits p)))))
+  (def- declare-sort-s ((p SmtProgram) (nm str) (nm-q bool) (ar str) (ar-q bool)) -> (r/Result SmtProgram str)
+    (let ((mt (smtprogram-meta p)))
+      (if (or (not (valid-name-str? nm nm-q)) ar-q (not (equal ar "0"))
+            (equal nm "Bool") (equal nm "Real") (has (parsemeta-sorts mt) nm)
+            (equal (parsemeta-logic mt) "QF_LRA") (>= (len (parsemeta-sorts mt)) (smtlimits-max-nodes (parsemeta-limits mt))))
         (r/Err "SMT: invalid or repeated sort declaration")
-        (r/Ok (make-smtprogram (smtprogram-limits p) (smtprogram-logic p) (put (smtprogram-sorts p) s t)
-          (smtprogram-names p) (smtprogram-drev p) (smtprogram-dlen p) (smtprogram-nrev p) (smtprogram-nlen p)
-          (smtprogram-const-ids p) (smtprogram-num-ids p) (smtprogram-ids p)
-          (smtprogram-commands p) (smtprogram-recent p) (smtprogram-recent-sort p)
-          (smtprogram-dvec p) (smtprogram-nvec p))))))
+        (let ((mt2 (make-parsemeta (parsemeta-limits mt) (parsemeta-logic mt) (put (parsemeta-sorts mt) nm t)
+                     (parsemeta-names mt) (parsemeta-drev mt) (parsemeta-dlen mt)
+                     (parsemeta-ids mt) (parsemeta-dvec mt) (parsemeta-nvec mt))))
+          (r/Ok (make-smtprogram (smtprogram-nmeta p) (smtprogram-used-args p) (smtprogram-nrev p)
+                  (smtprogram-const-ids p) (smtprogram-num-ids p) (smtprogram-recent-sort p) (smtprogram-commands p) mt2))))))
 
   ;; Appends a validated command while preserving the parser's persistent state.
   (def- command ((p SmtProgram) (c Command)) -> SmtProgram
-    (make-smtprogram (smtprogram-limits p) (smtprogram-logic p) (smtprogram-sorts p) (smtprogram-names p)
-      (smtprogram-drev p) (smtprogram-dlen p) (smtprogram-nrev p) (smtprogram-nlen p)
-      (smtprogram-const-ids p) (smtprogram-num-ids p) (smtprogram-ids p)
-      (cons c (smtprogram-commands p)) (smtprogram-recent p) (smtprogram-recent-sort p)
-      (smtprogram-dvec p) (smtprogram-nvec p)))
+    (make-smtprogram (smtprogram-nmeta p) (smtprogram-used-args p) (smtprogram-nrev p)
+      (smtprogram-const-ids p) (smtprogram-num-ids p) (smtprogram-recent-sort p)
+      (cons c (smtprogram-commands p)) (smtprogram-meta p)))
 
   ;; A logic may be selected only before any declarations, terms, or queries.
-  (def- select-logic ((p SmtProgram) (s str)) -> (r/Result SmtProgram str)
-    (if (and (equal (smtprogram-logic p) "") (fx= (len (smtprogram-sorts p)) 2)
-          (fx= (smtprogram-dlen p) 0) (null (smtprogram-commands p))
-          (or (equal s "QF_UF") (equal s "QF_LRA") (equal s "QF_UFLRA")))
-      (r/Ok (make-smtprogram (smtprogram-limits p) s (smtprogram-sorts p) (smtprogram-names p)
-        (smtprogram-drev p) 0 (smtprogram-nrev p) (smtprogram-nlen p)
-        (smtprogram-const-ids p) (smtprogram-num-ids p) (smtprogram-ids p) nil -1 ""
-        (smtprogram-dvec p) (smtprogram-nvec p)))
-      (r/Err "SMT: unsupported or misplaced logic")))
+  (def- select-logic ((p SmtProgram) (s str) (quoted bool)) -> (r/Result SmtProgram str)
+    (let ((mt (smtprogram-meta p)))
+      (if (and (not quoted) (equal (parsemeta-logic mt) "") (fx= (len (parsemeta-sorts mt)) 0)
+            (fx= (parsemeta-dlen mt) 0) (null (smtprogram-commands p))
+            (or (equal s "QF_UF") (equal s "QF_LRA") (equal s "QF_UFLRA")))
+        (let ((mt2 (make-parsemeta (parsemeta-limits mt) s (parsemeta-sorts mt) (parsemeta-names mt)
+                     (parsemeta-drev mt) 0 (parsemeta-ids mt) (parsemeta-dvec mt) (parsemeta-nvec mt))))
+          (r/Ok (make-smtprogram (pack-nm (smtprogram-nlen p) (smtprogram-indexed-n p) -1) (smtprogram-used-args p)
+                  (smtprogram-nrev p) (smtprogram-const-ids p) (smtprogram-num-ids p) "" nil mt2)))
+        (r/Err "SMT: unsupported or misplaced logic"))))
 
-  ;; Handles declaration and query syntax without silently ignoring unsupported commands.
-  (def- parse-command ((p SmtProgram) (v Sx)) -> (r/Result SmtProgram str)
-    (let ((xs (items-of v)))
-      (if (null xs) (r/Err "SMT: expected command")
-        (let ((h (keyword-of (car xs))) (n (len xs)))
-          (cond
-            ((and (equal h "set-logic") (fx= n 2)) (select-logic p (keyword-of (at xs 1))))
-            ((and (equal h "set-option") (fx= n 3) (equal (keyword-of (at xs 1)) ":produce-models")
-               (equal (keyword-of (at xs 2)) "true")) (r/Ok p))
-            ((and (equal h "declare-sort") (fx= n 3))
-             (ok-let ((next (declare-sort p (at xs 1) (at xs 2)))) (r/Ok (command next (Invalidate)))))
-            ((and (equal h "declare-const") (fx= n 3))
-             (ok-let ((next (declare-fun p (at xs 1) nil (at xs 2)))) (r/Ok (command next (Invalidate)))))
-            ((and (equal h "declare-fun") (fx= n 4))
-             (match (at xs 2)
-               ((Form ins) (ok-let ((next (declare-fun p (at xs 1) ins (at xs 3)))) (r/Ok (command next (Invalidate)))))
-               (_ (r/Err "SMT: expected sort list"))))
-            ((and (equal h "assert") (fx= n 2))
-             (ok-let ((next (term p (at xs 1))))
-               (if (equal (smtprogram-recent-sort next) "Bool") (r/Ok (command next (Assert (smtprogram-recent next))))
-                 (r/Err "SMT: assertion must be Boolean"))))
-            ((and (equal h "check-sat") (fx= n 1)) (r/Ok (command p (Check (smtprogram-nlen p)))))
-            ((and (equal h "get-model") (fx= n 1)) (r/Ok (command p (GetModel))))
-            (t (r/Err "SMT: unsupported or malformed command")))))))
+  ;; Streams one top-level command directly from s[pos..) without allocating any Sx tree!
+  (def- stream-command ((s str) (pos i64) (toks i64) (p SmtProgram)) -> (r/Result PRes str)
+    (let ((i (skip-space s pos)))
+      (cond
+        ((fx<= toks 0) (r/Err "SMT: token limit"))
+        ((not (fx= (byte s i) 40)) (r/Err "SMT: expected command"))
+        (t (let* ((t1 (fx- toks 1)) (ih (skip-space s (fx+ i 1))))
+             (cond
+               ((fx= ih (len s)) (r/Err "SMT: missing closing parenthesis"))
+               ((fx<= t1 0) (r/Err "SMT: token limit"))
+               ((or (fx= (byte s ih) 40) (fx= (byte s ih) 41) (fx= (byte s ih) 124))
+                (r/Err "SMT: unsupported or malformed command"))
+               (t (let ((jh (atom-end s ih 256)))
+                    (if (fx< jh 0) (r/Err "SMT: invalid or oversized token")
+                      (let ((ln (fx- jh ih)) (t2 (fx- t1 1)))
+                        (cond
+                          ((and (fx= ln 6) (string-eq-at s ih "assert"))
+                           (ok-let ((got (stream-term s jh t2 1 p)))
+                             (let ((np (pres-prog got)))
+                               (if (equal (smtprogram-recent-sort np) "Bool")
+                                 (expect-close s (pres-pos got) (pres-toks got) (command np (Assert (smtprogram-recent np))))
+                                 (r/Err "SMT: assertion must be Boolean")))))
+                          ((and (fx= ln 13) (string-eq-at s ih "declare-const"))
+                           (ok-let ((nm (scan-atom s jh t2)) (sr (scan-atom s (tokres-pos nm) (tokres-toks nm)))
+                                    (next (declare-fun-s p (tokres-text nm) (tokres-quoted nm) nil (tokres-text sr))))
+                             (expect-close s (tokres-pos sr) (tokres-toks sr) (command next (Invalidate)))))
+                          ((and (fx= ln 11) (string-eq-at s ih "declare-fun"))
+                           (ok-let ((nm (scan-atom s jh t2)))
+                             (let ((il (skip-space s (tokres-pos nm))) (tl (tokres-toks nm)))
+                               (cond
+                                 ((fx= il (len s)) (r/Err "SMT: missing closing parenthesis"))
+                                 ((fx<= tl 0) (r/Err "SMT: token limit"))
+                                 ((not (fx= (byte s il) 40)) (r/Err "SMT: expected sort list"))
+                                 (t (ok-let ((ig (stream-input-sorts s (fx+ il 1) (fx- tl 1) (smtprogram-meta p) nil 0))
+                                             (sr (scan-atom s (at ig 1) (at ig 2)))
+                                             (next (declare-fun-s p (tokres-text nm) (tokres-quoted nm) (at ig 0) (tokres-text sr))))
+                                      (expect-close s (tokres-pos sr) (tokres-toks sr) (command next (Invalidate)))))))))
+                          ((and (fx= ln 12) (string-eq-at s ih "declare-sort"))
+                           (ok-let ((nm (scan-atom s jh t2)) (ar (scan-atom s (tokres-pos nm) (tokres-toks nm)))
+                                    (next (declare-sort-s p (tokres-text nm) (tokres-quoted nm) (tokres-text ar) (tokres-quoted ar))))
+                             (expect-close s (tokres-pos ar) (tokres-toks ar) (command next (Invalidate)))))
+                          ((and (fx= ln 9) (string-eq-at s ih "set-logic"))
+                           (ok-let ((lg (scan-atom s jh t2)) (next (select-logic p (tokres-text lg) (tokres-quoted lg))))
+                             (expect-close s (tokres-pos lg) (tokres-toks lg) next)))
+                          ((and (fx= ln 10) (string-eq-at s ih "set-option"))
+                           (ok-let ((k (scan-atom s jh t2)) (v (scan-atom s (tokres-pos k) (tokres-toks k))))
+                             (if (and (not (tokres-quoted k)) (not (tokres-quoted v))
+                                   (equal (tokres-text k) ":produce-models") (equal (tokres-text v) "true"))
+                               (expect-close s (tokres-pos v) (tokres-toks v) p)
+                               (r/Err "SMT: unsupported or malformed command"))))
+                          ((and (fx= ln 9) (string-eq-at s ih "check-sat"))
+                           (expect-close s jh t2 (command p (Check (smtprogram-nlen p)))))
+                          ((and (fx= ln 9) (string-eq-at s ih "get-model"))
+                           (expect-close s jh t2 (command p (GetModel))))
+                          (t (r/Err "SMT: unsupported or malformed command")))))))))))))
 
   ;; Copies a reversed declaration list into a flat chronological vector.
   (def- freeze-decls ((ds (list Decl)) (i i64) (out (!vec Decl))) -> (vec Decl)
@@ -410,30 +630,32 @@
   (def- freeze-nodes ((ns (list Node)) (i i64) (out (!vec Node))) -> (vec Node)
     (if (null ns) out (freeze-nodes (cdr ns) (fx- i 1) (put out i (car ns)))))
 
-  ;; Materializes flat AST and declaration vectors in one linear pass with zero pvec overhead.
+  ;; Materializes flat AST and declaration vectors and drops dead parser maps before arena exit.
   (def- freeze-program ((p SmtProgram)) -> SmtProgram
-    (let* ((ds (smtprogram-drev p)) (dn (smtprogram-dlen p))
+    (let* ((mt (smtprogram-meta p)) (ds (parsemeta-drev mt)) (dn (parsemeta-dlen mt))
            (ns (smtprogram-nrev p)) (nn (smtprogram-nlen p))
            (dv (if (fx= dn 0) (vec) (freeze-decls ds (fx- dn 1) (vec-make dn (car ds)))))
-           (nv (if (fx= nn 0) (vec) (freeze-nodes ns (fx- nn 1) (vec-make nn (car ns))))))
-      (make-smtprogram (smtprogram-limits p) (smtprogram-logic p) (smtprogram-sorts p) (smtprogram-names p)
-        nil dn nil nn (smtprogram-const-ids p) (smtprogram-num-ids p) (smtprogram-ids p)
-        (smtprogram-commands p) (smtprogram-recent p) (smtprogram-recent-sort p) dv nv)))
+           (nv (if (fx= nn 0) (vec) (freeze-nodes ns (fx- nn 1) (vec-make nn (car ns)))))
+           (mt2 (make-parsemeta (parsemeta-limits mt) (parsemeta-logic mt) (map)
+                  (map) nil dn (map) dv nv)))
+      (make-smtprogram (smtprogram-nmeta p) 0 nil (map) (map) "" (smtprogram-commands p) mt2)))
 
-  ;; Streams forms through the typer; no complete raw script tree is retained.
-  (def- program ((c Scan) (p SmtProgram)) -> (r/Result SmtProgram str)
-    (let* ((s (scan-text c)) (i (skip-space s (scan-pos c))))
+  ;; Streams top-level commands directly through the typer with zero intermediate Sx tree.
+  (def- program ((s str) (pos i64) (n i64) (p SmtProgram)) -> (r/Result SmtProgram str)
+    (let ((i (skip-space s pos)))
       (if (fx= i (len s)) (r/Ok (freeze-program p))
-        (ok-let ((got (read-sx (make-scan s i (scan-tokens c)) 0)) (next (parse-command p (car got))))
-          (program (cdr got) next)))))
+        (ok-let ((got (stream-command s i n p)))
+          (program s (pres-pos got) (pres-toks got) (pres-prog got))))))
 
-  ;; Parses and typechecks a bounded SMT-LIB2 script without interning input in the host symbol table.
+  ;; Parses and typechecks a bounded SMT-LIB2 script inside a scoped bump arena (0 parser GC, shares slab with smt-solve).
   (def smt-parse ((l SmtLimits) (input str)) -> (r/Result SmtProgram str)
     (cond
       ((not (limits-ok? l)) (r/Err "SMT: invalid limits"))
       ((fx> (len input) 2097152) (r/Err "SMT: input byte limit"))
-      (t (program (make-scan input 0 (fx+ 64 (fx* 12 (ix (smtlimits-max-nodes l)))))
-           (make-smtprogram l "" (map "Bool" t "Real" t) (map) nil 0 nil 0 (map) (map) (map) nil -1 "" (vec) (vec))))))
+      (t (with-arena
+           (program input 0 (fx+ 64 (fx* 12 (ix (smtlimits-max-nodes l))))
+             (make-smtprogram (pack-nm 0 0 -1) 0 nil (map) (map) "" nil
+               (make-parsemeta l "" (map) (map) nil 0 (map) (vec) (vec))))))))
 
   ;; A sparse affine form is canonical: sorted unique coordinates and no zero coefficients.
   (struct Linear (terms (list lr/Coeff)) (offset q/Rat))
@@ -446,27 +668,40 @@
     (PreEq (a int) (b int))
     (PreUpper (pos-terms (list lr/Coeff)) (pos-rhs q/Rat) (neg-terms (list lr/Coeff)) (neg-rhs q/Rat)))
 
-  ;; CNF counters are checked before growth, and failure is sticky (clits counts exact clause literals).
-  (struct Cnf (vars i64) (clauses (list (list i64))) (count i64) (words i64) (clits i64)
-    (atoms (list (pair i64 Theory))) (err str))
+  ;; Compact 5-field CNF builder: cmeta = (vars<<37)|(count<<20)|clits (56 B vs 72 B!).
+  (struct Cnf (cmeta i64) (words i64) (clauses (list (list i64))) (atoms (list (pair i64 Theory))) (err str))
+
+  ;; Packs vars, count, and clits into Cnf cmeta.
+  (defmacro pack-cm (vs cnt cl) `(fxor (fxshl ,vs 37) (fxor (fxshl ,cnt 20) ,cl)))
+
+  ;; Extracts SAT variable count from Cnf.
+  (defmacro cnf-vars (c) `(fxshr (cnf-cmeta ,c) 37))
+
+  ;; Extracts clause count from Cnf.
+  (defmacro cnf-count (c) `(fxand (fxshr (cnf-cmeta ,c) 20) 131071))
+
+  ;; Extracts total literal count from Cnf.
+  (defmacro cnf-clits (c) `(fxand (cnf-cmeta ,c) 1048575))
 
   ;; Each node has one representation appropriate to its sort.
   (data Ref (Prop (lit i64)) (Affine (form Linear)) (Ground (id int)))
 
-  ;; Shared encoding caches for atoms, packed equality/bound keys, and same-function applications.
-  (struct Enc (limits SmtLimits) (cnf Cnf) (refs (vec Ref)) (rcnt i64) (uf eu/Euf) (reals i64)
-    (equalities (map i64 i64)) (bounds-i (map i64 i64)) (bounds (map Linear i64)) (apps (map i64 (list i64))) (pairs i64))
+  ;; Cold encoding caches split off Enc so clause/fresh/charge-ref never copy 5 map fields.
+  (struct EncMaps (equalities (map i64 i64)) (bounds-i (map i64 i64)) (bounds (map Linear i64))
+    (apps (map i64 (list i64))) (pairs i64))
+
+  ;; Compact 7-field encoding state (72 B; uf is nil until a free-sort ground term is created).
+  (struct Enc (limits SmtLimits) (cnf Cnf) (refs (vec Ref)) (rcnt i64) (uf (? eu/Euf)) (reals i64) (maps EncMaps))
 
   ;; Reuses AST/theory state when adding clauses or propositions.
   (def- with-cnf ((e Enc) (c Cnf)) -> Enc
-    (make-enc (enc-limits e) c (enc-refs e) (enc-rcnt e) (enc-uf e) (enc-reals e)
-      (enc-equalities e) (enc-bounds-i e) (enc-bounds e) (enc-apps e) (enc-pairs e)))
+    (make-enc (enc-limits e) c (enc-refs e) (enc-rcnt e) (enc-uf e) (enc-reals e) (enc-maps e)))
 
   ;; First error wins, so nested gates cannot hide a budget failure.
   (def- fail-enc ((e Enc) (why str)) -> Enc
     (let ((c (enc-cnf e)))
       (if (fx> (len (cnf-err c)) 0) e
-        (with-cnf e (make-cnf (cnf-vars c) (cnf-clauses c) (cnf-count c) (cnf-words c) (cnf-clits c) (cnf-atoms c) why)))))
+        (with-cnf e (make-cnf (cnf-cmeta c) (cnf-words c) (cnf-clauses c) (cnf-atoms c) why)))))
 
   ;; Each Tseitin or theory variable is charged before publication; literal 1 is reserved true.
   (def- fresh ((e Enc)) -> (pair Enc i64)
@@ -474,25 +709,48 @@
       (cond
         ((fx> (len (cnf-err c)) 0) (cons e 1))
         ((> v (smtlimits-max-vars (enc-limits e))) (cons (fail-enc e "SMT: Boolean variable limit") 1))
-        (t (cons (with-cnf e (make-cnf v (cnf-clauses c) (cnf-count c) (cnf-words c) (cnf-clits c) (cnf-atoms c) "")) v)))))
+        (t (cons (with-cnf e (make-cnf (pack-cm v (cnf-count c) (cnf-clits c)) (cnf-words c) (cnf-clauses c) (cnf-atoms c) "")) v)))))
 
   ;; Counts both clauses and literal storage, matching sat's hard input caps.
   (def- clause ((e Enc) (lits (list i64))) -> Enc
-    (let* ((c (enc-cnf e)) (k (len lits)) (w (fx+ (cnf-words c) k)))
+    (let* ((c (enc-cnf e)) (k (len lits)) (w (fx+ (cnf-words c) k)) (cnt (cnf-count c)))
       (cond
         ((fx> (len (cnf-err c)) 0) e)
-        ((or (>= (cnf-count c) (smtlimits-max-clauses (enc-limits e))) (fx> w 500000)) (fail-enc e "SMT: clause limit"))
-        (t (with-cnf e (make-cnf (cnf-vars c) (cons lits (cnf-clauses c)) (fx+ 1 (cnf-count c)) w
-                         (fx+ (cnf-clits c) k) (cnf-atoms c) ""))))))
+        ((or (>= cnt (smtlimits-max-clauses (enc-limits e))) (fx> w 500000)) (fail-enc e "SMT: clause limit"))
+        (t (with-cnf e (make-cnf (pack-cm (cnf-vars c) (fx+ cnt 1) (fx+ (cnf-clits c) k)) w
+                         (cons lits (cnf-clauses c)) (cnf-atoms c) ""))))))
+
+  ;; Batches 2 clauses of known lengths k1, k2 into ONE single Enc + Cnf allocation.
+  (def- clause2 ((e Enc) (l1 (list i64)) (k1 i64) (l2 (list i64)) (k2 i64)) -> Enc
+    (let* ((c (enc-cnf e)) (dk (fx+ k1 k2)) (w (fx+ (cnf-words c) dk)) (cnt (cnf-count c)))
+      (cond
+        ((fx> (len (cnf-err c)) 0) e)
+        ((or (> (fx+ cnt 2) (smtlimits-max-clauses (enc-limits e))) (fx> w 500000))
+         (clause (clause e l1) l2))
+        (t (with-cnf e (make-cnf (pack-cm (cnf-vars c) (fx+ cnt 2) (fx+ (cnf-clits c) dk)) w
+                         (cons l2 (cons l1 (cnf-clauses c))) (cnf-atoms c) ""))))))
+
+  ;; Batches 1 fresh var + 4 clauses of length k each into ONE single Enc + Cnf allocation (used by bool-ite & Real same!).
+  (def- fresh-clause4 ((e Enc) (l1 (list i64)) (l2 (list i64)) (l3 (list i64)) (l4 (list i64)) (dk i64)) -> (pair Enc i64)
+    (let* ((c (enc-cnf e)) (v (fx+ (cnf-vars c) 1)) (cnt (cnf-count c)) (w (fx+ (cnf-words c) dk)))
+      (cond
+        ((fx> (len (cnf-err c)) 0) (cons e 1))
+        ((> v (smtlimits-max-vars (enc-limits e))) (cons (fail-enc e "SMT: Boolean variable limit") 1))
+        ((or (> (fx+ cnt 4) (smtlimits-max-clauses (enc-limits e))) (fx> w 500000))
+         (let ((x (with-cnf e (make-cnf (pack-cm v cnt (cnf-clits c)) (cnf-words c) (cnf-clauses c) (cnf-atoms c) ""))))
+           (cons (clause (clause (clause (clause x l1) l2) l3) l4) v)))
+        (t (cons (with-cnf e (make-cnf (pack-cm v (fx+ cnt 4) (fx+ (cnf-clits c) dk)) w
+                               (cons l4 (cons l3 (cons l2 (cons l1 (cnf-clauses c))))) (cnf-atoms c) "")) v)))))
 
   ;; Saves theory metadata in an O(1) list only after its coefficient and variable storage are reserved.
   (def- reserve-atom ((e Enc) (a Theory)) -> (pair Enc i64)
-    (let* ((got (fresh e)) (x (car got)) (v (cdr got)) (c (enc-cnf x))
+    (let* ((c (enc-cnf e)) (v (fx+ (cnf-vars c) 1))
            (size (match a ((Upper f) (len (linear-terms f))) (_ 1))) (words (fx+ (cnf-words c) size)))
       (cond
-        ((fx> (len (cnf-err c)) 0) got)
-        ((fx> words 500000) (cons (fail-enc x "SMT: theory storage limit") 1))
-        (t (cons (with-cnf x (make-cnf v (cnf-clauses c) (cnf-count c) words (cnf-clits c)
+        ((fx> (len (cnf-err c)) 0) (cons e 1))
+        ((> v (smtlimits-max-vars (enc-limits e))) (cons (fail-enc e "SMT: Boolean variable limit") 1))
+        ((fx> words 500000) (cons (fail-enc (with-cnf e (make-cnf (pack-cm v (cnf-count c) (cnf-clits c)) (cnf-words c) (cnf-clauses c) (cnf-atoms c) "")) "SMT: theory storage limit") 1))
+        (t (cons (with-cnf e (make-cnf (pack-cm v (cnf-count c) (cnf-clits c)) words (cnf-clauses c)
                                (cons (cons v a) (cnf-atoms c)) "")) v)))))
 
   ;; Signed opposite of a valid SAT literal.
@@ -506,10 +764,22 @@
   (def- implications ((e Enc) (not-v i64) (xs (list i64))) -> Enc
     (if (null xs) e (implications (clause e (list not-v (car xs))) not-v (cdr xs))))
 
-  ;; Builds both directions of a Tseitin gate, with zero and one input identities.
+  ;; Builds both directions of a Tseitin gate, batching the common 2-input case into ONE Enc + Cnf allocation!
   (def- conjunction ((e Enc) (xs (list i64))) -> (pair Enc i64)
     (cond
       ((null xs) (cons e 1)) ((null (cdr xs)) (cons e (car xs)))
+      ((null (cdr (cdr xs)))
+       (let* ((a (car xs)) (b (car (cdr xs))) (c (enc-cnf e)) (v (fx+ (cnf-vars c) 1)) (nv (opposite v))
+              (cnt (cnf-count c)) (w (fx+ (cnf-words c) 7)))
+         (cond
+           ((fx> (len (cnf-err c)) 0) (cons e 1))
+           ((> v (smtlimits-max-vars (enc-limits e))) (cons (fail-enc e "SMT: Boolean variable limit") 1))
+           ((or (> (fx+ cnt 3) (smtlimits-max-clauses (enc-limits e))) (fx> w 500000))
+            (let* ((got (fresh e)) (v0 (cdr got)))
+              (cons (clause (implications (car got) (opposite v0) xs) (list v0 (opposite b) (opposite a))) v0)))
+           (t (cons (with-cnf e (make-cnf (pack-cm v (fx+ cnt 3) (fx+ (cnf-clits c) 7)) w
+                                  (cons (list v (opposite b) (opposite a))
+                                    (cons (list nv b) (cons (list nv a) (cnf-clauses c)))) (cnf-atoms c) "")) v)))))
       (t (let* ((got (fresh e)) (v (cdr got)) (next (implications (car got) (opposite v) xs)))
            (cons (clause next (cons v (negate-lits xs nil))) v)))))
 
@@ -517,11 +787,10 @@
   (def- disjunction ((e Enc) (xs (list i64))) -> (pair Enc i64)
     (let ((got (conjunction e (negate-lits xs nil)))) (cons (car got) (opposite (cdr got)))))
 
-  ;; The two branch implications suffice to characterize the result of ITE.
+  ;; The two branch implications suffice to characterize the result of ITE (batched into ONE Enc + Cnf alloc!).
   (def- bool-ite ((e Enc) (c i64) (a i64) (b i64)) -> (pair Enc i64)
-    (let* ((got (fresh e)) (v (cdr got)) (x (car got)))
-      (cons (clause (clause (clause (clause x (list (opposite c) (opposite a) v))
-                    (list (opposite c) a (opposite v))) (list c (opposite b) v)) (list c b (opposite v))) v)))
+    (let* ((v (fx+ (cnf-vars (enc-cnf e)) 1)) (nc (opposite c)) (nv (opposite v)))
+      (fresh-clause4 e (list nc (opposite a) v) (list nc a nv) (list c (opposite b) v) (list c b nv) 12)))
 
   ;; Exact constants have no coordinates.
   (def- constant ((n q/Rat)) -> Linear (make-linear nil n))
@@ -557,20 +826,44 @@
                (if (q/rat-zero-p c) out (cons (lr/make-coeff v c) out)))
              (r/Err "SMT: arithmetic growth limit"))))))
 
-  ;; Adds a scaled form, bounding storage and exact coefficient growth (fast paths for scale = +1 / -1).
+  ;; Adds a scaled form, bounding storage and exact coefficient growth (inlines unit-den fixnum offsets!).
   (def- linear-add ((a Linear) (b Linear) (scale q/Rat)) -> (r/Result Linear str)
-    (let* ((sn (q/rat-num scale)) (sd (q/rat-den scale))
+    (let* ((sn (q/rat-num scale))
+           (sd (q/rat-den scale))
            (skind (if (and (fixnump sn) (fixnump sd) (fx= (ix sd) 1))
                     (let ((si (ix sn))) (cond ((fx= si 1) 1) ((fx= si -1) -1) (t 0))) 0))
+           (oa (linear-offset a))
+           (ob (linear-offset b))
            (offset
              (cond
-               ((fx= skind 1) (q/rat-add (linear-offset a) (linear-offset b)))
-               ((fx= skind -1) (q/rat-sub (linear-offset a) (linear-offset b)))
-               (t (q/rat-add (linear-offset a) (q/rat-mul scale (linear-offset b)))))))
+               ((and (not (fx= skind 0)) (fixnump (q/rat-num oa)) (fixnump (q/rat-den oa)) (fx= (ix (q/rat-den oa)) 1)
+                  (fixnump (q/rat-num ob)) (fixnump (q/rat-den ob)) (fx= (ix (q/rat-den ob)) 1)
+                  (let ((ia (ix (q/rat-num oa))) (ib (ix (q/rat-num ob))))
+                    (and (fx>= ia -268435456) (fx<= ia 268435456) (fx>= ib -268435456) (fx<= ib 268435456))))
+                (q/rat-from-int (if (fx= skind 1) (fx+ (ix (q/rat-num oa)) (ix (q/rat-num ob)))
+                                  (fx- (ix (q/rat-num oa)) (ix (q/rat-num ob))))))
+               ((fx= skind 1) (q/rat-add oa ob))
+               ((fx= skind -1) (q/rat-sub oa ob))
+               (t (q/rat-add oa (q/rat-mul scale ob))))))
       (if (or (not (numeric? offset)) (fx> (fx+ (len (linear-terms a)) (len (linear-terms b))) 2048))
         (r/Err "SMT: affine expression limit")
-        (ok-let ((cs (merge-coeffs (linear-terms a) (linear-terms b) scale skind nil)))
-          (r/Ok (make-linear cs offset))))))
+        (let ((ta (linear-terms a)) (tb (linear-terms b)))
+          (cond
+            ((null tb) (r/Ok (make-linear ta offset)))
+            ((and (null ta) (fx= skind 1)) (r/Ok (make-linear tb offset)))
+            ((and (null ta) (fx= skind -1) (null (cdr tb)))
+             (let ((c0 (car tb))) (r/Ok (make-linear (list (lr/make-coeff (lr/coeff-var c0) (q/rat-neg (lr/coeff-factor c0)))) offset))))
+            ((and (pairp ta) (null (cdr ta)) (null (cdr tb)) (not (fx= skind 0)))
+             (let* ((ca (car ta)) (cb (car tb)) (va (lr/coeff-var ca)) (vb (lr/coeff-var cb))
+                    (fb (if (fx= skind 1) (lr/coeff-factor cb) (q/rat-neg (lr/coeff-factor cb)))))
+               (cond
+                 ((< va vb) (r/Ok (make-linear (list ca (lr/make-coeff vb fb)) offset)))
+                 ((> va vb) (r/Ok (make-linear (list (lr/make-coeff vb fb) ca) offset)))
+                 (t (let ((sm (q/rat-add (lr/coeff-factor ca) fb)))
+                      (if (not (numeric? sm)) (r/Err "SMT: arithmetic growth limit")
+                        (r/Ok (make-linear (if (q/rat-zero-p sm) nil (list (lr/make-coeff va sm))) offset))))))))
+            (t (ok-let ((cs (merge-coeffs ta tb scale skind nil)))
+                 (r/Ok (make-linear cs offset)))))))))
 
   ;; Rejects nonlinear products and nonconstant denominators instead of approximating them.
   (def- arithmetic ((tag sym) (a Linear) (b Linear)) -> (r/Result Linear str)
@@ -602,53 +895,36 @@
     (let* ((c (enc-cnf e)) (size (match x ((Affine f) (len (linear-terms f))) (_ 0)))
            (words (fx+ (cnf-words c) size)))
       (if (fx> words 500000) (fail-enc e "SMT: affine storage limit")
-        (make-enc (enc-limits e) (make-cnf (cnf-vars c) (cnf-clauses c) (cnf-count c) words (cnf-clits c) (cnf-atoms c) (cnf-err c))
-          (enc-refs e) (fx+ (enc-rcnt e) 1) (enc-uf e) (enc-reals e) (enc-equalities e)
-          (enc-bounds-i e) (enc-bounds e) (enc-apps e) (enc-pairs e)))))
+        (make-enc (enc-limits e) (if (fx= size 0) c (make-cnf (cnf-cmeta c) words (cnf-clauses c) (cnf-atoms c) (cnf-err c)))
+          (enc-refs e) (fx+ (enc-rcnt e) 1) (enc-uf e) (enc-reals e) (enc-maps e)))))
 
   ;; Purifies another Real constant, UF result, or ITE result as an unrestricted coordinate.
   (def- new-real ((e Enc)) -> (pair Enc Ref)
     (let* ((i (enc-reals e)) (ref (Affine (make-linear (list (lr/make-coeff i (q/rat-one))) (q/rat-zero))))
-           (e1 (make-enc (enc-limits e) (enc-cnf e) (enc-refs e) (enc-rcnt e) (enc-uf e) (fx+ i 1)
-                 (enc-equalities e) (enc-bounds-i e) (enc-bounds e) (enc-apps e) (enc-pairs e))))
-      (cons (charge-ref e1 ref) ref)))
+           (c (enc-cnf e)) (words (fx+ (cnf-words c) 1)))
+      (if (fx> words 500000) (cons (fail-enc e "SMT: affine storage limit") ref)
+        (cons (make-enc (enc-limits e) (make-cnf (cnf-cmeta c) words (cnf-clauses c) (cnf-atoms c) (cnf-err c))
+                (enc-refs e) (fx+ (enc-rcnt e) 1) (enc-uf e) (fx+ i 1) (enc-maps e)) ref))))
 
   ;; Injectively packs small 1-term or unit-coeff 2-term integer linear forms into an unboxed i64 key, or -1.
   (def- pack-linear ((f Linear)) -> i64
     (let ((off (linear-offset f)))
-      (if (not (and (fixnump (q/rat-num off)) (fixnump (q/rat-den off)) (fx= (ix (q/rat-den off)) 1)))
-        -1
+      (if (not (and (fixnump (q/rat-num off)) (fixnump (q/rat-den off)) (fx= (ix (q/rat-den off)) 1))) -1
         (let ((oi (ix (q/rat-num off))))
-          (if (or (fx< oi -16777216) (fx> oi 16777215))
-            -1
-            (let* ((ts (linear-terms f))
-                   (c0 (car ts))
-                   (v0 (ix (lr/coeff-var c0)))
-                   (f0 (lr/coeff-factor c0))
-                   (r1 (cdr ts)))
-              (if (or (fx>= v0 16384) (not (and (fixnump (q/rat-num f0)) (fixnump (q/rat-den f0)) (fx= (ix (q/rat-den f0)) 1))))
-                -1
-                (let ((k0 (ix (q/rat-num f0)))
-                      (ob (fx+ oi 16777216)))
+          (if (or (fx< oi -16777216) (fx> oi 16777215)) -1
+            (let* ((ts (linear-terms f)) (c0 (car ts)) (v0 (ix (lr/coeff-var c0))) (f0 (lr/coeff-factor c0)) (r1 (cdr ts)))
+              (if (or (fx>= v0 16384) (not (and (fixnump (q/rat-num f0)) (fixnump (q/rat-den f0)) (fx= (ix (q/rat-den f0)) 1)))) -1
+                (let ((k0 (ix (q/rat-num f0))) (ob (fx+ oi 16777216)))
                   (cond
-                    ((null r1)
-                     (if (and (fx>= k0 -512) (fx<= k0 511))
-                       (fxor (fxshl v0 35) (fxor (fxshl (fx+ k0 512) 25) ob))
-                       -1))
+                    ((null r1) (if (and (fx>= k0 -512) (fx<= k0 511)) (fxor (fxshl v0 35) (fxor (fxshl (fx+ k0 512) 25) ob)) -1))
                     ((not (null (cdr r1))) -1)
-                    (t
-                     (let* ((c1 (car r1)) (v1 (ix (lr/coeff-var c1))) (f1 (lr/coeff-factor c1)))
-                       (if (or (fx>= v1 16384)
-                             (not (and (fixnump (q/rat-num f1)) (fixnump (q/rat-den f1)) (fx= (ix (q/rat-den f1)) 1))))
-                         -1
-                         (let ((k1 (ix (q/rat-num f1))))
-                           (if (and (or (fx= k0 1) (fx= k0 -1)) (or (fx= k1 1) (fx= k1 -1)))
-                             (fxor (fxshl 1 55)
-                               (fxor (fxshl v0 41)
-                                 (fxor (fxshl v1 27)
-                                   (fxor (fxshl (if (fx> k0 0) 1 0) 26)
-                                     (fxor (fxshl (if (fx> k1 0) 1 0) 25) ob)))))
-                             -1))))))))))))))
+                    (t (let* ((c1 (car r1)) (v1 (ix (lr/coeff-var c1))) (f1 (lr/coeff-factor c1)))
+                         (if (or (fx>= v1 16384) (not (and (fixnump (q/rat-num f1)) (fixnump (q/rat-den f1)) (fx= (ix (q/rat-den f1)) 1)))) -1
+                           (let ((k1 (ix (q/rat-num f1))))
+                             (if (and (or (fx= k0 1) (fx= k0 -1)) (or (fx= k1 1) (fx= k1 -1)))
+                               (fxor (fxshl 1 55) (fxor (fxshl v0 41) (fxor (fxshl v1 27)
+                                 (fxor (fxshl (if (fx> k0 0) 1 0) 26) (fxor (fxshl (if (fx> k1 0) 1 0) 25) ob)))))
+                               -1))))))))))))))
 
   ;; Opposite order and sign encode strict inequalities using only non-strict atoms.
   (def- less-equal ((e Enc) (refs (&vec Ref)) (a i64) (b i64)) -> (pair Enc i64)
@@ -660,15 +936,15 @@
          ((r/Err why) (cons (fail-enc e why) 1))
          ((r/Ok f)
           (if (null (linear-terms f)) (cons e (if (fx<= (q/rat-sign (linear-offset f)) 0) 1 -1))
-            (let* ((pk (pack-linear f))
-                   (found (if (fx>= pk 0) (get (enc-bounds-i e) pk) (get (enc-bounds e) f))))
+            (let* ((pk (pack-linear f)) (em (enc-maps e))
+                   (found (if (fx>= pk 0) (get (encmaps-bounds-i em) pk) (get (encmaps-bounds em) f))))
               (if (not (null found)) (cons e found)
-                (let* ((got (reserve-atom e (Upper f))) (x (car got)) (v (cdr got)))
-                  (cons (make-enc (enc-limits x) (enc-cnf x) (enc-refs x) (enc-rcnt x) (enc-uf x) (enc-reals x)
-                    (enc-equalities x)
-                    (if (fx>= pk 0) (put (enc-bounds-i x) pk v) (enc-bounds-i x))
-                    (if (fx>= pk 0) (enc-bounds x) (put (enc-bounds x) f v))
-                    (enc-apps x) (enc-pairs x)) v))))))))))
+                (let* ((got (reserve-atom e (Upper f))) (x (car got)) (v (cdr got)) (xm (enc-maps x))
+                       (em2 (make-encmaps (encmaps-equalities xm)
+                              (if (fx>= pk 0) (put (encmaps-bounds-i xm) pk v) (encmaps-bounds-i xm))
+                              (if (fx>= pk 0) (encmaps-bounds xm) (put (encmaps-bounds xm) f v))
+                              (encmaps-apps xm) (encmaps-pairs xm))))
+                  (cons (make-enc (enc-limits x) (enc-cnf x) (enc-refs x) (enc-rcnt x) (enc-uf x) (enc-reals x) em2) v))))))))))
 
   ;; Only one proposition represents an unordered pair of terms, keyed by packed unboxed i64 (a << 15 | b).
   (def- same ((p SmtProgram) (e Enc) (refs (&vec Ref)) (a i64) (b i64)) -> (pair Enc i64)
@@ -676,17 +952,20 @@
       ((fx= a b) (cons e 1))
       ((fx> a b) (same p e refs b a))
       ((fx> (len (cnf-err (enc-cnf e))) 0) (cons e 1))
-      (t (let* ((key (fxor (fxshl a 15) b)) (found (get (enc-equalities e) key)))
+      (t (let* ((key (fxor (fxshl a 15) b)) (found (get (encmaps-equalities (enc-maps e)) key)))
            (if (not (null found)) (cons e found)
              (let* ((s (node-sort (node-at p a)))
                     (got (cond
                            ((equal s "Bool") (bool-ite e (as-prop refs a) (as-prop refs b) (opposite (as-prop refs b))))
-                           ((equal s "Real") (let* ((ab (less-equal e refs a b)) (ba (less-equal (car ab) refs b a)))
-                                               (conjunction (car ba) (list (cdr ab) (cdr ba)))))
+                           ((equal s "Real")
+                            (let* ((ab (less-equal e refs a b)) (ba (less-equal (car ab) refs b a))
+                                   (lab (cdr ab)) (lba (cdr ba)) (v (fx+ (cnf-vars (enc-cnf (car ba))) 1)) (nv (opposite v)))
+                              (fresh-clause4 (car ba) (list lab lba) (list nv lab) (list nv lba) (list v (opposite lba) (opposite lab)) 9)))
                            (t (reserve-atom e (Equality (as-ground refs a) (as-ground refs b))))))
-                    (x (car got)) (v (cdr got)))
-               (cons (make-enc (enc-limits x) (enc-cnf x) (enc-refs x) (enc-rcnt x) (enc-uf x) (enc-reals x)
-                 (put (enc-equalities x) key v) (enc-bounds-i x) (enc-bounds x) (enc-apps x) (enc-pairs x)) v)))))))
+                    (x (car got)) (v (cdr got)) (xm (enc-maps x))
+                    (em2 (make-encmaps (put (encmaps-equalities xm) key v) (encmaps-bounds-i xm)
+                           (encmaps-bounds xm) (encmaps-apps xm) (encmaps-pairs xm))))
+               (cons (make-enc (enc-limits x) (enc-cnf x) (enc-refs x) (enc-rcnt x) (enc-uf x) (enc-reals x) em2) v)))))))
 
   ;; Handles all binary relations without materializing auxiliary AST nodes.
   (def- relation ((p SmtProgram) (e Enc) (refs (&vec Ref)) (tag sym) (a i64) (b i64)) -> (pair Enc i64)
@@ -747,22 +1026,23 @@
   (def- ground-args ((refs (&vec Ref)) (xs (list i64)) (out (list int))) -> (list int)
     (if (null xs) (reverse out) (ground-args refs (cdr xs) (cons (as-ground refs (car xs)) out))))
 
-  ;; Native applications share their function symbol; interface terms are fresh constants.
+  ;; Native applications share their function symbol; interface terms are fresh constants (lazily creates Euf).
   (def- new-ground ((p SmtProgram) (e Enc) (refs (&vec Ref)) (n Node) (i i64)) -> (r/Result (pair Enc Ref) str)
     (let* ((d (node-decl n))
            (native (and (fx>= d 0) (native-inputs? (decl-inputs (decl-at p d)))))
            (name (if native (cat "f" (str d)) (cat "n" (str i))))
-           (args (if native (ground-args refs (node-args n) nil) nil)))
-      (ok-let ((u (eu/euf-app (enc-uf e) name args)))
+           (args (if native (ground-args refs (node-args n) nil) nil))
+           (u0 (enc-uf e)))
+      (ok-let ((base (if (null u0) (eu/euf-new (smtlimits-max-nodes (enc-limits e))) (r/Ok u0)))
+               (u (eu/euf-app base name args)))
         (let* ((ref (Ground (eu/euf-last u)))
-               (e1 (make-enc (enc-limits e) (enc-cnf e) (enc-refs e) (enc-rcnt e) u (enc-reals e)
-                     (enc-equalities e) (enc-bounds-i e) (enc-bounds e) (enc-apps e) (enc-pairs e))))
+               (e1 (make-enc (enc-limits e) (enc-cnf e) (enc-refs e) (enc-rcnt e) u (enc-reals e) (enc-maps e))))
           (r/Ok (cons (charge-ref e1 ref) ref))))))
 
-  ;; Purification of a non-Boolean ITE is constrained on both branches.
+  ;; Purification of a non-Boolean ITE is constrained on both branches (batched into ONE Enc + Cnf alloc!).
   (def- assert-ite ((p SmtProgram) (e Enc) (refs (&vec Ref)) (i i64) (xs (list i64))) -> Enc
     (let* ((c (as-prop refs (car xs))) (a (same p e refs i (at xs 1))) (b (same p (car a) refs i (at xs 2))))
-      (clause (clause (car b) (list (opposite c) (cdr a))) (list c (cdr b)))))
+      (clause2 (car b) (list (opposite c) (cdr a)) 2 (list c (cdr b)) 2)))
 
   ;; Real terms computed by linear arithmetic retain their exact affine representation.
   (def- encode-arithmetic ((e Enc) (refs (&vec Ref)) (n Node)) -> (r/Result (pair Enc Ref) str)
@@ -772,12 +1052,47 @@
       (ok-let ((f (arithmetic-chain refs tag (if unary xs (cdr xs)) start)))
         (let ((ref (Affine f))) (r/Ok (cons (charge-ref e ref) ref))))))
 
-  ;; Creates a reference appropriate to the checked AST sort without mutating refs.
-  (def- encode-node ((p SmtProgram) (e Enc) (refs (&vec Ref)) (n Node) (i i64)) -> (r/Result (pair Enc Ref) str)
+  ;; Marks all argument node IDs of a non-liftable parent in bad mask (or marks duplicate uses in seen1/bad).
+  (def- scan-ite-args ((xs (list i64)) (cand i64) (bad i64)) -> i64
+    (if (null xs) bad
+      (let ((b (fxshl 1 (car xs))))
+        (scan-ite-args (cdr xs) cand (if (not (fx= (fxand cand b) 0)) (fxor bad b) bad)))))
+
+  ;; Finds Real 'ite nodes (< 59) referenced ONLY once as one side of a binary 'eq (returns mask if >= 2, else 0).
+  (def- find-lifted-ites ((p SmtProgram) (i i64) (stop i64) (cand i64) (seen1 i64) (bad i64)) -> i64
+    (if (fx>= i stop)
+      (let ((lm (fxand cand (fxand seen1 (fxxor -1 bad)))))
+        (if (fx>= (i64-popcnt lm) 2) lm 0))
+      (let* ((n (node-at p i)) (tag (node-tag n)) (xs (node-args n))
+             (cand1 (if (and (eq tag 'ite) (equal (node-sort n) "Real")) (fxor cand (fxshl 1 i)) cand)))
+        (if (and (eq tag 'eq) (pairp xs) (pairp (cdr xs)) (null (cdr (cdr xs))))
+          (let* ((a (car xs)) (b (car (cdr xs))) (ba (fxshl 1 a)) (bb (fxshl 1 b))
+                 (ca (not (fx= (fxand cand1 ba) 0))) (cb (not (fx= (fxand cand1 bb) 0))))
+            (cond
+              ((and ca cb) (find-lifted-ites p (fx+ i 1) stop cand1 seen1 (fxor bad (fxor ba bb))))
+              (ca (find-lifted-ites p (fx+ i 1) stop cand1 (fxor seen1 ba) (if (not (fx= (fxand seen1 ba) 0)) (fxor bad ba) bad)))
+              (cb (find-lifted-ites p (fx+ i 1) stop cand1 (fxor seen1 bb) (if (not (fx= (fxand seen1 bb) 0)) (fxor bad bb) bad)))
+              (t (find-lifted-ites p (fx+ i 1) stop cand1 seen1 bad))))
+          (find-lifted-ites p (fx+ i 1) stop cand1 seen1 (scan-ite-args xs cand1 bad))))))
+
+  ;; Creates a reference appropriate to the checked AST sort (lifts single-use binary (= t (ite g a b)) directly!).
+  (def- encode-node ((p SmtProgram) (e Enc) (refs (&vec Ref)) (n Node) (i i64) (lmask i64)) -> (r/Result (pair Enc Ref) str)
     (let ((s (node-sort n)) (tag (node-tag n)))
       (cond
         ((equal s "Bool")
-         (let* ((got (if (eq tag 'app) (fresh e) (boolean-node p e refs tag (node-args n))))
+         (let* ((xs (node-args n))
+                (got (cond
+                       ((eq tag 'app) (fresh e))
+                       ((and (not (fx= lmask 0)) (eq tag 'eq) (pairp xs) (pairp (cdr xs)) (null (cdr (cdr xs))))
+                        (let* ((a (car xs)) (b (car (cdr xs)))
+                               (lb (and (fx< b 59) (not (fx= (fxand lmask (fxshl 1 b)) 0))))
+                               (la (and (not lb) (fx< a 59) (not (fx= (fxand lmask (fxshl 1 a)) 0)))))
+                          (if (or lb la)
+                            (let* ((tid (if lb a b)) (iid (if lb b a)) (ias (node-args (node-at p iid)))
+                                   (g1 (same p e refs tid (at ias 1))) (g2 (same p (car g1) refs tid (at ias 2))))
+                              (bool-ite (car g2) (as-prop refs (car ias)) (cdr g1) (cdr g2)))
+                            (boolean-node p e refs tag xs))))
+                       (t (boolean-node p e refs tag xs))))
                 (ref (Prop (cdr got))))
            (r/Ok (cons (charge-ref (car got) ref) ref))))
         ((eq tag 'number) (let ((ref (Affine (constant (node-num n))))) (r/Ok (cons (charge-ref e ref) ref))))
@@ -797,33 +1112,37 @@
   (def- ack-pairs ((p SmtProgram) (e Enc) (refs (&vec Ref)) (n Node) (i i64) (xs (list i64))) -> Enc
     (cond
       ((or (null xs) (fx> (len (cnf-err (enc-cnf e))) 0)) e)
-      ((>= (enc-pairs e) (smtlimits-max-clauses (enc-limits e))) (fail-enc e "SMT: interface pair limit"))
+      ((>= (encmaps-pairs (enc-maps e)) (smtlimits-max-clauses (enc-limits e))) (fail-enc e "SMT: interface pair limit"))
       (t (let* ((j (car xs)) (pr (interface-premises p e refs (node-args n) (node-args (node-at p j)) nil))
-                (same-out (same p (car pr) refs i j)) (x (clause (car same-out) (cons (cdr same-out) (cdr pr)))))
-           (ack-pairs p (make-enc (enc-limits x) (enc-cnf x) (enc-refs x) (enc-rcnt x) (enc-uf x) (enc-reals x)
-             (enc-equalities x) (enc-bounds-i x) (enc-bounds x) (enc-apps x) (fx+ 1 (enc-pairs x))) refs n i (cdr xs))))))
+                (same-out (same p (car pr) refs i j)) (x (clause (car same-out) (cons (cdr same-out) (cdr pr))))
+                (xm (enc-maps x))
+                (em2 (make-encmaps (encmaps-equalities xm) (encmaps-bounds-i xm) (encmaps-bounds xm)
+                       (encmaps-apps xm) (fx+ 1 (encmaps-pairs xm)))))
+           (ack-pairs p (make-enc (enc-limits x) (enc-cnf x) (enc-refs x) (enc-rcnt x) (enc-uf x) (enc-reals x) em2) refs n i (cdr xs))))))
 
   ;; Indexes only positive-arity interface applications; native EUF needs no pair enumeration.
   (def- interface-node ((p SmtProgram) (e Enc) (refs (&vec Ref)) (n Node) (i i64)) -> Enc
     (if (or (not (eq (node-tag n) 'app)) (null (node-args n))
           (and (native-sort? (node-sort n)) (native-inputs? (decl-inputs (decl-at p (node-decl n)))))) e
-      (let* ((d (node-decl n)) (seen (get (enc-apps e) d)) (x (ack-pairs p e refs n i seen)))
-        (make-enc (enc-limits x) (enc-cnf x) (enc-refs x) (enc-rcnt x) (enc-uf x) (enc-reals x)
-          (enc-equalities x) (enc-bounds-i x) (enc-bounds x) (put (enc-apps x) d (cons i seen)) (enc-pairs x)))))
+      (let* ((d (node-decl n)) (seen (get (encmaps-apps (enc-maps e)) d)) (x (ack-pairs p e refs n i seen)) (xm (enc-maps x))
+             (em2 (make-encmaps (encmaps-equalities xm) (encmaps-bounds-i xm) (encmaps-bounds xm)
+                    (put (encmaps-apps xm) d (cons i seen)) (encmaps-pairs xm))))
+        (make-enc (enc-limits x) (enc-cnf x) (enc-refs x) (enc-rcnt x) (enc-uf x) (enc-reals x) em2))))
 
   ;; Copies prior refs[0..cnt) into a fresh mutable vector when extending an earlier script check-sat prefix.
   (def- copy-refs ((src (vec Ref)) (i i64) (cnt i64) (dst (!vec Ref))) -> (!vec Ref)
     (if (fx>= i cnt) dst (copy-refs src (fx+ i 1) cnt (put dst i (at src i)))))
 
-  ;; Encodes nodes [i..stop) in place into flat (!vec Ref), freezing refs into Enc on completion.
-  (def- encode-loop ((p SmtProgram) (e Enc) (refs (!vec Ref)) (i i64) (stop i64)) -> (r/Result Enc str)
+  ;; Encodes nodes [i..stop) in place into flat (!vec Ref), skipping lifted single-use Real ITEs in lmask.
+  (def- encode-loop ((p SmtProgram) (e Enc) (refs (!vec Ref)) (i i64) (stop i64) (lmask i64)) -> (r/Result Enc str)
     (cond
       ((fx> (len (cnf-err (enc-cnf e))) 0) (r/Err (cnf-err (enc-cnf e))))
       ((fx= i stop)
-       (r/Ok (make-enc (enc-limits e) (enc-cnf e) refs (enc-rcnt e) (enc-uf e) (enc-reals e)
-               (enc-equalities e) (enc-bounds-i e) (enc-bounds e) (enc-apps e) (enc-pairs e))))
+       (r/Ok (make-enc (enc-limits e) (enc-cnf e) refs (enc-rcnt e) (enc-uf e) (enc-reals e) (enc-maps e))))
+      ((and (not (fx= lmask 0)) (fx< i 59) (not (fx= (fxand lmask (fxshl 1 i)) 0)))
+       (encode-loop p (charge-ref e (Prop 1)) refs (fx+ i 1) stop lmask))
       (t (let ((n (node-at p i)))
-           (match (encode-node p e refs n i)
+           (match (encode-node p e refs n i lmask)
              ((r/Err why) (r/Err why))
              ((r/Ok got)
               (let* (((refs1 (!vec Ref)) (put refs i (cdr got)))
@@ -831,25 +1150,25 @@
                            (assert-ite p (car got) refs1 i (node-args n))
                            (car got)))
                      (e2 (interface-node p e1 refs1 n i)))
-                (encode-loop p e2 refs1 (fx+ i 1) stop))))))))
+                (encode-loop p e2 refs1 (fx+ i 1) stop lmask))))))))
 
-  ;; Encodes through stop into a flat O(1) Ref vector (zero pvec allocations).
+  ;; Encodes through stop into a flat O(1) Ref vector; lifts single-use binary (= t (ite g a b)) on whole-program solves.
   (def- encode ((p SmtProgram) (e Enc) (start i64) (stop i64)) -> (r/Result Enc str)
     (cond
       ((fx> (len (cnf-err (enc-cnf e))) 0) (r/Err (cnf-err (enc-cnf e))))
       ((fx= start stop) (r/Ok e))
-      (t (let (((refs (!vec Ref))
+      (t (let ((lmask (if (and (fx= start 0) (fx= stop (smtprogram-nlen p)) (fx<= stop 59))
+                        (find-lifted-ites p 0 stop 0 0 0) 0))
+               ((refs (!vec Ref))
                 (if (fx= start 0)
                   (vec-make stop (Prop 1))
                   (copy-refs (enc-refs e) 0 start (vec-make stop (Prop 1))))))
-           (encode-loop p e refs start stop)))))
+           (encode-loop p e refs start stop lmask)))))
 
-  ;; Installs the reserved signed true/false literal before building any clauses.
+  ;; Installs the reserved signed true/false literal before building any clauses (defers Euf until needed!).
   (def- initial-encoding ((p SmtProgram)) -> (r/Result Enc str)
-    (let ((l (smtprogram-limits p)))
-      (ok-let ((u (eu/euf-new (smtlimits-max-nodes l))))
-        (let* ((e (make-enc l (make-cnf 0 nil 0 0 0 nil "") (vec) 0 u 0 (map) (map) (map) (map) 0)) (got (fresh e)))
-          (r/Ok (clause (car got) (list 1)))))))
+    (let ((l (smtprogram-limits p)) (em (make-encmaps (map) (map) (map) (map) 0)))
+      (r/Ok (make-enc l (make-cnf (pack-cm 1 1 1) 1 (list (list 1)) nil "") (vec) 0 nil 0 em))))
 
   ;; Tests the sort of a supplied interpretation and rejects noncanonical rationals and domain IDs.
   (def- value-sort? ((v SmtValue) (s str)) -> bool
@@ -928,6 +1247,7 @@
         (t (compute-real comp tag (cdr xs) (real (at comp (car xs))))))))
 
   ;; Evaluates every node in a bounded topological pass directly into a flat (!vec SmtValue) (zero pvec/copy).
+  ;; Nullary constants are uniquely hash-consed by decl ID so they skip congruence map allocation.
   (def- verify-nodes ((p SmtProgram) (v (vec SmtValue)) (i i64) (stop i64)
                       (comp (!vec SmtValue)) (fns (!map (pair i64 (list SmtValue)) SmtValue))) -> (r/Result (vec SmtValue) str)
     (if (fx= i stop) (r/Ok comp)
@@ -935,11 +1255,14 @@
         (if (eq (node-tag n) 'app)
           (let ((val (at v i)))
             (if (not (value-sort? val (node-sort n))) (r/Err "SMT: model value has wrong sort")
-              (let* ((k (cons (node-decl n) (values-at comp (node-args n) nil)))
-                     (old (get fns k)))
-                (if (and (not (null old)) (not (equal old val)))
-                  (r/Err "SMT: model violates function congruence")
-                  (verify-nodes p v (fx+ i 1) stop (put comp i val) (if (null old) (put fns k val) fns))))))
+              (let ((args (node-args n)))
+                (if (null args)
+                  (verify-nodes p v (fx+ i 1) stop (put comp i val) fns)
+                  (let* ((k (cons (node-decl n) (values-at comp args nil)))
+                         (old (get fns k)))
+                    (if (and (not (null old)) (not (equal old val)))
+                      (r/Err "SMT: model violates function congruence")
+                      (verify-nodes p v (fx+ i 1) stop (put comp i val) (if (null old) (put fns k val) fns))))))))
           (match (eval-node comp n)
             ((r/Err why) (r/Err why))
             ((r/Ok x) (verify-nodes p v (fx+ i 1) stop (put comp i x) fns)))))))
@@ -959,9 +1282,9 @@
     (if (null xs) out
       (match (car xs) ((Assert i) (assertions (cdr xs) (cons i out))) (_ (assertions (cdr xs) out)))))
 
-  ;; Public independent model check against every assertion in the program.
+  ;; Public independent model check against every assertion in the program inside a scoped bump arena.
   (def smt-verify-model ((p SmtProgram) (v (vec SmtValue))) -> bool
-    (match (certify p (assertions (smtprogram-commands p) nil) v (smtprogram-nlen p)) ((r/Ok a) t) (_ nil)))
+    (with-arena (match (certify p (assertions (smtprogram-commands p) nil) v (smtprogram-nlen p)) ((r/Ok a) t) (_ nil))))
 
   ;; Bounds-checks a public exact integer before narrowing it to an AST index.
   (def smt-model-value ((v (vec SmtValue)) (i int)) -> (r/Result SmtValue str)
@@ -1020,17 +1343,18 @@
 
   ;; Positive interface equality is shared through the Boolean encoding of its concrete meanings.
   (def- solve-theory ((e Enc) (atms (vec (? PreAtom))) (candidate (list i64)) (pivots int)) -> (r/Result TheoryRun str)
-    (ok-let ((l (lr/lra-new (enc-reals e) 16384))
-             (y (assign-theory atms candidate (make-premises (enc-uf e) l)))
-             (u (if (= (eu/euf-count (premises-uf y)) 0) (r/Ok (eu/EufModel (vec)))
-                  (eu/euf-check (premises-uf y)))))
-      (match u
-        ((eu/EufConflict core) (r/Ok (Blocked (block core nil) pivots)))
-        ((eu/EufModel us)
-         (ok-let ((a (lr/lra-check-budget (premises-la y) pivots)))
-           (match (car a)
-             ((lr/LraConflict core) (r/Ok (Blocked (block core nil) (cdr a))))
-             ((lr/LraModel vs) (r/Ok (TheoryOk us vs)))))))))
+    (let ((u0 (enc-uf e)))
+      (ok-let ((ub (if (null u0) (eu/euf-new 0) (r/Ok u0)))
+               (l (lr/lra-new (enc-reals e) 16384))
+               (y (assign-theory atms candidate (make-premises ub l)))
+               (u (if (null u0) (r/Ok (eu/EufModel (vec))) (eu/euf-check (premises-uf y)))))
+        (match u
+          ((eu/EufConflict core) (r/Ok (Blocked (block core nil) pivots)))
+          ((eu/EufModel us)
+           (ok-let ((a (lr/lra-check-budget (premises-la y) pivots)))
+             (match (car a)
+               ((lr/LraConflict core) (r/Ok (Blocked (block core nil) (cdr a))))
+               ((lr/LraModel vs) (r/Ok (TheoryOk us vs))))))))))
 
   ;; Packs SAT's signed result into a Boolean lookup vector.
   (def- sat-values ((xs (list i64)) (out !i32-vec)) -> !i32-vec
@@ -1115,21 +1439,532 @@
                          ((TheoryOk us ls) (certified-model p e xs m us ls))))))))
                (t (SmtUnknown (sat/satrun-reason run)))))))))
 
-  ;; For each check-sat, builds flat atom dispatch and flat CNF once, sharing budgets across refinement rounds.
+  ;; Zero-alloc 59-bit 1-UIP CDCL in !i32-vec (lo30/hi29 masks, 0 BigInt checks, bm-bcp-30 for <=30 vars).
+  ;; Tables: trail@32 tlim@96 level@160 reason@224 act@288 heap@352 hpos@416; clauses@480+4c; 414=all-sat 415=l0 476..479=tm0/fm0.
+  ;; Reads a 59-bit mask stored as two positive i32 words (lo30, hi29) at bm[p..p+1].
+  (defmacro bm-g59 (bm p) `(fxor (i32-vec-ref ,bm ,p) (fxshl (i32-vec-ref ,bm (fx+ ,p 1)) 30)))
+
+  ;; Writes a 59-bit mask v as two positive i32 words (lo30, hi29) at bm[p..p+1].
+  (defmacro bm-s59 (bm p v) `(let ((v# ,v)) (i32-vec-set (i32-vec-set ,bm ,p (fxand v# 1073741823)) (fx+ ,p 1) (fxshr v# 30))))
+
+  ;; Packs one DIMACS literal list into bm[26..27]=pos_mask, bm[28..29]=neg_mask (100% __pwf).
+  (def- bm-pack-lits ((bm !i32-vec) (ls (list i64)) (pm i64) (nm i64)) -> !i32-vec
+    (if (null ls) (bm-s59 (bm-s59 bm 26 pm) 28 nm)
+      (let ((lit (car ls)))
+        (if (fx> lit 0)
+          (bm-pack-lits bm (cdr ls) (fxor pm (fxshl 1 (fx- lit 1))) nm)
+          (bm-pack-lits bm (cdr ls) pm (fxor nm (fxshl 1 (fx- (fx- 0 lit) 1))))))))
+
+  ;; Appends one clause into bm at norig in place (skips tautologies, trims cached level-0 lits when active).
+  (def- bm-add-clause ((bm !i32-vec) (ls (list i64))) -> !i32-vec
+    (let* (((b1 !i32-vec) (bm-pack-lits bm ls 0 0))
+           (pm0 (bm-g59 b1 26)) (nm0 (bm-g59 b1 28)) (hl0 (i32-vec-ref b1 415)))
+      (cond
+        ((not (fx= (fxand pm0 nm0) 0)) b1)
+        ((and (fx= pm0 0) (fx= nm0 0)) (i32-vec-set b1 17 1))
+        ((fx= hl0 1)
+         (let ((tm0 (bm-g59 b1 476)) (fm0 (bm-g59 b1 478)))
+           (if (not (fx= (fxor (fxand pm0 tm0) (fxand nm0 fm0)) 0)) b1
+             (let ((pm (fx- pm0 (fxand pm0 fm0))) (nm (fx- nm0 (fxand nm0 tm0))))
+               (if (and (fx= pm 0) (fx= nm 0)) (i32-vec-set b1 17 1)
+                 (let* ((nc (i32-vec-ref b1 1)) (off (fx+ 480 (fxshl nc 2)))
+                        (occ (fxor (bm-g59 b1 3) (fxor pm nm))))
+                   (bm-s59 (i32-vec-set (bm-s59 (bm-s59 b1 off pm) (fx+ off 2) nm) 1 (fx+ nc 1)) 3 occ)))))))
+        (t (let* ((nc (i32-vec-ref b1 1)) (off (fx+ 480 (fxshl nc 2)))
+                  (occ (fxor (bm-g59 b1 3) (fxor pm0 nm0))))
+             (bm-s59 (i32-vec-set (bm-s59 (bm-s59 b1 off pm0) (fx+ off 2) nm0) 1 (fx+ nc 1)) 3 occ))))))
+
+  ;; Loads all initial CNF clauses into bm (reverse order so descending scan matches cnf-clauses order).
+  (def- bm-load-clauses ((bm !i32-vec) (cs (list (list i64)))) -> !i32-vec
+    (if (null cs) bm (bm-load-clauses (bm-add-clause bm (car cs)) (cdr cs))))
+
+  ;; Sifts variable v with activity av up from heap index i (bm param 0 -> 100% __pwf!).
+  (def- bm-heap-up ((bm !i32-vec) (i i64) (v i64) (av i64)) -> !i32-vec
+    (if (fx= i 0) (i32-vec-set (i32-vec-set bm 352 v) (fx+ 416 v) 0)
+      (let* ((p (fxshr (fx- i 1) 1)) (pv (i32-vec-ref bm (fx+ 352 p))))
+        (if (fx> av (i32-vec-ref bm (fx+ 288 pv)))
+          (bm-heap-up (i32-vec-set (i32-vec-set bm (fx+ 352 i) pv) (fx+ 416 pv) i) p v av)
+          (i32-vec-set (i32-vec-set bm (fx+ 352 i) v) (fx+ 416 v) i)))))
+
+  ;; Sifts variable v with activity av down from heap index i within size sz (strict > matches sat_cdcl_kernel; __pwf!).
+  (def- bm-heap-down ((bm !i32-vec) (i i64) (sz i64) (v i64) (av i64)) -> !i32-vec
+    (let ((l (fx+ (fxshl i 1) 1)))
+      (if (fx>= l sz) (i32-vec-set (i32-vec-set bm (fx+ 352 i) v) (fx+ 416 v) i)
+        (let* ((r (fx+ l 1)) (lv (i32-vec-ref bm (fx+ 352 l))) (la (i32-vec-ref bm (fx+ 288 lv)))
+               (best (if (and (fx< r sz) (fx> (i32-vec-ref bm (fx+ 288 (i32-vec-ref bm (fx+ 352 r)))) la)) r l))
+               (bv (i32-vec-ref bm (fx+ 352 best))) (ba (i32-vec-ref bm (fx+ 288 bv))))
+          (if (fx> ba av)
+            (bm-heap-down (i32-vec-set (i32-vec-set bm (fx+ 352 i) bv) (fx+ 416 bv) i) best sz v av)
+            (i32-vec-set (i32-vec-set bm (fx+ 352 i) v) (fx+ 416 v) i))))))
+
+  ;; Seeds heap with occurring variables (boosts non-theory Bool vars in pri to 8192 when pflag!=0; 100% __pwf!).
+  (def- bm-seed-heap-pri ((bm !i32-vec) (rem i64) (sz i64) (pri i64)) -> !i32-vec
+    (if (fx= rem 0) (i32-vec-set bm 16 sz)
+      (let* ((v (fx+ (i64-ctz rem) 1)) (b (fxshl 1 (fx- v 1)))
+             (av (if (not (fx= (fxand pri b) 0)) 8192 0))
+             ((b1 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set bm (fx+ 352 sz) v) (fx+ 416 v) sz) (fx+ 288 v) av))
+             ((b2 !i32-vec) (if (and (fx> av 0) (fx> sz 0)) (bm-heap-up b1 sz v av) b1)))
+        (bm-seed-heap-pri b2 (fxand rem (fx- rem 1)) (fx+ sz 1) pri))))
+
+  ;; Pops the most active unassigned variable from the heap into bm[18] (0 when all assigned; 100% __pwf!).
+  (def- bm-pick ((bm !i32-vec) (assigned i64)) -> !i32-vec
+    (let ((sz (i32-vec-ref bm 16)))
+      (if (fx= sz 0) (i32-vec-set bm 18 0)
+        (let* ((v (i32-vec-ref bm 352)) (sz1 (fx- sz 1))
+               ((b1 !i32-vec) (i32-vec-set (i32-vec-set bm 16 sz1) (fx+ 416 v) -1))
+               ((b2 !i32-vec)
+                (if (fx= sz1 0) b1
+                  (let* ((last (i32-vec-ref b1 (fx+ 352 sz1))) (la (i32-vec-ref b1 (fx+ 288 last))))
+                    (bm-heap-down b1 0 sz1 last la)))))
+          (if (fx= (fxand assigned (fxshl 1 (fx- v 1))) 0)
+            (i32-vec-set b2 18 v)
+            (bm-pick b2 assigned))))))
+
+  ;; Ultra-fast <=30-var CDCL BCP in !i32-vec (ONLY 2 i32 loads/clause, ZERO BigInt checks, fused all-sat in bm[414]!).
+  (def- bm-bcp-30 ((bm !i32-vec) (ncls i64) (i i64) (tm i64) (fm i64) (chg i64)) -> !i32-vec
+    (if (fx< i 0)
+      (if (fx= (fxand chg 1) 0)
+        (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set bm 0 0) 5 tm) 7 fm) 414 (if (fx= chg 0) 1 0))
+        (bm-bcp-30 bm ncls (fx- ncls 1) tm fm 0))
+      (let* ((off (fx+ 480 (fxshl i 2))) (cp (i32-vec-ref bm off)) (cn (i32-vec-ref bm (fx+ off 2))))
+        (if (not (fx= (fxor (fxand cp tm) (fxand cn fm)) 0))
+          (bm-bcp-30 bm ncls (fx- i 1) tm fm chg)
+          (let* ((rp (fx- cp (fxand cp fm))) (rn (fx- cn (fxand cn tm))) (rem (fxor rp rn)))
+            (cond
+              ((fx= rem 0) (i32-vec-set (i32-vec-set (i32-vec-set bm 0 (fx- -1 i)) 5 tm) 7 fm))
+              ((fx= (fxand rem (fx- rem 1)) 0)
+               (let* ((v (fx+ (i64-ctz rem) 1)) (ts (i32-vec-ref bm 10)) (dl (i32-vec-ref bm 11))
+                      ((b1 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set bm (fx+ 32 ts) v)
+                                                                 (fx+ 160 v) dl) (fx+ 224 v) i) 10 (fx+ ts 1))))
+                 (if (not (fx= rp 0))
+                   (bm-bcp-30 b1 ncls (fx- i 1) (fxor tm rp) fm 1)
+                   (bm-bcp-30 b1 ncls (fx- i 1) tm (fxor fm rn) 1))))
+              (t (let ((nchg (if (fx< i (i32-vec-ref bm 1)) (fxor chg 2) chg)))
+                   (bm-bcp-30 bm ncls (fx- i 1) tm fm nchg)))))))))
+
+  ;; Fixed-point 59-bit CDCL BCP in !i32-vec (fused all-sat detection in bm[414], 100% __pwf, zero BigInt checks!).
+  (def- bm-bcp-cdcl ((bm !i32-vec) (ncls i64) (i i64) (tm i64) (fm i64) (chg i64)) -> !i32-vec
+    (if (fx< i 0)
+      (if (fx= (fxand chg 1) 0)
+        (bm-s59 (bm-s59 (i32-vec-set (i32-vec-set bm 0 0) 414 (if (fx= chg 0) 1 0)) 5 tm) 7 fm)
+        (bm-bcp-cdcl bm ncls (fx- ncls 1) tm fm 0))
+      (let* ((off (fx+ 480 (fxshl i 2))) (cp (bm-g59 bm off)) (cn (bm-g59 bm (fx+ off 2))))
+        (if (not (fx= (fxor (fxand cp tm) (fxand cn fm)) 0))
+          (bm-bcp-cdcl bm ncls (fx- i 1) tm fm chg)
+          (let* ((rp (fx- cp (fxand cp fm))) (rn (fx- cn (fxand cn tm))) (rem (fxor rp rn)))
+            (cond
+              ((fx= rem 0) (bm-s59 (bm-s59 (i32-vec-set bm 0 (fx- -1 i)) 5 tm) 7 fm))
+              ((fx= (fxand rem (fx- rem 1)) 0)
+               (let* ((v (fx+ (i64-ctz rem) 1)) (ts (i32-vec-ref bm 10)) (dl (i32-vec-ref bm 11))
+                      ((b1 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set bm (fx+ 32 ts) v)
+                                                                 (fx+ 160 v) dl) (fx+ 224 v) i) 10 (fx+ ts 1))))
+                 (if (not (fx= rp 0))
+                   (bm-bcp-cdcl b1 ncls (fx- i 1) (fxor tm rp) fm 1)
+                   (bm-bcp-cdcl b1 ncls (fx- i 1) tm (fxor fm rn) 1))))
+              (t (let ((nchg (if (fx< i (i32-vec-ref bm 1)) (fxor chg 2) chg)))
+                   (bm-bcp-cdcl bm ncls (fx- i 1) tm fm nchg)))))))))
+
+  ;; Visits every variable bit in mask during 1-UIP conflict resolution (100% __pwf!).
+  (def- bm-visit-mask ((bm !i32-vec) (mask i64) (dl i64) (tm i64) (inc i64)) -> !i32-vec
+    (if (fx= mask 0) bm
+      (let* ((b (fxand mask (fx- 0 mask))) (v (fx+ (i64-ctz b) 1)) (rest (fx- mask b))
+             (seen (bm-g59 bm 20)) (lv (i32-vec-ref bm (fx+ 160 v))))
+        (if (or (fx= lv 0) (not (fx= (fxand seen b) 0)))
+          (bm-visit-mask bm rest dl tm inc)
+          (let* ((av (fx+ (i32-vec-ref bm (fx+ 288 v)) inc)) (hi (i32-vec-ref bm (fx+ 416 v)))
+                 ((b1 !i32-vec) (i32-vec-set (bm-s59 bm 20 (fxor seen b)) (fx+ 288 v) av))
+                 ((b2 !i32-vec) (if (fx> hi 0) (bm-heap-up b1 hi v av) b1))
+                 ((b3 !i32-vec)
+                  (cond ((fx= lv dl) (let ((p1 (fx+ (i32-vec-ref b2 19) 1))) (i32-vec-set b2 19 p1)))
+                    ((not (fx= (fxand tm b) 0)) (let ((ln1 (fxor (bm-g59 b2 24) b))) (bm-s59 b2 24 ln1)))
+                    (t (let ((lp1 (fxor (bm-g59 b2 22) b))) (bm-s59 b2 22 lp1))))))
+            (bm-visit-mask b3 rest dl tm inc))))))
+
+  ;; Walks trail backwards resolving seen current-level literals until the single first UIP remains (stores uip var in bm[18]).
+  (def- bm-uip-walk ((bm !i32-vec) (idx i64) (dl i64) (tm i64) (inc i64)) -> !i32-vec
+    (let* ((v (i32-vec-ref bm (fx+ 32 idx))) (b (fxshl 1 (fx- v 1))) (seen (bm-g59 bm 20)))
+      (if (fx= (fxand seen b) 0)
+        (bm-uip-walk bm (fx- idx 1) dl tm inc)
+        (let ((path (fx- (i32-vec-ref bm 19) 1)))
+          (if (fx= path 0)
+            (i32-vec-set bm 18 v)
+            (let* ((r (i32-vec-ref bm (fx+ 224 v))) (roff (fx+ 480 (fxshl r 2)))
+                   (cv (fx- (fxor (bm-g59 bm roff) (bm-g59 bm (fx+ roff 2))) b))
+                   ((b1 !i32-vec) (bm-visit-mask (i32-vec-set bm 19 path) cv dl tm inc)))
+              (bm-uip-walk b1 (fx- idx 1) dl tm inc)))))))
+
+  ;; Finds maximum decision level among all variable bits in mask (0 when mask is 0).
+  (def- bm-max-level ((bm &i32-vec) (mask i64) (best i64)) -> i64
+    (if (fx= mask 0) best
+      (let* ((b (fxand mask (fx- 0 mask))) (v (fx+ (i64-ctz b) 1)) (lv (i32-vec-ref bm (fx+ 160 v))))
+        (bm-max-level bm (fx- mask b) (if (fx> lv best) lv best)))))
+
+  ;; Unassigns trail[idx .. stop) on backjump, saving phases into lp and reinserting popped vars into heap (100% __pwf!).
+  (def- bm-unassign ((bm !i32-vec) (idx i64) (stop i64) (tm i64) (fm i64) (lp i64)) -> !i32-vec
+    (if (fx< idx stop) (bm-s59 (bm-s59 (bm-s59 bm 5 tm) 7 fm) 14 lp)
+      (let* ((v (i32-vec-ref bm (fx+ 32 idx))) (b (fxshl 1 (fx- v 1)))
+             (was-t (not (fx= (fxand tm b) 0)))
+             (tm1 (if was-t (fx- tm b) tm)) (fm1 (if was-t fm (fx- fm b)))
+             (lp1 (if was-t (fx- lp (fxand lp b)) (fxor lp b)))
+             (hi (i32-vec-ref bm (fx+ 416 v)))
+             ((b1 !i32-vec)
+              (if (fx< hi 0)
+                (let ((sz (i32-vec-ref bm 16)) (av (i32-vec-ref bm (fx+ 288 v))))
+                  (bm-heap-up (i32-vec-set bm 16 (fx+ sz 1)) sz v av))
+                bm)))
+        (bm-unassign b1 (fx- idx 1) stop tm1 fm1 lp1))))
+
+  ;; Rescales all variable activities right by 14 bits when EVSIDS increment reaches 2^26 (100% __pwf!).
+  (def- bm-rescale-act ((bm !i32-vec) (rem i64)) -> !i32-vec
+    (if (fx= rem 0) bm
+      (let* ((v (fx+ (i64-ctz rem) 1)) (nv (fxshr (i32-vec-ref bm (fx+ 288 v)) 14)))
+        (bm-rescale-act (i32-vec-set bm (fx+ 288 v) nv) (fxand rem (fx- rem 1))))))
+
+  ;; Executes 1-UIP conflict analysis, backjump, learnt clause install, and asserting enqueue (100% __pwf!).
+  (def- bm-analyze ((bm !i32-vec) (cidx i64) (dl i64)) -> !i32-vec
+    (let* ((off (fx+ 480 (fxshl cidx 2))) (cv (fxor (bm-g59 bm off) (bm-g59 bm (fx+ off 2))))
+           (tm (bm-g59 bm 5)) (inc (i32-vec-ref bm 13)) (ts (i32-vec-ref bm 10))
+           ((b1 !i32-vec) (bm-s59 (bm-s59 (bm-s59 (i32-vec-set bm 19 0) 20 0) 22 0) 24 0))
+           ((b2 !i32-vec) (bm-visit-mask b1 cv dl tm inc))
+           ((b3 !i32-vec) (bm-uip-walk b2 (fx- ts 1) dl tm inc))
+           (uip (i32-vec-ref b3 18)) (ub (fxshl 1 (fx- uip 1))) (uip-was-t (not (fx= (fxand tm ub) 0)))
+           (lp0 (bm-g59 b3 22)) (ln0 (bm-g59 b3 24))
+           (bj (bm-max-level b3 (fxor lp0 ln0) 0))
+           (lpos (if uip-was-t lp0 (fxor lp0 ub))) (lneg (if uip-was-t (fxor ln0 ub) ln0))
+           (tstop (i32-vec-ref b3 (fx+ 96 bj)))
+           (fm0 (bm-g59 b3 7)) (lp-mask (bm-g59 b3 14))
+           ((b4 !i32-vec) (bm-unassign b3 (fx- ts 1) tstop tm fm0 lp-mask))
+           (inc1 (fx+ inc (fx/ inc 19))) (occ (bm-g59 b4 3))
+           ((b5 !i32-vec) (if (fx>= inc1 67108864) (i32-vec-set (bm-rescale-act b4 occ) 13 (fxshr inc1 14))
+                            (i32-vec-set b4 13 inc1)))
+           (nc (i32-vec-ref b5 2)) (coff (fx+ 480 (fxshl nc 2)))
+           (tm2 (bm-g59 b5 5)) (fm2 (bm-g59 b5 7))
+           (ntm (if uip-was-t tm2 (fxor tm2 ub))) (nfm (if uip-was-t (fxor fm2 ub) fm2))
+           ((b6 !i32-vec) (i32-vec-set (bm-s59 (bm-s59 b5 coff lpos) (fx+ coff 2) lneg) 2 (fx+ nc 1))))
+      (bm-s59 (bm-s59 (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set b6 (fx+ 32 tstop) uip)
+                                                               (fx+ 160 uip) bj) (fx+ 224 uip) (if (fx= bj 0) -1 nc))
+                                     10 (fx+ tstop 1)) 11 bj) 5 ntm) 7 nfm)))
+
+  ;; Adds one 2-literal bitmask clause (p1/n1) directly into bm without list allocation (checks cap).
+  (def- bm-add-bin ((bm !i32-vec) (pm i64) (nm i64)) -> !i32-vec
+    (let ((nc (i32-vec-ref bm 1)) (cap (i32-vec-ref bm 12)))
+      (if (or (fx>= nc cap) (not (fx= (fxand pm nm) 0))) bm
+        (let ((off (fx+ 480 (fxshl nc 2))) (occ (fxor (bm-g59 bm 3) (fxor pm nm))))
+          (bm-s59 (i32-vec-set (bm-s59 (bm-s59 bm off pm) (fx+ off 2) nm) 1 (fx+ nc 1)) 3 occ)))))
+
+  ;; Compares two 1- or 2-term atoms in atab for parallel/opposite coefficients: returns 1 (same), -1 (opp), 0 (other).
+  (def- atab-parallel ((atab i32-vec) (li i64) (ti i64) (tj i64)) -> i64
+    (cond
+      ((fx= li 1)
+       (if (not (fx= (i32-vec-ref atab ti) (i32-vec-ref atab tj))) 0
+         (let ((ci (i32-vec-ref atab (fx+ ti 1))) (cj (i32-vec-ref atab (fx+ tj 1))))
+           (cond ((fx= ci cj) 1) ((fx= (fx+ ci cj) 0) -1) (t 0)))))
+      ((fx= li 2)
+       (if (or (not (fx= (i32-vec-ref atab ti) (i32-vec-ref atab tj)))
+             (not (fx= (i32-vec-ref atab (fx+ ti 2)) (i32-vec-ref atab (fx+ tj 2))))) 0
+         (let ((c0i (i32-vec-ref atab (fx+ ti 1))) (c0j (i32-vec-ref atab (fx+ tj 1)))
+               (c1i (i32-vec-ref atab (fx+ ti 3))) (c1j (i32-vec-ref atab (fx+ tj 3))))
+           (cond
+             ((and (fx= c0i c0j) (fx= c1i c1j)) 1)
+             ((and (fx= (fx+ c0i c0j) 0) (fx= (fx+ c1i c1j) 0)) -1)
+             (t 0)))))
+      (t 0)))
+
+  ;; Emits sound 2-literal linear-arithmetic tautology lemmas for parallel/opposite 1- and 2-term bounds in atab.
+  (def- bm-atab-inner ((bm !i32-vec) (atab i32-vec) (bi i64) (j i64) (k i64)) -> !i32-vec
+    (if (fx>= j k) bm
+      (let* ((bj (fx+ 4 (fxshl j 2))) (li (i32-vec-ref atab (fx+ bi 3))))
+        (if (or (fx> li 2) (not (fx= li (i32-vec-ref atab (fx+ bj 3)))))
+          (bm-atab-inner bm atab bi (fx+ j 1) k)
+          (let ((rel (atab-parallel atab li (i32-vec-ref atab (fx+ bi 2)) (i32-vec-ref atab (fx+ bj 2)))))
+            (if (fx= rel 0) (bm-atab-inner bm atab bi (fx+ j 1) k)
+              (let* ((bvi (fxshl 1 (fx- (i32-vec-ref atab bi) 1))) (bvj (fxshl 1 (fx- (i32-vec-ref atab bj) 1)))
+                     (ri (i32-vec-ref atab (fx+ bi 1))) (rj (i32-vec-ref atab (fx+ bj 1)))
+                     ((b1 !i32-vec)
+                      (cond
+                        ((fx= rel 1)
+                         (cond ((fx< ri rj) (bm-add-bin bm bvj bvi)) ((fx< rj ri) (bm-add-bin bm bvi bvj))
+                           (t (bm-add-bin (bm-add-bin bm bvj bvi) bvi bvj))))
+                        ((fx< (fx+ ri rj) 0) (bm-add-bin bm 0 (fxor bvi bvj)))
+                        (t (bm-add-bin bm (fxor bvi bvj) 0)))))
+                (bm-atab-inner b1 atab bi (fx+ j 1) k))))))))
+
+  ;; Scans all pairs of precompiled atab atoms to seed eager parallel-bound theory lemmas directly into bm (zero list alloc).
+  (def- bm-add-atab-lemmas ((bm !i32-vec) (atab i32-vec) (i i64) (k i64)) -> !i32-vec
+    (if (fx>= i k) bm (bm-add-atab-lemmas (bm-atab-inner bm atab (fx+ 4 (fxshl i 2)) (fx+ i 1) k) atab (fx+ i 1) k)))
+
+  ;; Main CDCL search loop inside bm (!i32-vec): dispatches bm-bcp-30 when hi29==0, fused all-sat stop in bm[414].
+  (def- bm-cdcl-loop ((bm !i32-vec)) -> !i32-vec
+    (let* ((nc (i32-vec-ref bm 2)) (tm (bm-g59 bm 5)) (fm (bm-g59 bm 7))
+           (is30 (and (fx= (i32-vec-ref bm 4) 0) (fx= (i32-vec-ref bm 6) 0) (fx= (i32-vec-ref bm 8) 0)))
+           ((b1 !i32-vec)
+            (if is30 (bm-bcp-30 bm nc (fx- nc 1) tm fm 0) (bm-bcp-cdcl bm nc (fx- nc 1) tm fm 0)))
+           (st (i32-vec-ref b1 0)) (pflag (fxshr (i32-vec-ref b1 31) 29)))
+      (if (fx< st 0)
+        (let ((dl (i32-vec-ref b1 11)) (confs (fx+ (i32-vec-ref b1 9) 1)))
+          (cond
+            ((fx= dl 0) (i32-vec-set b1 0 20))
+            ((or (and (fx= pflag 0) (fx> confs 0)) (fx> confs 64) (fx>= (i32-vec-ref b1 2) (i32-vec-ref b1 12)))
+             (i32-vec-set b1 0 30))
+            (t (bm-cdcl-loop (bm-analyze (i32-vec-set b1 9 confs) (fx- -1 st) dl)))))
+        (let* ((tm1 (bm-g59 b1 5)) (fm1 (bm-g59 b1 7)) (asgn (fxor tm1 fm1)))
+          (if (and (not (fx= pflag 0)) (fx= (i32-vec-ref b1 414) 1))
+            (i32-vec-set b1 0 10)
+            (let* (((b2 !i32-vec) (bm-pick b1 asgn)) (v (i32-vec-ref b2 18)))
+              (if (fx= v 0) (i32-vec-set b2 0 10)
+                (let* ((b (fxshl 1 (fx- v 1))) (ph-f (not (fx= (fxand (bm-g59 b2 14) b) 0)))
+                       (dl (i32-vec-ref b2 11)) (ts (i32-vec-ref b2 10))
+                       (ntm (if ph-f tm1 (fxor tm1 b))) (nfm (if ph-f (fxor fm1 b) fm1))
+                       ((b3 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set b2 (fx+ 96 dl) ts)
+                                                                  (fx+ 32 ts) v) (fx+ 160 v) (fx+ dl 1)) (fx+ 224 v) -1)))
+                  (bm-cdcl-loop (bm-s59 (bm-s59 (i32-vec-set (i32-vec-set b3 10 (fx+ ts 1)) 11 (fx+ dl 1)) 5 ntm) 7 nfm))))))))))
+
+  ;; Compacts bm clauses in place using level-0 fixed point (tm0, fm0): drops satisfied clauses, trims falsified lits.
+  (def- bm-compact-loop ((bm !i32-vec) (i i64) (n i64) (w i64) (tm0 i64) (fm0 i64)) -> !i32-vec
+    (if (fx>= i n) (i32-vec-set bm 1 w)
+      (let* ((off (fx+ 480 (fxshl i 2))) (cp (bm-g59 bm off)) (cn (bm-g59 bm (fx+ off 2))))
+        (if (not (fx= (fxor (fxand cp tm0) (fxand cn fm0)) 0))
+          (bm-compact-loop bm (fx+ i 1) n w tm0 fm0)
+          (let* ((np (fx- cp (fxand cp fm0))) (nn (fx- cn (fxand cn tm0))) (woff (fx+ 480 (fxshl w 2))))
+            (if (and (fx= np 0) (fx= nn 0))
+              (i32-vec-set bm 17 1)
+              (bm-compact-loop (bm-s59 (bm-s59 bm woff np) (fx+ woff 2) nn) (fx+ i 1) n (fx+ w 1) tm0 fm0)))))))
+
+  ;; Computes permanent level-0 fixed point (tm0, fm0) into bm[476..479] and compacts clauses (fast-paths <=30 vars!).
+  (def- bm-init-l0 ((bm !i32-vec)) -> !i32-vec
+    (if (not (fx= (i32-vec-ref bm 17) 0)) bm
+      (let* ((nc (i32-vec-ref bm 1)) (is30 (fx= (i32-vec-ref bm 4) 0))
+             ((b0 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set bm 2 nc) 10 0) 11 0))
+             ((b1 !i32-vec) (if is30 (bm-bcp-30 b0 nc (fx- nc 1) 0 0 0) (bm-bcp-cdcl b0 nc (fx- nc 1) 0 0 0))))
+        (if (fx< (i32-vec-ref b1 0) 0) (i32-vec-set b1 17 1)
+          (let* ((tm0 (bm-g59 b1 5)) (fm0 (bm-g59 b1 7)) (asgn0 (fxor tm0 fm0))
+                 (occ (bm-g59 b1 3)) (rem-occ (fx- occ (fxand occ asgn0))))
+            (bm-compact-loop (bm-s59 (bm-s59 (bm-s59 (i32-vec-set b1 415 1) 3 rem-occ) 476 tm0) 478 fm0)
+              0 nc 0 tm0 fm0))))))
+
+  ;; Solves current bitmask clause table from scratch in-place in !i32-vec (resuming from cached level-0 tm0/fm0 when active!).
+  (def- bm-solve ((bm !i32-vec)) -> !i32-vec
+    (if (not (fx= (i32-vec-ref bm 17) 0)) (i32-vec-set bm 0 20)
+      (let* ((norig (i32-vec-ref bm 1)) (occ (bm-g59 bm 3))
+             (w31 (i32-vec-ref bm 31)) (pflag (fxshr w31 29)) (has-l0 (i32-vec-ref bm 415))
+             (tm0 (if (fx= has-l0 1) (bm-g59 bm 476) 0)) (fm0 (if (fx= has-l0 1) (bm-g59 bm 478) 0))
+             (tmask (fxor (i32-vec-ref bm 30) (fxshl (fxand w31 536870911) 30)))
+             ((b1 !i32-vec) (bm-s59 (bm-s59 (i32-vec-set (i32-vec-set (i32-vec-set bm 2 norig) 9 0) 10 0) 5 tm0) 7 fm0))
+             ((b2 !i32-vec) (bm-s59 (i32-vec-set (i32-vec-set b1 11 0) 13 4096) 14 occ))
+             ((b3 !i32-vec) (bm-seed-heap-pri b2 occ 0 (if (fx= pflag 0) 0 (fx- occ (fxand occ tmask))))))
+        (bm-cdcl-loop b3))))
+
+  ;; Precompiles cnf-atoms into ascending-variable-ID (v . PreAtom) list once per query.
+  (def- build-atom-list ((xs (list (pair i64 Theory))) (out (list (pair i64 PreAtom)))) -> (list (pair i64 PreAtom))
+    (if (null xs) out
+      (let* ((ent (car xs)) (v (car ent))
+             (pa (match (cdr ent)
+                   ((Equality a b) (PreEq a b))
+                   ((Upper f) (PreUpper (linear-terms f) (q/rat-neg (linear-offset f))
+                                (negate-coeffs (linear-terms f) nil) (linear-offset f))))))
+        (build-atom-list (cdr xs) (cons (cons v pa) out)))))
+
+  ;; Posts assigned theory premises directly from 59-bit SAT masks (tm, am; am=-1 asserts all) without Premises allocations.
+  (def- assign-theory-bm ((patoms (list (pair i64 PreAtom))) (tm i64) (am i64) (uf eu/Euf) (la lr/Lra)) -> (r/Result Premises str)
+    (if (null patoms) (r/Ok (make-premises uf la))
+      (let* ((ent (car patoms)) (v (car ent)) (bit (fxshl 1 (fx- v 1))))
+        (if (and (fx>= am 0) (fx= (fxand am bit) 0))
+          (assign-theory-bm (cdr patoms) tm am uf la)
+          (let* ((pa (cdr ent)) (pos? (not (fx= (fxand tm bit) 0))) (lit (if pos? v (fx- 0 v))))
+            (match pa
+              ((PreEq a b)
+               (ok-let ((u (if pos? (eu/euf-post-eq uf a b lit) (eu/euf-post-neq uf a b lit))))
+                 (assign-theory-bm (cdr patoms) tm am u la)))
+              ((PreUpper pt pr nt nr)
+               (ok-let ((l (if pos? (lr/lra-add-bound la pt pr nil lit) (lr/lra-add-bound la nt nr t lit))))
+                 (assign-theory-bm (cdr patoms) tm am uf l)))))))))
+
+  ;; Checks EUF and LRA directly from bitmask SAT assignment (tm, am) (skips unused theory engines completely).
+  (def- solve-theory-bm ((e Enc) (patoms (list (pair i64 PreAtom))) (tm i64) (am i64) (pivots int)) -> (r/Result TheoryRun str)
+    (let ((u0 (enc-uf e)))
+      (ok-let ((ubase (if (null u0) (eu/euf-new 0) (r/Ok u0)))
+               (l (lr/lra-new (enc-reals e) 16384))
+               (y (assign-theory-bm patoms tm am ubase l))
+               (u (if (null u0) (r/Ok (eu/EufModel (vec))) (eu/euf-check (premises-uf y)))))
+        (match u
+          ((eu/EufConflict core) (r/Ok (Blocked (block core nil) pivots)))
+          ((eu/EufModel us)
+           (if (fx= (enc-reals e) 0)
+             (r/Ok (TheoryOk us (vec)))
+             (ok-let ((a (lr/lra-check-budget (premises-la y) pivots)))
+               (match (car a)
+                 ((lr/LraConflict core) (r/Ok (Blocked (block core nil) (cdr a))))
+                 ((lr/LraModel vs) (r/Ok (TheoryOk us vs)))))))))))
+
+  ;; Decodes one application directly from 60-bit SAT truth mask tm without allocating a sat-values vector.
+  (def- app-value-bm ((ref Ref) (tm i64) (us (vec int)) (ls (vec q/Rat))) -> SmtValue
+    (match ref
+      ((Prop v)
+       (BoolValue
+         (if (fx> v 0)
+           (not (fx= (fxand tm (fxshl 1 (fx- v 1))) 0))
+           (fx= (fxand tm (fxshl 1 (fx- (fx- 0 v) 1))) 0))))
+      ((Ground i) (DomainValue (at us (ix i))))
+      ((Affine f) (RealValue (at ls (ix (lr/coeff-var (car (linear-terms f)))))))))
+
+  ;; Builds candidate model values directly from 60-bit SAT truth mask tm.
+  (def- candidate-values-bm ((p SmtProgram) (refs (vec Ref)) (tm i64) (us (vec int)) (ls (vec q/Rat))
+                             (i i64) (out (!vec SmtValue))) -> (!vec SmtValue)
+    (if (fx= i (len out)) out
+      (candidate-values-bm p refs tm us ls (fx+ i 1)
+        (if (eq (node-tag (node-at p i)) 'app) (put out i (app-value-bm (at refs i) tm us ls)) out))))
+
+  ;; Certifies a model directly from bitmask SAT assignment tm with zero sat-values allocation.
+  (def- certified-model-bm ((p SmtProgram) (e Enc) (xs (list i64)) (tm i64) (us (vec int)) (ls (vec q/Rat))) -> SmtResult
+    (let* ((refs (enc-refs e)) (n (enc-rcnt e))
+           (v (candidate-values-bm p refs tm us ls 0 (vec-make n (BoolValue nil)))))
+      (match (certify p xs v n)
+        ((r/Err why) (SmtUnknown why))
+        ((r/Ok comp) (SmtSat comp)))))
+
+  ;; Seamless fallback from bitmask DPLL(T) to flat CDCL SAT (with full DRUP proof check) on large/hard queries.
+  (def- refine-fallback ((p SmtProgram) (e Enc) (xs (list i64)) (rounds i64) (pivots int)) -> SmtResult
+    (let* ((c (enc-cnf e)) (n (cnf-vars c)) (cs (cnf-clauses c))
+           (atms (build-atom-vec (cnf-atoms c) (vec-make (fx+ n 1) nil)))
+           (flat (if (null cs) (i32-vec-make 0 0)
+                   (fill-flat-loop (cdr cs) (car cs) (i32-vec-make (fx+ (cnf-clits c) (cnf-count c)) 0) 0))))
+      (refine p e atms flat xs rounds pivots)))
+
+  ;; Extracts ascending-var LRA atoms (v . (terms . rhs)) for precompiled masked LRA compilation.
+  (def- collect-lra-atoms ((xs (list (pair i64 Theory)))
+                            (out (list (pair i64 (pair (list lr/Coeff) q/Rat))))) -> (list (pair i64 (pair (list lr/Coeff) q/Rat)))
+    (if (null xs) out
+      (let ((ent (car xs)))
+        (match (cdr ent)
+          ((Upper f) (collect-lra-atoms (cdr xs) (cons (cons (car ent) (cons (linear-terms f) (q/rat-neg (linear-offset f)))) out)))
+          (_ (collect-lra-atoms (cdr xs) out))))))
+
+  ;; Extracts ascending-var EUF equality atoms (v . (a . b)) for fast EUF dispatch alongside precompiled LRA.
+  (def- collect-eq-atoms ((xs (list (pair i64 Theory))) (out (list (pair i64 (pair int int))))) -> (list (pair i64 (pair int int)))
+    (if (null xs) out
+      (let ((ent (car xs)))
+        (match (cdr ent)
+          ((Equality a b) (collect-eq-atoms (cdr xs) (cons (cons (car ent) (cons a b)) out)))
+          (_ (collect-eq-atoms (cdr xs) out))))))
+
+  ;; Builds 59-bit bitmask of all theory-atom SAT variables in raw-atms.
+  (def- theory-var-mask ((xs (list (pair i64 Theory))) (acc i64)) -> i64
+    (if (null xs) acc
+      (theory-var-mask (cdr xs) (fxor acc (fxshl 1 (fx- (car (car xs)) 1))))))
+
+  ;; Posts assigned EUF equality/disequality premises directly from 59-bit SAT masks (tm, am; am=-1 asserts all).
+  (def- assign-euf-bm ((eqs (list (pair i64 (pair int int)))) (tm i64) (am i64) (uf eu/Euf)) -> (r/Result eu/Euf str)
+    (if (null eqs) (r/Ok uf)
+      (let* ((ent (car eqs)) (v (car ent)) (bit (fxshl 1 (fx- v 1))))
+        (if (and (fx>= am 0) (fx= (fxand am bit) 0))
+          (assign-euf-bm (cdr eqs) tm am uf)
+          (let* ((ab (cdr ent)) (pos? (not (fx= (fxand tm bit) 0))) (lit (if pos? v (fx- 0 v))))
+            (ok-let ((u (if pos? (eu/euf-post-eq uf (car ab) (cdr ab) lit)
+                           (eu/euf-post-neq uf (car ab) (cdr ab) lit))))
+              (assign-euf-bm (cdr eqs) tm am u)))))))
+
+  ;; Runs one general-theory fallback round inside refine-bm (used on non-integer/overflow/non-unit pivot).
+  (def- refine-bm-slow ((p SmtProgram) (e Enc) (patoms (list (pair i64 PreAtom))) (eqs (list (pair i64 (pair int int))))
+                        (atab i32-vec) (b1 !i32-vec) (sw !i32-vec) (xs (list i64)) (rounds i64) (pivots int) (tm i64) (am i64)) -> SmtResult
+    (let ((pa (if (null patoms) (build-atom-list (cnf-atoms (enc-cnf e)) nil) patoms)))
+      (match (solve-theory-bm e pa tm am pivots)
+        ((r/Err why) (SmtUnknown why))
+        ((r/Ok answer)
+         (match answer
+           ((Blocked cs budget)
+            (let ((e2 (clause e cs)))
+              (cond
+                ((fx> (len (cnf-err (enc-cnf e2))) 0) (SmtUnknown (cnf-err (enc-cnf e2))))
+                ((fx>= (i32-vec-ref b1 1) (i32-vec-ref b1 12)) (refine-fallback p e2 xs (fx- rounds 1) budget))
+                (t (refine-bm p e2 pa eqs atab (bm-add-clause b1 cs) sw xs (fx- rounds 1) budget)))))
+           ((TheoryOk us ls) (certified-model-bm p e xs tm us ls)))))))
+
+  ;; Handles one precompiled masked-LRA round inside refine-bm after EUF returns EufModel us.
+  (def- refine-bm-lra ((p SmtProgram) (e Enc) (patoms (list (pair i64 PreAtom))) (eqs (list (pair i64 (pair int int))))
+                       (atab i32-vec) (b1 !i32-vec) (sw !i32-vec) (xs (list i64)) (rounds i64) (pivots int)
+                       (tm i64) (am i64) (us (vec int))) -> SmtResult
+    (let* (((s1 !i32-vec) (lr/lra-run-mask sw atab tm am (ix pivots))) (lst (i32-vec-ref s1 0)))
+      (cond
+        ((or (fx= lst 1) (fx= lst 7))
+         (match (lr/lra-mask-model s1 (i32-vec-ref atab 0) (i32-vec-ref atab 1))
+           ((r/Err why) (SmtUnknown why))
+           ((r/Ok vs) (certified-model-bm p e xs tm us vs))))
+        ((or (fx= lst 2) (fx= lst 8))
+         (let* (((s2 !i32-vec) (lr/lra-mask-conflict s1 atab tm)) (mst (i32-vec-ref s2 0)))
+           (cond
+             ((fx= mst 2)
+              (let* ((cs (lr/lra-mask-block s2 atab tm)) (rem (i32-vec-ref s2 1)) (e2 (clause e cs)))
+                (cond
+                  ((fx> (len (cnf-err (enc-cnf e2))) 0) (SmtUnknown (cnf-err (enc-cnf e2))))
+                  ((fx>= (i32-vec-ref b1 1) (i32-vec-ref b1 12)) (refine-fallback p e2 xs (fx- rounds 1) rem))
+                  (t (refine-bm p e2 patoms eqs atab (bm-add-clause b1 cs) s2 xs (fx- rounds 1) rem)))))
+             ((fx= mst 3) (SmtUnknown "LRA: pivot limit"))
+             ((fx= mst 4) (SmtUnknown "LRA: tableau work limit"))
+             (t (refine-bm-slow p e patoms eqs atab b1 s2 xs rounds pivots tm am)))))
+        ((fx= lst 3) (SmtUnknown "LRA: pivot limit"))
+        ((fx= lst 4) (SmtUnknown "LRA: tableau work limit"))
+        (t (refine-bm-slow p e patoms eqs atab b1 s1 xs rounds pivots tm am)))))
+
+  ;; Incremental zero-allocation 59-bit !i32-vec bitmask CDCL + precompiled masked LRA DPLL(T) refinement loop.
+  ;; Any non-SAT bitmask status (UNSAT 20 included) re-runs the flat DRUP-checked refine path, so SmtUnsat is always proof-checked.
+  (def- refine-bm ((p SmtProgram) (e Enc) (patoms (list (pair i64 PreAtom))) (eqs (list (pair i64 (pair int int))))
+                   (atab i32-vec) (bm !i32-vec) (sw !i32-vec) (xs (list i64)) (rounds i64) (pivots int)) -> SmtResult
+    (let ((c (enc-cnf e)))
+      (cond
+        ((fx> (len (cnf-err c)) 0) (SmtUnknown (cnf-err c)))
+        ((fx= rounds 0) (SmtUnknown "SMT: refinement round limit"))
+        (t (let* (((b1 !i32-vec) (bm-solve bm)) (st (i32-vec-ref b1 0)) (tm (bm-g59 b1 5))
+                  (am (if (fx= (fxshr (i32-vec-ref b1 31) 29) 0) -1 (fxor tm (bm-g59 b1 7)))))
+             (cond
+               ((not (fx= st 10)) (refine-fallback p e xs rounds pivots))
+               ((fx> (len atab) 0)
+                (let ((u0 (enc-uf e)))
+                  (if (null u0)
+                    (refine-bm-lra p e patoms eqs atab b1 sw xs rounds pivots tm am (vec))
+                    (match (ok-let ((u1 (assign-euf-bm eqs tm am u0))) (eu/euf-check u1))
+                    ((r/Err why) (SmtUnknown why))
+                    ((r/Ok eu-ans)
+                     (match eu-ans
+                       ((eu/EufConflict core)
+                        (let* ((cs (block core nil)) (e2 (clause e cs)))
+                          (cond
+                            ((fx> (len (cnf-err (enc-cnf e2))) 0) (SmtUnknown (cnf-err (enc-cnf e2))))
+                            ((fx>= (i32-vec-ref b1 1) (i32-vec-ref b1 12)) (refine-fallback p e2 xs (fx- rounds 1) pivots))
+                            (t (refine-bm p e2 patoms eqs atab (bm-add-clause b1 cs) sw xs (fx- rounds 1) pivots)))))
+                       ((eu/EufModel us) (refine-bm-lra p e patoms eqs atab b1 sw xs rounds pivots tm am us))))))))
+               (t (refine-bm-slow p e patoms eqs atab b1 sw xs rounds pivots tm am))))))))
+
+  ;; Dispatches small formulas (nvars<=59, clauses<=256) to incremental !i32-vec bitmask CDCL + precompiled masked LRA.
+  ;; Enables DPLL(T) don't-care partial pruning for n > 4 reals; keeps exact total assignment for n <= 4.
   (def- check-query ((p SmtProgram) (e Enc) (xs (list i64))) -> SmtResult
     (let ((c (enc-cnf e)) (l (enc-limits e)))
       (if (fx> (len (cnf-err c)) 0) (SmtUnknown (cnf-err c))
-        (let* ((n (cnf-vars c)) (cs (cnf-clauses c))
-               (atms (build-atom-vec (cnf-atoms c) (vec-make (fx+ n 1) nil)))
-               (flat (if (null cs) (i32-vec-make 0 0)
-                       (fill-flat-loop (cdr cs) (car cs) (i32-vec-make (fx+ (cnf-clits c) (cnf-count c)) 0) 0))))
-          (refine p e atms flat xs (ix (smtlimits-max-rounds l)) (smtlimits-max-pivots l))))))
+        (let* ((n (cnf-vars c)) (nc (cnf-count c)) (rounds (ix (smtlimits-max-rounds l))) (piv (smtlimits-max-pivots l)))
+          (if (and (fx<= n 59) (fx<= nc 256))
+            (let* ((cap0 (fx+ nc 48)) (cap1 (if (fx< cap0 64) 64 cap0)) (cap (if (fx> cap1 512) 512 cap1))
+                   (raw-atms (cnf-atoms c))
+                   (partial? (or (fx> (enc-reals e) 4)
+                               (and (fx<= (smtprogram-nlen p) 59) (not (fx= (find-lifted-ites p 0 (smtprogram-nlen p) 0 0 0) 0)))))
+                   (tmask (if partial? (theory-var-mask raw-atms 0) 0))
+                   ((bm0 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-make (fx+ 480 (fxshl cap 2)) 0) 12 cap)
+                                                  30 (fxand tmask 1073741823))
+                                     31 (fxor (if partial? 536870912 0) (fxshr tmask 30))))
+                   ((bm1 !i32-vec) (bm-load-clauses bm0 (reverse (cnf-clauses c))))
+                   (atab (if (fx> (enc-reals e) 0) (lr/lra-compile-atoms (enc-reals e) (collect-lra-atoms raw-atms nil)) (i32-vec-make 0 0)))
+                   (use-mask (fx> (len atab) 0))
+                   ((bm2 !i32-vec) (if (and partial? use-mask) (bm-init-l0 (bm-add-atab-lemmas bm1 atab 0 (i32-vec-ref atab 1))) bm1))
+                   (eqs (if use-mask (collect-eq-atoms raw-atms nil) nil))
+                   (patoms (if use-mask nil (build-atom-list raw-atms nil)))
+                   ((sw !i32-vec) (if use-mask (lr/lra-mask-scratch atab) (i32-vec-make 0 0))))
+              (refine-bm p e patoms eqs atab bm2 sw xs rounds piv))
+            (refine-fallback p e xs rounds piv))))))
 
-  ;; Checks the final conjunction, independently of the script's query commands.
+  ;; Checks the final conjunction inside a scoped bump arena so intermediate Enc/CDCL/LRA arenas need 0 GC.
   (def smt-solve ((p SmtProgram)) -> (r/Result SmtResult str)
-    (ok-let ((base (initial-encoding p)) (e (encode p base 0 (smtprogram-nlen p))))
-      (let ((xs (assertions (smtprogram-commands p) nil)))
-        (r/Ok (check-query p (assert-units e xs) xs)))))
+    (with-arena
+      (ok-let ((base (initial-encoding p)) (e (encode p base 0 (smtprogram-nlen p))))
+        (let ((xs (assertions (smtprogram-commands p) nil)))
+          (r/Ok (check-query p (assert-units e xs) xs))))))
 
   ;; Runs each query against just its active prefix and invalidates a model on state changes.
   (def- run-queries ((p SmtProgram) (e Enc) (cs (list Command)) (xs (list i64))
