@@ -16,6 +16,7 @@ All arms use binary64 kernels and the same quantized 32-bit checksums. The compa
 
 ## Open Compiler Optimization Opportunities (Active WIP)
 
-- **Rayleigh dispersion:** Alien ranks #1 (`7.90 ms` vs Rust `7.99 ms`, C `9.94 ms`).
-- **Complex Zoeppritz (`4.87 ms` vs C `1.67 ms`, Rust `1.89 ms`):** Zero-allocation `seis-zoeppritz-into` performs the exact same per-angle validation and reciprocal/modulus computation as the foreign baselines without hoisting interface constants (cutting runtime from `5.60 ms` to `4.87 ms` on the same compiler/CPU; `seis-interface` / `seis-zoeppritz-iface-into` is also provided for callers sweeping one fixed interface). Disassembly shows per-lane `f64-vec-set` nursery/writability/bounds checks across 7 input and 13 output writes per angle plus `ieee/f64-floor` and boxed `rt_b_f64_to_int` inside `mark-n`; hoisting sequential constant-index write checks and unboxed `roundsd`/`cvttsd2si` lowering are Active WIP.
-- **Layered tau-p and Geiger LM (`2.46 ms` vs Rust `2.16 ms`, C `2.33 ms`):** Validated zero-allocation `seis-ray-direct-into` and unrolled 5-layer `ray-shoot5` beat Go (`2.58 ms`); remaining ~12% headroom vs Rust is per-access `f64-vec-ref` bounds checks in `ray-shoot*` and `normal-ws!`, which is Active WIP.
+- **Pinned CPU 151 medians (`results.json`, 3 rounds, GCC 15.2.1, Clang 21.1.0 ASan+UBSan+LSan clean):**
+  - **Rayleigh dispersion (`8.37 ms` vs Rust `7.80 ms` = `1.07x`; beats C `10.06 ms` by `1.20x` and Go `12.32 ms`):** Regressed vs prior checked-in runs where Alien led Rust; Active WIP vs Rust (`7.80 ms`).
+  - **Complex Zoeppritz (`2.87 ms` vs C `1.68 ms`, Rust `2.01 ms`, Go `2.08 ms`):** Beats Node (`5.65 ms`) and Python (`138.47 ms`); remaining gap (`1.70x` vs C, `1.42x` vs Rust) is per-lane `f64-vec-set` bounds checks across 7 input and 13 output writes per angle plus unboxed `roundsd`/`cvttsd2si` lowering (Active WIP).
+  - **Layered tau-p and Geiger LM (`2.29 ms` vs Rust `2.18 ms` = `1.05x`; beats C `2.35 ms` and Go `2.62 ms`):** Remaining ~5% headroom vs Rust is per-access `f64-vec-ref` bounds checks in `ray-shoot*` and `normal-ws!` (Active WIP).
