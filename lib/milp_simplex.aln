@@ -7,9 +7,12 @@
   (import milp_eq_cert :as eqc)
   (export MilpLimits milp-limits default-milp-limits limits-values
     MilpModel milp-model model-valid?
-    StandardForm Form standard-form to-original original-dual reduced-costs
-    LpResult LpOptimal LpInfeasible LpUnbounded lp-solve lp-solve-standard
-    append-inequality primal-feasible? clamp-continuous-box repair-primal-point floor-int ceil-int)
+    StandardForm Form standard-form standard-form-checked standard-form-lazy
+    to-original to-original-checked original-dual reduced-costs
+    LpResult LpOptimal LpInfeasible LpUnbounded LazyLp LazyRes
+    lp-solve lp-solve-standard lp-solve-standard-bb lp-solve-standard-lazy prepare-cost
+    append-inequality append-inequality-checked primal-feasible? primal-feasible-checked?
+    clamp-continuous-box repair-primal-point floor-int ceil-int)
 
   ;; Binary64 |x| exactly as stats_num/abs, expanded inline: --caps builds keep small calls out of line, which would
   ;; box the operand and the result of every call.
@@ -110,7 +113,7 @@
              ((s i32-vec) (slot m 4)) ((lo (vec (? f64))) (slot m 5)) ((hi (vec (? f64))) (slot m 6))
              ((flags u8-vec) (slot m 7)) (w (len c)) (h (len b)))
         (and (= (* w h) (len a)) (fx= (len s) h) (fx= (len lo) w) (fx= (len hi) w) (fx= (len flags) w)
-             (n/finite-vector? a) (n/finite-vector? b) (n/finite-vector? c)
+             (vec-finite? a) (vec-finite? b) (vec-finite? c)
              (senses? s 0 h) (bounds-vec? lo hi flags 0 w)))))
 
   ;; Makes a checked model without turning a contradictory interval into a format error.
@@ -161,7 +164,8 @@
       (t (n/pow2-exp size))))
 
   ;; Exact powers of two preserve ordinary rows and keep extreme homogeneous rows numerically visible.
-  (def- denominator ((size f64)) -> f64 (n/scale2 1.0 (scale-exponent size)))
+  (def- denominator ((size f64)) -> f64
+    (let ((e (scale-exponent size))) (if (fx= e 0) 1.0 (n/scale2 1.0 e))))
 
   ;; Measures the source row in its own units, including RHS to avoid overflow on redundant rows (#505 BCE).
   (def- row-norm ((a f64-vec) (k i64) (end i64) (v f64)) -> f64
@@ -187,8 +191,26 @@
   ;; Storing the divisor rather than its reciprocal keeps subnormal row scales finite.
   (struct Rows (a f64-vec) (b f64-vec) (orig i32-vec) (factor f64-vec))
 
-  ;; Emits the positive and/or negative orientation of an original model row.
-  (def- constraints ((m MilpModel) (tr Transform) (p i64) (i i64) (r i64) (flipped bool)
+  ;; True iff every lane of v is exact 0.0 (allows zero-offset rows to bypass exact dyadic outward-rhs dot).
+  (def- all-zero-f64? ((v &f64-vec) (j i64) (w i64)) -> bool
+    (or (fx>= j w) (and (f64= (f64-vec-ref v j) 0.0) (all-zero-f64? v (fx+ j 1) w))))
+
+  ;; True iff transform is identity on columns (all signs == 1.0 and no split mirrors).
+  (def- unit-tr? ((s &f64-vec) (r &i32-vec) (j i64) (w i64)) -> bool
+    (or (fx>= j w) (and (f64= (f64-vec-ref s j) 1.0) (fx< (i32-vec-ref r j) 0) (unit-tr? s r (fx+ j 1) w))))
+
+  ;; Copies negated row slice -aa[start..start+w) into out[off..off+w) (#505 BCE + 256-bit AVX2 SLP).
+  (def- copy-neg-row ((src &f64-vec) (out !f64-vec) (start i64) (off i64) (j i64) (w i64)) -> !f64-vec
+    (if (fx>= j w) out
+      (copy-neg-row src (f64-vec-set out (fx+ off j) (f64- 0.0 (f64-vec-ref src (fx+ start j)))) start off (fx+ j 1) w)))
+
+  ;; Copies row slice aa[start..start+w) into out[off..off+w) (#505 BCE + 256-bit AVX2 SLP).
+  (def- copy-pos-row ((src &f64-vec) (out !f64-vec) (start i64) (off i64) (j i64) (w i64)) -> !f64-vec
+    (if (fx>= j w) out
+      (copy-pos-row src (f64-vec-set out (fx+ off j) (f64-vec-ref src (fx+ start j))) start off (fx+ j 1) w)))
+
+  ;; Emits the positive and/or negative orientation of an original model row (fast path for zero-offset / identity transforms).
+  (def- constraints ((m MilpModel) (tr Transform) (p i64) (i i64) (r i64) (flipped bool) (zoff bool) (utr bool)
                      (a !f64-vec) (b !f64-vec) (orig !i32-vec) (factor !f64-vec)) -> Rows
     (let* (((aa f64-vec) (at m 1)) ((bb f64-vec) (at m 2)) ((sense i32-vec) (at m 4)))
       (if (fx>= i (len bb))
@@ -197,9 +219,17 @@
                (dir (if (or flipped (fx= s 1)) -1.0 1.0))
                (e (scale-exponent (row-norm aa start (fx+ start w) (abs-f bi)))) (dn (n/scale2 1.0 e))
                (again (and (fx= s 0) (not flipped)))
-               (rhs (ex/outward-rhs aa (transform-offset tr) start bi (f64< dir 0.0) e)))
-          (constraints m tr p (if again i (fx+ i 1)) (fx+ r 1) again
-            (transform-row aa tr a start (fx* r p) 0 w dir dn) (put b r (if (f64p rhs) rhs (f64/ 0.0 0.0)))
+               (rhs (if (and zoff (fx= e 0))
+                      (if (f64< dir 0.0) (f64- 0.0 bi) bi)
+                      (ex/outward-rhs aa (transform-offset tr) start bi (f64< dir 0.0) e)))
+               (roff (fx* r p))
+               ((a1 !f64-vec)
+                (cond
+                  ((and utr (fx= e 0) (f64> dir 0.0)) (copy-pos-row aa a start roff 0 w))
+                  ((and utr (fx= e 0)) (copy-neg-row aa a start roff 0 w))
+                  (t (transform-row aa tr a start roff 0 w dir dn)))))
+          (constraints m tr p (if again i (fx+ i 1)) (fx+ r 1) again zoff utr
+            a1 (put b r (if (f64p rhs) rhs (f64/ 0.0 0.0)))
             (put orig r i) (put factor r (f64* dir dn)))))))
 
   ;; Encodes a finite face as a singleton cap or a difference of split coordinates.
@@ -227,7 +257,14 @@
         (objective c flags tr (if (fx< k 0) x (put x k (f64- 0.0 v)))
           (if (fx< k 0) f (put f k (at flags j))) (fx+ j 1)))))
 
-  ;; Keeps the integer lattice in the exported coordinates even for fractional input faces.
+  ;; True iff every integer variable bound in xs is already nil or exact integer (avoids allocating a copy).
+  (def- face-already-int? ((xs (vec (? f64))) (flags u8-vec) (i i64) (w i64)) -> bool
+    (or (fx>= i w)
+      (let ((x (at xs i)))
+        (and (or (null x) (fx= (at flags i) 0) (f64= x (floor-m x)))
+             (face-already-int? xs flags (fx+ i 1) w)))))
+
+  ;; Keeps the integer lattice in the exported coordinates even for fractional input faces (zero alloc when already integral).
   (def- integral-face ((xs (vec (? f64))) (flags u8-vec) (lower bool) (i i64) (out (!vec (? f64)))) -> (!vec (? f64))
     (if (fx= i (len xs))
       out
@@ -247,10 +284,12 @@
           ((not ok) (res/Ok (res/None)))
           ((or (> (* (+ h 2) (+ p 2)) cap) (> (* (+ h 2) (+ p 2)) 16000000)) (res/Err "milp: dense workspace exceeds cell limit"))
           (t (let* ((tr (transform lo hi 0 w (f64-vec-make w 0.0) (f64-vec-make w 1.0) (i32-vec-make w -1)))
-                    (r (constraints m tr p 0 0 nil (f64-vec-make (fx* h p) 0.0) (f64-vec-make h 0.0)
+                    (zoff (all-zero-f64? (transform-offset tr) 0 w))
+                    (utr (unit-tr? (transform-sign tr) (transform-mirror tr) 0 w))
+                    (r (constraints m tr p 0 0 nil zoff utr (f64-vec-make (fx* h p) 0.0) (f64-vec-make h 0.0)
                          (i32-vec-make h -1) (f64-vec-make h 0.0))))
                (bind ((c f64-vec) (flags u8-vec)) (objective (at m 3) (at m 7) tr (f64-vec-make p 0.0) (u8-vec-make p 0) 0)
-                 (if (and (n/finite-vector? (rows-a r)) (n/finite-vector? (rows-b r)))
+                 (if (and (vec-finite? (rows-a r)) (vec-finite? (rows-b r)))
                    (res/Ok (res/Some (Form (rows-a r) (rows-b r) c flags (transform-offset tr)
                      (transform-sign tr) (transform-mirror tr) (rows-orig r) (rows-factor r))))
                    (res/Err "milp: affine transform overflow")))))))))
@@ -262,7 +301,9 @@
       (cond
         ((fx> w cap) (res/Err "milp: box exceeds cell limit"))
         (integerize
-         (shaped-standard m (integral-face l flags t 0 (vec-make w nil)) (integral-face u flags nil 0 (vec-make w nil)) cap))
+         (let ((l1 (if (face-already-int? l flags 0 w) l (integral-face l flags t 0 (vec-make w nil))))
+               (u1 (if (face-already-int? u flags 0 w) u (integral-face u flags nil 0 (vec-make w nil)))))
+           (shaped-standard m l1 u1 cap)))
         (t (shaped-standard m l u cap)))))
 
   ;; None denotes an empty box, not a malformed input. The source model is always revalidated.
@@ -276,6 +317,121 @@
   (def (standard-form a b) ((model a) (limits b)) -> (res/Result (res/Option StandardForm) str)
     (checked-form model limits t))
 
+  ;; Fast upper-cap difference: when offset == 0.0, u - 0.0 == u exactly (avoids BigInt ex/difference-upper).
+  (defmacro cap-upper-m (u off)
+    `(let ((u# ,u) (o# ,off)) (if (f64= o# 0.0) u# (ex/difference-upper u# o#))))
+
+  ;; Predicate for deferring a singleton upper cap lazily: unsplit, positive finite cap, and non-negative canonical cost.
+  (def- defer-cap-v? ((cj f64) (sj f64) (cap f64)) -> bool
+    (and (finite-f? cap) (f64> cap 0.0) (not (f64< (f64* cj sj) 0.0))))
+
+  ;; Single-pass lazy-cap setup: fills caps[0..w) with deferred positive caps (+Inf otherwise) and returns (values caps explicit-count).
+  (def- fill-lazy-caps ((c &f64-vec) (lo (vec (? f64))) (hi (vec (? f64))) (tr Transform)
+                        (j i64) (w i64) (caps !f64-vec) (explicit i64) (ok bool)) -> (values f64-vec i64)
+    (if (fx>= j w) (values caps explicit)
+      (let* ((l (at lo j)) (u (at hi j)) (k (at (transform-mirror tr) j)))
+        (cond
+          ((fx>= k 0)
+           (fill-lazy-caps c lo hi tr (fx+ j 1) w caps (fx+ explicit (fx+ (if (null l) 0 1) (if (null u) 0 1))) ok))
+          ((and (not (null l)) (not (null u)))
+           (let ((cap (cap-upper-m u (f64-vec-ref (transform-offset tr) j))))
+             (if (and ok (defer-cap-v? (f64-vec-ref c j) (f64-vec-ref (transform-sign tr) j) cap))
+               (fill-lazy-caps c lo hi tr (fx+ j 1) w (f64-vec-set caps j cap) explicit ok)
+               (fill-lazy-caps c lo hi tr (fx+ j 1) w caps (fx+ explicit 1) ok))))
+          (t (fill-lazy-caps c lo hi tr (fx+ j 1) w caps explicit ok))))))
+
+  ;; True iff every source row is ordinarily scaled (row-norm exponent 0), the only regime where deferred caps are re-solved warm.
+  (def- rows-unit? ((aa f64-vec) (bb f64-vec) (w i64) (i i64)) -> bool
+    (or (fx>= i (len bb))
+      (let ((start (fx* i w)))
+        (and (fx= (scale-exponent (row-norm aa start (fx+ start w) (abs-f (f64-vec-ref bb i)))) 0)
+             (rows-unit? aa bb w (fx+ i 1))))))
+
+  ;; Emits only non-deferred faces (skipped completely when explicit == 0!).
+  (def- faces-lazy ((caps &f64-vec) (lo (vec (? f64))) (hi (vec (? f64))) (tr Transform) (p i64) (r i64) (j i64) (lower bool)
+                    (a !f64-vec) (b !f64-vec) (orig i32-vec) (factor f64-vec)) -> Rows
+    (if (fx= j (len lo)) (make-rows a b orig factor)
+      (let* ((l (at lo j)) (u (at hi j)) (k (at (transform-mirror tr) j)) (off (fx* r p)))
+        (cond
+          ((and (fx>= k 0) (not lower) (not (null l)))
+           (faces-lazy caps lo hi tr p (fx+ r 1) j t (put (put a (fx+ off j) -1.0) (fx+ off k) 1.0)
+             (put b r (f64- 0.0 l)) orig factor))
+          ((and (fx>= k 0) (not (null u)))
+           (faces-lazy caps lo hi tr p (fx+ r 1) (fx+ j 1) nil (put (put a (fx+ off j) 1.0) (fx+ off k) -1.0)
+             (put b r (cap-upper-m u (f64-vec-ref (transform-offset tr) j))) orig factor))
+          ((and (fx< k 0) (not (null l)) (not (null u)))
+           (if (finite-f? (f64-vec-ref caps j))
+             (faces-lazy caps lo hi tr p r (fx+ j 1) nil a b orig factor)
+             (faces-lazy caps lo hi tr p (fx+ r 1) (fx+ j 1) nil (put a (fx+ off j) 1.0)
+               (put b r (cap-upper-m u (f64-vec-ref (transform-offset tr) j))) orig factor)))
+          (t (faces-lazy caps lo hi tr p r (fx+ j 1) nil a b orig factor))))))
+
+  ;; Emits constraint rows followed by lazy-filtered faces (skips faces-lazy entirely when explicit-faces == 0 and skips scale2 when e == 0).
+  (def- constraints-lazy ((m MilpModel) (tr Transform) (caps &f64-vec) (exp-faces i64) (p i64) (i i64) (r i64) (flipped bool)
+                          (zoff bool) (utr bool) (a !f64-vec) (b !f64-vec) (orig !i32-vec) (factor !f64-vec)) -> Rows
+    (let* (((aa f64-vec) (at m 1)) ((bb f64-vec) (at m 2)) ((sense i32-vec) (at m 4)))
+      (if (fx>= i (len bb))
+        (if (fx= exp-faces 0)
+          (make-rows a b orig factor)
+          (faces-lazy caps (at m 5) (at m 6) tr p r 0 nil a b orig factor))
+        (let* ((w (len (transform-offset tr))) (start (fx* i w)) (bi (f64-vec-ref bb i)) (s (at sense i))
+               (dir (if (or flipped (fx= s 1)) -1.0 1.0))
+               (e (scale-exponent (row-norm aa start (fx+ start w) (abs-f bi))))
+               (dn (if (fx= e 0) 1.0 (n/scale2 1.0 e)))
+               (again (and (fx= s 0) (not flipped)))
+               (rhs (if (and zoff (fx= e 0))
+                      (if (f64< dir 0.0) (f64- 0.0 bi) bi)
+                      (ex/outward-rhs aa (transform-offset tr) start bi (f64< dir 0.0) e)))
+               (roff (fx* r p))
+               ((a1 !f64-vec)
+                (cond
+                  ((and utr (fx= e 0) (f64> dir 0.0)) (copy-pos-row aa a start roff 0 w))
+                  ((and utr (fx= e 0)) (copy-neg-row aa a start roff 0 w))
+                  (t (transform-row aa tr a start roff 0 w dir dn)))))
+          (constraints-lazy m tr caps exp-faces p (if again i (fx+ i 1)) (fx+ r 1) again zoff utr
+            a1 (put b r (if (f64p rhs) rhs (f64/ 0.0 0.0)))
+            (put orig r i) (put factor r (f64* dir dn)))))))
+
+  ;; True iff every factor entry has exact unit magnitude (1.0 or -1.0), proving every row copied finite source entries directly.
+  (def- all-unit-scale? ((fac &f64-vec) (i i64) (h i64)) -> bool
+    (or (fx>= i h) (let ((v (f64-vec-ref fac i))) (and (or (f64= v 1.0) (f64= v -1.0) (f64= v 0.0)) (all-unit-scale? fac (fx+ i 1) h)))))
+
+  ;; Transforms an already-validated, presolve-rounded MILP model into compact lazy-cap standard form while enforcing full cell cap.
+  (def- shaped-standard-lazy ((m MilpModel) (lo (vec (? f64))) (hi (vec (? f64))) (cap i64))
+                             -> (res/Result (res/Option (pair StandardForm f64-vec)) str)
+    (let (((s i32-vec) (at m 4)) ((cc f64-vec) (at m 3)) (w (len lo)))
+      (bind ((p i64) (h-full i64) (ok bool)) (dimensions lo hi 0 w (expanded-rows s 0 0))
+        (cond
+          ((not ok) (res/Ok (res/None)))
+          ((or (> (* (+ h-full 2) (+ p 2)) cap) (> (* (+ h-full 2) (+ p 2)) 16000000))
+           (res/Err "milp: dense workspace exceeds cell limit"))
+          (t (let* ((tr (transform lo hi 0 w (f64-vec-make w 0.0) (f64-vec-make w 1.0) (i32-vec-make w -1)))
+                    (zoff (all-zero-f64? (transform-offset tr) 0 w))
+                    (utr (unit-tr? (transform-sign tr) (transform-mirror tr) 0 w))
+                    (base-rows (expanded-rows s 0 0)))
+               (bind ((caps f64-vec) (exp-faces i64))
+                 (fill-lazy-caps cc lo hi tr 0 w (f64-vec-make p (f64/ 1.0 0.0)) 0 (rows-unit? (at m 1) (at m 2) w 0))
+                 (let* ((h0 (fx+ base-rows exp-faces))
+                        (r (constraints-lazy m tr caps exp-faces p 0 0 nil zoff utr (f64-vec-make (fx* h0 p) 0.0)
+                             (f64-vec-make h0 0.0) (i32-vec-make h0 -1) (f64-vec-make h0 0.0))))
+                   (bind ((c f64-vec) (flags u8-vec)) (objective cc (at m 7) tr (f64-vec-make p 0.0) (u8-vec-make p 0) 0)
+                     (if (or (and zoff utr (all-unit-scale? (rows-factor r) 0 h0) (vec-finite? (rows-b r)))
+                             (and (vec-finite? (rows-a r)) (vec-finite? (rows-b r))))
+                       (res/Ok (res/Some (cons (Form (rows-a r) (rows-b r) c flags (transform-offset tr)
+                         (transform-sign tr) (transform-mirror tr) (rows-orig r) (rows-factor r)) caps)))
+                       (res/Err "milp: affine transform overflow")))))))))))
+
+  ;; Trusted internal lazy-cap standard-form entry for an already-validated, presolve-rounded MilpModel and cell cap.
+  (def standard-form-lazy ((m MilpModel) (cap i64)) -> (res/Result (res/Option (pair StandardForm f64-vec)) str)
+    (let* (((l (vec (? f64))) (at m 5)) ((u (vec (? f64))) (at m 6)) (w (len l)))
+      (if (fx> w cap)
+        (res/Err "milp: box exceeds cell limit")
+        (shaped-standard-lazy m l u cap))))
+
+  ;; Trusted internal standard-form entry for an already-validated MilpModel and cell cap.
+  (def standard-form-checked ((m MilpModel) (cap i64)) -> (res/Result (res/Option StandardForm) str)
+    (make-standard m cap t))
+
   ;; Tracks point and direction projection without indexing an unchecked coordinate map.
   (def- project ((x f64-vec) (o f64-vec) (s f64-vec) (m i32-vec) (ray bool) (j i64) (out !f64-vec)) -> !f64-vec
     (if (fx= j (len out)) out
@@ -286,6 +442,13 @@
   ;; Rejects bad mirror indices before projection can access a packed vector.
   (def- mirrors? ((m i32-vec) (n0 i64) (j i64)) -> bool
     (or (fx= j (len m)) (and (fx>= (at m j) -1) (fx< (at m j) n0) (mirrors? m n0 (fx+ j 1)))))
+
+  ;; Fast trusted projection back to source coordinates (skips redundant mirrors? scan; returns x directly on identity transform).
+  (def to-original-checked ((x f64-vec) (o f64-vec) (s f64-vec) (m i32-vec) (ray bool) (id-tr bool)) -> (res/Result f64-vec str)
+    (if (and id-tr (fx= (len x) (len o)))
+      (res/Ok x)
+      (let ((v (project x o s m ray 0 (f64-vec-make (len o) 0.0))))
+        (if (vec-finite? v) (res/Ok v) (res/Err "milp: coordinate overflow")))))
 
   ;; Maps a canonical vector back to source coordinates or rejects a forged map.
   (def to-original ((x f64-vec) (o f64-vec) (s f64-vec) (m i32-vec) (ray bool)) -> (res/Result f64-vec str)
@@ -372,18 +535,50 @@
   (def- gap-certified? ((v f64) (d f64)) -> bool
     (not (f64> (abs-f (f64- v d)) (f64* 1e-9 (max-f 1.0 (abs-f v))))))
 
-  ;; Independently certifies one dictionary outcome against the exact standard-form data.
-  (def- certify-standard ((a f64-vec) (b f64-vec) (c f64-vec) (dc f64) (result t0/Detailed)) -> (res/Result LpResult str)
+  ;; Read-only pre-scan: true iff at least one lane of y needs near-dyadic snapping (zero alloc when y is already exact dyadic!).
+  (def- needs-dyadic-snap? ((y &f64-vec) (i i64) (m i64)) -> bool
+    (and (fx< i m)
+      (let ((yi (f64-vec-ref y i)))
+        (if (or (f64= yi 0.0) (f64> (abs-f yi) 65536.0))
+          (needs-dyadic-snap? y (fx+ i 1) m)
+          (let* ((sc (f64* yi 4096.0)) (rk (floor-m (f64+ sc 0.5))) (sn (f64* rk 0.000244140625)))
+            (if (and (not (f64= sn yi)) (not (f64> sn 0.0)) (f64< (abs-f (f64- sc rk)) 1e-7))
+              t
+              (needs-dyadic-snap? y (fx+ i 1) m)))))))
+
+  ;; Snaps near-dyadic entries of candidate dual witness y (within 1e-10 of k/4096) so ex/dual-lower-bound hits its exact i64 fast path.
+  (def- snap-dyadic-loop ((y &f64-vec) (out !f64-vec) (i i64) (m i64)) -> !f64-vec
+    (if (fx>= i m) out
+      (let ((yi (f64-vec-ref y i)))
+        (if (or (f64= yi 0.0) (f64> (abs-f yi) 65536.0))
+          (snap-dyadic-loop y (f64-vec-set out i yi) (fx+ i 1) m)
+          (let* ((sc (f64* yi 4096.0)) (rk (floor-m (f64+ sc 0.5))) (sn (f64* rk 0.000244140625))
+                 (v (if (and (not (f64= sn yi)) (not (f64> sn 0.0)) (f64< (abs-f (f64- sc rk)) 1e-7)) sn yi)))
+            (snap-dyadic-loop y (f64-vec-set out i v) (fx+ i 1) m))))))
+
+  ;; Tries exact dual certification on near-dyadic snapped witness first (zero-alloc check when already exact dyadic).
+  (def- fast-dual-bound ((a f64-vec) (b f64-vec) (c f64-vec) (y f64-vec) (v f64)) -> (? f64)
+    (let ((m (len y)))
+      (if (not (needs-dyadic-snap? y 0 m))
+        (ex/dual-lower-bound a b c y)
+        (let* ((sy (snap-dyadic-loop y (f64-vec-make m 0.0) 0 m))
+               (ds (ex/dual-lower-bound a b c sy)))
+          (if (and (not (null ds)) (gap-certified? v ds)) ds (ex/dual-lower-bound a b c y))))))
+
+  ;; Independently certifies one dictionary outcome against exact standard-form data (skip-rc omits unused reduced-costs in B&B).
+  (def- certify-standard-ex ((a f64-vec) (b f64-vec) (c f64-vec) (dc f64) (result t0/Detailed) (skip-rc bool)) -> (res/Result LpResult str)
     (match result
       ((t0/Certified x u _ next)
        (let* ((y (f64-vec-scale u (f64- 0.0 dc))) (v (ex/dot-upper c x))
-              (fast (ex/dual-lower-bound a b c y))
+              (fast (fast-dual-bound a b c y v))
               (refined (if (and (not (null fast)) (gap-certified? v fast)) fast (t0/refined-bound a b c y next)))
               (d (if (and (not (null refined)) (gap-certified? v refined)) refined (t0/basis-bound a b c next))))
          (if (and (finite-f? v) (not (null d)) (gap-certified? v d))
-           (match (reduced-costs-fin a c y)
-             ((res/Err e) (res/Err e))
-             ((res/Ok r) (res/Ok (LpOptimal x v y r (min-f v d) next))))
+           (if skip-rc
+             (res/Ok (LpOptimal x v y (f64-vec-make 0 0.0) (min-f v d) next))
+             (match (reduced-costs-fin a c y)
+               ((res/Err e) (res/Err e))
+               ((res/Ok r) (res/Ok (LpOptimal x v y r (min-f v d) next)))))
            (res/Err "milp: failed exact primal-dual bound check"))))
       ((t0/Infeasible) (res/Ok (LpInfeasible)))
       ((t0/Ray x d)
@@ -393,9 +588,92 @@
       ((t0/Unpriced _ _ e) (res/Err e))
       ((t0/Numerical e) (res/Err e))))
 
+  ;; Independently certifies one dictionary outcome against the exact standard-form data.
+  (def- certify-standard ((a f64-vec) (b f64-vec) (c f64-vec) (dc f64) (result t0/Detailed)) -> (res/Result LpResult str)
+    (certify-standard-ex a b c dc result nil))
+
   ;; Fast AVX2 finiteness check (finite sum proves every lane finite; falls back to scalar scan on overflow or small vec).
   (def- vec-finite? ((v f64-vec)) -> bool
     (if (and (fx>= (len v) 16) (finite-f? (f64-vec-sum v))) t (n/finite-vector? v)))
+
+  ;; Precomputes power-of-two objective scale dc and negated scaled objective once per B&B tree.
+  (def prepare-cost ((c f64-vec)) -> (values f64 f64-vec)
+    (let* ((p (len c)) (dc (denominator (row-norm c 0 p 0.0))))
+      (values dc (scale-divided c dc 0 p (f64-vec-make p 0.0)))))
+
+  ;; Output of lazy-cap LP resolution: updated active matrix (a, b), remaining deferred caps, and certified LpResult.
+  (data LazyLp (LazyRes (a f64-vec) (b f64-vec) (caps f64-vec) (result LpResult)))
+
+  ;; Finds the most-violated deferred upper cap x[j] > caps[j], or -1 if every deferred cap is satisfied.
+  (def- violated-cap ((x &f64-vec) (caps &f64-vec) (j i64) (p i64) (best i64) (viol f64)) -> i64
+    (if (fx>= j p) best
+      (let ((cap (f64-vec-ref caps j)))
+        (if (not (finite-f? cap))
+          (violated-cap x caps (fx+ j 1) p best viol)
+          (let ((dv (f64- (f64-vec-ref x j) cap)))
+            (if (f64> dv viol)
+              (violated-cap x caps (fx+ j 1) p j dv)
+              (violated-cap x caps (fx+ j 1) p best viol)))))))
+
+  ;; Finds the first deferred upper cap blocking an unbounded ray (ray[j] > 0 or x[j] > caps[j]), or -1 if truly unbounded.
+  (def- ray-blocking-cap ((x &f64-vec) (ray &f64-vec) (caps &f64-vec) (j i64) (p i64)) -> i64
+    (cond
+      ((fx>= j p) -1)
+      ((let ((cap (f64-vec-ref caps j)))
+         (and (finite-f? cap) (or (f64> (f64-vec-ref ray j) 0.0) (f64> (f64-vec-ref x j) cap)))) j)
+      (t (ray-blocking-cap x ray caps (fx+ j 1) p))))
+
+  ;; Clones caps clearing slot j to +Inf so an activated singleton cap is never appended twice.
+  (def- clear-cap ((caps &f64-vec) (out !f64-vec) (j i64) (skip i64) (p i64)) -> !f64-vec
+    (if (fx>= j p) out
+      (clear-cap caps (f64-vec-set out j (if (fx= j skip) (f64/ 1.0 0.0) (f64-vec-ref caps j))) (fx+ j 1) skip p)))
+
+  ;; Solves a compact standard-form LP with lazy singleton upper caps via active-set dual-warm row generation (100% exact certificates).
+  (def lp-solve-standard-lazy ((a f64-vec) (b f64-vec) (c f64-vec) (dc f64) (neg f64-vec) (caps f64-vec)
+                               (pivots i64) (cell-cap i64) (hint (? t0/Hint)) (left i64)) -> (res/Result LazyLp str)
+    (match (lp-solve-standard-bb a b c dc neg pivots hint)
+      ((res/Err e) (res/Err e))
+      ((res/Ok lp)
+       (let ((p (len c)))
+         (match lp
+           ((LpInfeasible) (res/Ok (LazyRes a b caps lp)))
+           ((LpOptimal x _ _ _ _ next)
+            (let ((j (violated-cap x caps 0 p -1 0.0)))
+              (if (or (fx< j 0) (fx<= left 0))
+                (res/Ok (LazyRes a b caps lp))
+                (let ((row (f64-vec-set (f64-vec-make p 0.0) j 1.0))
+                      (cap (f64-vec-ref caps j)))
+                  (match (append-inequality-checked a b row cap cell-cap)
+                    ((res/Err e) (res/Err e))
+                    ((res/Ok ab)
+                     (lp-solve-standard-lazy (car ab) (cdr ab) c dc neg
+                       (clear-cap caps (f64-vec-make p 0.0) 0 j p) pivots cell-cap next (fx- left 1))))))))
+           ((LpUnbounded x ray)
+            (let ((j (ray-blocking-cap x ray caps 0 p)))
+              (if (or (fx< j 0) (fx<= left 0))
+                (res/Ok (LazyRes a b caps lp))
+                (let ((row (f64-vec-set (f64-vec-make p 0.0) j 1.0))
+                      (cap (f64-vec-ref caps j)))
+                  (match (append-inequality-checked a b row cap cell-cap)
+                    ((res/Err e) (res/Err e))
+                    ((res/Ok ab)
+                     (lp-solve-standard-lazy (car ab) (cdr ab) c dc neg
+                       (clear-cap caps (f64-vec-make p 0.0) 0 j p) pivots cell-cap nil (fx- left 1)))))))))))))
+
+  ;; Internal B&B minimization entry on already-validated (a, b, c, dc, neg, max-pivots, hint); omits unused reduced-costs.
+  ;; When hint is present, rows 0..m-2 were already checked at the parent node so only the newly appended row m-1 is checked.
+  (def lp-solve-standard-bb ((a f64-vec) (b f64-vec) (c f64-vec) (dc f64) (neg f64-vec) (pivots i64)
+                             (hint (? t0/Hint))) -> (res/Result LpResult str)
+    (let* ((p (len c)) (m (len b))
+           (imp (if (and (not (null hint)) (fx> m 0))
+                  (let ((last (fx- m 1)))
+                    (and (f64< (f64-vec-ref b last) 0.0) (row-zero? a (fx* last p) (fx* m p))))
+                  (impossible-row? a b p 0))))
+      (if imp
+        (res/Ok (LpInfeasible))
+        (let ((warm (certify-standard-ex a b c dc (t0/solve-detailed-checked a b neg pivots hint) t)))
+          (if (res/ok-p warm) warm
+            (certify-standard-ex a b c dc (t0/solve-detailed a b neg pivots nil) t))))))
 
   ;; Core minimization API. A warm dictionary is only an optimization hint for a single appended row:
   ;; an outcome that fails its exact certificate is re-solved cold before any error is reported.
@@ -431,6 +709,14 @@
   (def- concat-f64 ((a f64-vec) (b f64-vec)) -> f64-vec
     (let ((na (len a)) (nb (len b)))
       (copy-f64-n b (copy-prefix a (f64-vec-make (fx+ na nb) 0.0) 0 na) 0 nb na)))
+
+  ;; Trusted internal inequality append for B&B nodes (skips duplicate limits-values and finite-vector? checks).
+  (def append-inequality-checked ((a f64-vec) (b f64-vec) (row f64-vec) (rhs f64) (cap i64))
+                                 -> (res/Result (pair f64-vec f64-vec) str)
+    (let ((m (len b)) (p (len row)))
+      (if (and (<= (* (+ m 3) (+ p 2)) cap) (<= (* (+ m 3) (+ p 2)) 16000000) (finite-f? rhs))
+        (res/Ok (cons (concat-f64 a row) (concat-f64 b (f64-vec-make 1 rhs))))
+        (res/Err "milp: appended row exceeds workspace or is invalid"))))
 
   ;; Preserves checked packed storage when adding one row to a standard form.
   (def (append-inequality l) ((a f64-vec) (b f64-vec) (row f64-vec) (rhs f64) (limits l))
@@ -513,20 +799,48 @@
                         ((not (f64> t0 1e-9)) 1e-9)
                         (t -1.0)))))))))))
 
-  ;; Verifies each source row in exact dyadic arithmetic against row-tol, jumping once to the joint equality witness on failure.
+  ;; Zero-spill 7-arg (5 GPR + 2 XMM) unboxed Higham fast-verdict row scan: 1 = strictly ok, -1 = far bad, 0 = near boundary.
+  ;; Packs sense si+1 in bits 30..31 and width w in bits 0..29 of wsi.
+  (def- row-fast-verdict ((a &f64-vec) (x &f64-vec) (off i64) (j i64) (wsi i64) (fsum f64) (sabs f64)) -> i64
+    (let ((w (fxand wsi 1073741823)))
+      (if (fx>= j w)
+        (if (not (and (finite-f? fsum) (finite-f? sabs))) 0
+          (let* ((si (fx- (fxshr wsi 30) 1))
+                 (err (f64+ (f64* (f64* 8.0 (f64 (fx+ w 2))) (f64* 2.220446049250313e-16 sabs)) 1e-290))
+                 (lim (f64* 1e-6 (f64+ 1.0 sabs))))
+            (cond
+              ((and (not (fx= si 0)) (fx< w 1000000) (finite-f? err)
+                    (if (fx< si 0) (f64< (f64+ fsum err) 0.0) (f64> (f64- fsum err) 0.0))) 1)
+              ((cond ((fx< si 0) (f64> fsum lim))
+                 ((fx> si 0) (f64< fsum (f64- 0.0 lim)))
+                 (t (f64> (abs-f fsum) lim))) -1)
+              (t 0))))
+        (let ((aij (f64-vec-ref a (fx+ off j))))
+          (if (f64= aij 0.0)
+            (row-fast-verdict a x off (fx+ j 1) wsi fsum sabs)
+            (let ((p (f64* aij (f64-vec-ref x j))))
+              (row-fast-verdict a x off (fx+ j 1) wsi (f64+ fsum p) (f64+ sabs (abs-f p)))))))))
+
+  ;; Verifies each source row with sound Higham strict-slack + fail-fast + exact tol=0 fast path before row-kind/row-tol.
   (def- check-rows ((m MilpModel) (x f64-vec) (integer bool) (i i64)) -> bool
     (let* (((b f64-vec) (at m 2)) ((a f64-vec) (at m 1)) ((s i32-vec) (at m 4)) ((f u8-vec) (at m 7)))
       (or (fx>= i (len b))
-        (let* ((w (len x)) (off (fx* i w)) (bi (f64-vec-ref b i))
-               (kind (if integer (row-kind-code a f off 0 w 2) 0))
-               (t0 (row-tol a f x off w bi integer kind))
-               (tol (if (f64< t0 0.0) (row-tol-large m a f x off w integer) t0)))
-          (if (ex/row-within? a x off bi (at s i) tol)
-            (check-rows m x integer (fx+ i 1))
-            (check-rows-cold m x integer i))))))
+        (let* ((w (len x)) (off (fx* i w)) (bi (f64-vec-ref b i)) (si (at s i))
+               (v (row-fast-verdict a x off 0 (fxor (fxshl (fx+ si 1) 30) w) (f64- 0.0 bi) (abs-f bi))))
+          (cond
+            ((fx= v 1) (check-rows m x integer (fx+ i 1)))
+            ((fx= v -1) nil)
+            ((ex/row-within? a x off bi si 0.0) (check-rows m x integer (fx+ i 1)))
+            (t
+             (let* ((kind (if integer (row-kind-code a f off 0 w 2) 0))
+                    (t0 (row-tol a f x off w bi integer kind))
+                    (tol (if (f64< t0 0.0) (row-tol-large m a f x off w integer) t0)))
+               (if (ex/row-within? a x off bi si tol)
+                 (check-rows m x integer (fx+ i 1))
+                 (check-rows-cold m x integer i)))))))))
 
   ;; Internal feasibility check on an already-validated MilpModel, avoiding redundant model-valid? scans.
-  (def- primal-feasible-checked? ((m MilpModel) (x f64-vec) (integer bool)) -> bool
+  (def primal-feasible-checked? ((m MilpModel) (x f64-vec) (integer bool)) -> bool
     (and (fx= (len x) (len (at m 3)))
          (point-box? (at m 5) (at m 6) (at m 7) x integer 0 (len x))
          (check-rows m x integer 0)))

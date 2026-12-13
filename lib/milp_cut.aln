@@ -41,6 +41,13 @@
   ;; A presolve contradiction is distinct from an invalid model or resource request.
   (data Presolve (Presolved (model lp/MilpModel)) (Inconsistent))
 
+  ;; True iff every integer variable bound in side is already nil or exact integer (avoids allocating a copy).
+  (def- side-already-int? ((side (vec (? f64))) (flags u8-vec) (j i64) (w i64)) -> bool
+    (or (fx>= j w)
+      (let ((v (at side j)))
+        (and (or (null v) (fx= (at flags j) 0) (f64= v (floor-m v)))
+             (side-already-int? side flags (fx+ j 1) w)))))
+
   ;; Rounds integer domains exactly; missing bounds stay missing.
   (def- rounded-side ((side (vec (? f64))) (flags u8-vec) (lower bool) (out (!vec (? f64))) (j i64))
                       -> (!vec (? f64))
@@ -142,16 +149,21 @@
           (if (= g 0) (not (f64= rhs 0.0))
             (or (not (f64= rhs (lp/floor-int rhs))) (not (= (mod (f64->int rhs) g) 0))))))))
 
-  ;; Makes a deterministic pass over source rows, flipping equalities once and reusing scratch nz (strictly self-tail-recursive).
+  ;; Makes a deterministic pass over source rows, stopping early when a pass tightens no bounds (fixed-point exit).
   (def- propagate ((m lp/MilpModel) (lo (vec (? f64))) (hi (vec (? f64))) (i i64) (flipped bool)
-                   (left i64) (nz !i32-vec)) -> (res/Result Presolve str)
+                   (left i64) (changed bool) (nz !i32-vec)) -> (res/Result Presolve str)
     (let* (((a f64-vec) (at m 1)) ((b f64-vec) (at m 2)) ((c f64-vec) (at m 3))
            ((s i32-vec) (at m 4)) ((f u8-vec) (at m 7)))
       (cond
         ((fx= left 0)
-         (match (lp/milp-model a b c s lo hi f)
-           ((res/Err e) (res/Err e)) ((res/Ok next) (res/Ok (Presolved next)))))
-        ((fx>= i (len b)) (propagate m lo hi 0 nil (fx- left 1) nz))
+         (if (and (eq lo (at m 5)) (eq hi (at m 6)))
+           (res/Ok (Presolved m))
+           (match (lp/milp-model a b c s lo hi f)
+             ((res/Err e) (res/Err e)) ((res/Ok next) (res/Ok (Presolved next))))))
+        ((fx>= i (len b))
+         (if (not changed)
+           (propagate m lo hi 0 nil 0 nil nz)
+           (propagate m lo hi 0 nil (fx- left 1) nil nz)))
         ((and (not flipped) (fx= (at s i) 0) (lattice-inconsistent? a f (fx* i (len c)) (f64-vec-ref b i)))
          (res/Ok (Inconsistent)))
         (t (let* ((k (at s i)) (dir (if (or flipped (fx= k 1)) -1.0 1.0)) (w (len c)) (base (fx* i w))
@@ -164,13 +176,127 @@
                       (again (and (fx= k 0) (not flipped)))
                       (ni (if again i (fx+ i 1))))
                  (cond
-                   ((or (fx> missing 1) (not (finite-f? scale)) (f64> scale 1e280)) (propagate m lo hi ni again left nz1))
+                   ((or (fx> missing 1) (not (finite-f? scale)) (f64> scale 1e280)) (propagate m lo hi ni again left changed nz1))
                    ((and (fx= missing 0) (f64> (f64- sum rhs) err)) (res/Ok (Inconsistent)))
                    (t (let ((next (scan-tight a base dir rhs sum err missing lo hi f nz1 0 cnt w)))
                         (if (null next) (res/Ok (Inconsistent))
-                          (propagate m (car next) (cdr next) ni again left nz1))))))))))))
+                          (let ((nl (car next)) (nh (cdr next)))
+                            (propagate m nl nh ni again left (or changed (not (and (eq nl lo) (eq nh hi)))) nz1)))))))))))))
 
-  ;; Rounds integer boxes and makes two outward-rounded passes over linear inequalities.
+  ;; True iff every variable has both finite lower and finite upper bounds (enables zero-boxing flat f64-vec presolve).
+  (def- all-finite-box? ((lo (vec (? f64))) (hi (vec (? f64))) (j i64) (w i64)) -> bool
+    (or (fx>= j w) (and (not (null (at lo j))) (not (null (at hi j))) (all-finite-box? lo hi (fx+ j 1) w))))
+
+  ;; Packs finite (vec (? f64)) bounds into a flat 2*w !f64-vec: [0..w) = lo, [w..2*w) = hi (already rounded).
+  (def- pack-box-f64 ((lo (vec (? f64))) (hi (vec (? f64))) (out !f64-vec) (j i64) (w i64)) -> !f64-vec
+    (if (fx>= j w) out
+      (let ((lv (at lo j)) (hv (at hi j)))
+        (if (or (null lv) (null hv)) out
+          (pack-box-f64 lo hi (f64-vec-set (f64-vec-set out j lv) (fx+ w j) hv) (fx+ j 1) w)))))
+
+  ;; Unpacks updated flat box [off..off+w) back into (vec (? f64)) only when presolve actually tightened a bound.
+  (def- unpack-box-side ((box &f64-vec) (off i64) (out (!vec (? f64))) (j i64) (w i64)) -> (!vec (? f64))
+    (if (fx>= j w) out (unpack-box-side box off (put out j (f64-vec-ref box (fx+ off j))) (fx+ j 1) w)))
+
+  ;; Direct scan tightener used ONLY when row slack < max_j(|c_j|*(hi_j - lo_j)) (in-place, zero allocs!).
+  (def- tight-fin-direct ((a &f64-vec) (box !f64-vec) (f &u8-vec)
+                          (base i64) (j i64) (w i64) (dir f64) (rhs f64) (sum f64) (err f64) (slack f64) (hit i64)) -> !f64-vec
+    (if (fx>= j w)
+      (f64-vec-set box (fxshl w 1) (f64 hit))
+      (let ((aij (f64-vec-ref a (fx+ base j))))
+        (if (f64= aij 0.0)
+          (tight-fin-direct a box f base (fx+ j 1) w dir rhs sum err slack hit)
+          (let* ((c (f64* dir aij))
+                 (ac (abs-f c))
+                 (lo0 (f64-vec-ref box j))
+                 (hi0 (f64-vec-ref box (fx+ w j))))
+            (if (not (f64< slack (f64* ac (f64- hi0 lo0))))
+              (tight-fin-direct a box f base (fx+ j 1) w dir rhs sum err slack hit)
+              (let* ((up (f64> c 0.0))
+                     (bound (if up lo0 hi0))
+                     (num (f64+ (f64- rhs sum) (f64* c bound)))
+                     (x0 (f64/ (f64+ num err) c))
+                     (e0 (f64* 1e-14 (abs-f x0)))
+                     (v (if up (f64+ x0 e0) (f64- x0 e0)))
+                     (is-int (fx= (u8-vec-ref f j) 1)))
+                (cond
+                  ((or (not (finite-f? v)) (and is-int (f64> (abs-f v) 4503599627370496.0)))
+                   (tight-fin-direct a box f base (fx+ j 1) w dir rhs sum err slack hit))
+                  (up
+                   (let ((nw (if is-int (floor-m v) v)))
+                     (if (f64< nw hi0)
+                       (if (f64> lo0 nw) (f64-vec-set box (fxshl w 1) -1.0)
+                         (tight-fin-direct a (f64-vec-set box (fx+ w j) nw) f base (fx+ j 1) w dir rhs sum err slack 1))
+                       (tight-fin-direct a box f base (fx+ j 1) w dir rhs sum err slack hit))))
+                  (t
+                   (let ((nw (if is-int (ceil-m v) v)))
+                     (if (f64> nw lo0)
+                       (if (f64> nw hi0) (f64-vec-set box (fxshl w 1) -1.0)
+                         (tight-fin-direct a (f64-vec-set box j nw) f base (fx+ j 1) w dir rhs sum err slack 1))
+                       (tight-fin-direct a box f base (fx+ j 1) w dir rhs sum err slack hit))))))))))))
+
+  ;; Single-pass finite-box row activity scan with exact slack >= max_j(|c_j|*(hi_j - lo_j)) fast-skip (zero nz collection!).
+  ;; Status written to box[2*w]: 0.0 = unchanged, 1.0 = tightened, -1.0 = inconsistent.
+  (def- presolve-row-fin ((a &f64-vec) (box !f64-vec) (f &u8-vec)
+                          (base i64) (j i64) (w i64) (dir f64) (rhs f64) (sum f64) (mag f64) (mspan f64)) -> !f64-vec
+    (if (fx>= j w)
+      (let* ((scale (f64+ mag (abs-f rhs)))
+             (err (f64* (f64* 1e-14 (f64 (fx+ w 4))) (max-f 1e-280 scale)))
+             (slack (f64+ (f64- rhs sum) err)))
+        (cond
+          ((or (not (finite-f? scale)) (f64> scale 1e280)) (f64-vec-set box (fxshl w 1) 0.0))
+          ((f64> (f64- sum rhs) err) (f64-vec-set box (fxshl w 1) -1.0))
+          ((and (finite-f? slack) (finite-f? mspan) (not (f64< slack mspan))) (f64-vec-set box (fxshl w 1) 0.0))
+          (t (tight-fin-direct a box f base 0 w dir rhs sum err slack 0))))
+      (let ((aij (f64-vec-ref a (fx+ base j))))
+        (if (f64= aij 0.0)
+          (presolve-row-fin a box f base (fx+ j 1) w dir rhs sum mag mspan)
+          (let* ((c (f64* dir aij))
+                 (lo0 (f64-vec-ref box j)) (hi0 (f64-vec-ref box (fx+ w j)))
+                 (q (f64* c (if (f64> c 0.0) lo0 hi0)))
+                 (sp (f64* (abs-f c) (f64- hi0 lo0))))
+            (presolve-row-fin a box f base (fx+ j 1) w dir rhs (f64+ sum q) (f64+ mag (abs-f q)) (max-f mspan sp)))))))
+
+  ;; Zero-boxing finite-box presolve propagation loop (0 heap allocs when unchanged, single-pass slack skip, stops on fixed point).
+  (def- propagate-fin ((m lp/MilpModel) (box !f64-vec) (i i64) (flipped bool) (left i64)
+                       (changed bool) (ever bool)) -> (res/Result Presolve str)
+    (let* (((a f64-vec) (at m 1)) ((b f64-vec) (at m 2)) ((c f64-vec) (at m 3))
+           ((s i32-vec) (at m 4)) ((f u8-vec) (at m 7)) (w (len c)))
+      (cond
+        ((fx= left 0)
+         (if (not ever) (res/Ok (Presolved m))
+           (match (lp/milp-model a b c s (unpack-box-side box 0 (vec-make w nil) 0 w)
+                    (unpack-box-side box w (vec-make w nil) 0 w) f)
+             ((res/Err e) (res/Err e)) ((res/Ok next) (res/Ok (Presolved next))))))
+        ((fx>= i (len b))
+         (if (not changed) (propagate-fin m box 0 nil 0 nil ever)
+           (propagate-fin m box 0 nil (fx- left 1) nil ever)))
+        ((and (not flipped) (fx= (at s i) 0) (lattice-inconsistent? a f (fx* i w) (f64-vec-ref b i)))
+         (res/Ok (Inconsistent)))
+        (t (let* ((k (at s i)) (dir (if (or flipped (fx= k 1)) -1.0 1.0)) (base (fx* i w))
+                  (rhs (f64* dir (f64-vec-ref b i)))
+                  (again (and (fx= k 0) (not flipped))) (ni (if again i (fx+ i 1)))
+                  ((box1 !f64-vec) (presolve-row-fin a box f base 0 w dir rhs 0.0 0.0 0.0))
+                  (st (f64-vec-ref box1 (fxshl w 1))))
+             (cond
+               ((f64< st 0.0) (res/Ok (Inconsistent)))
+               ((f64> st 0.0) (propagate-fin m box1 ni again left t t))
+               (t (propagate-fin m box1 ni again left changed ever))))))))
+
+  ;; Single-pass finite-box validation, integer rounding, emptiness check, and flat packing into box[0..2*w).
+  ;; Stores status in box[2*w]: 0.0 = all-finite & unchanged, 1.0 = all-finite & rounded, -1.0 = empty box, -2.0 = unbounded side.
+  (def- scan-pack-box ((ol (vec (? f64))) (ou (vec (? f64))) (f u8-vec) (box !f64-vec) (j i64) (w i64) (chg i64)) -> !f64-vec
+    (if (fx>= j w) (f64-vec-set box (fxshl w 1) (f64 chg))
+      (let ((l (at ol j)) (u (at ou j)))
+        (if (or (null l) (null u)) (f64-vec-set box (fxshl w 1) -2.0)
+          (let* ((is-int (fx= (at f j) 1))
+                 (lv (if is-int (ceil-m l) l))
+                 (hv (if is-int (floor-m u) u)))
+            (if (f64> lv hv) (f64-vec-set box (fxshl w 1) -1.0)
+              (let ((c1 (if (or (fx= chg 1) (not (f64= lv l)) (not (f64= hv u))) 1 0)))
+                (scan-pack-box ol ou f (f64-vec-set (f64-vec-set box j lv) (fx+ w j) hv) (fx+ j 1) w c1))))))))
+
+  ;; Rounds integer boxes and makes up to two outward-rounded passes over linear inequalities (stops on fixed point).
   (def (milp-presolve a l) ((model a) (limits l)) -> (res/Result Presolve str)
     (match (lp/limits-values limits)
       ((res/Err e) (res/Err e))
@@ -179,10 +305,16 @@
          (let (((m lp/MilpModel) (narrow model)))
            (if (not (and (<= (len (at m 1)) (at caps 0)) (<= (len (at m 2)) (at caps 0)) (<= (len (at m 3)) (at caps 0))))
              (res/Err "milp: presolve workspace exceeds cell limit")
-             (let* (((f u8-vec) (at m 7)) (w (len f))
-                    (l0 (rounded-side (at m 5) f t (vec-make w nil) 0))
-                    (u (rounded-side (at m 6) f nil (vec-make w nil) 0)))
-               (if (empty? l0 u 0) (res/Ok (Inconsistent)) (propagate m l0 u 0 nil 2 (i32-vec-make (fx+ w 1) 0))))))))))
+             (let* (((f u8-vec) (at m 7)) (w (len f)) (ol (at m 5)) (ou (at m 6))
+                    ((box !f64-vec) (scan-pack-box ol ou f (f64-vec-make (fx+ (fxshl w 1) 1) 0.0) 0 w 0))
+                    (st (f64-vec-ref box (fxshl w 1))))
+               (cond
+                 ((f64= st -1.0) (res/Ok (Inconsistent)))
+                 ((not (f64< st 0.0)) (propagate-fin m box 0 nil 2 nil (f64> st 0.0)))
+                 (t (let ((l0 (if (side-already-int? ol f 0 w) ol (rounded-side ol f t (vec-make w nil) 0)))
+                          (u (if (side-already-int? ou f 0 w) ou (rounded-side ou f nil (vec-make w nil) 0))))
+                      (if (empty? l0 u 0) (res/Ok (Inconsistent))
+                        (propagate m l0 u 0 nil 2 nil (i32-vec-make (fx+ w 1) 0)))))))))))))
 
   ;; Rounding never hides an out-of-range coordinate; callers still certify the resulting point.
   (def- snap ((x f64-vec) (f u8-vec) (j i64) (out !f64-vec)) -> !f64-vec
