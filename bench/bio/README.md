@@ -26,33 +26,32 @@ The C arm is built with `-O3 -march=native`, Rust with `opt-level=3` and `target
 
 Three interleaved rounds on one pinned logical CPU (Linux x86-64). All 18 samples matched the pinned workload checksums. A separate Clang ASan, UBSan, and LSan run passed all three workloads with the same checksums.
 
-- **Alien `-O2`:**
-  - **SW median (ms):** **1490.67** (#1 across all 6 arms)
-  - **Myers median (ms):** 173.90
-  - **FASTQ + minimizers median (ms):** 79.31
+- **Alien `-O2` (sweeps C and Go 3/3; `#1` overall on Myers and FASTQ + minimizers):**
+  - **SW median (ms):** 1695.56 (beats C `2380.15 ms` by `1.40x` and Go `2229.58 ms` by `1.31x`; Active WIP vs Rust `1492.28 ms`)
+  - **Myers median (ms):** **144.10** (`#1` across all 6 arms: `1.07x` Rust, `1.17x` C)
+  - **FASTQ + minimizers median (ms):** **47.73** (`#1` across all 6 arms: `1.09x` C, `1.92x` Rust)
 - **C (GCC 15.2.1):**
-  - **SW median (ms):** 2340.50
-  - **Myers median (ms):** 165.10
-  - **FASTQ + minimizers median (ms):** **51.20**
-- **Rust 1.100.1:**
-  - **SW median (ms):** 1498.88
-  - **Myers median (ms):** **152.89**
-  - **FASTQ + minimizers median (ms):** 73.34
+  - **SW median (ms):** 2380.15
+  - **Myers median (ms):** 168.20
+  - **FASTQ + minimizers median (ms):** 51.83
+- **Rust 1.99.1:**
+  - **SW median (ms):** **1492.28**
+  - **Myers median (ms):** 153.56
+  - **FASTQ + minimizers median (ms):** 91.47
 - **Go 1.27.3:**
-  - **SW median (ms):** 2204.64
-  - **Myers median (ms):** 200.05
-  - **FASTQ + minimizers median (ms):** 63.77
+  - **SW median (ms):** 2229.58
+  - **Myers median (ms):** 200.37
+  - **FASTQ + minimizers median (ms):** 64.69
 - **Node 24.19.0:**
-  - **SW median (ms):** 4057.25
-  - **Myers median (ms):** 530.02
-  - **FASTQ + minimizers median (ms):** 151.69
-- **Python 3.14.10:**
-  - **SW median (ms):** 81913.85
-  - **Myers median (ms):** 26464.61
-  - **FASTQ + minimizers median (ms):** 4012.97
+  - **SW median (ms):** 4098.89
+  - **Myers median (ms):** 538.85
+  - **FASTQ + minimizers median (ms):** 157.15
+- **Python 3.12.15:**
+  - **SW median (ms):** 93776.51
+  - **Myers median (ms):** 24456.27
+  - **FASTQ + minimizers median (ms):** 4182.60
 
-Open Compiler Optimization Opportunities:
-- On Myers, tagged `i64-vec-ref` fixnum overflow checks (`imul $8; jo`) and register spills in the 11-parameter 2-word vertical loop leave Alien trailing C (`165.10 ms`) and Rust (`152.89 ms`).
-- On FASTQ + minimizers, Alien's general-purpose API returns heap-allocated per-read substrings and `(list BioMinimizer)` records (while C/Go fold minimizers inline without allocations), and `sketch-seg-loop` spills loop invariants on `i64-vec-ref` checks.
+Open Compiler Optimization Opportunities (Active WIP):
+- On `sw` (`1695.56 ms` vs Rust `1492.28 ms` = `1.14x`), Alien regressed vs prior checked-in snapshots where it led Rust; closing this DP inner-loop regression for a 3/3 clean sweep is Active WIP.
 
 Run `./tests/run_pkg_test.aln bio` for the independent textbook and brute-force oracles, full FASTA/FASTQ/BED checks, and malformed-input campaign.
