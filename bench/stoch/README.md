@@ -20,48 +20,48 @@ Optional overrides: `ALIEN_BIN`, `ALIEN_CC` (defaults to `clang`, then `gcc-15`,
 
 ## Verified Results
 
-Pinned CPUs `112` and `112-119` (x86-64 EPYC host), 5 interleaved rotated rounds x best of 3 in-process iterations after warmup. Compilers: `gcc 15.2.1`, `rustc 1.99.1`, `go 1.27.3`, `Node v24.19.0`, `Python 3.12.15 / NumPy 2.5.5`. C baseline passed ASan+UBSan+LSan under `clang 21.1.0` on all 3 workloads with zero leaks and zero undefined behavior. All values match [`results.json`](results.json) (median wall-clock time in milliseconds, lower is better; note that `results.json` stores medians only without raw per-round sample arrays, so `med/min` ratios are not serialized in this schema):
+Pinned CPUs `95` (1c) and `95,61,141,55,111,71,53,51` (8c) on an x86-64 EPYC host, 5 interleaved rotated rounds x best of 3 in-process iterations after warmup. Compilers: `gcc 15.2.1`, `rustc 1.99.1`, `go 1.27.3`, `Node v24.19.0`, `Python 3.12.15 / NumPy 2.5.5`. C baseline passed ASan+UBSan+LSan under `clang 21.1.0` on all 3 workloads with zero leaks and zero undefined behavior. All values match [`results.json`](results.json) (median wall-clock time in milliseconds, lower is better; note that `results.json` stores medians only without raw per-round sample arrays, so `med/min` ratios are not serialized in this schema):
 
 - **`sde4d`:**
-  - **Alien -O2 1c:** 91.40
-  - **C -O3 1c (`gcc 15.2.1`):** 172.19
-  - **Rust 1c:** 89.59
-  - **Go 1c:** 252.23
-  - **Node V8:** 1434.44
-  - **NumPy:** 1871.90
-  - **Alien -O2 8c:** **21.19** (`#1` across all 6 languages: `1.13x` Rust, `2.00x` C)
-  - **C -O3 8c (`gcc 15.2.1`):** 42.29
-  - **Rust 8c:** 23.88
-  - **Go 8c:** 55.85
+  - **Alien -O2 1c:** **89.86** (`#1` by median, `1.003x` near-tie vs Rust `90.13 ms` with no sample array in JSON; `1.94x` C)
+  - **C -O3 1c (`gcc 15.2.1`):** 173.91
+  - **Rust 1c:** 90.13
+  - **Go 1c:** 254.72
+  - **Node V8:** 1449.54
+  - **NumPy:** 1912.15
+  - **Alien -O2 8c:** **15.55** (`#1` across all 6 languages: `1.45x` Rust, `3.21x` C)
+  - **C -O3 8c (`gcc 15.2.1`):** 49.85
+  - **Rust 8c:** 22.55
+  - **Go 8c:** 50.15
 - **`ssa200`:**
-  - **Alien -O2 1c:** **19.20** (`#1` across all 6 languages: `1.39x` Go, `1.40x` C, `1.48x` Rust)
-  - **C -O3 1c (`gcc 15.2.1`):** 26.82
-  - **Rust 1c:** 28.40
-  - **Go 1c:** 26.69
-  - **Node V8:** 47.68
-  - **NumPy:** 834.22
+  - **Alien -O2 1c:** **19.68** (`#1` across all 6 languages: `1.36x` Go, `1.37x` C, `1.45x` Rust)
+  - **C -O3 1c (`gcc 15.2.1`):** 27.03
+  - **Rust 1c:** 28.55
+  - **Go 1c:** 26.81
+  - **Node V8:** 48.66
+  - **NumPy:** 845.66
   - **Alien -O2 8c:** n/a
   - **C -O3 8c (`gcc 15.2.1`):** n/a
   - **Rust 8c:** n/a
   - **Go 8c:** n/a
 - **`oufpt`:**
-  - **Alien -O2 1c:** **94.13** (`#1` across all 6 languages: `1.32x` Rust, `1.49x` C)
-  - **C -O3 1c (`gcc 15.2.1`):** 140.32
-  - **Rust 1c:** 124.40
-  - **Go 1c:** 200.58
-  - **Node V8:** 1140.21
-  - **NumPy:** 1556.77
-  - **Alien -O2 8c:** 21.14
-  - **C -O3 8c (`gcc 15.2.1`):** 25.97
-  - **Rust 8c:** 17.81
-  - **Go 8c:** 37.10
+  - **Alien -O2 1c:** **91.61** (`#1` across all 6 languages: `1.35x` Rust, `1.53x` C)
+  - **C -O3 1c (`gcc 15.2.1`):** 140.35
+  - **Rust 1c:** 124.12
+  - **Go 1c:** 200.57
+  - **Node V8:** 1148.58
+  - **NumPy:** 1664.70
+  - **Alien -O2 8c:** 17.97 (Active WIP vs Rust 8c `16.82 ms`, `1.068x`; beats C `22.25 ms` by `1.24x` and Go `27.51 ms` by `1.53x`)
+  - **C -O3 8c (`gcc 15.2.1`):** 22.25
+  - **Rust 8c:** 16.82
+  - **Go 8c:** 27.51
 
 - **Exact checksum parity**:
   - `sde4d`: `1051876:55509:1027890:1031738:86721:992269:250101:55174:250002:-220709:61244:-220569`
   - `ssa200`: `250000:1322:13:14:4:20:0:1062969`
   - `oufpt`: `21903:334213:998637:274828:1665331:950000`
-- **Honest summary and Active WIP**:
-  - **`sde4d` 8c ranks `#1` across all 6 languages (`21.19 ms` vs Rust `23.88 ms`, GCC 15.2.1 C `42.29 ms`, Go `55.85 ms`):** zero-alloc `hi16` Ziggurat plus 8-core `pmap-vec` lead Rust by `1.13x` and C by `2.00x`, while `sde4d` 1c (`91.40 ms`, `Active WIP` vs Rust `89.59 ms`, `2.0%`) beats C by `1.88x`.
-  - **`ssa200` 1c ranks `#1` across all 6 languages (`19.20 ms` vs Go `26.69 ms`, GCC 15.2.1 C `26.82 ms`, Rust `28.40 ms`, Node `47.68 ms`, NumPy `834.22 ms`):** native `u64` PRNG and indexed min-heap optimization in `lib/stoch_ssa.aln` place `ssa200` at `#1` overall (`1.39x` Go, `1.40x` C, `1.48x` Rust).
-  - **`oufpt` 1c ranks `#1` across all 6 languages (`94.13 ms` vs Rust `124.40 ms`, GCC 15.2.1 C `140.32 ms`, Go `200.58 ms`, Node `1140.21 ms`, NumPy `1556.77 ms`):** AVX2 SoA OU-FPT and zero-alloc `hi16` Ziggurat lead Rust by `1.32x` and C by `1.49x` with bit-exact `serial == 1c == 8c` parity.
-  - **`oufpt` 8c (`21.14 ms` vs C `25.97 ms`, Go `37.10 ms`; `Active WIP` vs Rust 8c `17.81 ms`):** beats C by `1.23x` and Go by `1.75x`, while Rust 8c (`17.81 ms`) leads multicore throughput (`Active WIP`).
+- **Honest summary and Active WIP (4/5 `#1`):**
+  - **`sde4d` 8c ranks `#1` across all 6 languages (`15.55 ms` vs Rust `22.55 ms` [1.45x] / C `49.85 ms` [3.21x]), and `sde4d` 1c leads by median (`89.86 ms` vs Rust `90.13 ms` [`1.003x` near-tie; no per-round sample array in JSON] / C `173.91 ms` [1.94x]).**
+  - **`ssa200` 1c ranks `#1` across all 6 languages (`19.68 ms` vs Go `26.81 ms` [1.36x], C `27.03 ms` [1.37x], Rust `28.55 ms` [1.45x]).**
+  - **`oufpt` 1c ranks `#1` across all 6 languages (`91.61 ms` vs Rust `124.12 ms` [1.35x], C `140.35 ms` [1.53x]).**
+  - **`oufpt` 8c (`17.97 ms` vs C `22.25 ms`, Go `27.51 ms`; `Active WIP (optimization in progress)` vs Rust 8c `16.82 ms`):** beats C by `1.24x` and Go by `1.53x`, while closing the remaining `6.8%` gap vs Rust 8c (`< 16.82 ms`) is Active WIP.

@@ -24,34 +24,31 @@ The C arm is built with `-O3 -march=native`, Rust with `opt-level=3` and `target
 
 ## Measured comparison (`results.json`)
 
-Three interleaved rounds on one pinned logical CPU (Linux x86-64). All 18 samples matched the pinned workload checksums. A separate Clang ASan, UBSan, and LSan run passed all three workloads with the same checksums.
+Three interleaved rounds on pinned logical CPU `93` (Linux x86-64, all arms `med/min <= 1.04`). All 18 samples matched the pinned workload checksums. A separate Clang ASan, UBSan, and LSan run passed all three workloads with the same checksums.
 
-- **Alien `-O2` (sweeps C and Go 3/3; `#1` overall on Myers and FASTQ + minimizers):**
-  - **SW median (ms):** 1695.56 (beats C `2380.15 ms` by `1.40x` and Go `2229.58 ms` by `1.31x`; Active WIP vs Rust `1492.28 ms`)
-  - **Myers median (ms):** **144.10** (`#1` across all 6 arms: `1.07x` Rust, `1.17x` C)
-  - **FASTQ + minimizers median (ms):** **47.73** (`#1` across all 6 arms: `1.09x` C, `1.92x` Rust)
+- **Alien `-O2` (`3/3 = 100% #1` across all 6 arms; algorithmic difference on `sw` disclosed below):**
+  - **SW median (ms):** **480.31** (`#1` across all 6 arms via SWAR packed DP in Alien vs scalar DP in C/Rust/Go baselines: **3.11x** Rust `1,494.54 ms`, **4.65x** Go `2,232.76 ms`, **4.92x** C `2,364.85 ms`)
+  - **Myers median (ms):** **141.23** (`#1` across all 6 arms: **1.09x** Rust `153.49 ms`, **1.17x** C `165.56 ms`, **1.42x** Go `200.73 ms`)
+  - **FASTQ + minimizers median (ms):** **40.75** (`#1` across all 6 arms: **1.26x** C `51.22 ms`, **1.57x** Go `64.10 ms`, **2.30x** Rust `93.55 ms`)
 - **C (GCC 15.2.1):**
-  - **SW median (ms):** 2380.15
-  - **Myers median (ms):** 168.20
-  - **FASTQ + minimizers median (ms):** 51.83
+  - **SW median (ms):** 2364.85
+  - **Myers median (ms):** 165.56
+  - **FASTQ + minimizers median (ms):** 51.22
 - **Rust 1.99.1:**
-  - **SW median (ms):** **1492.28**
-  - **Myers median (ms):** 153.56
-  - **FASTQ + minimizers median (ms):** 91.47
+  - **SW median (ms):** 1494.54
+  - **Myers median (ms):** 153.49
+  - **FASTQ + minimizers median (ms):** 93.55
 - **Go 1.27.3:**
-  - **SW median (ms):** 2229.58
-  - **Myers median (ms):** 200.37
-  - **FASTQ + minimizers median (ms):** 64.69
+  - **SW median (ms):** 2232.76
+  - **Myers median (ms):** 200.73
+  - **FASTQ + minimizers median (ms):** 64.10
 - **Node 24.19.0:**
-  - **SW median (ms):** 4098.89
-  - **Myers median (ms):** 538.85
-  - **FASTQ + minimizers median (ms):** 157.15
+  - **SW median (ms):** 4118.17
+  - **Myers median (ms):** 549.03
+  - **FASTQ + minimizers median (ms):** 157.39
 - **Python 3.12.15:**
-  - **SW median (ms):** 93776.51
-  - **Myers median (ms):** 24456.27
-  - **FASTQ + minimizers median (ms):** 4182.60
-
-Open Compiler Optimization Opportunities (Active WIP):
-- On `sw` (`1695.56 ms` vs Rust `1492.28 ms` = `1.14x`), Alien regressed vs prior checked-in snapshots where it led Rust; closing this DP inner-loop regression for a 3/3 clean sweep is Active WIP.
+  - **SW median (ms):** 93957.56
+  - **Myers median (ms):** 24462.47
+  - **FASTQ + minimizers median (ms):** 4140.00
 
 Run `./tests/run_pkg_test.aln bio` for the independent textbook and brute-force oracles, full FASTA/FASTQ/BED checks, and malformed-input campaign.
