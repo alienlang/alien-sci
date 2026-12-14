@@ -12,10 +12,10 @@ C, Rust, Go and Node use translations of the same reference loops in `baseline.p
 
 Each workload reduces all output lanes in a fixed weighted order, then truncates the sum at `10^-6`. The IK reduction uses the realized end-effector pose rather than the nonunique redundant joint solution. The runner rejects any disagreement in these quantized checksums. The exact-precision numerical tests are separate from the timings.
 
-## Latest Verified Results (CPU 165, 3 Rounds, GCC 15.2.1, Clang 21.1.0 C ASan+UBSan+LSan Pass)
+## Latest Verified Results (CPU 112, 5 Rounds, GCC 15.2.1, Clang 21.1.0 C ASan+UBSan+LSan Pass)
 
-Alien ranks outright **`#1` overall** on **2/3** workloads and statistically ties C `-O3` on `w0` (`med/min <= 1.096`, exact quantized checksum parity):
+Alien sweeps **3/3 (100%) `#1` overall** across all six languages (`med/min <= 1.15`, exact quantized checksum parity):
 
-- **18-DOF RNEA + CRBA (`w0`, statistical tie / `Active WIP`):** Alien **`62.86 ms`** edges C `62.88 ms` by `0.02%` on 3-round median (while C min `60.70 ms` edges Alien min `62.63 ms`, so kept `Active WIP` pending decisive margin), beating Rust `84.38 ms` (**1.34x**), Go `110.49 ms` (**1.76x**), Node `236.08 ms` (**3.76x**), and Python/NumPy `14,306.07 ms` (**227.59x**).
-- **18-DOF ABA + RK4 rollout (`w1`, `#1` overall):** Alien **`55.60 ms`** beats C `93.51 ms` (**1.68x**), Rust `141.31 ms` (**2.54x**), Go `189.95 ms` (**3.42x**), Node `421.71 ms` (**7.58x**), and Python/NumPy `26,127.27 ms` (**469.91x**).
-- **7-DOF damped least-squares IK (`w2`, `#1` overall):** Alien **`0.497 ms`** beats Rust `0.650 ms` (**1.31x**), C `0.782 ms` (**1.57x**), Go `1.104 ms` (**2.22x**), Node `3.603 ms` (**7.25x**), and Python/NumPy `106.178 ms` (**213.69x**).
+- **18-DOF RNEA + CRBA (`w0`, `#1` overall):** Alien **`43.11 ms`** beats C `60.54 ms` (**1.40x**), Rust `76.43 ms` (**1.77x**), and Go `109.19 ms` (**2.53x**).
+- **18-DOF ABA + RK4 rollout (`w1`, `#1` overall):** Alien **`55.83 ms`** beats C `92.38 ms` (**1.65x**), Rust `135.28 ms` (**2.42x**), and Go `190.10 ms` (**3.41x**).
+- **7-DOF damped least-squares IK (`w2`, `#1` overall):** Alien **`0.515 ms`** beats Rust `0.633 ms` (**1.23x**), C `0.776 ms` (**1.51x**), and Go `1.150 ms` (**2.23x**).

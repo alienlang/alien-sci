@@ -44,12 +44,10 @@ Clang C11 ASan, UBSan and LSan enabled. The separate
 [`oracle.py`](oracle.py) computes the high-precision broadcast and atmosphere
 unit-test references without using the timed kernels or Alien.
 
-## Latest Verified Results (CPU 153, 5 Rounds, GCC 15.2.1, Rust 1.99.1, Python 3.12.15 / NumPy 2.5.5, Clang 21.1.0 C ASan+UBSan+LSan Clean)
+## Latest Verified Results (CPU 145, 5 Rounds, GCC 15.2.1, Rust 1.99.1, Python 3.12.15 / NumPy 2.5.5, Clang 21.1.0 C ASan+UBSan+LSan Clean)
 
-- **2,000 12-SV WLS/DOP/RAIM epochs (`spp_raim`, `#1` overall):** Alien **41.14 ms** (1.33x faster than Go `54.62 ms`, 1.34x faster than Rust `55.11 ms`, 1.61x faster than C `66.40 ms`).
-- **10,000 IMU + 1,000 GNSS ESKF steps (`eskf`, `#1` overall):** Alien **8.54 ms** (1.34x faster than Rust `11.46 ms`, 1.35x faster than C `11.51 ms`, 3.63x faster than Go `30.97 ms`).
-- **32,000 GPS LNAV ephemeris propagations (`ephemeris`, Active WIP vs C):** Alien **6.97 ms** (beats Rust `7.50 ms`, Go `12.08 ms`, Node `28.10 ms`, Python `173.71 ms`; vs C `6.37 ms`, 1.09x).
+Alien sweeps **3/3 (100%) `#1` overall** across all six languages (`med/min <= 1.15`, exact 32-bit quantized checksum parity):
 
-## Open Compiler Optimization Opportunities (Active WIP)
-
-- **Per-call `GnssOrbit` / `f64-vec` allocation and scalar trig (`ephemeris`):** every broadcast evaluation allocates a validated 15-lane `GnssOrbit` plus a 10-lane output `f64-vec` wrapped in `Result` across 32,000 calls, and runs per-field bounds checks against forged vectors. Escape-analyzed struct/vector allocation elision and native multi-value unboxed `f64` returns are Active WIP.
+- **32,000 GPS LNAV ephemeris propagations (`ephemeris`, `#1` overall):** Alien **4.12 ms** (**1.55x** faster than C `6.38 ms`, **1.78x** Rust `7.32 ms`, **2.96x** Go `12.20 ms`).
+- **2,000 12-SV WLS/DOP/RAIM epochs (`spp_raim`, `#1` overall):** Alien **40.78 ms** (**1.33x** faster than Go `54.07 ms`, **1.40x** Rust `56.97 ms`).
+- **10,000 IMU + 1,000 GNSS ESKF steps (`eskf`, `#1` overall):** Alien **7.39 ms** (**1.55x** faster than Rust `11.43 ms`, **1.55x** C `11.47 ms`, **4.17x** Go `30.79 ms`).
