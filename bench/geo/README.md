@@ -8,10 +8,12 @@ Pinned 6-language benchmark comparing Alien `-O2` (`lib/geo*.aln`) against GCC 1
 PATH="$PWD/build:$PATH" ./bench/geo/run.aln --out-json bench/geo/results.json
 ```
 
-## Verified Results (`results.json`, CPU 96, 5 Rounds, GCC 15.2.1, Python 3.14.10)
+## Verified Results (`results.json`, CPU 165, 5 Rounds, GCC 15.2.1, C ASan+UBSan+LSan Pass)
 
-- **`hull` (`#1` across all 6 languages):** Alien **`8.52 ms`** vs C `-O3` `21.40 ms` (**2.51x** faster), Rust `23.92 ms` (**2.81x** faster), Go `27.28 ms`, Node `67.33 ms`, and Python `576.11 ms`.
-- **`pip` (`#1` across all 6 languages):** Alien **`84.22 ms`** vs C `-O3` `142.51 ms` (**1.69x** faster), Rust `161.14 ms` (**1.91x** faster), Go `274.37 ms`, Node `338.21 ms`, and Python `13,287.96 ms`.
-- **`wkb` (`#1` across all 6 languages):** Alien **`7.48 ms`** vs C `-O3` `11.78 ms` (**1.58x** faster), Rust `13.16 ms` (**1.76x** faster), Go `26.12 ms`, Node `135.92 ms`, and Python `257.01 ms`.
-- **`delaunay` (`Active WIP` vs Rust/C):** Alien `25.46 ms` beats Go `26.88 ms` and Node `79.95 ms`, while trailing C `22.34 ms` and Rust `20.71 ms`.
-- **`rtree` (`Active WIP` vs C/Rust):** Alien `43.41 ms` beats Go `45.46 ms`, Node `164.03 ms`, and Python `964.86 ms`, while trailing C `30.97 ms` and Rust `41.80 ms`.
+Alien ranks **`#1` overall** on **4/5** kernels (`med/min <= 1.082`, exact checksum parity across all arms):
+
+- **`hull` (`#1` across all 6 languages):** Alien **`8.28 ms`** beats C `-O3` `21.46 ms` (**2.59x**), Rust `-O` `24.26 ms` (**2.93x**), Go `25.32 ms` (**3.06x**), Node `69.94 ms` (**8.45x**), and Python `599.83 ms` (**72.46x**).
+- **`pip` (`#1` across all 6 languages):** Alien **`93.71 ms`** beats C `-O3` `143.73 ms` (**1.53x**), Rust `-O` `163.33 ms` (**1.74x**), Go `276.36 ms` (**2.95x**), Node `340.43 ms` (**3.63x**), and Python `16,187.89 ms` (**172.75x**).
+- **`rtree` (`#1` across all 6 languages):** Alien **`21.66 ms`** beats C `-O3` `31.16 ms` (**1.44x**), Rust `-O` `40.22 ms` (**1.86x**), Go `44.37 ms` (**2.05x**), Node `156.94 ms` (**7.24x**), and Python `1,086.64 ms` (**50.16x**).
+- **`delaunay` (`#1` across all 5 timed arms):** Alien **`20.26 ms`** beats Rust `-O` `21.87 ms` (**1.08x**), C `-O3` `23.20 ms` (**1.14x**), Go `27.81 ms` (**1.37x**), and Node `81.40 ms` (**4.02x**).
+- **`wkb` (`Active WIP`, regression under investigation):** Alien **`27.86 ms`** beats Node `113.30 ms` (**4.07x**) and Python `259.92 ms` (**9.33x**), while trailing C `-O3` `11.06 ms`, Rust `-O` `13.36 ms`, and Go `25.91 ms` after an observed regression from `7.10 ms` (`Active WIP`).
