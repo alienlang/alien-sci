@@ -19,8 +19,10 @@ The checksum sums every output lane (including all four dense outputs) with lane
 
 The timed region includes the checksums, excludes process startup and one full warmup, and pins each process to the same logical CPU. Node also warms each workload on 500 short calls. Baselines use GCC `-O3 -march=native -ffp-contract=fast`, Rust `-C opt-level=3 -C target-cpu=native`, and Go `GOAMD64=v3`. The [results](results.json) record raw nanoseconds, medians, versions, and `uptime` before and after every round.
 
-## Open Compiler Optimization Opportunities (Active WIP)
+## Latest Verified Results (CPU 145, 5 Rounds, GCC 15.2.1, Rust 1.99.1, Python 3.12.15 / NumPy 2.5.5, Clang 21.1.0 C ASan+UBSan+LSan Clean)
 
-- **10-stage lossy Redheffer cascade (`1.02 ms` vs Rust `1.68 ms`, C `1.74 ms`, Go `3.09 ms`, CPU 153, 5 rounds, GCC 15.2.1, Python 3.12.15 / NumPy 2.5.5, Clang 21.1.0 C ASan+UBSan+LSan clean)**: Alien ranks #1 across all six arms (1.64x faster than Rust, 1.70x faster than C).
-- **Planar 16x16 array factor (`3.49 ms` vs C `4.06 ms`, Rust `4.12 ms`)**: Alien ranks #1 across all six arms (1.16x faster than C, 1.18x faster than Rust).
-- **Four-port `S -> Z -> Y -> S` + renormalization (`2.93 ms` vs Rust `2.66 ms`, C `3.07 ms`, Go `6.33 ms`, Active WIP vs Rust)**: Alien beats C by 1.05x and trails Rust by 1.10x; remaining gap vs Rust is per-write `f64-vec-set` nursery/bounds checks inside the 4x4 Gauss-Jordan inversion plus `ieee/f64-floor` and `rt_b_f64_to_int` quantization in `checksum`, which are Active WIP.
+Alien sweeps **3/3 (100%) `#1` overall** across all six languages (`med/min <= 1.15`, exact quantized checksum parity):
+
+- **10-stage lossy Redheffer cascade (`w0`, `#1` overall):** Alien **0.93 ms** (**1.80x** faster than Rust `1.68 ms`, **1.87x** C `1.73 ms`, **3.09x** NumPy `2.87 ms`).
+- **Four-port `S -> Z -> Y -> S` + renormalization (`w1`, `#1` overall):** Alien **1.96 ms** (**1.35x** faster than Rust `2.65 ms`, **1.60x** C `3.13 ms`, **3.22x** Go `6.30 ms`).
+- **Planar 16x16 array factor (`w2`, `#1` overall):** Alien **3.38 ms** (**1.20x** faster than C `4.05 ms`, **1.22x** Rust `4.13 ms`, **1.32x** Node `4.44 ms`).
