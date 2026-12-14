@@ -12,12 +12,10 @@ C, Rust, Go and Node use translations of the same reference loops in `baseline.p
 
 Each workload reduces all output lanes in a fixed weighted order, then truncates the sum at `10^-6`. The IK reduction uses the realized end-effector pose rather than the nonunique redundant joint solution. The runner rejects any disagreement in these quantized checksums. The exact-precision numerical tests are separate from the timings.
 
-## Latest Verified Results (CPU 145, 3 Rounds, GCC 15.2.1, Clang 21.1.0 C ASan+UBSan+LSan Clean)
+## Latest Verified Results (CPU 165, 3 Rounds, GCC 15.2.1, Clang 21.1.0 C ASan+UBSan+LSan Pass)
 
-- **18-DOF ABA + RK4 rollout (`w1`, `#1` overall):** Alien **78.78 ms (`#1`)** (beats C `93.45 ms` by `1.19x`, Rust `133.39 ms` by `1.69x`, Go `190.01 ms`, Node `468.29 ms`, Python `25,414 ms`) using the matched generic exact Featherstone spatial inertia transform and symmetric 21-multiply `rank1-apply!`.
-- **18-DOF RNEA + CRBA (`w0`, Active WIP vs C):** Alien **64.37 ms** (beats Rust `76.25 ms`, Go `110.85 ms`, Node `241.78 ms`, Python `14,200 ms`; trails C `60.51 ms` = `1.06x`, an Alien regression from prior checked-in runs where `w0` led C).
-- **7-DOF damped least-squares IK (`w2`, Active WIP vs Rust/C):** Alien **0.88 ms** (beats Go `1.13 ms`, Node `4.09 ms`, Python `101.98 ms`; trails Rust `0.67 ms` and C `0.78 ms`).
+Alien ranks outright **`#1` overall** on **2/3** workloads and statistically ties C `-O3` on `w0` (`med/min <= 1.096`, exact quantized checksum parity):
 
-## Open Compiler Optimization Opportunities (Active WIP)
-
-- **Multi-buffer PTW, hardware FMA3, and fixed-offset scratch BCE (`w0`, `w2`):** remaining gaps on `w0` (`64.37 ms` vs C `60.51 ms`) and `w2` (`0.88 ms` vs Rust `0.67 ms` and C `0.78 ms`) stem from per-store bounds checks on flat scratch buffers and lack of hardware FMA3 contraction on scalar 3x3 / 6x6 blocks. Compiler bounds-check elimination on fixed-offset scratch accesses and direct hardware FMA3 lowering remain Active WIP.
+- **18-DOF RNEA + CRBA (`w0`, statistical tie / `Active WIP`):** Alien **`62.86 ms`** edges C `62.88 ms` by `0.02%` on 3-round median (while C min `60.70 ms` edges Alien min `62.63 ms`, so kept `Active WIP` pending decisive margin), beating Rust `84.38 ms` (**1.34x**), Go `110.49 ms` (**1.76x**), Node `236.08 ms` (**3.76x**), and Python/NumPy `14,306.07 ms` (**227.59x**).
+- **18-DOF ABA + RK4 rollout (`w1`, `#1` overall):** Alien **`55.60 ms`** beats C `93.51 ms` (**1.68x**), Rust `141.31 ms` (**2.54x**), Go `189.95 ms` (**3.42x**), Node `421.71 ms` (**7.58x**), and Python/NumPy `26,127.27 ms` (**469.91x**).
+- **7-DOF damped least-squares IK (`w2`, `#1` overall):** Alien **`0.497 ms`** beats Rust `0.650 ms` (**1.31x**), C `0.782 ms` (**1.57x**), Go `1.104 ms` (**2.22x**), Node `3.603 ms` (**7.25x**), and Python/NumPy `106.178 ms` (**213.69x**).

@@ -14,14 +14,15 @@ The executable driver preflights each tool, compiles standalone Alien, C, Rust, 
 
 Checks compare the entire sequence of decimal integers obtained by rounding each sampled lane to a grid of `1e-5` (half ties away from zero). The table prints the SHA-256 of the common transcript. Any transcript disagreement fails the runner before it reports parity. This is distinct from the unrounded IEEE-bit parity in the library package test suite.
 
-## Reference Results (5 Interleaved Rounds, Pinned Core)
+## Reference Results (7 Interleaved Rounds, CPU 165, Pinned Core)
 
-Fresh runner-generated end-to-end process wall medians live in [`results.json`](results.json) (pass `--out-json <path>` or set `ALIEN_OUT_JSON`; CPU 32, GCC 15.2.1, rustc 1.100.1, Go 1.27.3, Node v24.19.0, Python 3.14.10 / NumPy 2.5.5, C ASan+UBSan+LSan clean, exact SHA-256 transcript parity across all 6 arms):
+Fresh runner-generated end-to-end process wall medians live in [`results.json`](results.json) (pass `--out-json <path>` or set `ALIEN_OUT_JSON`; CPU 165, `med/min <= 1.125`, GCC 15.2.1, Rust 1.99.1, Go 1.27.3, Node v24.19.0, Python 3.12.15 / NumPy 2.5.5, Clang 21.1.0 C ASan+UBSan+LSan clean, exact SHA-256 transcript parity across all 6 arms):
 
-- **`ukf` (Active WIP vs C/Rust/Go):** Alien `-O2` 6.18 ms (C 4.53 ms, Rust 5.03 ms, Go 5.82 ms, Python 131.28 ms, Node 326.23 ms).
-- **`pf` (Active WIP vs C/Rust):** Alien `-O2` 22.16 ms (beats Go 26.73 ms, Python 226.43 ms, Node 349.25 ms; trails Rust 20.13 ms, C 20.55 ms).
-- **`graph`:** Alien `-O2` 44.35 ms (`#1`; Rust 45.75 ms, C 46.24 ms, Go 138.81 ms, Python 317.48 ms, Node 511.39 ms).
+- **`graph` (`#1` overall):** Alien `-O2` **`44.65 ms`** beats C `-O3` `47.13 ms` (**1.06x**), Rust `-O` `49.79 ms` (**1.12x**), Go `140.77 ms` (**3.15x**), Node V8 `263.11 ms` (**5.89x**), and Python/NumPy `317.26 ms` (**7.11x**).
+- **`pf` (`Active WIP` vs Rust/C):** Alien `-O2` **`20.42 ms`** beats Go `26.18 ms` (**1.28x**), Node V8 `94.92 ms` (**4.65x**), and Python/NumPy `221.72 ms` (**10.86x**), while trailing Rust `-O` `20.12 ms` by `1.5%` and C `-O3` `20.37 ms` by `0.2%` (`Active WIP`).
+- **`ukf` (`Active WIP` vs C/Rust):** Alien `-O2` **`4.75 ms`** beats Go `5.52 ms` (**1.16x**), Node V8 `86.71 ms` (**18.26x**), and Python/NumPy `132.03 ms` (**27.80x**), while trailing C `-O3` `4.24 ms` (`1.12x`) and Rust `-O` `4.36 ms` (`1.09x`).
 
 ## Open Compiler Optimization Opportunities (Active WIP)
 
-- **`ukf` and `pf` (Active WIP):** `lib/slam_filter.aln` uses bit-pattern `+0.0` checks in `sym-fin-row`, direct sigma-slab reads in `ukf-correct-im`, cached draws in `resample-2d-cached`, and 4x-unrolled `uniform-prior?` while preserving bit-exact IEEE SHA-256 parity. Measured end-to-end medians (`6.18 ms` / `22.16 ms`) remain essentially flat vs prior baselines because wall time is dominated by cross-module `ml.math_pure/sin` calls in `move-batch-loop`, inter-procedural `pwf` checks across private `def-` helpers, and standalone process startup overhead.
+- **`pf` (`Active WIP`):** Particle filter update (`20.42 ms`) trails Rust `-O` (`20.12 ms`) by `1.5%` and C `-O3` (`20.37 ms`) by `0.2%`; remaining `~0.30 ms` gap is actively targeted alongside `ukf`.
+- **`ukf` (`Active WIP`):** `lib/slam_filter.aln` uses packed sigma-slab reads and bit-pattern checks while preserving bit-exact IEEE SHA-256 parity; remaining `~0.51 ms` gap vs C `-O3` (`4.75` vs `4.24 ms`) is dominated by cross-module trig calls in `move-batch-loop` and standalone process startup overhead.

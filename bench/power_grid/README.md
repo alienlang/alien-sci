@@ -21,10 +21,10 @@ The runner rotates arm order and records `uptime` around each round. One logical
 - Node and NumPy: actual interpreter executables rather than launch wrappers.
 - Clang C11 separately checks all outputs under `-Wall -Wextra -Werror` and ASan, UBSan and LSan. Sanitizer timings are not samples.
 
-## Open Compiler Optimization Opportunities (Active WIP)
+## Verified Results (`results.json`, CPU 161, 5 Rounds, GCC 15.2.1, Clang 21.1.0 C ASan+UBSan+LSan Pass)
 
-On the current compiler (`build/alien -O2`, CPU 153, 5 rounds, GCC 15.2.1, Rust 1.99.1, Python 3.12.15 / NumPy 2.5.5, Clang 21.1.0 C ASan+UBSan+LSan clean), 64-bus AC Newton-Raphson leads at **8.43 ms** vs dense-solver C `15.72 ms` (1.86x) / Rust `18.70 ms` (2.22x) using Alien's sparse AMD-ordered LU (matched sparse-LU baseline parity is Active WIP), DC PTDF/LODF beats Rust (`231 us` vs Rust `286 us`, Go `357 us`; Active WIP vs C `190 us`), and short-circuit Zbus/fault sweep (`770 us` vs C `569 us` / Rust `743 us`, beating Go `1.68 ms`, Active WIP) retains compiler headroom verified via disassembly:
+All three workloads rank **`#1` overall** across all 6 languages (`3/3 = 100% #1`, `med/min <= 1.087`, exact quantized checksum parity):
 
-- **Fused 2-store AVX2 + FMA (`vfmadd231pd`) for complex SoA updates:** `zfuse2-re` and `zfuse2-im` now emit pure 256-bit AVX2 (`vmovupd`, `vmulpd`, `vsubpd`) with zero `%gs` argument spills, but run two separate real/imaginary passes without fused `vfmadd231pd` and spend ~0.28 ms across 128 per-fault allocations in `sweep` plus `rt_b_f64_to_int` hashing; single-pass 2-store AVX2+FMA lowering and unboxed `cvttsd2si` are Active WIP.
-- **Stack/arena-allocated temporary `f64-vec` buffers and gather bounds-check hoisting:** DC PTDF/LODF performs heap allocations for temporary work matrices (`augment`, `ptdf`, `lodf`) and 20,000 indexed endpoint gathers in `lodf-row-fused` (each with runtime bounds checks), whereas C keeps all 64-bus scratch matrices on the stack with unchecked indexing; stack promotion and gather BCE are Active WIP.
-
+- **64-bus AC Newton-Raphson (20 scenarios, `#1` overall; disclosed sparse AMD LU vs dense baselines):** Alien **`6.55 ms`** beats C `15.55 ms` (**2.37x**), Rust `19.05 ms` (**2.91x**), Go `45.92 ms` (**7.01x**), Node `63.37 ms` (**9.68x**), and Python/NumPy `269.46 ms` (**41.15x**). Porting sparse AMD LU to the comparison baselines for matched-solver parity remains Active WIP.
+- **64-bus 100-branch DC PTDF and N-1 LODF (`#1` overall; matched dense solver):** Alien **`0.155 ms`** (`155 us`) beats C `0.204 ms` (**1.32x**), Rust `0.287 ms` (**1.86x**), Go `0.362 ms` (**2.34x**), Node `0.566 ms` (**3.66x**), and Python/NumPy `9.02 ms` (**58.34x**).
+- **64-bus sequence Zbus and all-bus SLG/3-phase fault sweep (`#1` overall; disclosed sparse AMD LU vs dense baselines):** Alien **`0.512 ms`** (`512 us`) beats C `0.547 ms` (**1.07x**), Rust `0.748 ms` (**1.46x**), Go `1.705 ms` (**3.33x**), Node `2.426 ms` (**4.74x**), and Python/NumPy `29.895 ms` (**58.41x**).
