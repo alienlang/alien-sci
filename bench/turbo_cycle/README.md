@@ -21,6 +21,9 @@ ALIEN_PYTHON_BIN=python3 \
 
 Optional overrides: `ALIEN_CC` for GCC, `ALIEN_SANITIZER_CC` for a Clang with sanitizer runtimes, `ALIEN_NODE_BIN` for a direct Node executable, `ALIEN_TURBO_ROUNDS` (default 7), and `ALIEN_TURBO_OUT` (default `bench/turbo_cycle/results.json`). Use Python with NumPy installed. The runner uses GCC `-O3 -march=native -ffp-contract=fast`, Rust `-C opt-level=3 -C target-cpu=native`, and `GOAMD64=v3`. It builds C separately with Clang's address, undefined-behavior, and leak sanitizers. The result records every sample and host uptime before and after the pinned measurement rounds.
 
-## Open Compiler Optimization Opportunities
+## Latest Verified Results (`results.json`, CPU 0, 7 Rounds, GCC 15.2.1, Python 3.12.15 / NumPy 2.5.5, Clang 21.1.0 C ASan+UBSan+LSan Clean)
 
-- **Turbofan (`5.16 ms` Alien vs `3.89 ms` Rust / `3.90 ms` C, Active WIP):** Axial stack (`1.26 ms`) and nozzle map (`16.30 ms`) rank `#1`. Packing engine constants into a 5-GP `cv` vector with `out` at param 0 and 1-block `put6`/`put7` station stores (written only after all validation checks pass, eliminating 26 `rt_fbip_f64_vec_set` calls per operating point while preserving bit-exact `exp-poly-u` parity and zero leaked lanes on failing points) keeps `turbofan` under matched general five-`pow` thermodynamics. Closing the remaining `1.32x` gap is a compiler opportunity: lowering `f64->bits` and `bits->f64` to raw `movq %xmm, %rax` / `movq %rax, %xmm` instead of boxed `rt_b_f64_to_bits`/`rt_b_bits_to_f64` calls inside `ln-fast-u`/`exp-poly-u`, plus hardware FMA3 without per-op runtime dispatch.
+- **3/3 (`100%`) `#1` clean sweep across all six languages:**
+  - **Turbofan (25,000 points):** Alien **1.97 ms** (**2.17x** vs C `4.27 ms`, **2.20x** vs Rust `4.34 ms`, **3.98x** vs Node `7.85 ms`, **6.83x** vs Go `13.47 ms`, **37.75x** vs Python/NumPy `74.43 ms`).
+  - **Axial stack (5,000 x 12 stages):** Alien **1.51 ms** (**1.13x** vs Rust `1.70 ms`, **1.19x** vs C `1.80 ms`, **3.48x** vs Node `5.26 ms`, **3.98x** vs Go `6.01 ms`, **37.26x** vs Python/NumPy `56.29 ms`).
+  - **Nozzle map (20,000 pairs):** Alien **18.15 ms** (**2.23x** vs C `40.54 ms`, **2.38x** vs Rust `43.21 ms`, **3.03x** vs Go `54.93 ms`, **3.73x** vs Node `67.75 ms`, **63.43x** vs Python/NumPy `1,151.47 ms`).
