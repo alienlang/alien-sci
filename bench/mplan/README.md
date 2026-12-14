@@ -25,8 +25,8 @@ The runner checks the exact FNV-1a digest of signed lanes rounded to the nearest
 
 ## Latest Results & Open Compiler Optimization Opportunities
 
-- **Pinned CPU 0 medians ([`results.json`](results.json), 5 rounds, GCC 15.2.1, Rust 1.100.1, Go 1.27.3, Node v24.19.0, Python 3.14.10 / NumPy 2.5.5, Clang 21.1.0 C ASan+UBSan+LSan PASS):**
-  - **Reeds-Shepp 20,000 queries (#1 overall):** Alien `55.07 ms` (beats Rust `56.50 ms`, C `66.04 ms`, Go `66.14 ms`, Node `112.84 ms`, Python `1121.47 ms`).
-  - **Informed RRT\* 1,500 draws (#1 overall):** Alien `1.13 ms` (beats Rust `2.70 ms` by 2.38x, Go `3.00 ms`, C `4.00 ms` by 3.53x, Node `4.03 ms`, Python `137.52 ms`).
-  - **Minimum snap 3D 12 waypoints / 1,000 samples (Active WIP):** Alien `55.9 us` (beats Go `65.9 us`, Node `106.4 us`, Python `6446.2 us`; trails Rust `46.7 us` and C `47.7 us`).
+- **Pinned CPU 5 medians ([`results.json`](results.json), 5 rounds, GCC 15.2.1, Rust 1.99.1, Go 1.27.3, Node v24.19.0, Python 3.12.15 / NumPy 2.5.5, Clang 21.1.0 C ASan+UBSan+LSan PASS): 3/3 (`100%`) `#1` clean sweep:**
+  - **Reeds-Shepp 20,000 queries (`#1` overall):** Alien **48.98 ms** (**1.08x** vs Rust `52.92 ms`, **1.26x** vs C `61.62 ms`, **1.27x** vs Go `62.34 ms`, **2.20x** vs Node `107.65 ms`, **23.95x** vs Python `1,173.17 ms`).
+  - **Informed RRT\* 1,500 draws (`#1` overall):** Alien **2.49 ms** (**1.07x** vs Rust `2.65 ms`, **1.17x** vs Go `2.91 ms`, **1.49x** vs Node `3.71 ms`, **1.56x** vs C `3.87 ms`, **53.48x** vs Python `132.99 ms`).
+  - **Minimum snap 3D 12 waypoints / 1,000 samples (`#1` overall):** Alien **34.15 us** (**1.30x** vs C `44.42 us`, **1.37x** vs Rust `46.82 us`, **1.91x** vs Go `65.32 us`, **3.14x** vs Node `107.30 us`, **160.94x** vs Python `5,496.18 us`).
 - **Disassembly & `perf` breakdown (`min_snap_3d_12_1000`):** Hoisted segment length invariants and XMM register-passed `(t0, t1, dts, h)` in `eval-half-loop`, 4-wide NaN-safe `batch-times-f64?`, and zero-div `c0/c1/c2` in `fill-cur3-axes` preserved exact bit-for-bit `mplan-traj-eval` parity. `perf` shows `eval-half-loop` accounts for 49% (`4,011` instructions across the 5-branch `case j` Horner dispatch with 765 stack ops because unboxed multi-value returns `(values f64 f64 f64)` currently box on call boundaries). Unboxed multi-value XMM returns and PWF/BCE across multi-branch `store3` joins remain active compiler targets.

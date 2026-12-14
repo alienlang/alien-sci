@@ -18,7 +18,9 @@ Every baseline uses the same numerical algorithms, fixture constants and output 
 
 [`results.json`](results.json) records exact quantized checksums, all measured samples, medians, compiler flags and the load snapshots. These are workload-specific timings, not a blanket comparison of the languages or their numerical libraries.
 
-## Open Compiler Optimization Opportunities
+## Latest Verified Results (`results.json`, CPU 0, 5 Rounds, GCC 15.2.1, Python 3.12.15 / NumPy 2.5.5, Clang 21.1.0 C ASan+UBSan+LSan PASS)
 
-- **`rays` (`14.62 ms` vs C `11.65 ms`, Rust `12.79 ms`)**: Cross-module inlining and scalar replacement (SROA) for `(r/Result OceanWave str)` returns would eliminate per-ray result and struct allocation overhead across the two dispersion calls and Snell projection.
-- **`pile` (`3.03 ms` vs Rust `2.15 ms`, C `2.23 ms`)**: Straight-line SLP auto-vectorization of the 32-point Gauss-Legendre depth loop (4-wide AVX2 `exp` and drag/inertia lanes) would close the remaining gap to LLVM and GCC.
+- **3/3 (`100%`) `#1` clean sweep across all six languages:**
+  - **`rays` (50,000 rays):** Alien **11.20 ms** (**1.15x** vs C `12.85 ms`, **1.25x** vs Rust `14.04 ms`, **1.43x** vs Go `16.00 ms`, **1.68x** vs Node `18.78 ms`, **19.48x** vs Python/NumPy `218.30 ms`).
+  - **`seas` (200 states):** Alien **115.29 ms** (**1.33x** vs Rust `153.08 ms`, **1.40x** vs C `161.90 ms`, **1.67x** vs Node `192.82 ms`, **1.70x** vs Go `196.46 ms`, **3.63x** vs Python/NumPy `418.12 ms`).
+  - **`pile` (5,000 phases x 32 GL nodes):** Alien **1.24 ms** (**2.03x** vs Rust `2.53 ms`, **2.15x** vs C `2.67 ms`, **4.18x** vs Go `5.20 ms`, **5.51x** vs Python/NumPy `6.84 ms`, **8.76x** vs Node `10.88 ms`).

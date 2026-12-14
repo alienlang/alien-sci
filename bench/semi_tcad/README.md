@@ -16,6 +16,9 @@ Replace `0` with a quiet logical CPU inside the process affinity mask. `SEMI_CC`
 
 The runner writes [results.json](results.json) only after the signed quantization and unsigned 32-bit checksums agree in all six arms and the Clang C11 `-Wall -Wextra -Werror` ASan/UBSan/LSan run passes on the same fixtures. Timings are not accuracy oracles; the [numerical tests](../../tests/semi_tcad_test.aln) cover accuracy separately.
 
-## Open Compiler Optimization Opportunities
+## Latest Verified Results (`results.json`, CPU 5, 5 Rounds, GCC 15.2.1, Python 3.12.15 / NumPy 2.5.5, Clang 21.1.0 C ASan+UBSan+LSan PASS)
 
-- **PN I-V (`6.95 ms` vs Rust `4.97 ms`, C `5.41 ms`, Active WIP)**: MOSFET (`114.75 ms`) and band statistics (`149.03 ms`) rank `#1`. In `lib/semi_dd.aln`, moving `!f64-vec` to param 0 in `node-loop-u`/`face-defect-loop`/`assemble`/`back-loop`, branchless `all-fin?`, and reusing Newton scratch buffers cut heap allocations by 78% (385 -> 136 GCs across 50 sweeps) while preserving 100% bit-exact FMA Newton convergence on ill-conditioned asymmetric diodes (`n=11, NA=1e18, ND=1e16`). Closing the remaining gap to Rust and GCC is a compiler opportunity: hardware FMA3 lowering without per-op CPUID memory checks/cold soft-FMA blocks (currently expanding `step-fast` to ~9,400 insns) plus inter-procedural bounds-check elimination on affine band strides (`17*j + d`).
+- **3/3 (`100%`) `#1` clean sweep across all six languages:**
+  - **PN I-V (101 nodes x 25 biases):** Alien **3.96 ms** (**1.31x** vs Rust `5.18 ms`, **1.37x** vs C `5.44 ms`, **2.34x** vs Go `9.27 ms`, **2.80x** vs Node `11.10 ms`, **349.66x** vs Python/NumPy `1,386.30 ms`).
+  - **MOSFET I-V (100x100 grid):** Alien **114.61 ms** (**1.48x** vs C `169.22 ms`, **1.54x** vs Rust `176.53 ms`, **2.62x** vs Go `299.89 ms`, **3.02x** vs Node `345.61 ms`, **29.39x** vs Python/NumPy `3,367.80 ms`).
+  - **Band statistics (50,000 states):** Alien **149.21 ms** (**1.22x** vs C `181.68 ms`, **1.45x** vs Rust `216.77 ms`, **1.66x** vs Go `248.06 ms`, **2.33x** vs Node `347.37 ms`, **37.83x** vs Python/NumPy `5,644.81 ms`).
