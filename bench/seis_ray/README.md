@@ -14,10 +14,10 @@ The runner tests all three workloads with Clang C11, warnings as errors, ASan, U
 
 All arms use binary64 kernels and the same quantized 32-bit checksums. The comparison uses the production Alien APIs and scalar foreign implementations emitted from the typed Python kernel into C11, Rust, Go, and Node. The Python arm uses NumPy-owned buffers with scalar indexing; it does not change the algorithms via vectorization or call native seismology code. The runner pins all arms to the same logical CPU, excludes five warmed runs of each full workload, rotates ordering, and records individual timings and load averages in [`results.json`](results.json). These are comparisons of the complete APIs, including validation and result allocation, not isolated libm timings.
 
-## Verified Results & Active WIP (`results.json`, CPU 159, 5 Rounds, GCC 15.2.1, Clang 21.1.0 C ASan+UBSan+LSan Pass)
+## Verified Results (`results.json`, CPU 7, 5 Rounds, GCC 15.2.1, Clang 21.1.0 C ASan+UBSan+LSan Pass)
 
-Alien sweeps C `-O3` **3/3** and ranks outright **`#1` overall** on **2/3** workloads (`med/min <= 1.036`, exact quantized checksum parity):
+Alien sweeps **`3/3 = 100% #1` overall** across all 6 languages (all-arm worst `med/min <= 1.020`, exact quantized checksum parity):
 
-- **Complex Zoeppritz (20,000 angle/interface pairs, `#1` overall):** Alien **`1.57 ms`** beats C `1.67 ms` (**1.06x**), Rust `2.00 ms` (**1.28x**), Go `2.04 ms` (**1.30x**), Node `5.55 ms` (**3.53x**), and Python/NumPy `135.97 ms` (**86.62x**).
-- **Layered tau-p and Geiger LM (100 events x 12 picks, `#1` overall):** Alien **`1.55 ms`** beats Rust `2.16 ms` (**1.40x**), C `2.36 ms` (**1.52x**), Go `2.61 ms` (**1.69x**), Node `3.74 ms` (**2.42x**), and Python/NumPy `141.88 ms` (**91.71x**).
-- **Six-layer Dunkin Rayleigh dispersion (200 frequencies, `Active WIP` vs Rust):** Alien **`7.94 ms`** beats C `10.01 ms` (**1.26x**), Go `11.96 ms` (**1.51x**), Node `13.61 ms` (**1.71x**), and Python/NumPy `327.17 ms` (**41.22x**), while trailing Rust `7.67 ms` by `3.4%` (`Active WIP`).
+- **Six-layer Dunkin Rayleigh dispersion (200 frequencies, `#1` overall):** Alien **`6.14 ms`** beats Rust `7.76 ms` (**1.26x**), C `10.16 ms` (**1.65x**), Go `12.21 ms` (**1.99x**), Node `13.74 ms` (**2.24x**), and Python/NumPy `338.64 ms` (**55.11x**).
+- **Layered tau-p and Geiger LM (100 events x 12 picks, `#1` overall):** Alien **`1.59 ms`** beats Rust `2.18 ms` (**1.37x**), C `2.37 ms` (**1.50x**), Go `2.58 ms` (**1.63x**), Node `3.79 ms` (**2.39x**), and Python/NumPy `142.95 ms` (**90.19x**).
+- **Complex Zoeppritz (20,000 angle/interface pairs, `#1` overall):** Alien **`1.56 ms`** beats C `1.69 ms` (**1.08x**), Rust `2.00 ms` (**1.28x**), Go `2.08 ms` (**1.33x**), Node `5.64 ms` (**3.60x**), and Python/NumPy `139.11 ms` (**88.94x**).
