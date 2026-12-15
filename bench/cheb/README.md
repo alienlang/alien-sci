@@ -16,9 +16,9 @@ ALIEN_BENCH_CPU=40 ALIEN_BENCH_ROUNDS=5 ALIEN_OUT_JSON=bench/cheb/results.json .
 
 Optional overrides: `ALIEN_CC`, `ALIEN_SANITIZER_CC`, `ALIEN_RUSTC`, `ALIEN_GO`, `ALIEN_NODE_BIN`, `ALIEN_PYTHON_BIN`, `ALIEN_OUT_JSON`.
 
-## Verified Results & Open Optimization Opportunities (`results.json`)
+## Verified Results (`results.json`, 3/3 `#1` Clean Sweep)
 
-- **Pinned CPU 145 medians (6 rounds, GCC 15.2.1, Rust 1.99.1, Go 1.27.3, Node v24.19.0, Python 3.12.15 / NumPy 2.5.5, Clang 21.1.0 C ASan+UBSan+LSan clean):** Alien ranks `#1` overall on **2/3** workloads and sits within `2.4%` of Rust on `complex` (exact quantized parity across all 6 arms):
-  - **`real` (`#1` overall):** Alien **`4.70 ms`** beats C `5.00 ms` (**1.06x**), Go `5.22 ms`, Rust `5.53 ms`, Node `51.58 ms`, and NumPy `89.41 ms` via AVX2 Clenshaw evaluation.
-  - **`bvp` (`#1` overall):** Alien **`5.84 ms`** beats C `10.52 ms` (**1.80x**), Rust `10.76 ms` (**1.84x**), Go `15.95 ms`, NumPy `100.24 ms`, and Node `115.64 ms`.
-  - **`complex` (`Active WIP` vs Rust):** Alien **`8.52 ms`** beats C `11.46 ms` (**1.35x**), Go `11.96 ms`, Node `70.80 ms`, and NumPy `114.78 ms`, trailing Rust `8.32 ms` by `2.4%`.
+- **Pinned CPU 118 medians (7 rounds on `0ea307e1e6`, GCC 15.2.1, Rust 1.99.1, Go 1.27.3, Node v24.19.0, Python 3.12.15 / NumPy 2.5.5, C ASan+UBSan+LSan clean [`c_sanitizers: true`], all arms `med/min <= 1.140`):** Alien sweeps **`#1` overall on 3/3 workloads** with exact quantized parity across all 6 arms:
+  - **`real` (`#1` overall):** Alien **`5.31 ms`** beats Rust `5.69 ms` (**1.07x**), C `5.70 ms` (**1.07x**), Go `6.08 ms` (**1.14x**), Node `61.06 ms`, and NumPy `113.29 ms` via AVX2 Clenshaw evaluation.
+  - **`complex` (`#1` overall):** Alien **`6.73 ms`** beats Rust `8.16 ms` (**1.21x**), C `11.35 ms` (**1.69x**), Go `11.59 ms` (**1.72x**), Node `72.37 ms`, and NumPy `114.24 ms` via optimized Aberth `poly_roots` iteration.
+  - **`bvp` (`#1` overall):** Alien **`5.51 ms`** beats Rust `9.80 ms` (**1.78x**), C `10.12 ms` (**1.84x**), Go `15.13 ms` (**2.75x**), NumPy `92.91 ms`, and Node `114.00 ms`.
