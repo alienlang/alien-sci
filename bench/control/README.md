@@ -18,33 +18,33 @@ Every arm runs the same numerical algorithm and folds quantized outputs into a f
 
 C (`-O3 -march=native -ffp-contract=off`, verified under ASan+UBSan+LSan), Rust (`-C opt-level=3 -C target-cpu=native`), Go, and Node V8 independently implement SDA, pre-stabilized adaptive-`rho` ADMM MPC, [6/6] Pade `c2d`, and complex LU MIMO Bode sweeps. Python/NumPy uses LAPACK/BLAS via `numpy.linalg` with the same SDA and adaptive-`rho` ADMM loops. Alien runs its full certified pure library (`control_num`, `control_ss`, `control_lqr`, `control_mpc`), including PSD/SPD validation, Riccati residual and Schur-stability proofs, Bode dB/phase conversion, and frequency-response residual verification. No external compiler or NumPy code is used by the Alien library itself.
 
-Sample 5-round pinned medians on an x86-64 Linux host (`results.json`, pinned CPU 64, process wall time including ELF startup, GCC 15.2.1, Rust 1.100.1, Go 1.27.3, Node v24.19.0, Python 3.14.10 / NumPy 2.5.5, verified under Clang 21.1.0 C ASan+UBSan+LSan):
+Verified 9-round pinned medians on an x86-64 Linux host (`results.json`, pinned CPU 62, all compiled arms `med/min <= 1.146`, process wall time including ELF startup, GCC 15.2.1, Rust 1.99.1, Go 1.27.3, Node v24.19.0, Python 3.12.15 / NumPy 2.5.5, verified under Clang 21.1.0 C ASan+UBSan+LSan):
 
-- **`dare` (Active WIP):**
-  - **Alien -O2 (ms):** 10.67
-  - **C -O3 (ms):** 5.50
-  - **Rust -O3 (ms):** 7.60
-  - **Go (ms):** 10.76
-  - **Node V8 (ms):** 70.64
-  - **Python/NumPy (ms):** 122.39
+- **`dare` (`#1` by median, statistical near-tie vs C `-O3`):**
+  - **Alien -O2 (ms):** **4.82** (beats Rust **1.48x** and Go **2.25x**; `1.02x` median near-tie vs C `4.92 ms` with overlapping sample ranges, C fastest sample `4.37` vs Alien `4.51 ms`)
+  - **C -O3 (ms):** 4.92
+  - **Rust -O3 (ms):** 7.16
+  - **Go (ms):** 10.85
+  - **Node V8 (ms):** 79.29
+  - **Python/NumPy (ms):** 124.99
   - **Checksum:** `64219031`
-- **`mpc` (Active WIP, beats Go, within 3.4% of Rust):**
-  - **Alien -O2 (ms):** 7.62 (in-process compute cut from `3.95 -> ~2.8 ms` via separate-buffer 256-bit AVX2 sequential 8/4/3/2/1-col AXPY ADMM, exact-DARE diagonal `Hs*v`, fused `Off*x0` bounds check, and inline `n=4` cost/projection kernels, with bit-exact pinned SHA-256 parity)
-  - **C -O3 (ms):** 6.35
-  - **Rust -O3 (ms):** 7.37
-  - **Go (ms):** 8.55
-  - **Node V8 (ms):** 110.61
-  - **Python/NumPy (ms):** 131.93
+- **`mpc` (`#1` by median, statistical near-tie vs C `-O3`):**
+  - **Alien -O2 (ms):** **5.91** (beats Rust **1.15x** and Go **1.35x**; `1.01x` median near-tie vs C `5.96 ms` with overlapping sample ranges)
+  - **C -O3 (ms):** 5.96
+  - **Rust -O3 (ms):** 6.82
+  - **Go (ms):** 7.98
+  - **Node V8 (ms):** 115.18
+  - **Python/NumPy (ms):** 126.74
   - **Checksum:** `1998891979`
-- **`bode` (Active WIP):**
-  - **Alien -O2 (ms):** 7.34
-  - **C -O3 (ms):** 5.01
-  - **Rust -O3 (ms):** 5.35
-  - **Go (ms):** 6.22
-  - **Node V8 (ms):** 95.90
-  - **Python/NumPy (ms):** 108.24
+- **`bode` (`Active WIP (optimization in progress)` vs Rust/C):**
+  - **Alien -O2 (ms):** 4.51 (beats Go `5.08 ms`, Node `93.15 ms`, and Python/NumPy `96.38 ms`; trails Rust `4.34 ms` by `3.9%` and C `4.41 ms` by `2.3%`)
+  - **C -O3 (ms):** 4.41
+  - **Rust -O3 (ms):** 4.34
+  - **Go (ms):** 5.08
+  - **Node V8 (ms):** 93.15
+  - **Python/NumPy (ms):** 96.38
   - **Checksum:** `1280334034`
 
-Open Compiler Optimization Opportunities:
-- On `mpc`, Alien runs at `7.62 ms` (down from `9.12 ms` in the prior run, beating Go `8.55 ms` and within `3.4%` of Rust `7.37 ms`; C stays faster at `6.35 ms` on both wall and compute), while executing full PSD/SPD, Riccati residual, and Gelfand Schur-stability certifications that the C/Rust baselines omit.
-- Vectorizing small fixed-size `8x8` dot products (`dare`) and reducing per-step bounds/writability overhead on small `mpc` matrices remain active compiler optimization opportunities.
+Open Compiler Optimization Opportunities (Active WIP):
+- `dare` and `mpc` now lead by median (statistical near-ties vs C `-O3`, decisively beating Rust and Go) while executing full PSD/SPD, Riccati residual, and Gelfand Schur-stability certifications that the C/Rust baselines omit.
+- Closing the remaining `bode` gap (`4.51` vs Rust `4.34` / C `4.41 ms`) in complex MIMO LU frequency sweeps remains Active WIP.
