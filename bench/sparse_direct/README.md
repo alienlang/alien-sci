@@ -17,31 +17,31 @@ Head-to-head single-core pinned (`taskset -c`) comparison of pure Alien (`sparse
 
 ## Results (5 Rotated Pinned Rounds After Warmup, from [`results.json`](results.json))
 
-Recorded on an x86-64 EPYC host pinned to CPU 88 (`OPENBLAS_NUM_THREADS=1`, `OMP_NUM_THREADS=1`, `GOMAXPROCS=1`; GCC 15.2.1 `-O3 -march=native`). Median **in-process compute time (ms)** (excluding process startup and `import numpy, scipy`):
+Recorded on an x86-64 EPYC host pinned to CPU 64 (`OPENBLAS_NUM_THREADS=1`, `OMP_NUM_THREADS=1`, `GOMAXPROCS=1`; GCC 15.2.1 `-O3 -march=native`, Clang 21.1.0 C ASan+UBSan+LSan PASS on all 3 workloads). Median **in-process compute time (ms)** (excluding process startup and `import numpy, scipy`):
 
-- **`chol64`:**
-  - **Alien -O2 (ms):** 10.18
-  - **C -O3 (ms):** 5.38
-  - **Rust -O3 (ms):** 6.54
-  - **Go (ms):** 8.45
-  - **Node V8 (ms):** 103.69
-  - **Python/SciPy (ms):** 22.17
+- **`chol64` (Active WIP vs C/Rust):**
+  - **Alien -O2 (ms):** 6.66
+  - **C -O3 (ms):** 5.45
+  - **Rust -O3 (ms):** 6.38
+  - **Go (ms):** 8.44
+  - **Node V8 (ms):** 106.74
+  - **Python/SciPy (ms):** 21.68
   - **Quantized Checksum:** `738756502`
-- **`eig10k`:**
-  - **Alien -O2 (ms):** 161.70
-  - **C -O3 (ms):** 162.64
-  - **Rust -O3 (ms):** 187.27
-  - **Go (ms):** 417.92
-  - **Node V8 (ms):** 889.25
-  - **Python/SciPy (ms):** 282.28
+- **`eig10k` (#1 overall):**
+  - **Alien -O2 (ms):** 147.88 (**1.11x** C, **1.37x** Rust)
+  - **C -O3 (ms):** 163.42
+  - **Rust -O3 (ms):** 202.27
+  - **Go (ms):** 418.34
+  - **Node V8 (ms):** 892.82
+  - **Python/SciPy (ms):** 288.44
   - **Quantized Checksum:** `423189333`
-- **`svds2k`:**
-  - **Alien -O2 (ms):** 28.10
-  - **C -O3 (ms):** 17.20
-  - **Rust -O3 (ms):** 19.71
-  - **Go (ms):** 41.06
-  - **Node V8 (ms):** 188.58
-  - **Python/SciPy (ms):** 54.57
+- **`svds2k` (#1 overall):**
+  - **Alien -O2 (ms):** 15.38 (**1.14x** C, **1.41x** Rust)
+  - **C -O3 (ms):** 17.56
+  - **Rust -O3 (ms):** 21.62
+  - **Go (ms):** 41.28
+  - **Node V8 (ms):** 180.01
+  - **Python/SciPy (ms):** 55.71
   - **Quantized Checksum:** `773046999`
 
 Notes:

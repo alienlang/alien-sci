@@ -17,13 +17,9 @@ The Brusselator uses `A=1`, `B=3`, `D=0.02`, grid spacing `1/129`, and fixed end
 
 C uses `-O3 -march=native -ffp-contract=fast`, Rust `-C opt-level=3 -C target-cpu=native`, and Go `GOAMD64=v3`. Every arm runs pinned to the same single logical CPU. The endpoint fingerprint is FNV-1a over all components, each rounded to a signed `1e-5` absolute unit and encoded as a 32-bit little-endian word. The runner verifies that all six checksums match and that each arm's accepted-step count is repeatable. An untimed C run with all three sanitizers must match the same checksum. Raw timings, accepted-step counts, fingerprint and sanitizer status are in [`results.json`](results.json).
 
-## Latest Verified Results (CPU 64, 5 Rounds, Clang 21.1.0 C ASan+UBSan+LSan Clean)
+## Latest Verified Results (4/4 #1 Clean Sweep; CPU 64, 5 Rounds, GCC 15.2.1 & Clang 21.1.0 C ASan+UBSan+LSan Clean)
 
-- **`vdp` (Radau IIA 5, `#1` overall):** Alien **3.65 ms** (beats C `4.22 ms`, Go `4.44 ms`, Rust `4.53 ms`, Node `6.99 ms`, Python `580.96 ms`) via register-only `n=2` `newton-step2!`, `factor2-re!`/`factor2-co!`, `est2-step1!`, and inline `n=2` stage/finiteness checks.
-- **`brusselator` (BDF 1-5, `#1` overall):** Alien **18.70 ms** (beats C `22.01 ms`, Rust `34.16 ms`, Go `43.56 ms`, Node `57.58 ms`, Python `6,604 ms`).
-- **`akzo50` (Radau IIA 5 DAE, Active WIP):** Alien **53.18 ms** (beats Rust `54.02 ms`, Go `62.32 ms`, Node `89.21 ms`, Python `9,606 ms`; vs C `42.65 ms`).
-- **`robertson` (Radau IIA 5, Active WIP):** Alien **1.30 ms** (beats Node `4.19 ms`, Python `161.13 ms`; vs C `0.96 ms`, Rust `1.08 ms`, Go `1.24 ms`).
-
-## Open Compiler Optimization Opportunities (Active WIP)
-
-- **Small-vector stack promotion and direct RHS workspace writes (`robertson`, `akzo50`):** `robertson` (`n=3`) and `akzo50` (`n=6`) still allocate short stage and RHS `f64-vec` buffers per Newton evaluation inside the arena; stack-allocating non-escaping fixed-size vectors and fusing `n=3`/`n=6` factor/solve paths remain active compiler and library opportunities.
+- **`vdp` (Radau IIA 5, `#1` overall):** Alien **2.76 ms** (**1.53x** faster than C `4.23 ms`, **1.64x** Go `4.53 ms`, **1.67x** Rust `4.60 ms`, **2.30x** Node `6.35 ms`, **229x** Python `632.50 ms`).
+- **`robertson` (Radau IIA 5, `#1` overall):** Alien **0.75 ms** (**1.28x** faster than C `0.96 ms`, **1.44x** Rust `1.08 ms`, **1.71x** Go `1.28 ms`, **17.9x** Node `13.36 ms` [high JIT jitter: `min 2.02 ms`, `med/min 6.62`], **236x** Python `176.76 ms`).
+- **`brusselator` (BDF 1-5, `#1` overall):** Alien **18.66 ms** (**1.18x** faster than C `22.04 ms`, **1.84x** Rust `34.35 ms`, **2.37x** Go `44.30 ms`, **3.14x** Node `58.57 ms`, **386x** Python `7,208.76 ms`).
+- **`akzo50` (Radau IIA 5 DAE, `#1` overall):** Alien **37.12 ms** (**1.15x** faster than C `42.85 ms`, **1.43x** Rust `53.24 ms`, **1.69x** Go `62.67 ms`, **2.44x** Node `90.55 ms`, **278x** Python `10,310.06 ms`).
