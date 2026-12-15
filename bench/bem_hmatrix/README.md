@@ -14,10 +14,10 @@ The runner pins each process to `ALIEN_BENCH_CPU_BASE` (default `0`), rotates la
 
 C, Rust, Go, Node and NumPy are native binary64 comparison implementations for the fixed, trusted fixtures; they do not implement the full input-validation API. NumPy uses packed dots and reductions. The timer excludes fixture setup, process startup, and final checksum computation. Three quantized reductions cover every lane of the build matvec, the last repeated matvec, and all 600 solve outputs respectively. The runner writes results only if every arm and every round agrees and C passes AddressSanitizer, UndefinedBehaviorSanitizer, and LeakSanitizer.
 
-## Verified Results (`results.json`, CPU 0, 5 Rounds, GCC 15.2.1, Clang C ASan+UBSan+LSan Pass)
+## Verified Results (`results.json`, CPU 68, 5 Rounds, GCC 15.2.1, C ASan+UBSan+LSan Pass)
 
-Alien ranks **`#1` overall** on **2/3** workloads and beats Rust on all 3/3 (all-arm worst `med/min <= 1.145`, exact quantized checksum parity):
+Alien ranks **`#1` overall** on **2/3** workloads and beats Rust on all 3/3 (all-arm worst `med/min <= 1.023`, exact quantized checksum parity):
 
-- **Solve (256 panels + 200 interior targets, `#1` overall):** Alien **`3.41 ms`** beats C `6.67 ms` (**1.96x**), Rust `6.84 ms` (**2.01x**), Go `12.70 ms` (**3.73x**), Node `17.86 ms` (**5.24x**), and NumPy `755.60 ms` (**221.8x**).
-- **Matvec (50 vectors, `#1` overall):** Alien **`4.01 ms`** beats C `4.53 ms` (**1.13x**), Rust `4.84 ms` (**1.21x**), Go `9.81 ms` (**2.45x**), Node `15.01 ms` (**3.75x**), and NumPy `501.34 ms` (**125.1x**).
-- **Build (1,024 panels ACA, `Active WIP (optimization in progress)` vs C):** Alien **`8.79 ms`** beats Rust `9.16 ms` (**1.04x**), Go `14.23 ms` (**1.62x**), Node `21.21 ms` (**2.41x**), and NumPy `332.71 ms` (**37.9x**), while trailing C `7.17 ms` (`1.23x`, `Active WIP`).
+- **Solve (256 panels + 200 interior targets, `#1` overall):** Alien **`2.39 ms`** beats C `5.54 ms` (**2.32x**), Rust `5.87 ms` (**2.46x**), Go `11.02 ms` (**4.61x**), Node `14.61 ms` (**6.12x**), and NumPy `600.20 ms` (**251.2x**).
+- **Matvec (50 vectors, `#1` overall):** Alien **`3.06 ms`** beats C `4.06 ms` (**1.33x**), Rust `4.30 ms` (**1.40x**), Go `8.02 ms` (**2.62x**), Node `12.13 ms` (**3.96x**), and NumPy `394.25 ms` (**128.7x**).
+- **Build (1,024 panels ACA, `Active WIP (optimization in progress)` vs C):** Alien **`6.63 ms`** beats Rust `7.23 ms` (**1.09x**), Go `10.96 ms` (**1.65x**), Node `14.81 ms` (**2.24x**), and NumPy `264.57 ms` (**39.9x**), while trailing C `5.60 ms` (`1.18x`, `Active WIP`).
