@@ -18,11 +18,11 @@ This measures matched numerical algorithms, not cold imports, API validation, or
 
 The runner checks that the Go arm uses the same branch-based min, max, and clamp as Alien. It rotates the order each round, records uptime, verifies three exact quantized checksums for every arm against the sanitized C run, then writes [`results.json`](results.json). A failed or unavailable sanitizer or a checksum mismatch prevents publication.
 
-## Latest Verified Results (CPU 41, 5 Rounds on `e5f3803037`, GCC 15.2.1, Python 3.12.15 / NumPy 2.5.5, Clang 21.1.0 C ASan+UBSan+LSan Clean, `med/min <= 1.011`)
+## Latest Verified Results (CPU 104, 7 Rounds, GCC 15.2.1, Rust 1.99.1, Go 1.27.3, Node v24.19.0, Python 3.12.15 / NumPy 2.5.5, Clang 21.1.0 C ASan+UBSan+LSan Clean, `med/min <= 1.019`)
 
-- **Gaussian, Clayton and Gumbel MLE (`copula_mle`):** Alien **471.16 ms** (`#1` overall; beats Rust `532.22 ms` [**1.13x**], C `550.62 ms` [**1.17x**], Node `852.08 ms` [**1.81x**], Go `970.17 ms` [**2.06x**], Python `6,412.32 ms` [**13.61x**]) via zero-`divsd`, frameless, 256-entry centered `quant_math/qk-log1p` (`<= 0.57 ULP` across IEEE-754 inputs).
-- **8D Gaussian boxes (`mvn`, Active WIP vs Go):** Alien **546.55 ms** (beats C `580.94 ms` [**1.06x**], Rust `588.42 ms` [**1.08x**], Node `637.79 ms` [**1.17x**], Python `17,667.46 ms` [**32.33x**]; within `1.049x` of Go `520.95 ms`) via fused `b_points` recurrence.
-- **GEV and GPD MLE (`evt_mle`, Active WIP vs Rust/C):** Alien **400.98 ms** (beats Go `510.27 ms` [**1.27x**], Node `731.10 ms` [**1.82x**], Python `5,090.26 ms` [**12.69x**]; vs Rust `316.88 ms`, C `323.57 ms`).
+- **Gaussian, Clayton and Gumbel MLE (`copula_mle`):** Alien **469.18 ms** (`#1` overall; beats Rust `530.01 ms` [**1.13x**], C `549.48 ms` [**1.17x**], Node `847.05 ms` [**1.81x**], Go `971.52 ms` [**2.07x**], Python `6,452.84 ms` [**13.75x**]) via zero-`divsd`, frameless, 256-entry centered `quant_math/qk-log1p` (`<= 0.57 ULP` across IEEE-754 inputs).
+- **8D Gaussian boxes (`mvn`, Active WIP vs Go):** Alien **547.24 ms** (beats C `580.25 ms` [**1.06x**], Rust `586.94 ms` [**1.07x**], Node `637.40 ms` [**1.16x**], Python `17,166.88 ms` [**31.37x**]; within `1.049x` of Go `521.46 ms`) via fused `b_points` recurrence.
+- **GEV and GPD MLE (`evt_mle`, Active WIP vs Rust/C):** Alien **397.44 ms** (beats Go `509.13 ms` [**1.28x**], Node `724.49 ms` [**1.82x**], Python `4,987.65 ms` [**12.55x**]; vs Rust `314.94 ms`, C `320.89 ms`).
 
 ## Open Compiler Optimization Opportunities (Active WIP)
 
