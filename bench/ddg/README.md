@@ -20,10 +20,9 @@ All arms use identical IEEE-754 fixture coordinates and triangle ordering. The r
 
 Every sample must match the quantized reference exactly. Geometry reports the total mixed area, stiffness trace, total angle defect, and index-weighted mean and two principal curvature sums. Heat reports the index-weighted distance sum, and flow reports the index-weighted sum of absolute coordinates. The index weight is `1 + i % 17`. Quantization is applied after reduction; the pure unit suite independently verifies raw-bit numerical transcripts across targets.
 
-## Latest Results & Open Compiler Optimization Opportunities
+## Latest Verified Results (3/3 #1 Clean Sweep)
 
-- **Pinned CPU 0 medians ([`results.json`](results.json), 7 rounds, GCC 15.2.1, Rust 1.100.1, Go 1.27.3, Node v24.19.0, Python 3.14.10 / NumPy 2.5.5, Clang 21.1.0 C ASan+UBSan+LSan clean):**
-  - **Heat geodesics (`heat_2562`, #1 overall):** Alien `4,044 us` (beats C `5,169 us`, Rust `7,345 us`, Go `10,092 us`, Python/NumPy `17,302 us`, Node `23,042 us`).
-  - **Mean curvature flow (`mean_curvature_flow_5x2562`, #1 overall):** Alien `5,242 us` (beats C `9,787 us`, Rust `12,190 us`, Go `18,222 us`, Python/NumPy `35,512 us`, Node `45,538 us`).
-  - **Cotan + curvatures (`cotan_meyer_curvature_10242`, Active WIP):** Fused straight-line degree-6 fan walk + in-register 7-element sort (`walk-deg6-sort!`), 4-wide bitwise `any-neg-i32?`, and streamlined curvature finiteness checks cut Alien from `4,736 us` to `4,393 us` (beating Go `9,352 us`, Node `13,570 us`, Python/NumPy `20,870 us`, and within 10% of C `3,992 us` / Rust `3,982 us`).
-- **Disassembly & `perf` breakdown (`cotan_meyer_curvature_10242`):** Unlike the C and Rust fixtures, Alien's public API validates full 2-manifold topology (`edge-buckets` 8.0%, `pair-edges` 12.1%, `walk-closed-fans` 15.1% = `~1.54 ms`); excluding topology validation, Alien's assembly+curvature kernel runs in `~2.85 ms`. Within `assemble-faces-curv` (37.2%, 4,158 instructions, 1,234 stack ops), register pressure across 12 parameters and 6 inline CSR binary searches remains an active compiler opportunity (better live-range splitting and lower-spill register allocation).
+- **Pinned CPU 64 medians ([`results.json`](results.json), 7 rounds, GCC 15.2.1, Rust 1.99.1, Go 1.27.3, Node v24.19.0, Python 3.12.15 / NumPy 2.5.5, Clang 21.1.0 C ASan+UBSan+LSan clean, all compiled arms `med/min <= 1.04` and all 6 arms `<= 1.12`):**
+  - **Cotan + curvatures (`cotan_meyer_curvature_10242`, #1 overall):** Alien **2,380 us** (**1.49x** faster than C `3,543 us`, **1.52x** Rust `3,618 us`, **3.36x** Go `8,003 us`, **4.76x** Node `11,325 us`, **7.70x** Python/NumPy `18,326 us`).
+  - **Heat geodesics (`heat_2562`, #1 overall):** Alien **3,048 us** (**1.51x** faster than C `4,595 us`, **2.85x** Rust `8,681 us`, **2.95x** Go `9,001 us`, **5.06x** Python/NumPy `15,420 us`, **6.57x** Node `20,024 us`).
+  - **Mean curvature flow (`mean_curvature_flow_5x2562`, #1 overall):** Alien **5,034 us** (**1.71x** faster than C `8,611 us`, **2.72x** Rust `13,708 us`, **3.07x** Go `15,474 us`, **6.22x** Python/NumPy `31,289 us`, **8.27x** Node `41,618 us`).
