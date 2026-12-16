@@ -20,8 +20,8 @@
   ;; Compares finite binary64 values inclusively.
   (defmacro f64<= (a b) `(let ((x# ,a) (y# ,b)) (or (f64< x# y#) (f64= x# y#))))
 
-  ;; Inlines absolute value without allocating a boxed temporary.
-  (defmacro absf (x) `(let ((v# ,x)) (if (f64< v# 0.0) (f64- 0.0 v#) v#)))
+  ;; Branchless absolute value (lowers to single maxsd; exact for IEEE-754 finite, -0.0, Inf, and NaN).
+  (defmacro absf (x) `(let* ((v# ,x) (n# (f64- 0.0 v#))) (if (f64> v# n#) v# n#)))
 
   ;; Unboxed min matching standard IEEE order for branchless minsd lowering.
   (defmacro minf (a b) `(let ((a# ,a) (b# ,b)) (if (f64< a# b#) a# b#)))
@@ -448,167 +448,457 @@
             (augment-and-scale a b w2 (f64-vec-set scales i mx) n n2 nr2 s2
               (fx+ i 1) (fx+ ao n2) (fx+ bo nr2) (fx+ wo s2)))))))
 
-  ;; Selects dense partial pivot across all rows i in [k, n) inside unified workspace ws (<= 6 int args).
-  ;; Packs lims = sc-off (bits 0..29) | (n << 30) and derives n2 = 2 * n.
-  (def- pivot-ws-dense ((ws &f64-vec) (lims i64) (p i64) (i i64) (best i64) (mx f64)) -> i64
-    (let ((n (fxshr lims 30)))
+  ;; Packs one row of AoSoA-4 single-component block (mode 0=lo->Re, 1=hi->Im) for bit-exact 1-pass AVX2 assembly.
+  (def- pack-aosoa-row ((src &f64-vec) (dst !f64-vec) (so i64) (do0 i64) (k0 i64) (n i64) (is-im bool)) -> !f64-vec
+    (if (fx>= k0 n) dst
+      (let* ((rem (fx- n k0)) (w (if (fx< rem 4) rem 4))
+             (bo (fx+ (fx+ do0 (fx* 2 k0)) (if is-im w 0))))
+        (if (fx= w 4)
+          (let ((s0 (fx+ so k0)))
+            (pack-aosoa-row src
+              (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set dst bo (f64-vec-ref src s0))
+                             (fx+ bo 1) (f64-vec-ref src (fx+ s0 1))) (fx+ bo 2) (f64-vec-ref src (fx+ s0 2)))
+                (fx+ bo 3) (f64-vec-ref src (fx+ s0 3)))
+              so do0 (fx+ k0 4) n is-im))
+          (pack-aosoa-tail src dst (fx+ so k0) bo w 0)))))
+
+  ;; Packs the final partial block of width w in {1, 2, 3} into its Re or Im AoSoA-4 lane span.
+  (def- pack-aosoa-tail ((src &f64-vec) (dst !f64-vec) (so i64) (bo i64) (w i64) (t0 i64)) -> !f64-vec
+    (if (fx>= t0 w) dst
+      (pack-aosoa-tail src (f64-vec-set dst (fx+ bo t0) (f64-vec-ref src (fx+ so t0))) so bo w (fx+ t0 1))))
+
+  ;; Builds one AoSoA-4 single-component block of shape (n x 2n) (zeros on the opposite Re/Im half).
+  (def- pack-aosoa-blk ((src &f64-vec) (dst !f64-vec) (n i64) (n2 i64) (i i64) (is-im bool)) -> f64-vec
+    (if (fx>= i n) dst
+      (pack-aosoa-blk src (pack-aosoa-row src dst (fx* i n) (fx* i n2) 0 n is-im) n n2 (fx+ i 1) is-im)))
+
+  ;; Single-store 256-bit AVX2 bit-exact assembly for all n: (k - ww*m) on Re lanes, w*(d + w*g) on Im lanes (0 FMA noise, 0 w*d overflow).
+  (def- asm-split-fast ((a !f64-vec) (kb &f64-vec) (mb &f64-vec) (db &f64-vec) (gb &f64-vec)
+                        (i i64) (nn2 i64) (w f64) (ww f64)) -> !f64-vec
+    (if (fx>= i nn2) a
+      (let* ((re (f64- (f64-vec-ref kb i) (f64* ww (f64-vec-ref mb i))))
+             (im (f64* w (f64+ (f64-vec-ref db i) (f64* w (f64-vec-ref gb i))))))
+        (asm-split-fast (f64-vec-set a i (f64+ re im)) kb mb db gb (fx+ i 1) nn2 w ww))))
+
+  ;; Fallback AoSoA-4 assembly when w^2 overflows so w*(d + w*g) preserves exact nonfinite propagation.
+  (def- asm-split-slow ((a !f64-vec) (m f64-vec) (d f64-vec) (k f64-vec) (g f64-vec)
+                        (n i64) (i i64) (j i64) (w f64) (ww f64)) -> !f64-vec
+    (cond
+      ((fx>= i n) a)
+      ((fx>= j n) (asm-split-slow a m d k g n (fx+ i 1) 0 w ww))
+      (t (let* ((idx (fx+ (fx* i n) j)) (bj (fxand j -4)) (rem (fx- n bj)) (bw (if (fx< rem 4) rem 4))
+                (q (fx+ (fx+ (fx* i (fx* 2 n)) (fx* 2 bj)) (fx- j bj)))
+                (re (f64- (f64-vec-ref k idx) (f64* ww (f64-vec-ref m idx))))
+                (im (f64* w (f64+ (f64-vec-ref d idx) (f64* w (f64-vec-ref g idx))))))
+           (asm-split-slow (f64-vec-set (f64-vec-set a q re) (fx+ q bw) im) m d k g n i (fx+ j 1) w ww)))))
+
+  ;; Branchless element-first row infinity-norm scan over a[j..end) (lowers to maxsd/minsd).
+  (def- scale-row-fast ((a &f64-vec) (j i64) (end i64) (hi f64) (lo f64)) -> f64
+    (if (fx>= j end) (let ((nlo (f64- 0.0 lo))) (if (f64> hi nlo) hi nlo))
+      (let ((v (f64-vec-ref a j)))
+        (scale-row-fast a (fx+ j 1) end (if (f64> v hi) v hi) (if (f64< v lo) v lo)))))
+
+  ;; Computes original row infinity-norm scales sc[i] = max_q |a[i*n2 + q]| into a[sc-off + i].
+  (def- fill-split-scales ((a !f64-vec) (n i64) (n2 i64) (sc-off i64) (i i64)) -> !f64-vec
+    (if (fx>= i n) a
+      (let* ((r0 (fx* i n2)) (mx (scale-row-fast a r0 (fx+ r0 n2) 0.0 0.0)))
+        (fill-split-scales (f64-vec-set a (fx+ sc-off i) mx) n n2 sc-off (fx+ i 1)))))
+
+  ;; Unpacks interleaved RHS rhs[foff..foff+n2) into split a[b-off..b-off+n-1] (real) and a[b-off+n..b-off+n2-1] (imag).
+  (def- unpack-split-rhs ((rhs &f64-vec) (a !f64-vec) (foff i64) (b-off i64) (n i64) (j i64)) -> !f64-vec
+    (if (fx>= j n) a
+      (let ((p (fx+ foff (fx* 2 j))))
+        (unpack-split-rhs rhs
+          (f64-vec-set (f64-vec-set a (fx+ b-off j) (f64-vec-ref rhs p)) (fx+ (fx+ b-off n) j) (f64-vec-ref rhs (fx+ p 1)))
+          foff b-off n (fx+ j 1)))))
+
+  ;; Packs solved split response a[b-off..b-off+n2) into interleaved out[foff..foff+n2).
+  (def- pack-split-out ((a &f64-vec) (out !f64-vec) (b-off i64) (foff i64) (n i64) (j i64)) -> !f64-vec
+    (if (fx>= j n) out
+      (pack-split-out a
+        (zput out (fx+ foff (fx* 2 j)) (f64-vec-ref a (fx+ b-off j)) (f64-vec-ref a (fx+ (fx+ b-off n) j)))
+        b-off foff n (fx+ j 1))))
+
+  ;; Immutable prepacked configuration for vib-pencil-sweep-into (keeps hot loop <= 6 GPRs, zero TLS spills).
+  (struct SweepCfg (kb f64-vec) (mb f64-vec) (db f64-vec) (gb f64-vec) (m f64-vec) (d f64-vec) (kv f64-vec) (g f64-vec)
+                   (freqs f64-vec) (rhs f64-vec) (n i64) (nf i64))
+
+  ;; Selects dense partial pivot across rows [i, n) for full 4-column AoSoA-4 panel (w=4, single IV i -> full BCE).
+  (def- pivot-aosoa-4 ((a &f64-vec) (sc-off i64) (n2 i64) (cr i64) (i i64) (best i64) (mx f64)) -> i64
+    (let ((n (fxshr n2 1)))
       (if (fx>= i n) best
-        (let* ((aa (absf (f64-vec-ref ws p))) (bb (absf (f64-vec-ref ws (fx+ p 1))))
-               (s (f64+ aa bb)) (n2 (fx* 2 n)))
+        (let* ((p (fx+ (fx* i n2) cr))
+               (aa (absf (f64-vec-ref a p))) (bb (absf (f64-vec-ref a (fx+ p 4))))
+               (s (f64+ aa bb)))
           (cond
-            ((f64> s 0.0)
+            ((f64> s mx)
              (let ((x (maxf aa bb)))
                (if (f64> x mx)
                  (if (not (finite? x)) -1
-                   (let ((sc (f64-vec-ref ws (fx+ (fxand lims 1073741823) i))))
+                   (let ((sc (f64-vec-ref a (fx+ sc-off i))))
                      (if (and (f64> sc 0.0) (f64> x (f64* 1.0e-13 sc)))
-                       (pivot-ws-dense ws lims (fx+ p n2) (fx+ i 1) i x)
-                       (pivot-ws-dense ws lims (fx+ p n2) (fx+ i 1) best mx))))
-                 (pivot-ws-dense ws lims (fx+ p n2) (fx+ i 1) best mx))))
-            ((f64= s 0.0) (pivot-ws-dense ws lims (fx+ p n2) (fx+ i 1) best mx))
+                       (pivot-aosoa-4 a sc-off n2 cr (fx+ i 1) i x)
+                       (pivot-aosoa-4 a sc-off n2 cr (fx+ i 1) best mx))))
+                 (pivot-aosoa-4 a sc-off n2 cr (fx+ i 1) best mx))))
+            ((f64<= 0.0 s) (pivot-aosoa-4 a sc-off n2 cr (fx+ i 1) best mx))
             (t -1))))))
 
-  ;; Dense complex elimination across all rows [i, n) and all columns [k2+2, n2) using 2-row fused reduce-row2.
-  ;; Packs meta = k2 | (n << 16) | (n2 << 32) (5 int + 4 f64 args -> 0 TLS spills).
-  (def- elim-ws-dense ((ws !f64-vec) (i i64) (d i64) (src i64) (meta i64)
-                       (us f64) (vs f64) (bkr f64) (bki f64)) -> !f64-vec
-    (let* ((k2 (fxand meta 65535)) (n (fxand (fxshr meta 16) 65535)) (n2 (fxshr meta 32))
-           (b-off (fx* n n2)))
-      (if (fx>= i n) ws
-        (let* ((pk (fx+ d k2)) (ar (f64-vec-ref ws pk)) (ai (f64-vec-ref ws (fx+ pk 1)))
-               (rr (f64+ (f64* ar us) (f64* ai vs))) (ii (f64- (f64* ai us) (f64* ar vs)))
-               (j0 (fx+ k2 2)) (i1 (fx+ i 1)) (d1 (fx+ d n2)))
-          (if (fx< i1 n)
-            (let* ((pk1 (fx+ d1 k2)) (ar1 (f64-vec-ref ws pk1)) (ai1 (f64-vec-ref ws (fx+ pk1 1)))
-                   (rr1 (f64+ (f64* ar1 us) (f64* ai1 vs))) (ii1 (f64- (f64* ai1 us) (f64* ar1 vs)))
-                   ((w1 !f64-vec) (if (fx> n2 j0) (reduce-row2 ws d d1 src j0 n2 rr ii rr1 ii1) ws))
-                   (bi (fx+ b-off (fx* 2 i))) (bi2 (fx+ bi 2))
-                   (br (f64- (f64-vec-ref w1 bi) (f64- (f64* rr bkr) (f64* ii bki))))
-                   (bi0 (f64- (f64-vec-ref w1 (fx+ bi 1)) (f64+ (f64* rr bki) (f64* ii bkr))))
-                   (br1 (f64- (f64-vec-ref w1 bi2) (f64- (f64* rr1 bkr) (f64* ii1 bki))))
-                   (bi1 (f64- (f64-vec-ref w1 (fx+ bi2 1)) (f64+ (f64* rr1 bki) (f64* ii1 bkr))))
-                   ((w2 !f64-vec) (zput w1 bi br bi0)))
-              (elim-ws-dense (zput w2 bi2 br1 bi1) (fx+ i 2) (fx+ d1 n2) src meta us vs bkr bki))
-            (let* (((w1 !f64-vec) (if (fx> n2 j0) (reduce-row ws d src j0 n2 rr ii) ws))
-                   (bi (fx+ b-off (fx* 2 i)))
-                   (br (f64- (f64-vec-ref w1 bi) (f64- (f64* rr bkr) (f64* ii bki))))
-                   (bi0 (f64- (f64-vec-ref w1 (fx+ bi 1)) (f64+ (f64* rr bki) (f64* ii bkr)))))
-              (zput w1 bi br bi0)))))))
+  ;; Selects dense partial pivot across rows [i, n) for tail partial AoSoA-4 panels (w in {1, 2, 3}).
+  (def- pivot-aosoa ((a &f64-vec) (sc-off i64) (meta i64) (i i64) (best i64) (mx f64)) -> i64
+    (let* ((n2 (fxand meta 65535)) (w (fxand (fxshr meta 16) 65535)) (cr (fxshr meta 32)) (n (fxshr n2 1)))
+      (if (fx>= i n) best
+        (let* ((p (fx+ (fx* i n2) cr))
+               (aa (absf (f64-vec-ref a p))) (bb (absf (f64-vec-ref a (fx+ p w))))
+               (s (f64+ aa bb)))
+          (cond
+            ((f64> s mx)
+             (let ((x (maxf aa bb)))
+               (if (f64> x mx)
+                 (if (not (finite? x)) -1
+                   (let ((sc (f64-vec-ref a (fx+ sc-off i))))
+                     (if (and (f64> sc 0.0) (f64> x (f64* 1.0e-13 sc)))
+                       (pivot-aosoa a sc-off meta (fx+ i 1) i x)
+                       (pivot-aosoa a sc-off meta (fx+ i 1) best mx))))
+                 (pivot-aosoa a sc-off meta (fx+ i 1) best mx))))
+            ((f64<= 0.0 s) (pivot-aosoa a sc-off meta (fx+ i 1) best mx))
+            (t -1))))))
 
-  ;; Scaled fallback dense elimination inside unified workspace ws when |pivot| leaves [1e-100, 1e100].
-  (def- elim-ws-scaled ((ws !f64-vec) (i i64) (d i64) (src i64) (meta i64)
-                        (sc f64) (u f64) (v f64) (bkr f64) (bki f64)) -> !f64-vec
-    (let* ((k2 (fxand meta 65535)) (n (fxand (fxshr meta 16) 65535)) (n2 (fxshr meta 32))
-           (b-off (fx* n n2)))
-      (if (fx>= i n) ws
-        (let* ((pk (fx+ d k2)) (ar (f64-vec-ref ws pk)) (ai (f64-vec-ref ws (fx+ pk 1)))
-               (x (f64/ ar sc)) (y (f64/ ai sc))
+  ;; Single-store 256-bit AVX2 rank-1 complex update: y[r0+j] += z0*u[j] + z1*u[st+j].
+  (def- axpy2 ((y !f64-vec) (u &f64-vec) (r0 i64) (st i64) (j i64) (end i64) (z0 f64) (z1 f64)) -> !f64-vec
+    (if (fx>= j end) y
+      (let* ((k (fx+ r0 j))
+             (v (f64+ (f64* (f64-vec-ref u (fx+ j st)) z1) (f64+ (f64* (f64-vec-ref u j) z0) (f64-vec-ref y k)))))
+        (axpy2 (f64-vec-set y k v) u r0 st (fx+ j 1) end z0 z1))))
+
+  ;; Single-store 256-bit AVX2 rank-2 complex update: y[r0+j] += sum_{t=0..3} z_t * u[t*st+j].
+  (def- axpy4 ((y !f64-vec) (u &f64-vec) (r0 i64) (st i64) (j i64) (end i64)
+               (z0 f64) (z1 f64) (z2 f64) (z3 f64)) -> !f64-vec
+    (if (fx>= j end) y
+      (let* ((k (fx+ r0 j)) (p1 (fx+ j st)) (p2 (fx+ p1 st)) (p3 (fx+ p2 st))
+             (t0 (f64+ (f64* (f64-vec-ref u p1) z1) (f64+ (f64* (f64-vec-ref u j) z0) (f64-vec-ref y k))))
+             (t1 (f64+ (f64* (f64-vec-ref u p3) z3) (f64* (f64-vec-ref u p2) z2))))
+        (axpy4 (f64-vec-set y k (f64+ t0 t1)) u r0 st (fx+ j 1) end z0 z1 z2 z3))))
+
+  ;; Single-store 256-bit AVX2 rank-3 complex update: y[r0+j] += sum_{t=0..5} z_t * u[t*st+j].
+  (def- axpy6 ((y !f64-vec) (u &f64-vec) (r0 i64) (st i64) (j i64) (end i64)
+               (z0 f64) (z1 f64) (z2 f64) (z3 f64) (z4 f64) (z5 f64)) -> !f64-vec
+    (if (fx>= j end) y
+      (let* ((k (fx+ r0 j)) (p1 (fx+ j st)) (p2 (fx+ p1 st)) (p3 (fx+ p2 st)) (p4 (fx+ p3 st)) (p5 (fx+ p4 st))
+             (t0 (f64+ (f64* (f64-vec-ref u p2) z2) (f64+ (f64* (f64-vec-ref u p1) z1) (f64+ (f64* (f64-vec-ref u j) z0) (f64-vec-ref y k)))))
+             (t1 (f64+ (f64* (f64-vec-ref u p5) z5) (f64+ (f64* (f64-vec-ref u p4) z4) (f64* (f64-vec-ref u p3) z3)))))
+        (axpy6 (f64-vec-set y k (f64+ t0 t1)) u r0 st (fx+ j 1) end z0 z1 z2 z3 z4 z5))))
+
+  ;; Single-store 256-bit AVX2 rank-4 complex update: y[r0+j] += sum_{t=0..7} z_t * u[t*st+j].
+  (def- axpy8 ((y !f64-vec) (u &f64-vec) (r0 i64) (st i64) (j i64) (end i64)
+               (z0 f64) (z1 f64) (z2 f64) (z3 f64) (z4 f64) (z5 f64) (z6 f64) (z7 f64)) -> !f64-vec
+    (if (fx>= j end) y
+      (let* ((k (fx+ r0 j)) (p1 (fx+ j st)) (p2 (fx+ p1 st)) (p3 (fx+ p2 st))
+             (p4 (fx+ p3 st)) (p5 (fx+ p4 st)) (p6 (fx+ p5 st)) (p7 (fx+ p6 st))
+             (t0 (f64+ (f64* (f64-vec-ref u p3) z3) (f64+ (f64* (f64-vec-ref u p2) z2) (f64+ (f64* (f64-vec-ref u p1) z1) (f64+ (f64* (f64-vec-ref u j) z0) (f64-vec-ref y k))))))
+             (t1 (f64+ (f64* (f64-vec-ref u p7) z7) (f64+ (f64* (f64-vec-ref u p6) z6) (f64+ (f64* (f64-vec-ref u p5) z5) (f64* (f64-vec-ref u p4) z4))))))
+        (axpy8 (f64-vec-set y k (f64+ t0 t1)) u r0 st (fx+ j 1) end z0 z1 z2 z3 z4 z5 z6 z7))))
+
+  ;; 256-bit AVX2 direct copy of AoSoA-4 trailing slice a[src+j..src+end) into even u slot u[u0+j..u0+end).
+  (def- copy-u-even ((u !f64-vec) (a &f64-vec) (src i64) (u0 i64) (j i64) (end i64)) -> !f64-vec
+    (if (fx>= j end) u
+      (copy-u-even (f64-vec-set u (fx+ u0 j) (f64-vec-ref a (fx+ src j))) a src u0 (fx+ j 1) end)))
+
+  ;; Single-IV unit-step BCE packer for full 4-col AoSoA-4 odd u chunks [Im | -Re] over block indices [q, qend).
+  (def- copy-u-odd-blks ((u !f64-vec) (a &f64-vec) (src i64) (u1 i64) (q i64) (qend i64)) -> !f64-vec
+    (if (fx>= q qend) u
+      (let* ((bo (fxshl q 3)) (s (fx+ src bo)) (d (fx+ u1 bo))
+             ((w1 !f64-vec)
+              (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set u d (f64-vec-ref a (fx+ s 4)))
+                             (fx+ d 1) (f64-vec-ref a (fx+ s 5))) (fx+ d 2) (f64-vec-ref a (fx+ s 6)))
+                (fx+ d 3) (f64-vec-ref a (fx+ s 7)))))
+        (copy-u-odd-blks
+          (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set w1 (fx+ d 4) (f64- 0.0 (f64-vec-ref a s)))
+                         (fx+ d 5) (f64- 0.0 (f64-vec-ref a (fx+ s 1)))) (fx+ d 6) (f64- 0.0 (f64-vec-ref a (fx+ s 2))))
+            (fx+ d 7) (f64- 0.0 (f64-vec-ref a (fx+ s 3))))
+          a src u1 (fx+ q 1) qend))))
+
+  ;; Packs final partial AoSoA-4 odd u chunk of width w in {1, 2, 3}.
+  (def- copy-u-odd-tail ((u !f64-vec) (a &f64-vec) (s i64) (d i64) (w i64) (t0 i64)) -> !f64-vec
+    (if (fx>= t0 w) u
+      (copy-u-odd-tail
+        (f64-vec-set (f64-vec-set u (fx+ d t0) (f64-vec-ref a (fx+ (fx+ s w) t0)))
+          (fx+ (fx+ d w) t0) (f64- 0.0 (f64-vec-ref a (fx+ s t0))))
+        a s d w (fx+ t0 1))))
+
+  ;; Packs solved upper-panel row src into AoSoA-4 u slots u0 ([Re|Im]) and u1 ([Im|-Re]) over trailing cols [k1..n).
+  (def- pack-u-aosoa ((u !f64-vec) (a &f64-vec) (src i64) (u0 i64) (u1 i64) (k1 i64) (n i64)) -> !f64-vec
+    (let* ((qend (fxshr n 2)) (rem (fxand n 3))
+           ((w1 !f64-vec) (copy-u-even u a src u0 (fx* 2 k1) (fx* 2 n)))
+           ((w2 !f64-vec) (copy-u-odd-blks w1 a src u1 (fxshr k1 2) qend)))
+      (if (fx> rem 0)
+        (let ((bo (fxshl qend 3))) (copy-u-odd-tail w2 a (fx+ src bo) (fx+ u1 bo) rem 0))
+        w2)))
+
+  ;; Single-IV BCE panel column elimination (rem=0): stores L[i, k] in place (invariant n2, 0 RHS traffic).
+  (def- panel-elim-0 ((a !f64-vec) (i i64) (n i64) (n2 i64) (cr i64) (w i64) (us f64) (vs f64)) -> !f64-vec
+    (if (fx>= i n) a
+      (let* ((pk (fx+ (fx* i n2) cr)) (pkn (fx+ pk w))
+             (ar (f64-vec-ref a pk)) (ai (f64-vec-ref a pkn))
+             (rr (f64+ (f64* ar us) (f64* ai vs))) (ii (f64- (f64* ai us) (f64* ar vs))))
+        (panel-elim-0 (f64-vec-set (f64-vec-set a pk rr) pkn ii) (fx+ i 1) n n2 cr w us vs))))
+
+  ;; Single-IV BCE panel column elimination (rem=1): stores L[i, k] and updates 1 panel column.
+  (def- panel-elim-1 ((a !f64-vec) (i i64) (n i64) (n2 i64) (cr i64) (w i64)
+                      (us f64) (vs f64) (p1r f64) (p1i f64)) -> !f64-vec
+    (if (fx>= i n) a
+      (let* ((pk (fx+ (fx* i n2) cr)) (pkn (fx+ pk w))
+             (ar (f64-vec-ref a pk)) (ai (f64-vec-ref a pkn))
+             (rr (f64+ (f64* ar us) (f64* ai vs))) (ii (f64- (f64* ai us) (f64* ar vs)))
+             (q1 (fx+ pk 1)) (q1n (fx+ pkn 1))
+             (n1r (f64- (f64-vec-ref a q1) (f64- (f64* rr p1r) (f64* ii p1i))))
+             (n1i (f64- (f64-vec-ref a q1n) (f64+ (f64* rr p1i) (f64* ii p1r)))))
+        (panel-elim-1 (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set a pk rr) pkn ii) q1 n1r) q1n n1i)
+          (fx+ i 1) n n2 cr w us vs p1r p1i))))
+
+  ;; Single-IV BCE panel column elimination (rem=2): stores L[i, k] and updates 2 panel columns.
+  (def- panel-elim-2 ((a !f64-vec) (i i64) (n i64) (n2 i64) (cr i64) (w i64)
+                      (us f64) (vs f64) (p1r f64) (p1i f64) (p2r f64) (p2i f64)) -> !f64-vec
+    (if (fx>= i n) a
+      (let* ((pk (fx+ (fx* i n2) cr)) (pkn (fx+ pk w))
+             (ar (f64-vec-ref a pk)) (ai (f64-vec-ref a pkn))
+             (rr (f64+ (f64* ar us) (f64* ai vs))) (ii (f64- (f64* ai us) (f64* ar vs)))
+             (q1 (fx+ pk 1)) (q1n (fx+ pkn 1)) (q2 (fx+ pk 2)) (q2n (fx+ pkn 2))
+             (n1r (f64- (f64-vec-ref a q1) (f64- (f64* rr p1r) (f64* ii p1i))))
+             (n1i (f64- (f64-vec-ref a q1n) (f64+ (f64* rr p1i) (f64* ii p1r))))
+             (n2r (f64- (f64-vec-ref a q2) (f64- (f64* rr p2r) (f64* ii p2i))))
+             (n2i (f64- (f64-vec-ref a q2n) (f64+ (f64* rr p2i) (f64* ii p2r)))))
+        (panel-elim-2
+          (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set a pk rr) pkn ii) q1 n1r) q1n n1i) q2 n2r) q2n n2i)
+          (fx+ i 1) n n2 cr w us vs p1r p1i p2r p2i))))
+
+  ;; Single-IV BCE panel column elimination (rem=3, w=4): all 8 floats in XMM0..XMM7, invariant n2, zero src/RHS traffic.
+  (def- panel-elim-3 ((a !f64-vec) (i i64) (n i64) (n2 i64) (cr i64)
+                      (us f64) (vs f64) (p1r f64) (p1i f64) (p2r f64) (p2i f64) (p3r f64) (p3i f64)) -> !f64-vec
+    (if (fx>= i n) a
+      (let* ((pk (fx+ (fx* i n2) cr)) (pkn (fx+ pk 4))
+             (ar (f64-vec-ref a pk)) (ai (f64-vec-ref a pkn))
+             (rr (f64+ (f64* ar us) (f64* ai vs))) (ii (f64- (f64* ai us) (f64* ar vs)))
+             (n1r (f64- (f64-vec-ref a (fx+ pk 1)) (f64- (f64* rr p1r) (f64* ii p1i))))
+             (n1i (f64- (f64-vec-ref a (fx+ pkn 1)) (f64+ (f64* rr p1i) (f64* ii p1r))))
+             (n2r (f64- (f64-vec-ref a (fx+ pk 2)) (f64- (f64* rr p2r) (f64* ii p2i))))
+             (n2i (f64- (f64-vec-ref a (fx+ pkn 2)) (f64+ (f64* rr p2i) (f64* ii p2r))))
+             (n3r (f64- (f64-vec-ref a (fx+ pk 3)) (f64- (f64* rr p3r) (f64* ii p3i))))
+             (n3i (f64- (f64-vec-ref a (fx+ pkn 3)) (f64+ (f64* rr p3i) (f64* ii p3r))))
+             ((a1 !f64-vec)
+              (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set a pk rr) pkn ii) (fx+ pk 1) n1r) (fx+ pkn 1) n1i)))
+        (panel-elim-3
+          (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set a1 (fx+ pk 2) n2r) (fx+ pkn 2) n2i) (fx+ pk 3) n3r) (fx+ pkn 3) n3i)
+          (fx+ i 1) n n2 cr us vs p1r p1i p2r p2i p3r p3i))))
+
+  ;; Updates remaining columns [t, w) inside a panel for scaled extreme-pivot fallback.
+  (def- panel-cols-scaled ((a !f64-vec) (d i64) (src i64) (c0 i64) (w i64) (t0 i64) (rr f64) (ii f64)) -> !f64-vec
+    (if (fx>= t0 w) a
+      (let* ((q (fx+ (fx+ src c0) t0)) (pr (f64-vec-ref a q)) (pi (f64-vec-ref a (fx+ q w)))
+             (p (fx+ (fx+ d c0) t0)) (pn (fx+ p w))
+             (nr (f64- (f64-vec-ref a p) (f64- (f64* rr pr) (f64* ii pi))))
+             (ni (f64- (f64-vec-ref a pn) (f64+ (f64* rr pi) (f64* ii pr)))))
+        (panel-cols-scaled (f64-vec-set (f64-vec-set a p nr) pn ni) d src c0 w (fx+ t0 1) rr ii))))
+
+  ;; Scaled fallback panel column elimination when |pivot| leaves [1e-100, 1e100] (no RHS traffic).
+  (def- panel-elim-scaled ((a !f64-vec) (i i64) (src i64) (meta i64) (sc f64) (u f64) (v f64)) -> !f64-vec
+    (let* ((c0 (fxand meta 65535)) (n (fxand (fxshr meta 16) 65535))
+           (t0 (fxand (fxshr meta 32) 15)) (w (fxshr meta 36)) (n2 (fx* 2 n)))
+      (if (fx>= i n) a
+        (let* ((d (fx* i n2)) (pk (fx+ (fx+ d c0) t0)) (pkn (fx+ pk w))
+               (x (f64/ (f64-vec-ref a pk) sc)) (y (f64/ (f64-vec-ref a pkn) sc))
                (rr (f64+ (f64* x u) (f64* y v))) (ii (f64- (f64* y u) (f64* x v)))
-               (j0 (fx+ k2 2))
-               ((w1 !f64-vec) (if (fx> n2 j0) (reduce-row ws d src j0 n2 rr ii) ws))
-               (bi (fx+ b-off (fx* 2 i)))
-               (br (f64- (f64-vec-ref w1 bi) (f64- (f64* rr bkr) (f64* ii bki))))
-               (bi0 (f64- (f64-vec-ref w1 (fx+ bi 1)) (f64+ (f64* rr bki) (f64* ii bkr)))))
-          (elim-ws-scaled (zput w1 bi br bi0) (fx+ i 1) (fx+ d n2) src meta sc u v bkr bki)))))
+               ((a1 !f64-vec) (f64-vec-set (f64-vec-set a pk rr) pkn ii)))
+          (panel-elim-scaled (panel-cols-scaled a1 d src c0 w (fx+ t0 1) rr ii) (fx+ i 1) src meta sc u v)))))
 
-  ;; Dense back-substitution for one row i across all columns [i2+2, n2) directly in ws[b-off..b-off+n2-1].
-  (def- sub-ws-row ((ws !f64-vec) (row i64) (b-off i64) (i2 i64) (j i64) (n2 i64)
-                    (rr f64) (ii f64)) -> !f64-vec
-    (if (fx>= j n2)
-      (let* ((p (fx+ row i2)) (ar (f64-vec-ref ws p)) (ai (f64-vec-ref ws (fx+ p 1)))
-             (sc (maxf (absf ar) (absf ai))) (dst (fx+ b-off i2)))
-        (if (and (f64> sc 1.0e-100) (f64< sc 1.0e100))
-          (let ((inv-d (f64/ 1.0 (f64+ (f64* ar ar) (f64* ai ai)))))
-            (zput ws dst (f64* (f64+ (f64* rr ar) (f64* ii ai)) inv-d)
-              (f64* (f64- (f64* ii ar) (f64* rr ai)) inv-d)))
-          (let* ((u (f64/ ar sc)) (v (f64/ ai sc)) (d (f64+ (f64* u u) (f64* v v)))
-                 (r0 (f64/ rr sc)) (i0 (f64/ ii sc)))
-            (zput ws dst (f64/ (f64+ (f64* r0 u) (f64* i0 v)) d)
-              (f64/ (f64- (f64* i0 u) (f64* r0 v)) d)))))
-      (let* ((p (fx+ row j)) (ar (f64-vec-ref ws p)) (ai (f64-vec-ref ws (fx+ p 1)))
-             (bp (fx+ b-off j)) (xr (f64-vec-ref ws bp)) (xi (f64-vec-ref ws (fx+ bp 1))))
-        (sub-ws-row ws row b-off i2 (fx+ j 2) n2
-          (f64- rr (f64- (f64* ar xr) (f64* ai xi)))
-          (f64- ii (f64+ (f64* ar xi) (f64* ai xr)))))))
+  ;; Applies one column t0 of L[i, k0+t0] to split RHS b[i] for rows i in [i0, end) (used for small intra-panel/tail RHS).
+  (def- rhs-col-update ((a !f64-vec) (i i64) (end i64) (n i64) (cr i64) (w i64) (bkr f64) (bki f64)) -> !f64-vec
+    (if (fx>= i end) a
+      (let* ((n2 (fx* 2 n)) (b-off (fx* n n2)) (pk (fx+ (fx* i n2) cr))
+             (rr (f64-vec-ref a pk)) (ii (f64-vec-ref a (fx+ pk w)))
+             (bi (fx+ b-off i)) (bin (fx+ bi n))
+             (br (f64- (f64-vec-ref a bi) (f64- (f64* rr bkr) (f64* ii bki))))
+             (bi0 (f64- (f64-vec-ref a bin) (f64+ (f64* rr bki) (f64* ii bkr)))))
+        (rhs-col-update (f64-vec-set (f64-vec-set a bi br) bin bi0) (fx+ i 1) end n cr w bkr bki))))
 
-  ;; Runs dense back-substitution over rows n-1..0 inside unified workspace ws, writing status (1.0 ok / 0.0 err).
-  (def- sub-ws ((ws !f64-vec) (n2 i64) (b-off i64) (st-idx i64) (i i64)) -> !f64-vec
-    (if (fx< i 0)
-      (f64-vec-set ws st-idx (if (vec-finite? ws b-off (fx+ b-off n2) 0.0) 1.0 0.0))
-      (let* ((i2 (fx* 2 i)) (row (fx* i n2)) (bp (fx+ b-off i2))
-             (br (f64-vec-ref ws bp)) (bi0 (f64-vec-ref ws (fx+ bp 1))))
-        (sub-ws (sub-ws-row ws row b-off i2 (fx+ i2 2) n2 br bi0) n2 b-off st-idx (fx- i 1)))))
+  ;; Updates intra-panel RHS b[k0+1..k1-1] sequentially using panel L entries.
+  (def- panel-rhs-intra ((a !f64-vec) (k0 i64) (t0 i64) (w i64) (n i64) (b-off i64)) -> !f64-vec
+    (if (fx>= (fx+ t0 1) w) a
+      (let* ((k (fx+ k0 t0)) (bkr (f64-vec-ref a (fx+ b-off k))) (bki (f64-vec-ref a (fx+ (fx+ b-off n) k))))
+        (panel-rhs-intra (rhs-col-update a (fx+ k 1) (fx+ k0 w) n (fx+ (fx* 2 k0) t0) w bkr bki)
+          k0 (fx+ t0 1) w n b-off))))
 
-  ;; Full dense single-RHS complex Gaussian elimination with partial pivoting inside reused workspace ws.
-  (def- upper-ws-dense ((ws !f64-vec) (n i64) (n2 i64) (b-off i64) (k i64)) -> !f64-vec
-    (let ((sc-off (fx+ b-off n2)))
-      (if (fx>= k n) (sub-ws ws n2 b-off (fx+ sc-off n) (fx- n 1))
-        (let* ((k2 (fx* 2 k))
-               (lims (fx+ sc-off (fxshl n 30)))
-               (ip (pivot-ws-dense ws lims (fx+ (fx* k n2) k2) k -1 0.0)))
-          (if (fx< ip 0) (f64-vec-set ws (fx+ sc-off n) 0.0)
-            (let* ((src (fx* k n2)) (ri (fx* ip n2)) (sc (pivot-size ws (fx+ ri k2)))
-                   ((w1 !f64-vec) (if (fx= k ip) ws (swap-lanes ws src ri k2 n2)))
-                   ((w2 !f64-vec) (if (fx= k ip) w1 (swap w1 (fx+ b-off k2) (fx+ b-off (fx* 2 ip)))))
-                   ((w3 !f64-vec) (if (fx= k ip) w2 (swap-scales w2 (fx+ sc-off k) (fx+ sc-off ip))))
-                   (p (fx+ src k2)) (ar0 (f64-vec-ref w3 p)) (ai0 (f64-vec-ref w3 (fx+ p 1)))
-                   (bk (fx+ b-off k2)) (bkr (f64-vec-ref w3 bk)) (bki (f64-vec-ref w3 (fx+ bk 1)))
-                   (meta (fx+ k2 (fx+ (fxshl n 16) (fxshl n2 32)))))
+  ;; Single-IV BCE trailing RHS update for a full 4-col panel (invariant n2 & b-off, 6 GPRs + 8 XMMs -> 0 spills).
+  (def- panel-rhs-trail4 ((a !f64-vec) (i i64) (n i64) (n2 i64) (b-off i64) (c0 i64)
+                          (b0r f64) (b0i f64) (b1r f64) (b1i f64)
+                          (b2r f64) (b2i f64) (b3r f64) (b3i f64)) -> !f64-vec
+    (if (fx>= i n) a
+      (let* ((p (fx+ (fx* i n2) c0))
+             (r0 (f64-vec-ref a p)) (i0 (f64-vec-ref a (fx+ p 4)))
+             (r1 (f64-vec-ref a (fx+ p 1))) (i1 (f64-vec-ref a (fx+ p 5)))
+             (r2 (f64-vec-ref a (fx+ p 2))) (i2 (f64-vec-ref a (fx+ p 6)))
+             (r3 (f64-vec-ref a (fx+ p 3))) (i3 (f64-vec-ref a (fx+ p 7)))
+             (bi (fx+ b-off i)) (bin (fx+ bi n))
+             (dr (f64+ (f64+ (f64- (f64* r0 b0r) (f64* i0 b0i)) (f64- (f64* r1 b1r) (f64* i1 b1i)))
+                   (f64+ (f64- (f64* r2 b2r) (f64* i2 b2i)) (f64- (f64* r3 b3r) (f64* i3 b3i)))))
+             (di (f64+ (f64+ (f64+ (f64* r0 b0i) (f64* i0 b0r)) (f64+ (f64* r1 b1i) (f64* i1 b1r)))
+                   (f64+ (f64+ (f64* r2 b2i) (f64* i2 b2r)) (f64+ (f64* r3 b3i) (f64* i3 b3r)))))
+             (nr (f64- (f64-vec-ref a bi) dr)) (ni (f64- (f64-vec-ref a bin) di)))
+        (panel-rhs-trail4 (f64-vec-set (f64-vec-set a bi nr) bin ni) (fx+ i 1) n n2 b-off c0
+          b0r b0i b1r b1i b2r b2i b3r b3i))))
+
+  ;; Factors columns [k, k1) of AoSoA-4 panel k0..k1-1 with partial pivoting, recording L in place (RHS deferred to panel end).
+  (def- panel-factor ((a !f64-vec) (k0 i64) (k i64) (k1 i64) (n i64) (n2 i64)) -> !f64-vec
+    (let* ((b-off (fx* n n2)) (sc-off (fx+ b-off n2)) (st-idx (fx+ sc-off n))
+           (w (fx- k1 k0)) (c0 (fx* 2 k0)) (t0 (fx- k k0)) (cr (fx+ c0 t0)))
+      (if (fx>= k k1) a
+        (let ((ip (if (fx= w 4)
+                    (pivot-aosoa-4 a sc-off n2 cr k -1 0.0)
+                    (pivot-aosoa a sc-off (fx+ n2 (fx+ (fxshl w 16) (fxshl cr 32))) k -1 0.0))))
+          (if (fx< ip 0) (f64-vec-set a st-idx 0.0)
+            (let* ((src (fx* k n2)) (ri (fx* ip n2))
+                   ((a1 !f64-vec) (if (fx= k ip) a (swap-lanes a src ri c0 n2)))
+                   ((a2 !f64-vec)
+                    (if (fx= k ip) a1
+                      (swap-scales (swap-scales (swap-scales a1 (fx+ b-off k) (fx+ b-off ip))
+                                     (fx+ (fx+ b-off n) k) (fx+ (fx+ b-off n) ip))
+                        (fx+ sc-off k) (fx+ sc-off ip))))
+                   (p (fx+ src cr)) (ar0 (f64-vec-ref a2 p)) (ai0 (f64-vec-ref a2 (fx+ p w)))
+                   (sc (maxf (absf ar0) (absf ai0))) (rem (fx- (fx- w 1) t0)))
               (if (and (f64> sc 1.0e-100) (f64< sc 1.0e100))
-                (let ((inv-d (f64/ 1.0 (f64+ (f64* ar0 ar0) (f64* ai0 ai0)))))
-                  (upper-ws-dense
-                    (elim-ws-dense w3 (fx+ k 1) (fx+ src n2) src meta
-                      (f64* ar0 inv-d) (f64* ai0 inv-d) bkr bki)
-                    n n2 b-off (fx+ k 1)))
-                (let* ((u (f64/ ar0 sc)) (v (f64/ ai0 sc)) (den (f64+ (f64* u u) (f64* v v))))
-                  (upper-ws-dense
-                    (elim-ws-scaled w3 (fx+ k 1) (fx+ src n2) src meta
-                      sc (f64/ u den) (f64/ v den) bkr bki)
-                    n n2 b-off (fx+ k 1))))))))))
+                (let* ((inv-d (f64/ 1.0 (f64+ (f64* ar0 ar0) (f64* ai0 ai0))))
+                       (us (f64* ar0 inv-d)) (vs (f64* ai0 inv-d))
+                       ((a3 !f64-vec)
+                        (cond
+                          ((fx= rem 0) (panel-elim-0 a2 (fx+ k 1) n n2 cr w us vs))
+                          ((fx= rem 1)
+                           (let ((p1r (f64-vec-ref a2 (fx+ p 1))) (p1i (f64-vec-ref a2 (fx+ (fx+ p w) 1))))
+                             (panel-elim-1 a2 (fx+ k 1) n n2 cr w us vs p1r p1i)))
+                          ((fx= rem 2)
+                           (let ((p1r (f64-vec-ref a2 (fx+ p 1))) (p1i (f64-vec-ref a2 (fx+ (fx+ p w) 1)))
+                                 (p2r (f64-vec-ref a2 (fx+ p 2))) (p2i (f64-vec-ref a2 (fx+ (fx+ p w) 2))))
+                             (panel-elim-2 a2 (fx+ k 1) n n2 cr w us vs p1r p1i p2r p2i)))
+                          (t
+                           (let ((p1r (f64-vec-ref a2 (fx+ p 1))) (p1i (f64-vec-ref a2 (fx+ p 5)))
+                                 (p2r (f64-vec-ref a2 (fx+ p 2))) (p2i (f64-vec-ref a2 (fx+ p 6)))
+                                 (p3r (f64-vec-ref a2 (fx+ p 3))) (p3i (f64-vec-ref a2 (fx+ p 7))))
+                             (panel-elim-3 a2 (fx+ k 1) n n2 cr us vs p1r p1i p2r p2i p3r p3i))))))
+                  (panel-factor a3 k0 (fx+ k 1) k1 n n2))
+                (let* ((u (f64/ ar0 sc)) (v (f64/ ai0 sc)) (den (f64+ (f64* u u) (f64* v v)))
+                       (smeta (fx+ c0 (fx+ (fxshl n 16) (fx+ (fxshl t0 32) (fxshl w 36))))))
+                  (panel-factor (panel-elim-scaled a2 (fx+ k 1) src smeta sc (f64/ u den) (f64/ v den))
+                    k0 (fx+ k 1) k1 n n2)))))))))
 
-  ;; Packs (k, m, d, g) into one 4-lane interleaved dense buffer for single-stream cache-friendly pencil assembly.
-  (def- pack-kmdg ((m f64-vec) (d f64-vec) (k f64-vec) (g f64-vec) (i i64) (nn i64) (out !f64-vec)) -> f64-vec
-    (if (fx>= i nn) out
-      (let ((o (fx* 4 i)))
-        (pack-kmdg m d k g (fx+ i 1) nn
-          (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set out o (f64-vec-ref k i))
-            (fx+ o 1) (f64-vec-ref m i)) (fx+ o 2) (f64-vec-ref d i)) (fx+ o 3) (f64-vec-ref g i))))))
+  ;; Applies rank-4 AoSoA-4 trailing update A[i, 2*k1..n2) -= L[i, k0..k0+3] * U[k0..k0+3, 2*k1..n2) for rows [i, n).
+  (def- panel-trail-axpy8 ((a !f64-vec) (u &f64-vec) (i i64) (d i64) (k0 i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) a
+      (let* ((n2 (fx* 2 n)) (j0 (fx* 2 (fx+ k0 4))) (p (fx+ d (fx* 2 k0)))
+             (r0 (f64- 0.0 (f64-vec-ref a p))) (i0 (f64-vec-ref a (fx+ p 4)))
+             (r1 (f64- 0.0 (f64-vec-ref a (fx+ p 1)))) (i1 (f64-vec-ref a (fx+ p 5)))
+             (r2 (f64- 0.0 (f64-vec-ref a (fx+ p 2)))) (i2 (f64-vec-ref a (fx+ p 6)))
+             (r3 (f64- 0.0 (f64-vec-ref a (fx+ p 3)))) (i3 (f64-vec-ref a (fx+ p 7)))
+             ((a1 !f64-vec) (axpy8 a u d n2 j0 n2 r0 i0 r1 i1 r2 i2 r3 i3)))
+        (panel-trail-axpy8 a1 u (fx+ i 1) (fx+ d n2) k0 n))))
 
-  ;; Fills all n columns of row i of dense dynamic stiffness Z(w) from interleaved kmdg (single IV j, full BCE).
-  (def- assemble-row-dense ((kmdg f64-vec) (ws !f64-vec) (row4 i64) (wrow i64) (j i64) (n i64)
-                            (w f64) (ww f64) (hi-v f64) (lo-v f64)) -> !f64-vec
-    (if (fx>= j n) (f64-vec-set ws (fx- (len ws) 1) (maxf hi-v (f64- 0.0 lo-v)))
-      (let* ((p4 (fx+ row4 (fx* 4 j))) (q (fx+ wrow (fx* 2 j)))
-             (re (f64- (f64-vec-ref kmdg p4) (f64* ww (f64-vec-ref kmdg (fx+ p4 1)))))
-             (im (f64* w (f64+ (f64-vec-ref kmdg (fx+ p4 2)) (f64* w (f64-vec-ref kmdg (fx+ p4 3)))))))
-        (assemble-row-dense kmdg (zput ws q re im) row4 wrow (fx+ j 1) n w ww
-          (maxf hi-v (maxf re im)) (minf lo-v (minf re im))))))
+  ;; Zero-spill 6-GPR single-pass fused real+imag AoSoA-4 back-sub dot product over [j, n2) + diagonal divide.
+  ;; Derives n = n2 >> 1 and b-off = n * n2, writing solved (xr, xi) into a[b-off+i] and a[b-off+i+n].
+  (def- sub-row-dot ((a !f64-vec) (u &f64-vec) (row i64) (j i64) (n2 i64) (i i64)
+                     (rr f64) (ii f64)) -> !f64-vec
+    (if (fx< j n2)
+      (let ((av (f64-vec-ref a (fx+ row j))))
+        (sub-row-dot a u row (fx+ j 1) n2 i
+          (f64- rr (f64* av (f64-vec-ref u j)))
+          (f64- ii (f64* av (f64-vec-ref u (fx+ n2 j))))))
+      (let* ((n (fxshr n2 1)) (b-off (fx* n n2)) (blk (fxand i -4))
+             (rem (fx- n blk)) (bw (if (fx< rem 4) rem 4)) (ti (fx- i blk))
+             (dp (fx+ (fx+ row (fx* 2 blk)) ti)) (ar (f64-vec-ref a dp)) (ai (f64-vec-ref a (fx+ dp bw)))
+             (sc (maxf (absf ar) (absf ai))) (nrm (and (f64> sc 1.0e-100) (f64< sc 1.0e100)))
+             (inv-d (if nrm (f64/ 1.0 (f64+ (f64* ar ar) (f64* ai ai))) 0.0))
+             (u0 (if nrm 0.0 (f64/ ar sc))) (v0 (if nrm 0.0 (f64/ ai sc)))
+             (den (if nrm 1.0 (f64+ (f64* u0 u0) (f64* v0 v0))))
+             (xr (if nrm (f64* (f64+ (f64* rr ar) (f64* ii ai)) inv-d)
+                   (f64/ (f64+ (f64* (f64/ rr sc) u0) (f64* (f64/ ii sc) v0)) den)))
+             (xi (if nrm (f64* (f64- (f64* ii ar) (f64* rr ai)) inv-d)
+                   (f64/ (f64- (f64* (f64/ ii sc) u0) (f64* (f64/ rr sc) v0)) den)))
+             (bi (fx+ b-off i)))
+        (f64-vec-set (f64-vec-set a bi xr) (fx+ bi n) xi))))
 
-  ;; Assembles all n x n entries of dense Z(w) into ws, recording per-row infinity scales, then runs dense GE.
-  (def- assemble-pencil-ws ((kmdg f64-vec) (ws !f64-vec) (n i64) (i i64) (w f64) (ww f64)) -> !f64-vec
-    (let* ((n2 (fx* 2 n)) (b-off (fx* n n2)) (sc-off (fx+ b-off n2)))
-      (if (fx>= i n) (upper-ws-dense ws n n2 b-off 0)
-        (let* (((w1 !f64-vec) (assemble-row-dense kmdg ws (fx* 4 (fx* i n)) (fx* i n2) 0 n w ww 0.0 0.0))
-               (mx (f64-vec-ref w1 (fx- (len w1) 1))))
-          (assemble-pencil-ws kmdg (f64-vec-set w1 (fx+ sc-off i) mx) n (fx+ i 1) w ww)))))
+  ;; Zero-spill 6-GPR intra-block back-sub over [t0, bw), then tail-calls sub-row-dot over trailing blocks.
+  (def- sub-row-intra ((a !f64-vec) (u &f64-vec) (row i64) (n2 i64) (i i64) (t0 i64)
+                       (rr f64) (ii f64)) -> !f64-vec
+    (let* ((n (fxshr n2 1)) (blk (fxand i -4)) (rem (fx- n blk)) (bw (if (fx< rem 4) rem 4)))
+      (if (fx>= t0 bw)
+        (sub-row-dot a u row (fx* 2 (fx+ blk bw)) n2 i rr ii)
+        (let* ((b-off (fx* n n2)) (p (fx+ (fx+ row (fx* 2 blk)) t0))
+               (ar (f64-vec-ref a p)) (ai (f64-vec-ref a (fx+ p bw)))
+               (bj (fx+ b-off (fx+ blk t0))) (xr (f64-vec-ref a bj)) (xi (f64-vec-ref a (fx+ bj n))))
+          (sub-row-intra a u row n2 i (fx+ t0 1)
+            (f64- rr (f64- (f64* ar xr) (f64* ai xi)))
+            (f64- ii (f64+ (f64* ar xi) (f64* ai xr))))))))
 
-  ;; Copies n2 lanes from src[so..] into dst[do..] in place.
-  (def- copy-ws-lanes ((src &f64-vec) (so i64) (dst !f64-vec) (do0 i64) (j i64) (n2 i64)) -> !f64-vec
-    (if (fx>= j n2) dst
-      (copy-ws-lanes src so (f64-vec-set dst (fx+ do0 j) (f64-vec-ref src (fx+ so j))) do0 (fx+ j 1) n2)))
-
-  ;; Solves nf frequencies in place using one reused dense workspace ws, writing nf * 2n response lanes and status.
-  (def- pencil-sweep-loop ((kmdg f64-vec) (freqs f64-vec) (rhs f64-vec)
-                           (n i64) (n2 i64) (f i64) (nf i64) (ws !f64-vec) (out !f64-vec)) -> !f64-vec
-    (if (fx>= f nf) (f64-vec-set out (fx* nf n2) 1.0)
-      (let* ((w (f64-vec-ref freqs f)) (ww (f64* w w)) (b-off (fx* n n2)) (sc-off (fx+ b-off n2))
-             (st-idx (fx+ sc-off n)) (foff (fx* f n2))
-             ((w1 !f64-vec) (copy-ws-lanes rhs foff ws b-off 0 n2))
-             ((w2 !f64-vec) (assemble-pencil-ws kmdg w1 n 0 w ww)))
-        (if (not (f64> (f64-vec-ref w2 st-idx) 0.5))
-          (f64-vec-set out (fx* nf n2) 0.0)
-          (let (((o1 !f64-vec) (copy-ws-lanes w2 b-off out foff 0 n2)))
-            (pencil-sweep-loop kmdg freqs rhs n n2 (fx+ f 1) nf w2 o1))))))
+  ;; Zero-spill 6-GPR dense frequency-sweep loop reusing AoSoA-4 workspaces a and u (strictly self-tail-recursive).
+  (def- pencil-sweep-loop ((cfg SweepCfg) (f i64) (k0 i64)
+                           (a !f64-vec) (u !f64-vec) (out !f64-vec)) -> !f64-vec
+    (let* ((n (sweepcfg-n cfg)) (nf (sweepcfg-nf cfg)) (n2 (fx* 2 n))
+           (b-off (fx* n n2)) (sc-off (fx+ b-off n2)) (st-idx (fx+ sc-off n)))
+      (cond
+        ((fx>= f nf) (f64-vec-set out (fx* nf n2) 1.0))
+        ((fx< k0 0)
+         (let* ((w (f64-vec-ref (sweepcfg-freqs cfg) f)) (ww (f64* w w)) (foff (fx* f n2))
+                ((a1 !f64-vec)
+                 (if (finite? ww)
+                   (asm-split-fast a (sweepcfg-kb cfg) (sweepcfg-mb cfg) (sweepcfg-db cfg) (sweepcfg-gb cfg) 0 b-off w ww)
+                   (asm-split-slow a (sweepcfg-m cfg) (sweepcfg-d cfg) (sweepcfg-kv cfg) (sweepcfg-g cfg) n 0 0 w ww)))
+                ((a2 !f64-vec)
+                 (f64-vec-set (fill-split-scales (unpack-split-rhs (sweepcfg-rhs cfg) a1 foff b-off n 0) n n2 sc-off 0) st-idx 1.0)))
+           (pencil-sweep-loop cfg f 0 a2 u out)))
+        ((fx>= k0 n2)
+         (if (not (vec-finite? a b-off (fx+ b-off n2) 0.0))
+           (f64-vec-set out (fx* nf n2) 0.0)
+           (let (((o1 !f64-vec) (pack-split-out a out b-off (fx* f n2) n 0)))
+             (pencil-sweep-loop cfg (fx+ f 1) -1 a u o1))))
+        ((fx>= k0 n)
+         (let* ((i (fx- (fx- n2 1) k0)) (row (fx* i n2))
+                (bi (fx+ b-off i)) (br (f64-vec-ref a bi)) (bi0 (f64-vec-ref a (fx+ bi n)))
+                (blk (fxand i -4)) (rem (fx- n blk)) (bw (if (fx< rem 4) rem 4)) (t0 (fx- i blk))
+                ((a1 !f64-vec) (sub-row-intra a u row n2 i (fx+ t0 1) br bi0))
+                (xr (f64-vec-ref a1 bi)) (xi (f64-vec-ref a1 (fx+ bi n)))
+                (up (fx+ (fx* 2 blk) t0))
+                ((u1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set u up xr) (fx+ up bw) (f64- 0.0 xi))
+                                              (fx+ n2 up) xi) (fx+ (fx+ n2 up) bw) xr)))
+           (pencil-sweep-loop cfg f (fx+ k0 1) a1 u1 out)))
+        (t
+         (let* ((k1 (if (fx< (fx+ k0 4) n) (fx+ k0 4) n))
+                ((a0 !f64-vec) (panel-factor a k0 k0 k1 n n2)))
+           (if (not (f64> (f64-vec-ref a0 st-idx) 0.5))
+             (f64-vec-set out (fx* nf n2) 0.0)
+             (let (((a1 !f64-vec) (panel-rhs-intra a0 k0 0 (fx- k1 k0) n b-off)))
+               (if (fx>= k1 n)
+                 (pencil-sweep-loop cfg f k1 a1 u out)
+                 (let* ((bk0 (fx+ b-off k0)) (bk0n (fx+ bk0 n))
+                        (b0r (f64-vec-ref a1 bk0)) (b0i (f64-vec-ref a1 bk0n))
+                        (b1r (f64-vec-ref a1 (fx+ bk0 1))) (b1i (f64-vec-ref a1 (fx+ bk0n 1)))
+                        (b2r (f64-vec-ref a1 (fx+ bk0 2))) (b2i (f64-vec-ref a1 (fx+ bk0n 2)))
+                        (b3r (f64-vec-ref a1 (fx+ bk0 3))) (b3i (f64-vec-ref a1 (fx+ bk0n 3)))
+                        (c0 (fx* 2 k0)) (j0 (fx* 2 k1))
+                        ((a1b !f64-vec) (panel-rhs-trail4 a1 k1 n n2 b-off c0 b0r b0i b1r b1i b2r b2i b3r b3i))
+                        (r0 (fx* k0 n2)) (r1 (fx+ r0 n2)) (r2 (fx+ r1 n2)) (r3 (fx+ r2 n2))
+                        ((u1 !f64-vec) (pack-u-aosoa u a1b r0 0 n2 k1 n))
+                        (p1 (fx+ r1 c0)) (l10r (f64- 0.0 (f64-vec-ref a1b p1))) (l10i (f64-vec-ref a1b (fx+ p1 4)))
+                        ((a2 !f64-vec) (axpy2 a1b u1 r1 n2 j0 n2 l10r l10i))
+                        ((u2 !f64-vec) (pack-u-aosoa u1 a2 r1 (fx* 2 n2) (fx* 3 n2) k1 n))
+                        (p2 (fx+ r2 c0))
+                        (l20r (f64- 0.0 (f64-vec-ref a2 p2))) (l20i (f64-vec-ref a2 (fx+ p2 4)))
+                        (l21r (f64- 0.0 (f64-vec-ref a2 (fx+ p2 1)))) (l21i (f64-vec-ref a2 (fx+ p2 5)))
+                        ((a3 !f64-vec) (axpy4 a2 u2 r2 n2 j0 n2 l20r l20i l21r l21i))
+                        ((u3 !f64-vec) (pack-u-aosoa u2 a3 r2 (fx* 4 n2) (fx* 5 n2) k1 n))
+                        (p3 (fx+ r3 c0))
+                        (l30r (f64- 0.0 (f64-vec-ref a3 p3))) (l30i (f64-vec-ref a3 (fx+ p3 4)))
+                        (l31r (f64- 0.0 (f64-vec-ref a3 (fx+ p3 1)))) (l31i (f64-vec-ref a3 (fx+ p3 5)))
+                        (l32r (f64- 0.0 (f64-vec-ref a3 (fx+ p3 2)))) (l32i (f64-vec-ref a3 (fx+ p3 6)))
+                        ((a4 !f64-vec) (axpy6 a3 u3 r3 n2 j0 n2 l30r l30i l31r l31i l32r l32i))
+                        ((u4 !f64-vec) (pack-u-aosoa u3 a4 r3 (fx* 6 n2) (fx* 7 n2) k1 n))
+                        ((a5 !f64-vec) (panel-trail-axpy8 a4 u4 k1 (fx+ r3 n2) k0 n)))
+                   (pencil-sweep-loop cfg f k1 a5 u4 out))))))))))
 
   ;; Clears status slot(s) in out to 0.0 on any validation failure so a prior call's 1.0 never persists.
   (def- clear-sweep-status ((out !f64-vec) (out-n i64)) -> !f64-vec
@@ -616,8 +906,7 @@
            ((o1 !f64-vec) (if (and (fx>= out-n 0) (fx< out-n lo)) (f64-vec-set out out-n 0.0) out)))
       (if (fx> lo 0) (f64-vec-set o1 (fx- lo 1) 0.0) o1)))
 
-  ;; Dense frequency-response sweep for quadratic pencil Z(w) = (K - w^2 M) + j w (D + w G) across all freqs.
-  ;; Validates all matrices, frequencies, and RHS once; runs matched full dense assembly and partial-pivot GE.
+  ;; Dense frequency-response sweep for Z(w) = (K - w^2 M) + j w (D + w G) with matched partial-pivot GE.
   ;; Writes nf * 2n complex response lanes into out[0..nf*2n-1] and status (1.0 ok / 0.0 err) at out[nf*2n].
   (def (vib-pencil-sweep-into a) ((m f64-vec) (d f64-vec) (k f64-vec) (g f64-vec) (n int)
                                   (freqs f64-vec) (rhs f64-vec) (lim a) (out !f64-vec)) -> !f64-vec
@@ -641,9 +930,15 @@
                        (vec-finite? freqs 0 nf 0.0) (vec-finite? rhs 0 out-n 0.0)))
              (clear-sweep-status out out-n))
             (t
-             (let ((kmdg (pack-kmdg m d k g 0 nn (f64-vec-make (fx* 4 nn) 0.0))))
-               (pencil-sweep-loop kmdg freqs rhs ni n2 0 nf
-                 (f64-vec-make (fx+ (fx+ (fx* n2 ni) n2) (fx+ ni 1)) 0.0) out))))))))
+             (let* ((nn2 (fx* ni n2))
+                    (kb (pack-aosoa-blk k (f64-vec-make nn2 0.0) ni n2 0 nil))
+                    (mb (pack-aosoa-blk m (f64-vec-make nn2 0.0) ni n2 0 nil))
+                    (db (pack-aosoa-blk d (f64-vec-make nn2 0.0) ni n2 0 t))
+                    (gb (pack-aosoa-blk g (f64-vec-make nn2 0.0) ni n2 0 t))
+                    (cfg (make-sweepcfg kb mb db gb m d k g freqs rhs ni nf)))
+               (pencil-sweep-loop cfg 0 -1
+                 (f64-vec-make (fx+ (fx+ nn2 n2) (fx+ ni 1)) 0.0)
+                 (f64-vec-make (fx* 8 n2) 0.0) out))))))))
 
   ;; Solves complex A*X=B with partial pivoting, sharing the factor across RHS columns.
   (def (vib-complex-solve a) ((a f64-vec) (b f64-vec) (n int) (rhs int) (lim a)) -> (r/Result f64-vec str)
