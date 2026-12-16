@@ -12,8 +12,8 @@ The arms solve the same numerical problems with binary64 and native integer oper
 
 Every output lane must be finite. The harness compares the exact 32-bit word checksum of all lanes after rounding `10^7*x/(1+abs(x))` to nearest, ties away from zero. This catches changes in grid values, delays, or lane order without claiming bit-identical floating-point results across six language runtimes. The separate Alien oracle suite checks raw IEEE SHA-256 parity across optimization levels, heap sizes, and AArch64.
 
-## Verified Results & Active WIP (`results.json`, CPU 159, 5 rounds, GCC 15.2.1)
+## Verified Results & Active WIP (`results.json`, CPU 140, 7 rounds, GCC 15.2.1)
 
-- **`rir` (`#1`):** Alien **0.303 ms** (`2.17x` faster than Rust `0.658 ms`, `2.31x` C `0.701 ms`, `2.93x` Go `0.888 ms`, `2.38x` Node `0.721 ms`, `13.5x` NumPy `4.101 ms`).
-- **`array` (`#1`):** Alien **27.24 ms** (`1.52x` faster than C `41.31 ms`, `1.65x` Rust `44.84 ms`, `1.81x` Go `49.22 ms`, `2.51x` Node `68.37 ms`, `1.56x` NumPy `42.51 ms`).
-- **`duct` (Active WIP vs Rust/C):** Alien **1.123 ms** (beats Go `1.162 ms`, Node `1.206 ms`, and NumPy `1.382 ms`; trails Rust `0.839 ms` and C `1.013 ms`).
+- **`rir` (`#1`):** Alien **0.287 ms** (`2.31x` faster than Rust `0.664 ms`, `2.43x` C `0.696 ms`, `3.09x` Go `0.889 ms`, `2.50x` Node `0.719 ms`, `16.1x` NumPy `4.632 ms`).
+- **`array` (`#1`):** Alien **26.57 ms** (`1.55x` faster than C `41.13 ms`, `1.69x` Rust `44.97 ms`, `1.84x` Go `48.83 ms`, `2.55x` Node `67.88 ms`, `1.59x` NumPy `42.20 ms`).
+- **`duct` (Active WIP vs Rust):** Alien **0.852 ms** (beats C `1.007 ms` by `1.18x`, Go `1.114 ms`, Node `1.190 ms`, and NumPy `1.389 ms`; trails only Rust `0.805 ms` by `5.8%`).
