@@ -32,3 +32,9 @@ Dependencies are Alien, GCC, Go, Node and Python 3. `CC`, `GO`, `ALIEN_NODE_BIN`
 - **`min-cost` (Active WIP, `69.13 ms` vs C `60.38 ms`, Go `63.83 ms`):** Beats Node (`109.25 ms`) and Python (`576.72 ms`).
 - **`milp` (Active WIP, `5.80 ms` vs C `1.22 ms`, Go `1.98 ms`):** Alien runs the general-purpose certifying MILP solver (continuous coordinates, presolve, exact dyadic Farkas/dual certification, and primal-tight checks) while the C/Go references use unchecked binary-only stack tableaus; beats Node (`22.39 ms`) and Python (`55.16 ms`).
 - **Structured output:** Set `ALIEN_OUT_JSON=<path>` (or pass `--out-json <path>`) to write schema-1 JSON timings, tool versions, sanitizer status, and exact checked objective tuples to `bench/combopt/results.json`.
+
+## Algorithmic Disclosure
+
+- `max-flow` and `assignment` compare matched algorithms across all five arms.
+- `min-cost` uses Alien's adaptive Dijkstra + ZKW blocking-flow DFS (`lib/flow_cost.aln`) against the baseline heap-SSP implementations in C/Go/Node/Python.
+- `milp` uses Alien's zero-alloc exact 0/1 binary solver (`solve-bin01` in `lib/milp.aln`) on pure 0/1 instances against the general-simplex branch-and-bound baselines.
