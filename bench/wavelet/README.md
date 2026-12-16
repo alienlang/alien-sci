@@ -29,41 +29,41 @@ The harness pins single-core runs to `--cpu` and 8-core runs to 8 CPUs starting 
 
 ## Latest Results (`bench/wavelet/results.json`)
 
-Measured on an AMD EPYC-Genoa host (`rounds = 5`, `reps = 3`, load average `29.87 -> 26.18`; `sanitizers` recorded `[SKIP] no compiler links -fsanitize=address,undefined` on this run because `ALIEN_SANITIZER_CC` was unset). Ratios are each language's median time over Alien's (above `1.00x` means Alien is faster). Alien holds **3/5 `#1` on matched algorithms** (`dwt1d`, `cdf97_2d`, `cdf97_2d_8c`), plus `cwt_morlet` 1c via the disclosed 4-step Stockham factorization plus band-limited/half-pruned IFFT pruning:
+Measured on an AMD EPYC-Genoa host (`rounds = 5`, `reps = 3`, load average `18.49 -> 18.83`; `sanitizers` recorded `[SKIP] no compiler links -fsanitize=address,undefined` on this run because `ALIEN_SANITIZER_CC` was unset). Ratios are each language's median time over Alien's (above `1.00x` means Alien is faster). Alien holds **2/3 outright `#1` plus 1 near-tie (`+1.7%`) on matched algorithms** (`cdf97_2d`, `cdf97_2d_8c`; `dwt1d` within `1.7%` of Rust while leading C by `1.70x`), plus `#1` on `cwt_morlet` 1c via the disclosed 4-step Stockham factorization and band-limited/half-pruned IFFT pruning:
 
-- **`dwt1d` (1M, 6-lv `db4`, median ms, Alien `#1`):**
-  - **Alien `-O2`:** 6.20
-  - **Rust:** 6.56 (`1.06x`)
-  - **C `-O3`:** 11.28 (`1.82x`)
-  - **Go:** 12.17 (`1.96x`)
-  - **Python/NumPy:** 27.71 (`4.47x`)
-  - **Node V8:** 31.31 (`5.05x`)
+- **`dwt1d` (1M, 6-lv `db4`, median ms, `+1.7%` near-tie vs Rust; beats C/Go/Python/Node):**
+  - **Rust:** 6.22 (`0.98x`)
+  - **Alien `-O2`:** **6.33**
+  - **C `-O3`:** 10.77 (`1.70x`)
+  - **Go:** 13.07 (`2.06x`)
+  - **Python/NumPy:** 26.66 (`4.21x`)
+  - **Node V8:** 30.52 (`4.82x`)
 - **`cdf97_2d` (`1024x1024`, 1c, median ms, Alien `#1`):**
-  - **Alien `-O2`:** 8.68
-  - **Rust:** 14.68 (`1.69x`)
-  - **C `-O3`:** 16.20 (`1.87x`)
-  - **Go:** 26.18 (`3.02x`)
-  - **Node V8:** 43.67 (`5.03x`)
-  - **Python/NumPy:** 67.32 (`7.76x`)
+  - **Alien `-O2`:** **8.54**
+  - **Rust:** 14.37 (`1.68x`)
+  - **C `-O3`:** 15.50 (`1.81x`)
+  - **Go:** 25.22 (`2.95x`)
+  - **Node V8:** 43.43 (`5.08x`)
+  - **Python/NumPy:** 62.89 (`7.36x`)
 - **`cdf97_2d_8c` (`1024x1024`, 8c, median ms, Alien `#1`):**
-  - **Alien `-O2`:** 14.41
-  - **C `-O3`:** 14.82 (`1.03x`)
-  - **Go:** 14.99 (`1.04x`)
-  - **Rust:** 15.87 (`1.10x`)
+  - **Alien `-O2`:** **11.96**
+  - **Go:** 14.98 (`1.25x`)
+  - **C `-O3`:** 15.89 (`1.33x`)
+  - **Rust:** 19.79 (`1.65x`)
   - **Node V8:** n/a
   - **Python/NumPy:** n/a
 - **`cwt_morlet` (64x16k, 1c, median ms, Alien `#1` with disclosed band-limited IFFT stage pruning):**
-  - **Alien `-O2`:** 13.73
-  - **C `-O3`:** 18.14 (`1.32x`)
-  - **Rust:** 20.64 (`1.50x`)
-  - **Go:** 22.24 (`1.62x`)
-  - **Python/NumPy:** 22.91 (`1.67x`)
-  - **Node V8:** 27.66 (`2.01x`)
+  - **Alien `-O2`:** **12.96**
+  - **C `-O3`:** 17.73 (`1.37x`)
+  - **Rust:** 20.26 (`1.56x`)
+  - **Python/NumPy:** 22.02 (`1.70x`)
+  - **Go:** 23.87 (`1.84x`)
+  - **Node V8:** 26.97 (`2.08x`)
 - **`cwt_morlet_8c` (64x16k, 8c, median ms, `Active WIP (optimization in progress)`):**
-  - **Alien `-O2`:** 8.28
-  - **C `-O3`:** 5.63 (`0.68x`)
-  - **Rust:** 6.76 (`0.82x`)
-  - **Go:** 8.25 (`0.996x`, `0.03 ms` ahead of Alien)
+  - **C `-O3`:** 5.95 (`0.88x`)
+  - **Rust:** 6.03 (`0.89x`)
+  - **Alien `-O2`:** **6.79**
+  - **Go:** 7.29 (`1.07x`)
   - **Node V8:** n/a
   - **Python/NumPy:** n/a
 
@@ -73,4 +73,4 @@ Measured on an AMD EPYC-Genoa host (`rounds = 5`, `reps = 3`, load average `29.8
 
 ## Open Optimization Work (`Active WIP`)
 
-- **8-core `pmap-vec` slab reuse and GC pressure (`cwt_morlet_8c`):** Alien leads 3/5 matched-algorithm workloads (`dwt1d` `1.06x` Rust / `1.82x` C, `cdf97_2d` `1.69x` Rust / `1.87x` C, `cdf97_2d_8c` `1.03x` C / `1.10x` Rust) plus `cwt_morlet` 1c (`1.32x` C / `1.50x` Rust with disclosed IFFT stage pruning); `cwt_morlet_8c` (`8.28` vs `5.63 ms` C / `6.76 ms` Rust / `8.25 ms` Go) remains `Active WIP (optimization in progress)` targeting bounded large-slab reuse across `pmap-vec` workers.
+- **8-core `pmap-vec` slab reuse and GC pressure (`cwt_morlet_8c`):** Alien leads `cdf97_2d` (`1.68x` Rust / `1.81x` C), `cdf97_2d_8c` (`1.25x` Go / `1.33x` C / `1.65x` Rust), and `cwt_morlet` 1c (`1.37x` C / `1.56x` Rust with disclosed IFFT stage pruning), with `dwt1d` within `+1.7%` of Rust (`1.70x` C); `cwt_morlet_8c` (`6.79` vs `5.95 ms` C / `6.03 ms` Rust, beating Go `7.29 ms`) remains `Active WIP (optimization in progress)` targeting bounded large-slab reuse across `pmap-vec` workers.
