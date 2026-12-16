@@ -11,3 +11,9 @@
 The arms solve the same numerical problems with binary64 and native integer operations. The FFT implementations use native radix transforms (including NumPy's PocketFFT); vectorization and library implementations are not forced to match across languages. C uses `-O3 -march=native -ffp-contract=fast`, Rust uses `-C opt-level=3 -C target-cpu=native`, Go uses `GOAMD64=v3`, and Alien uses `-O2 --strict-types`. Node uses 512 warmup calls per workload (512 complete array frames and eight full array batches for the array workload). Only the final run in each process is timed.
 
 Every output lane must be finite. The harness compares the exact 32-bit word checksum of all lanes after rounding `10^7*x/(1+abs(x))` to nearest, ties away from zero. This catches changes in grid values, delays, or lane order without claiming bit-identical floating-point results across six language runtimes. The separate Alien oracle suite checks raw IEEE SHA-256 parity across optimization levels, heap sizes, and AArch64.
+
+## Verified Results & Active WIP (`results.json`, CPU 159, 5 rounds, GCC 15.2.1)
+
+- **`rir` (`#1`):** Alien **0.303 ms** (`2.17x` faster than Rust `0.658 ms`, `2.31x` C `0.701 ms`, `2.93x` Go `0.888 ms`, `2.38x` Node `0.721 ms`, `13.5x` NumPy `4.101 ms`).
+- **`array` (`#1`):** Alien **27.24 ms** (`1.52x` faster than C `41.31 ms`, `1.65x` Rust `44.84 ms`, `1.81x` Go `49.22 ms`, `2.51x` Node `68.37 ms`, `1.56x` NumPy `42.51 ms`).
+- **`duct` (Active WIP vs Rust/C):** Alien **1.123 ms** (beats Go `1.162 ms`, Node `1.206 ms`, and NumPy `1.382 ms`; trails Rust `0.839 ms` and C `1.013 ms`).
