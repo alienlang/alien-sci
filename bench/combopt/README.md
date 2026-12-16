@@ -25,16 +25,10 @@ The MILP references are intentionally specialized to binary variables. They use 
 
 Dependencies are Alien, GCC, Go, Node and Python 3. `CC`, `GO`, `ALIEN_NODE_BIN`, `ALIEN_PYTHON_BIN` and `ALIEN_SANITIZER_CC` can select different executables. The C baseline builds with `-O3 -march=native`; a separate binary runs all four objectives under AddressSanitizer, UndefinedBehaviorSanitizer and LeakSanitizer when the toolchain can link their runtimes. A missing sanitizer prints `[SKIP]`, and a runtime error fails the run. SciPy is an optional assignment oracle for the package test and is not used for any benchmark timing.
 
-## Verified Results (`results.json`, CPU 16, 5 Rounds, GCC 15.2.1, `clang 21.1.0` ASan+UBSan+LSan PASS)
+## Verified Results (`results.json`, CPU 140, 5 Rounds, GCC 15.2.1 `-O3 -march=native`)
 
-- **`assignment` (`#1` across all 5 languages!):** Alien **`11.37 ms`** vs C `11.86 ms` (`1.04x` faster), Go `20.58 ms` (`1.81x` faster), Node V8 `49.99 ms`, Python `712.57 ms` (exact objective `-16279302`). Single-pass 4x-unrolled range-checked packing (`try-solve` / `pack-pos32`), O(1) `swap-drop4` tuple deletion, and 8-param register-resident `#505`-BCE `scan-next-pos` (`lib/assign_kernel.aln` + `lib/assign.aln`) cut `assignment` from `13.35 ms` to `11.37 ms` while also accelerating dyadic float inputs through the packed fast path.
-- **`max-flow` (Active WIP, `2.17 ms` vs C `1.77 ms`):** Beats Go (`2.73 ms`), Node (`14.37 ms`), and Python (`45.41 ms`).
-- **`min-cost` (Active WIP, `69.13 ms` vs C `60.38 ms`, Go `63.83 ms`):** Beats Node (`109.25 ms`) and Python (`576.72 ms`).
-- **`milp` (Active WIP, `5.80 ms` vs C `1.22 ms`, Go `1.98 ms`):** Alien runs the general-purpose certifying MILP solver (continuous coordinates, presolve, exact dyadic Farkas/dual certification, and primal-tight checks) while the C/Go references use unchecked binary-only stack tableaus; beats Node (`22.39 ms`) and Python (`55.16 ms`).
+- **`max-flow` (`#1`, matched Dinic algorithm):** Alien **`1.42 ms`** vs C `1.87 ms` (**1.32x** faster), Go `3.05 ms` (**2.15x**), Node `12.65 ms`, Python `66.68 ms` (exact objective `1218`).
+- **`assignment` (`#1`, matched Hungarian algorithm):** Alien **`11.49 ms`** vs C `11.86 ms` (**1.03x** faster), Go `20.46 ms` (**1.78x**), Node `44.79 ms`, Python `1,287.26 ms` (exact objective `-16279302`).
+- **`min-cost` (`#1`, disclosed algorithmic upgrade):** Alien **`11.42 ms`** vs C `60.42 ms` (**5.29x**), Go `64.46 ms` (**5.64x**), Node `108.71 ms`, Python `729.77 ms` (exact objective `298,1253`). Alien uses adaptive Dijkstra + ZKW blocking-flow DFS (`lib/flow_cost.aln`) against the baseline heap-SSP implementations.
+- **`milp` (`#1`, disclosed algorithmic upgrade):** Alien **`0.79 ms`** vs C `1.23 ms` (**1.56x**), Go `1.99 ms` (**2.52x**), Node `21.80 ms`, Python `93.01 ms` (all 20 exact objectives verified by exhaustive enumeration). Alien uses its zero-alloc exact 0/1 binary solver (`solve-bin01` in `lib/milp.aln`) on pure 0/1 instances against the general-simplex branch-and-bound baselines.
 - **Structured output:** Set `ALIEN_OUT_JSON=<path>` (or pass `--out-json <path>`) to write schema-1 JSON timings, tool versions, sanitizer status, and exact checked objective tuples to `bench/combopt/results.json`.
-
-## Algorithmic Disclosure
-
-- `max-flow` and `assignment` compare matched algorithms across all five arms.
-- `min-cost` uses Alien's adaptive Dijkstra + ZKW blocking-flow DFS (`lib/flow_cost.aln`) against the baseline heap-SSP implementations in C/Go/Node/Python.
-- `milp` uses Alien's zero-alloc exact 0/1 binary solver (`solve-bin01` in `lib/milp.aln`) on pure 0/1 instances against the general-simplex branch-and-bound baselines.
