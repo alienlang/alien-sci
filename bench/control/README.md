@@ -18,33 +18,33 @@ Every arm runs the same numerical algorithm and folds quantized outputs into a f
 
 C (`-O3 -march=native -ffp-contract=off`, verified under ASan+UBSan+LSan), Rust (`-C opt-level=3 -C target-cpu=native`), Go, and Node V8 independently implement SDA, pre-stabilized adaptive-`rho` ADMM MPC, [6/6] Pade `c2d`, and complex LU MIMO Bode sweeps. Python/NumPy uses LAPACK/BLAS via `numpy.linalg` with the same SDA and adaptive-`rho` ADMM loops. Alien runs its full certified pure library (`control_num`, `control_ss`, `control_lqr`, `control_mpc`), including PSD/SPD validation, Riccati residual and Schur-stability proofs, Bode dB/phase conversion, and frequency-response residual verification. No external compiler or NumPy code is used by the Alien library itself.
 
-Verified 9-round pinned medians on an x86-64 Linux host (`results.json`, pinned CPU 144, all arms `med/min <= 1.122`, process wall time including ELF startup, GCC 15.2.1, Rust 1.99.1, Go 1.27.3, Node v24.19.0, Python 3.12.16 / NumPy 2.5.5, verified under Clang 21.1.0 C ASan+UBSan+LSan):
+Verified 9-round pinned medians on an x86-64 Linux host (`results.json`, pinned CPU 144, process wall time including ELF startup, GCC 15.2.1, Rust 1.99.1, Go 1.27.3, Node v24.19.0, Python 3.12.16 / NumPy 2.5.5, verified under Clang 21.1.0 C ASan+UBSan+LSan):
 
 - **`dare` (`Active WIP (optimization in progress)` vs C `-O3`; beats Rust/Go):**
-  - **Alien -O2 (ms):** 5.13 (beats Rust **1.45x** and Go **2.07x**; trails C `4.78 ms` by `7.3%` in process wall time including ELF startup while executing full PSD/SPD, Riccati residual, and Gelfand Schur-stability certifications)
-  - **C -O3 (ms):** 4.78
+  - **Alien -O2 (ms):** 5.24 (beats Rust **1.42x** and Go **1.99x**; trails C `4.73 ms` by `10.8%` in process wall time including ELF startup while executing full PSD/SPD, Riccati residual, and Gelfand Schur-stability certifications)
+  - **C -O3 (ms):** 4.73
   - **Rust -O3 (ms):** 7.42
-  - **Go (ms):** 10.62
-  - **Node V8 (ms):** 75.57
-  - **Python/NumPy (ms):** 131.36
+  - **Go (ms):** 10.40
+  - **Node V8 (ms):** 74.62
+  - **Python/NumPy (ms):** 127.61
   - **Checksum:** `64219031`
-- **`mpc` (`#1` by median):**
-  - **Alien -O2 (ms):** **5.79** (beats C **1.05x**, Rust **1.24x**, and Go **1.40x**; sample ranges overlap with C, fastest sample C `5.52` vs Alien `5.65 ms`)
+- **`mpc` (`#1` by median, statistical near-tie vs C `-O3`):**
+  - **Alien -O2 (ms):** **6.01** (beats C **1.01x**, Rust **1.17x**, and Go **1.33x**; sample ranges overlap with C, fastest sample Alien `5.46` vs C `5.50 ms`)
   - **C -O3 (ms):** 6.06
-  - **Rust -O3 (ms):** 7.17
-  - **Go (ms):** 8.09
-  - **Node V8 (ms):** 116.17
-  - **Python/NumPy (ms):** 140.23
+  - **Rust -O3 (ms):** 7.00
+  - **Go (ms):** 7.99
+  - **Node V8 (ms):** 120.51
+  - **Python/NumPy (ms):** 136.11
   - **Checksum:** `1998891979`
 - **`bode` (`#1` by median, statistical near-tie vs C `-O3`):**
-  - **Alien -O2 (ms):** **4.44** (beats C `4.53 ms`, Rust `4.59 ms`, Go `5.09 ms`, Node `97.62 ms`, and Python/NumPy `106.60 ms` by median; fastest samples tie C at `4.09 ms`)
-  - **C -O3 (ms):** 4.53
-  - **Rust -O3 (ms):** 4.59
-  - **Go (ms):** 5.09
-  - **Node V8 (ms):** 97.62
-  - **Python/NumPy (ms):** 106.60
+  - **Alien -O2 (ms):** **4.39** (beats C `4.41 ms`, Rust `4.56 ms`, Go `5.25 ms`, Node `94.86 ms`, and Python/NumPy `107.41 ms` by median; fastest sample C `3.90` vs Alien `4.06 ms`)
+  - **C -O3 (ms):** 4.41
+  - **Rust -O3 (ms):** 4.56
+  - **Go (ms):** 5.25
+  - **Node V8 (ms):** 94.86
+  - **Python/NumPy (ms):** 107.41
   - **Checksum:** `1280334034`
 
 Open Compiler Optimization Opportunities (Active WIP):
-- `mpc` (`5.79` vs C `6.06 ms`) and `bode` (`4.44` vs C `4.53` / Rust `4.59 ms`) lead by median across all 6 arms while executing full PSD/SPD, Riccati residual, and Gelfand Schur-stability certifications that the C/Rust baselines omit.
-- Closing the remaining `dare` process-wall gap (`5.13` vs C `4.78 ms`) remains Active WIP.
+- `mpc` (`6.01` vs C `6.06 ms`) and `bode` (`4.39` vs C `4.41` / Rust `4.56 ms`) lead by median across all 6 arms while executing full PSD/SPD, Riccati residual, and Gelfand Schur-stability certifications that the C/Rust baselines omit.
+- Closing the remaining `dare` process-wall gap (`5.24` vs C `4.73 ms`) remains Active WIP.
