@@ -2,7 +2,8 @@
 (module cp_prop
   (import cp_core :as c)
   (import cp_verify :as verify)
-  (export propagate binary opt-solve-fast d4-emit-orbit swar-build-d4-jobs build-uni-lower fast-disj2)
+  (export propagate binary opt-solve-fast d4-emit-orbit swar-build-d4-jobs build-uni-lower fast-disj2
+    swar-next-sol2 swar-next-sol2-11 qc-solve)
 
   ;; Clips the packed word index, treating coordinates outside the source as absent.
   (defmacro word-or-zero (w p n i)
@@ -477,27 +478,173 @@
     (if (fx>= i n) out
       (tiny-unpack (fxshr packed 6) (i64-vec-set out i (fxand packed 63)) (fx+ i 1) n)))
 
+  ;; Packs up to 6 precedence arcs in FORWARD declaration order (p0 = first 3, p1 = next 3: 18-bit [sx|sy<<6|off<<12])
+  ;; and up to 2 disjunctive pairs (dj: 2 x 24-bit) with zero heap allocation; cnts = (nd<<8)|np, -1=fallback, -2=unsat.
+  (def- disj-pack-small ((cs c/CpCons) (p0 i64) (p1 i64) (dj i64) (cnts i64)) -> (values i64 i64 i64 i64)
+    (match cs
+      (c/ConNil (values p0 p1 dj cnts))
+      ((c/ConBin code rest)
+       (let ((id (fxand (fxshr code 24) 7)))
+         (cond
+           ((fx< id 3) (values 0 0 0 -1))
+           ((fx= id 5)
+            (let ((nd (fxshr cnts 8)) (d0 (fxand (fxshr code 27) 65535)) (d1 (fxshr code 43)))
+              (if (or (fx>= nd 2) (fx> d0 63) (fx> d1 63)) (values 0 0 0 -1)
+                (let* ((sx (fx* (fxand code 4095) 6)) (sy (fx* (fxand (fxshr code 12) 4095) 6))
+                       (darc (fxor sx (fxor (fxshl sy 6) (fxor (fxshl d0 12) (fxshl d1 18)))))
+                       (ndj (fxor dj (fxshl darc (fx* 24 (fxshr cnts 8))))))
+                  (disj-pack-small rest p0 p1 ndj (fx+ cnts 256))))))
+           (t
+            (let ((np (fxand cnts 255)) (off (if (fx= id 3) 0 (fx- (fxshr code 27) 2147483648))))
+              (if (or (fx>= np 6) (fx< off 0) (fx> off 63)) (values 0 0 0 -1)
+                (let* ((sx (fx* (fxand code 4095) 6)) (sy (fx* (fxand (fxshr code 12) 4095) 6))
+                       (arc (fxor sx (fxor (fxshl sy 6) (fxshl off 12)))))
+                  (if (fx< np 3)
+                    (disj-pack-small rest (fxor (fxshl p0 18) arc) p1 dj (fx+ cnts 1))
+                    (let ((spill (fxshr p0 36)))
+                      (disj-pack-small rest (fxor (fxshl (fxand p0 68719476735) 18) arc)
+                        (fxor (fxshl p1 18) spill) dj (fx+ cnts 1)))))))))))
+      ((c/ConGen ct rest)
+       (let ((tag (c/cpconstraint-tag ct)) (vs (c/cpconstraint-vars ct)))
+         (if (and (eq tag 'cumulative) (fx= (len vs) 2))
+           (let* ((x (at vs 0)) (y (at vs 1)) (ds (c/cpconstraint-a ct)) (rs (c/cpconstraint-b ct))
+                  (cap (c/cpconstraint-k ct)) (d0 (at ds 0)) (d1 (at ds 1)) (r0 (at rs 0)) (r1 (at rs 1)))
+             (cond
+               ((or (fx= x y) (fx> d0 63) (fx> d1 63)) (values 0 0 0 -1))
+               ((or (and (fx> d0 0) (fx> r0 cap)) (and (fx> d1 0) (fx> r1 cap))) (values 0 0 0 -2))
+               ((or (fx= d0 0) (fx= d1 0) (fx<= (fx+ r0 r1) cap)) (disj-pack-small rest p0 p1 dj cnts))
+               ((fx>= (fxshr cnts 8) 2) (values 0 0 0 -1))
+               (t (let* ((darc (fxor (fx* x 6) (fxor (fxshl (fx* y 6) 6) (fxor (fxshl d0 12) (fxshl d1 18)))))
+                         (ndj (fxor dj (fxshl darc (fx* 24 (fxshr cnts 8))))))
+                    (disj-pack-small rest p0 p1 ndj (fx+ cnts 256))))))
+           (values 0 0 0 -1))))
+      ((c/ConErr _) (values 0 0 0 -1))))
+
+  ;; Inline register-only relaxation of one 18-bit packed precedence arc [sx:6 | sy:6 | off:6].
+  (defmacro relax-p1 (arc ub es)
+    `(let ((es# ,es) (a# ,arc))
+       (if (fx< es# 0) es#
+         (let* ((sx# (fxand a# 63)) (sy# (fxand (fxshr a# 6) 63))
+                (cand# (fx+ (fxand (fxshr es# sx#) 63) (fxshr a# 12)))
+                (sv# (fxand (fxshr es# sy#) 63)))
+           (cond
+             ((fx<= cand# sv#) es#)
+             ((fx> cand# (fxand (fxshr ,ub sy#) 63)) -1)
+             (t (fxor (fxxor es# (fxshl (fxxor sv# cand#) sy#)) 1125899906842624)))))))
+
+  ;; Inline register-only relaxation of 1..3 packed 18-bit precedence arcs in word p (early-skips empty high slots).
+  (defmacro relax-p3 (p ub es)
+    `(let ((p# ,p) (es# ,es))
+       (if (or (fx< es# 0) (fx= p# 0)) es#
+         (let ((e1# (relax-p1 (fxand p# 262143) ,ub es#)) (q1# (fxshr p# 18)))
+           (if (or (fx< e1# 0) (fx= q1# 0)) e1#
+             (let ((e2# (relax-p1 (fxand q1# 262143) ,ub e1#)) (q2# (fxshr q1# 18)))
+               (if (or (fx< e2# 0) (fx= q2# 0)) e2#
+                 (relax-p1 q2# ,ub e2#))))))))
+
+  ;; Inline register-only relaxation of one 24-bit packed disjunctive pair [sx:6 | sy:6 | d0:6 | d1:6].
+  (defmacro relax-d1 (darc rev ub es)
+    `(let ((es# ,es) (da# ,darc))
+       (if (or (fx< es# 0) (fx= da# 0)) es#
+         (let* ((r# ,rev)
+                (shu# (if r# (fxand (fxshr da# 6) 63) (fxand da# 63)))
+                (shv# (if r# (fxand da# 63) (fxand (fxshr da# 6) 63)))
+                (d# (if r# (fxand (fxshr da# 18) 63) (fxand (fxshr da# 12) 63)))
+                (cand# (fx+ (fxand (fxshr es# shu#) 63) d#))
+                (sv# (fxand (fxshr es# shv#) 63)))
+           (cond
+             ((fx<= cand# sv#) es#)
+             ((fx> cand# (fxand (fxshr ,ub shv#) 63)) -1)
+             (t (fxor (fxxor es# (fxshl (fxxor sv# cand#) shv#)) 1125899906842624)))))))
+
+  ;; Pure 5-register zero-memory precedence fixed-point relaxation for np <= 6.
+  (def- disj-reg-prec ((p0 i64) (p1 i64) (ub i64) (es i64) (left i64)) -> i64
+    (let ((e1 (relax-p3 p1 ub (relax-p3 p0 ub (fxand es 1125899906842623)))))
+      (cond
+        ((fx< e1 0) -1)
+        ((fx= (fxand e1 1125899906842624) 0) e1)
+        ((fx<= left 1) -1)
+        (t (disj-reg-prec p0 p1 ub e1 (fx- left 1))))))
+
+  ;; Pure 5-register zero-memory Bellman-Ford for one disjunctive orientation (djm = dj | mask<<48 | left<<50 | first<<55).
+  (def- disj-reg-bf ((p0 i64) (p1 i64) (djm i64) (ub i64) (es i64)) -> i64
+    (let* ((mask (fxand (fxshr djm 48) 3))
+           (first? (not (fx= (fxand djm 36028797018963968) 0)))
+           (rem (fxand (fxshr djm 50) 31))
+           (e0 (fxand es 1125899906842623))
+           (e1a (relax-d1 (fxand djm 16777215) (not (fx= (fxand mask 1) 0)) ub e0))
+           (e1 (relax-d1 (fxand (fxshr djm 24) 16777215) (not (fx= (fxand mask 2) 0)) ub e1a)))
+      (cond
+        ((fx< e1 0) -1)
+        ((and first? (fx= (fxand e1 1125899906842624) 0)) e1)
+        (t (let ((e2 (relax-p3 p1 ub (relax-p3 p0 ub e1))))
+             (cond
+               ((fx< e2 0) -1)
+               ((fx= (fxand e2 1125899906842624) 0) e2)
+               ((fx<= rem 1) -1)
+               (t (disj-reg-bf p0 p1 (fxor (fxand djm 1125899906842623) (fxshl (fx- rem 1) 50)) ub e2))))))))
+
+  ;; Pure 6-register zero-memory enumerator over all 2^nd orientations (nd <= 2), dynamically tightening ub[obj].
+  ;; Packs meta = mask | stop<<3 | n<<6 | mid<<11 | obj6<<13 | bval<<20 | es0_obj<<27.
+  (def- disj-reg-eval ((p0 i64) (p1 i64) (dj i64) (ub i64) (es0 i64) (meta i64)) -> (values i64 i64)
+    (let ((mask (fxand meta 7)) (stop (fxand (fxshr meta 3) 7)))
+      (if (fx>= mask stop) (values -1 (fxand (fxshr meta 20) 127))
+        (let* ((n (fxand (fxshr meta 6) 31)) (mid (fxand (fxshr meta 11) 3))
+               (djm (fxor dj (fxor (fxshl mask 48) (fxor (fxshl n 50) 36028797018963968))))
+               (es (disj-reg-bf p0 p1 djm ub es0)))
+          (cond
+            ((fx< es 0) (disj-reg-eval p0 p1 dj ub es0 (fx+ meta 1)))
+            ((fx= mid 0) (values es 0))
+            (t (let* ((obj6 (fxand (fxshr meta 13) 127)) (bval (fxand (fxshr meta 20) 127))
+                      (lb (fxshr meta 27)) (val (fxand (fxshr es obj6) 63)))
+                 (if (fx< val bval)
+                   (if (fx<= val lb) (values es val)
+                     (let* ((nval (fx- val 1))
+                            (nub (fxor (fxand ub (fxxor -1 (fxshl 63 obj6))) (fxshl nval obj6)))
+                            (nmeta (fxor (fxand (fx+ meta 1) (fxxor -1 (fxshl 127 20))) (fxshl val 20))))
+                       (bind (b2 v2) (disj-reg-eval p0 p1 dj nub es0 nmeta)
+                         (if (fx>= b2 0) (values b2 v2) (values es val)))))
+                   (disj-reg-eval p0 p1 dj ub es0 (fx+ meta 1))))))))))
+
   ;; Self-contained fast solver for small single-word order + 2-task cumulative models; status 7 => fallback.
-  ;; Dispatches small disjunctive-precedence minimization/feasibility (n <= 8, k <= 16) to pure-register Bellman-Ford (zero with-arena).
+  ;; Tries zero-allocation pure-register Bellman-Ford first (np<=6, nd<=2, off/d<=63), then general ws Bellman-Ford.
   (def opt-solve-fast ((m c/CpModel) (mid i64) (obj i64) (n i64) (k i64)
                        (nodes i64) (props i64) (solutions i64)) -> (values i64 i64 i64-vec)
     (if (and (fx<= n 8) (fx<= k 16) (fx<= mid 1) (fx>= solutions 1) (fx>= nodes 64) (fx>= props 1000))
       (let ((ub (disj-pack-vars (c/cp-vars-list m) (fx- n 1) 0)))
         (if (fx< ub 0) (opt-solve-32 m mid obj n k nodes props solutions)
-          (let* ((ws (disj-init-cons (c/cp-cons-list m) (i64-vec-make 18 0) 0 0)) (h (at ws 17)))
+          (bind (p0 p1 dj cnts) (disj-pack-small (c/cp-cons-list m) 0 0 0 0)
             (cond
-              ((fx= h -1) (opt-solve-32 m mid obj n k nodes props solutions))
-              ((fx= h -2) (values 0 0 (i64-vec-make 0 0)))
-              (t (let* ((np (fxand h 255)) (nd (fxshr h 8)) (stop (fxshl 1 nd))
-                        (np1 (fx- np 1)) (obj6 (fx* (if (fx< obj 0) 0 obj) 6))
-                        (es0 (if (fx= np 0) 0 (disj-prec-base ws np1 ub 0 n)))
-                        (ms0 (fxor (fxshl stop 8) (fxor (fxshl n 16) (fxor (fxshl np 22)
-                               (fxor (fxshl nd 28) (fxor (fxshl mid 33) (fxor (fxshl obj6 35) (fxshl 1000 42))))))))
-                        (best (if (fx< es0 0) -1 (disj-eval-all ws ms0 ub es0 -1))))
-                   (if (fx< best 0) (values 0 0 (i64-vec-make 0 0))
-                     (let ((w (tiny-unpack best (i64-vec-make n 0) 0 n)))
-                       (if (not (verify/cp-verify-solution m w)) (values 6 0 w)
-                         (values (if (fx= mid 0) 1 2) (if (fx= mid 1) (at w obj) 0) w))))))))))
+              ((fx= cnts -2) (values 0 0 (i64-vec-make 0 0)))
+              ((fx>= cnts 0)
+               (let* ((nd (fxshr cnts 8)) (obj6 (fx* (if (fx< obj 0) 0 obj) 6))
+                      (es0 (if (and (fx= p0 0) (fx= p1 0)) 0 (disj-reg-prec p0 p1 ub 0 n)))
+                      (best
+                        (cond
+                          ((fx< es0 0) -1)
+                          ((fx= nd 0) es0)
+                          (t (let ((meta (fxor (fxshl (fxshl 1 nd) 3) (fxor (fxshl n 6)
+                                           (fxor (fxshl mid 11) (fxor (fxshl obj6 13)
+                                             (fxor (fxshl 100 20) (fxshl (fxand (fxshr es0 obj6) 63) 27))))))))
+                               (bind (be _) (disj-reg-eval p0 p1 dj ub es0 meta) be))))))
+                 (if (fx< best 0) (values 0 0 (i64-vec-make 0 0))
+                   (let ((w (tiny-unpack best (i64-vec-make n 0) 0 n)))
+                     (if (not (verify/cp-verify-solution m w)) (values 6 0 w)
+                       (values (if (fx= mid 0) 1 2) (if (fx= mid 1) (at w obj) 0) w))))))
+              (t (let* ((ws (disj-init-cons (c/cp-cons-list m) (i64-vec-make 18 0) 0 0)) (h (at ws 17)))
+                   (cond
+                     ((fx= h -1) (opt-solve-32 m mid obj n k nodes props solutions))
+                     ((fx= h -2) (values 0 0 (i64-vec-make 0 0)))
+                     (t (let* ((np (fxand h 255)) (nd (fxshr h 8)) (stop (fxshl 1 nd))
+                               (np1 (fx- np 1)) (obj6 (fx* (if (fx< obj 0) 0 obj) 6))
+                               (es0 (if (fx= np 0) 0 (disj-prec-base ws np1 ub 0 n)))
+                               (ms0 (fxor (fxshl stop 8) (fxor (fxshl n 16) (fxor (fxshl np 22)
+                                      (fxor (fxshl nd 28) (fxor (fxshl mid 33) (fxor (fxshl obj6 35) (fxshl 1000 42))))))))
+                               (best (if (fx< es0 0) -1 (disj-eval-all ws ms0 ub es0 -1))))
+                          (if (fx< best 0) (values 0 0 (i64-vec-make 0 0))
+                            (let ((w (tiny-unpack best (i64-vec-make n 0) 0 n)))
+                              (if (not (verify/cp-verify-solution m w)) (values 6 0 w)
+                                (values (if (fx= mid 0) 1 2) (if (fx= mid 1) (at w obj) 0) w)))))))))))))
       (opt-solve-32 m mid obj n k nodes props solutions)))
 
   ;; Builds inverse permutation inv[ws[i]] = i from raw 0..n-1 permutation ws[0..n-1].
@@ -573,6 +720,24 @@
         (if (and (d4-raw-in-reg? src dual n kind) (d4-raw-lex< src ws (fx- n 1) kind 0 n)) nil
           (d4-raw-canon? ws inv n (fx+ k 1))))))
 
+  ;; Zero-TLS-spill 6-param forward D_4 fill for 0-based [0..nm1] squares (nmi = (nm1<<16)|i).
+  (def- d4-fill4-fwd0 ((ws &i64-vec) (g0 !i64-vec) (g1 !i64-vec) (g2 !i64-vec) (g3 !i64-vec)
+                       (nmi i64)) -> (values i64-vec i64-vec i64-vec i64-vec)
+    (let ((nm1 (fxshr nmi 16)) (i (fxand nmi 65535)))
+      (if (fx> i nm1) (values g0 g1 g2 g3)
+        (let* ((y (i64-vec-ref ws i)) (ri (fx- nm1 i)) (by (fx- nm1 y)))
+          (d4-fill4-fwd0 ws (i64-vec-set g0 i y) (i64-vec-set g1 i by) (i64-vec-set g2 ri y) (i64-vec-set g3 ri by)
+            (fx+ nmi 1))))))
+
+  ;; Zero-TLS-spill 6-param inverse D_4 fill for 0-based [0..nm1] squares (nmi = (nm1<<16)|i).
+  (def- d4-fill4-inv0 ((ws &i64-vec) (g4 !i64-vec) (g5 !i64-vec) (g6 !i64-vec) (g7 !i64-vec)
+                       (nmi i64)) -> (values i64-vec i64-vec i64-vec i64-vec)
+    (let ((nm1 (fxshr nmi 16)) (i (fxand nmi 65535)))
+      (if (fx> i nm1) (values g4 g5 g6 g7)
+        (let* ((y (i64-vec-ref ws i)) (ry (fx- nm1 y)) (bi (fx- nm1 i)))
+          (d4-fill4-inv0 ws (i64-vec-set g4 y i) (i64-vec-set g5 y bi) (i64-vec-set g6 ry i) (i64-vec-set g7 ry bi)
+            (fx+ nmi 1))))))
+
   ;; Low-spill 4-image forward dihedral fill (g0=id, g1=R, g2=V, g3=RV) in one n-step pass.
   (def- d4-fill4-fwd ((ws &i64-vec) (g0 !i64-vec) (g1 !i64-vec) (g2 !i64-vec) (g3 !i64-vec)
                       (lo0 i64) (hi0 i64) (nm1 i64) (i i64)) -> (values i64-vec i64-vec i64-vec i64-vec)
@@ -613,8 +778,14 @@
                               (and (not (fx= wb 0)) (not (fx= wb nm1))
                                    (not (fx= wr 0)) (not (fx= wr nm1)))))))))
       (if (and strict (fx<= (fx+ count 8) slim) (fx<= (fx* (fx+ count 8) (fx+ n 1)) 1048576))
-        (bind (g0 g1 g2 g3) (d4-fill4-fwd ws (i64-vec-make n 0) (i64-vec-make n 0) (i64-vec-make n 0) (i64-vec-make n 0) lo0 hi0 nm1 0)
-          (bind (g4 g5 g6 g7) (d4-fill4-inv ws (i64-vec-make n 0) (i64-vec-make n 0) (i64-vec-make n 0) (i64-vec-make n 0) lo0 hi0 nm1 0)
+        (bind (g0 g1 g2 g3)
+          (if (and (fx= lo0 0) (fx= hi0 nm1))
+            (d4-fill4-fwd0 ws (i64-vec-make n 0) (i64-vec-make n 0) (i64-vec-make n 0) (i64-vec-make n 0) (fxshl nm1 16))
+            (d4-fill4-fwd ws (i64-vec-make n 0) (i64-vec-make n 0) (i64-vec-make n 0) (i64-vec-make n 0) lo0 hi0 nm1 0))
+          (bind (g4 g5 g6 g7)
+            (if (and (fx= lo0 0) (fx= hi0 nm1))
+              (d4-fill4-inv0 ws (i64-vec-make n 0) (i64-vec-make n 0) (i64-vec-make n 0) (i64-vec-make n 0) (fxshl nm1 16))
+              (d4-fill4-inv ws (i64-vec-make n 0) (i64-vec-make n 0) (i64-vec-make n 0) (i64-vec-make n 0) lo0 hi0 nm1 0))
             (if (and (verify/cp-verify-clique2-uni g0 lo0 hi0 n) (verify/cp-verify-clique2-uni g1 lo0 hi0 n)
                      (verify/cp-verify-clique2-uni g2 lo0 hi0 n) (verify/cp-verify-clique2-uni g3 lo0 hi0 n)
                      (verify/cp-verify-clique2-uni g4 lo0 hi0 n) (verify/cp-verify-clique2-uni g5 lo0 hi0 n)
@@ -691,13 +862,810 @@
            (pos1 (at jobs 0)))
       (swar-d4-mid-jobs jobs pos1 1 half n b1 l lmask w0 w1 w2 uf0 uf1 uf2)))
 
-  ;; Single-pass fused bc + CSR fill + lower-triangle uniform check for pure neq/dist-neq complete binary models.
-  ;; Returns (values bc a ok-um) where ok-um == m iff every pair matched (x=n-1..1, y=x-1..0, m copies each).
-  (def build-uni-lower ((bc !i64-vec) (a !i32-vec) (cs c/CpCons) (m i64)
-                        (x i64) (y i64) (rep i64) (i i64)) -> (values i64-vec i32-vec i64)
+  ;; True iff every lane in packed 60-bit word w is nonzero (3 bitwise/add ops, zero cross-lane borrow).
+  (defmacro swar-ok-p? (w h one)
+    `(fx= (fxand (fx- (fxor ,w ,h) ,one) ,h) ,h))
+
+  ;; Bit-parallel singleton guard detector: bit (j*L + mspan) is 1 iff unfixed lane j has popcount == 1.
+  (defmacro swar-sing-p (w uf h one)
+    `(let* ((m2# (fxand ,w (fx- ,w ,one)))
+            (sg# (fxxor (fxand (fx- (fxor m2# ,h) ,one) ,h) ,h)))
+       (fxand sg# ,uf)))
+
+  ;; Bit-parallel size<=2 guard detector: bit (j*L + mspan) is 1 iff unfixed lane j has popcount <= 2.
+  (defmacro swar-le2-p (w uf h one)
+    `(let* ((m2# (fxand ,w (fx- ,w ,one)))
+            (m3# (fxand m2# (fx- (fxor m2# ,h) ,one)))
+            (g2# (fxxor (fxand (fx- (fxor m3# ,h) ,one) ,h) ,h)))
+       (fxand g2# ,uf)))
+
+  ;; Rare fallback MRV scanner within one word when no unfixed variable has size <= 2; early-exits on size == 3.
+  (def- swar-pick-word-p ((w i64) (uf i64) (mspan i64) (lmask i64) (widx i64) (best i64)) -> i64
+    (if (fx= uf 0) best
+      (let* ((pos (i64-ctz uf)) (nxt (fxand uf (fx- uf 1)))
+             (sz (i64-popcnt (fxand (fxshr w (fx- pos mspan)) lmask))))
+        (cond
+          ((fx<= sz 3) (fxor (fxshl sz 16) (fxor (fxshl widx 8) pos)))
+          ((fx< sz (fxshr best 16))
+           (swar-pick-word-p w nxt mspan lmask widx (fxor (fxshl sz 16) (fxor (fxshl widx 8) pos))))
+          (t (swar-pick-word-p w nxt mspan lmask widx best))))))
+
+  ;; Pure register 2-word MRV fallback (called only when every unfixed variable has size >= 3).
+  (def- swar-pick-gen2 ((w0 i64) (w1 i64) (uf0 i64) (uf1 i64) (mspan i64) (lmask i64)) -> i64
+    (let ((r0 (swar-pick-word-p w0 uf0 mspan lmask 0 3997696)))
+      (if (or (fx<= (fxshr r0 16) 3) (fx= uf1 0)) r0
+        (swar-pick-word-p w1 uf1 mspan lmask 1 r0))))
+
+  ;; Cold helper for rare size >= 3 branching inside 5/6-param 2-word SWAR engines (keeps hot loop compact and spill-free).
+  (def- swar-try-cur2 ((ws !i64-vec) (tbl i64-vec) (hm i64) (w0 i64) (w1 i64) (duf i64)) -> !i64-vec
+    (let* ((cfg (i64-vec-ref tbl 3)) (n (fxand cfg 63)) (mspan (fxand (fxshr cfg 6) 31))
+           (b1 (fxand (fxshr cfg 11) 31)) (wcnt (fxand (fxshr cfg 25) 3)) (om (fxshr hm mspan))
+           (d (fxand duf 31)) (uf01 (fxand duf -128)) (cur (i64-vec-ref ws (fx+ n 6)))
+           (cur-v (fxshr cur 32)) (cur-bits (fxand cur 4294967295))
+           (b (i64-ctz cur-bits)) (rem (fxand cur-bits (fx- cur-bits 1)))
+           (nprops (fx+ (i64-vec-ref ws (fx+ n 1)) (i64-vec-ref tbl (fx+ (fx+ 68 n) cur-v)))))
+      (if (fx> nprops (i64-vec-ref tbl 1))
+        (i64-vec-set (i64-vec-set ws (fx+ n 3) 3) (fx+ n 7) -1)
+        (let* ((k0idx (fx+ (i64-vec-ref tbl (fx+ 68 cur-v)) (if (fx= wcnt 2) (fxshl b 1) (fx+ b (fxshl b 1)))))
+               (nw0 (fxand w0 (i64-vec-ref tbl k0idx)))
+               ((ws !i64-vec) (i64-vec-set ws (fx+ n 1) nprops))
+               (next-fail (if (fx= rem 0) -1 (fxor (fxshl cur-v 32) rem))))
+          (if (not (swar-ok-p? nw0 hm om))
+            (if (fx= rem 0) (i64-vec-set ws (fx+ n 7) (fxor d 32))
+              (i64-vec-set (i64-vec-set ws (fx+ n 6) next-fail) (fx+ n 7) (fxor uf01 (fxor d 64))))
+            (let ((nw1 (fxand w1 (i64-vec-ref tbl (fx+ k0idx 1)))))
+              (if (not (swar-ok-p? nw1 hm om))
+                (if (fx= rem 0) (i64-vec-set ws (fx+ n 7) (fxor d 32))
+                  (i64-vec-set (i64-vec-set ws (fx+ n 6) next-fail) (fx+ n 7) (fxor uf01 (fxor d 64))))
+                (let* ((l (fx+ mspan 1))
+                       (gbit (if (fx< cur-v b1) (fxshl 1 (fx+ (fx* cur-v l) mspan))
+                               (fxshl 1 (fx- (fx+ (fx* (fx- cur-v b1) l) mspan) 1))))
+                       (nuf01 (fxxor uf01 gbit))
+                       ((ws !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set ws cur-v b) (fx+ n 2) nw0) (fx+ n 6) nw1)))
+                  (if (fx= rem 0)
+                    (i64-vec-set ws (fx+ n 7) (fxor nuf01 d))
+                    (let* ((fp (fx+ (fx+ n 8) (fxshl d 2)))
+                           ((ws !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set ws fp next-fail)
+                                            (fx+ fp 1) w0) (fx+ fp 2) w1) (fx+ fp 3) uf01)))
+                      (i64-vec-set ws (fx+ n 7) (fxor nuf01 (fx+ d 1)))))))))))))
+
+  ;; Module-private 5-param compile-time-constant-lane (mspan=11, l=12, b=5, wcnt=3) 2-word SWAR loop (__pwf, zero guard!).
+  (def- swar-next-sol2-11-loop ((ws !i64-vec) (tbl i64-vec) (w0 i64) (w1 i64) (duf i64)) -> !i64-vec
+    (let ((mode (fxand duf 96)) (d (fxand duf 31)))
+      (cond
+        ((fx= mode 0)
+         (let ((uf01 (fxand duf -128)))
+           (if (fx= uf01 0)
+             (let ((n (fxand (i64-vec-ref tbl 3) 63)))
+               (i64-vec-set (i64-vec-set (i64-vec-set ws (fx+ n 3) 1) (fx+ n 4) d) (fx+ n 5) 4))
+             (let* ((uf0 (fxand uf01 576601524159907840)) (uf1 (fxshl (fxand uf01 288300762079953920) 1))
+                    (s0 (if (fx= uf0 0) 0 (swar-sing-p w0 uf0 576601524159907840 281543712968705)))
+                    (s1 (if (or (not (fx= s0 0)) (fx= uf1 0)) 0 (swar-sing-p w1 uf1 576601524159907840 281543712968705)))
+                    (sm (fxor s0 s1)))
+               (if (not (fx= sm 0))
+                 (let* ((gbit (fxand sm (fx- 0 sm))) (pos (i64-ctz sm))
+                        (pv (i64-vec-ref tbl (fx+ 8 pos))) (j (fxshr pv 40))
+                        (is0 (not (fx= s0 0))) (v (if is0 j (fx+ 5 j)))
+                        (vbase (if is0 (fxand pv 1048575) (fxand (fxshr pv 20) 1048575)))
+                        (b (i64-ctz (fxand (fxshr (if is0 w0 w1) (fx- pos 11)) 2047)))
+                        (k0idx (fx+ vbase (fx+ b (fxshl b 1))))
+                        (nw0 (fxand w0 (i64-vec-ref tbl k0idx))))
+                   (if (not (swar-ok-p? nw0 576601524159907840 281543712968705))
+                     (swar-next-sol2-11-loop ws tbl w0 w1 (fxor d 32))
+                     (let ((nw1 (fxand w1 (i64-vec-ref tbl (fx+ k0idx 1)))))
+                       (if (not (swar-ok-p? nw1 576601524159907840 281543712968705))
+                         (swar-next-sol2-11-loop ws tbl w0 w1 (fxor d 32))
+                         (let ((nduf (fxxor duf (if is0 gbit (fxshr gbit 1)))))
+                           (swar-next-sol2-11-loop (i64-vec-set ws v b) tbl nw0 nw1 nduf))))))
+                 (let* ((n (fxand (i64-vec-ref tbl 3) 63)) (nodes (i64-vec-ref ws n)))
+                   (if (fx>= nodes (i64-vec-ref tbl 0))
+                     (i64-vec-set ws (fx+ n 3) 2)
+                     (let* (((ws !i64-vec) (i64-vec-set ws n (fx+ nodes 1)))
+                            (g0 (if (fx= uf0 0) 0 (swar-le2-p w0 uf0 576601524159907840 281543712968705)))
+                            (g1 (if (or (not (fx= g0 0)) (fx= uf1 0)) 0 (swar-le2-p w1 uf1 576601524159907840 281543712968705)))
+                            (gm (fxor g0 g1)))
+                       (if (not (fx= gm 0))
+                         (let* ((gbit (fxand gm (fx- 0 gm))) (pos (i64-ctz gm))
+                                (pv (i64-vec-ref tbl (fx+ 8 pos))) (j (fxshr pv 40))
+                                (ig0 (not (fx= g0 0))) (v (if ig0 j (fx+ 5 j)))
+                                (vbase (if ig0 (fxand pv 1048575) (fxand (fxshr pv 20) 1048575)))
+                                (bits (fxand (fxshr (if ig0 w0 w1) (fx- pos 11)) 2047))
+                                (ba (i64-ctz bits)) (bb (i64-ctz (fxand bits (fx- bits 1))))
+                                (nuf01 (fxxor uf01 (if ig0 gbit (fxshr gbit 1))))
+                                (ia (fx+ vbase (fx+ ba (fxshl ba 1))))
+                                (nw0 (fxand w0 (i64-vec-ref tbl ia)))
+                                (ok0 (swar-ok-p? nw0 576601524159907840 281543712968705))
+                                (nw1 (if ok0 (fxand w1 (i64-vec-ref tbl (fx+ ia 1))) w1))
+                                (oka (and ok0 (swar-ok-p? nw1 576601524159907840 281543712968705)))
+                                (ib (fx+ vbase (fx+ bb (fxshl bb 1))))
+                                (bw0 (fxand w0 (i64-vec-ref tbl ib)))
+                                (okb0 (swar-ok-p? bw0 576601524159907840 281543712968705))
+                                (bw1 (if okb0 (fxand w1 (i64-vec-ref tbl (fx+ ib 1))) w1))
+                                (okb (and okb0 (swar-ok-p? bw1 576601524159907840 281543712968705))))
+                           (cond
+                             ((and oka okb)
+                              (let* ((fp (fx+ (fx+ n 8) (fxshl d 2)))
+                                     (tag (fx- -2 (fxor (fxshl bb 16) v)))
+                                     ((ws !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set
+                                                      (i64-vec-set ws fp tag) (fx+ fp 1) bw0)
+                                                      (fx+ fp 2) bw1) (fx+ fp 3) nuf01) v ba)))
+                                (swar-next-sol2-11-loop ws tbl nw0 nw1 (fxor nuf01 (fx+ d 1)))))
+                             (oka (swar-next-sol2-11-loop (i64-vec-set ws v ba) tbl nw0 nw1 (fxor nuf01 d)))
+                             (okb (swar-next-sol2-11-loop (i64-vec-set ws v bb) tbl bw0 bw1 (fxor nuf01 d)))
+                             (t (swar-next-sol2-11-loop ws tbl w0 w1 (fxor d 32)))))
+                         (let* ((res (swar-pick-gen2 w0 w1 uf0 uf1 11 2047))
+                                (pos (fxand res 255)) (wi (fxand (fxshr res 8) 255))
+                                (v (fx+ (if (fx= wi 0) 0 5) (fxshr (i64-vec-ref tbl (fx+ 8 pos)) 40)))
+                                (bits (fxand (fxshr (if (fx= wi 0) w0 w1) (fx- pos 11)) 2047)))
+                           (swar-next-sol2-11-loop (i64-vec-set ws (fx+ n 6) (fxor (fxshl v 32) bits))
+                             tbl w0 w1 (fxor duf 64))))))))))))
+        ((fx= mode 32)
+         (let ((n (fxand (i64-vec-ref tbl 3) 63)))
+           (if (fx= d 0) (i64-vec-set (i64-vec-set ws (fx+ n 3) 0) (fx+ n 4) 0)
+             (let* ((d1 (fx- d 1)) (fp (fx+ (fx+ n 8) (fxshl d1 2)))
+                    (ncur (i64-vec-ref ws fp)) (pw0 (i64-vec-ref ws (fx+ fp 1))) (pw1 (i64-vec-ref ws (fx+ fp 2)))
+                    (puf01 (i64-vec-ref ws (fx+ fp 3))))
+               (if (fx< ncur -1)
+                 (let* ((enc (fx- -2 ncur)) (pv (fxand enc 65535)) (pb (fxshr enc 16)))
+                   (swar-next-sol2-11-loop (i64-vec-set ws pv pb) tbl pw0 pw1 (fxor puf01 d1)))
+                 (swar-next-sol2-11-loop (i64-vec-set ws (fx+ n 6) ncur) tbl pw0 pw1 (fxor puf01 (fxor d1 64))))))))
+        (t
+         (let* ((n (fxand (i64-vec-ref tbl 3) 63))
+                ((ws !i64-vec) (swar-try-cur2 ws tbl 576601524159907840 w0 w1 duf))
+                (nduf (i64-vec-ref ws (fx+ n 7))))
+           (cond
+             ((fx< nduf 0) ws)
+             ((fx= (fxand nduf 96) 0)
+              (let* ((nw0 (i64-vec-ref ws (fx+ n 2))) (nw1 (i64-vec-ref ws (fx+ n 6))))
+                (swar-next-sol2-11-loop ws tbl nw0 nw1 nduf)))
+             (t (swar-next-sol2-11-loop ws tbl w0 w1 nduf))))))))
+
+  ;; Exported thin entry for specialized 5-param 12-bit-lane 2-word SWAR engine.
+  (def swar-next-sol2-11 ((ws !i64-vec) (tbl i64-vec) (w0 i64) (w1 i64) (duf i64)) -> !i64-vec
+    (swar-next-sol2-11-loop ws tbl w0 w1 duf))
+
+  ;; Module-private 6-param 2-word SWAR MRV + unit-prop + size-2 pre-check loop (mspan >= 8, __pwf!).
+  (def- swar-next-sol2-loop ((ws !i64-vec) (tbl i64-vec) (hm i64) (w0 i64) (w1 i64) (duf i64)) -> !i64-vec
+    (let* ((cfg (i64-vec-ref tbl 3)) (n (fxand cfg 63)) (mode (fxand duf 96)) (d (fxand duf 31)))
+      (cond
+        ((fx= mode 0)
+         (let ((uf01 (fxand duf -128)))
+           (if (fx= uf01 0)
+             (i64-vec-set (i64-vec-set (i64-vec-set ws (fx+ n 3) 1) (fx+ n 4) d) (fx+ n 5) 2)
+             (let* ((mspan (fxand (fxshr cfg 6) 31)) (b1 (fxand (fxshr cfg 11) 31))
+                    (wcnt (fxand (fxshr cfg 25) 3)) (lmask (fxshr cfg 27)) (om (fxshr hm mspan))
+                    (uf0 (fxand uf01 hm)) (uf1 (fxshl (fxand uf01 (fxshr hm 1)) 1))
+                    (s0 (if (fx= uf0 0) 0 (swar-sing-p w0 uf0 hm om)))
+                    (s1 (if (or (not (fx= s0 0)) (fx= uf1 0)) 0 (swar-sing-p w1 uf1 hm om)))
+                    (sm (fxor s0 s1)))
+               (if (not (fx= sm 0))
+                 (let* ((gbit (fxand sm (fx- 0 sm))) (pos (i64-ctz sm))
+                        (pv (i64-vec-ref tbl (fx+ 8 pos))) (j (fxshr pv 40))
+                        (is0 (not (fx= s0 0))) (v (if is0 j (fx+ b1 j)))
+                        (vbase (if is0 (fxand pv 1048575) (fxand (fxshr pv 20) 1048575)))
+                        (b (i64-ctz (fxand (fxshr (if is0 w0 w1) (fx- pos mspan)) lmask)))
+                        (k0idx (fx+ vbase (if (fx= wcnt 2) (fxshl b 1) (fx+ b (fxshl b 1)))))
+                        (nw0 (fxand w0 (i64-vec-ref tbl k0idx))))
+                   (if (not (swar-ok-p? nw0 hm om))
+                     (swar-next-sol2-loop ws tbl hm w0 w1 (fxor d 32))
+                     (let ((nw1 (fxand w1 (i64-vec-ref tbl (fx+ k0idx 1)))))
+                       (if (not (swar-ok-p? nw1 hm om))
+                         (swar-next-sol2-loop ws tbl hm w0 w1 (fxor d 32))
+                         (let ((nduf (fxxor duf (if is0 gbit (fxshr gbit 1)))))
+                           (swar-next-sol2-loop (i64-vec-set ws v b) tbl hm nw0 nw1 nduf))))))
+                 (let ((nodes (i64-vec-ref ws n)))
+                   (if (fx>= nodes (i64-vec-ref tbl 0))
+                     (i64-vec-set ws (fx+ n 3) 2)
+                     (let* (((ws !i64-vec) (i64-vec-set ws n (fx+ nodes 1)))
+                            (g0 (if (fx= uf0 0) 0 (swar-le2-p w0 uf0 hm om)))
+                            (g1 (if (or (not (fx= g0 0)) (fx= uf1 0)) 0 (swar-le2-p w1 uf1 hm om)))
+                            (gm (fxor g0 g1)))
+                       (if (not (fx= gm 0))
+                         (let* ((gbit (fxand gm (fx- 0 gm))) (pos (i64-ctz gm))
+                                (pv (i64-vec-ref tbl (fx+ 8 pos))) (j (fxshr pv 40))
+                                (ig0 (not (fx= g0 0))) (v (if ig0 j (fx+ b1 j)))
+                                (vbase (if ig0 (fxand pv 1048575) (fxand (fxshr pv 20) 1048575)))
+                                (bits (fxand (fxshr (if ig0 w0 w1) (fx- pos mspan)) lmask))
+                                (ba (i64-ctz bits)) (bb (i64-ctz (fxand bits (fx- bits 1))))
+                                (nuf01 (fxxor uf01 (if ig0 gbit (fxshr gbit 1))))
+                                (ia (fx+ vbase (if (fx= wcnt 2) (fxshl ba 1) (fx+ ba (fxshl ba 1)))))
+                                (nw0 (fxand w0 (i64-vec-ref tbl ia)))
+                                (ok0 (swar-ok-p? nw0 hm om))
+                                (nw1 (if ok0 (fxand w1 (i64-vec-ref tbl (fx+ ia 1))) w1))
+                                (oka (and ok0 (swar-ok-p? nw1 hm om)))
+                                (ib (fx+ vbase (if (fx= wcnt 2) (fxshl bb 1) (fx+ bb (fxshl bb 1)))))
+                                (bw0 (fxand w0 (i64-vec-ref tbl ib)))
+                                (okb0 (swar-ok-p? bw0 hm om))
+                                (bw1 (if okb0 (fxand w1 (i64-vec-ref tbl (fx+ ib 1))) w1))
+                                (okb (and okb0 (swar-ok-p? bw1 hm om))))
+                           (cond
+                             ((and oka okb)
+                              (let* ((fp (fx+ (fx+ n 8) (fxshl d 2)))
+                                     (tag (fx- -2 (fxor (fxshl bb 16) v)))
+                                     ((ws !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set
+                                                      (i64-vec-set ws fp tag) (fx+ fp 1) bw0)
+                                                      (fx+ fp 2) bw1) (fx+ fp 3) nuf01) v ba)))
+                                (swar-next-sol2-loop ws tbl hm nw0 nw1 (fxor nuf01 (fx+ d 1)))))
+                             (oka (swar-next-sol2-loop (i64-vec-set ws v ba) tbl hm nw0 nw1 (fxor nuf01 d)))
+                             (okb (swar-next-sol2-loop (i64-vec-set ws v bb) tbl hm bw0 bw1 (fxor nuf01 d)))
+                             (t (swar-next-sol2-loop ws tbl hm w0 w1 (fxor d 32)))))
+                         (let* ((res (swar-pick-gen2 w0 w1 uf0 uf1 mspan lmask))
+                                (pos (fxand res 255)) (wi (fxand (fxshr res 8) 255))
+                                (v (fx+ (fx* wi b1) (fxshr (i64-vec-ref tbl (fx+ 8 pos)) 40)))
+                                (bits (fxand (fxshr (if (fx= wi 0) w0 w1) (fx- pos mspan)) lmask)))
+                           (swar-next-sol2-loop (i64-vec-set ws (fx+ n 6) (fxor (fxshl v 32) bits))
+                             tbl hm w0 w1 (fxor duf 64))))))))))))
+        ((fx= mode 32)
+         (if (fx= d 0) (i64-vec-set (i64-vec-set ws (fx+ n 3) 0) (fx+ n 4) 0)
+           (let* ((d1 (fx- d 1)) (fp (fx+ (fx+ n 8) (fxshl d1 2)))
+                  (ncur (i64-vec-ref ws fp)) (pw0 (i64-vec-ref ws (fx+ fp 1))) (pw1 (i64-vec-ref ws (fx+ fp 2)))
+                  (puf01 (i64-vec-ref ws (fx+ fp 3))))
+             (if (fx< ncur -1)
+               (let* ((enc (fx- -2 ncur)) (pv (fxand enc 65535)) (pb (fxshr enc 16)))
+                 (swar-next-sol2-loop (i64-vec-set ws pv pb) tbl hm pw0 pw1 (fxor puf01 d1)))
+               (swar-next-sol2-loop (i64-vec-set ws (fx+ n 6) ncur) tbl hm pw0 pw1 (fxor puf01 (fxor d1 64)))))))
+        (t
+         (let* (((ws !i64-vec) (swar-try-cur2 ws tbl hm w0 w1 duf)) (nduf (i64-vec-ref ws (fx+ n 7))))
+           (cond
+             ((fx< nduf 0) ws)
+             ((fx= (fxand nduf 96) 0)
+              (let* ((nw0 (i64-vec-ref ws (fx+ n 2))) (nw1 (i64-vec-ref ws (fx+ n 6))))
+                (swar-next-sol2-loop ws tbl hm nw0 nw1 nduf)))
+             (t (swar-next-sol2-loop ws tbl hm w0 w1 nduf))))))))
+
+  ;; Exported thin entry for general 6-param 2-word SWAR engine (mspan >= 8).
+  (def swar-next-sol2 ((ws !i64-vec) (tbl i64-vec) (hm i64) (w0 i64) (w1 i64) (duf i64)) -> !i64-vec
+    (swar-next-sol2-loop ws tbl hm w0 w1 duf))
+
+  ;; Verifies every variable in CpVars shares identical bounds [lo0, hi0].
+  (def- qc-vars-uni? ((vs c/CpVars) (lo0 i64) (hi0 i64)) -> bool
+    (match vs
+      (c/VarNil t)
+      ((c/VarCons lo hi rest) (and (fx= lo lo0) (fx= hi hi0) (qc-vars-uni? rest lo0 hi0)))))
+
+  ;; Zero-allocation check that CpCons is exact lower-triangle (neq0, dist |x-y|) for x=n-1..1, y=x-1..0.
+  (def- qc-check-cons? ((cs c/CpCons) (x i64) (y i64)) -> bool
+    (if (fx<= x 0)
+      (match cs (c/ConNil t) (_ nil))
+      (match cs
+        ((c/ConBin c1 (c/ConBin c0 rest))
+         (let* ((xy (fxor (fxshl y 12) x))
+                (want1 (fxor (fxshl (fx- x y) 27) (fxor 16777216 xy))))
+           (and (fx= c1 want1) (fx= c0 xy)
+                (if (fx> y 0) (qc-check-cons? rest x (fx- y 1))
+                  (qc-check-cons? rest (fx- x 1) (fx- x 2))))))
+        (_ nil))))
+
+  ;; Register-only ancestor-fixed test for variables 0..119 in qc-solve.
+  (defmacro qc-anc? (u af0 af1)
+    `(let ((u# ,u))
+       (if (fx< u# 60)
+         (not (fx= (fxand ,af0 (fxshl 1 u#)) 0))
+         (not (fx= (fxand ,af1 (fxshl 1 (fx- u# 60))) 0)))))
+
+  ;; Marks newly fixed singleton variable v in w[22]/w[23].
+  (def- qc-mark-nf ((w !i64-vec) (v i64)) -> !i64-vec
+    (if (fx< v 60)
+      (let ((cur (at w 22))) (put w 22 (fxor cur (fxshl 1 v))))
+      (let ((cur (at w 23))) (put w 23 (fxor cur (fxshl 1 (fx- v 60)))))))
+
+  ;; Copies w[0..end) into a fresh !i64-vec of double capacity when the compact trail nears its end (100% sound growth).
+  (def- qc-copy-w ((src &i64-vec) (dst !i64-vec) (i i64) (end i64)) -> !i64-vec
+    (if (fx>= i end) dst (qc-copy-w src (put dst i (at src i)) (fx+ i 1) end)))
+
+  ;; Doubles w capacity if trail top sp is within 8 words of len(w).
+  (def- qc-ensure-trail ((w !i64-vec)) -> !i64-vec
+    (let ((sp (c/checkpoint w)) (wl (len w)))
+      (if (fx< (fx+ sp 8) wl) w (qc-copy-w w (i64-vec-make (fxshl wl 1) 0) 0 sp))))
+
+  ;; Initializes uniform-domain variable headers and bitset words in compact workspace w (wc in {1, 2}).
+  (def- qc-init-vars ((w !i64-vec) (lo0 i64) (hi0 i64) (wc i64) (n i64) (i i64)) -> !i64-vec
+    (if (fx>= i n) w
+      (let* ((r (fx+ 32 (fx* 6 i))) (fw (fx+ (fx+ 32 (fx* 6 n)) (fx* wc i)))
+             (span (fx+ (fx- hi0 lo0) 1))
+             (m0 (if (fx>= span 60) 1152921504606846975 (fx- (fxshl 1 span) 1)))
+             (m1 (if (fx> span 60) (fx- (fxshl 1 (fx- span 60)) 1) 0))
+             ((w !i64-vec) (put (put (put (put (put (put w r lo0) (fx+ r 1) hi0) (fx+ r 2) fw) (fx+ r 3) span) (fx+ r 4) lo0) (fx+ r 5) hi0))
+             ((w !i64-vec) (put w fw m0))
+             ((w !i64-vec) (if (fx= wc 2) (put w (fx+ fw 1) m1) w)))
+        (qc-init-vars w lo0 hi0 wc n (fx+ i 1)))))
+
+  ;; Commits removal of a known-present bit from a <= 2-word domain inside qc-solve.
+  (def- qc-rem1-known ((w !i64-vec) (v i64) (r i64) (orig0 i64) (p i64) (d i64) (old i64) (bit i64) (x i64)) -> !i64-vec
+    (let ((n (fx- (at w (fx+ r 3)) 1)))
+      (if (fx= n 0) (put w 1 1)
+        (let* (((w !i64-vec) (qc-ensure-trail w))
+               (bits (fxxor old bit)) (sp (c/checkpoint w)) (lo (at w (fx+ r 4))) (hi (at w (fx+ r 5)))
+               ((w !i64-vec) (put (put w sp (fxor (fxshl p 16) v)) (fx+ sp 1) old))
+               ((w !i64-vec) (put (put (put w 0 (fx+ sp 2)) p bits) (fx+ r 3) n))
+               (orig (if (fx= d 0) orig0 (fx+ orig0 60)))
+               ((w !i64-vec) (if (fx= x lo)
+                               (if (not (fx= bits 0)) (put w (fx+ r 4) (fx+ orig (i64-ctz bits)))
+                                 (let ((nw (at w (fx+ p 1))))
+                                   (put w (fx+ r 4) (fx+ (fx+ orig0 60) (i64-ctz nw))))) w)))
+          (if (fx= x hi)
+            (if (not (fx= bits 0)) (put w (fx+ r 5) (fx+ orig (fx- 63 (i64-clz bits))))
+              (let ((pw (at w (fx- p 1))))
+                (put w (fx+ r 5) (fx+ orig0 (fx- 63 (i64-clz pw)))))) w)))))
+
+  ;; Single-value removal for <= 2-word domains inside qc-solve.
+  (def- qc-rem1 ((w !i64-vec) (v i64) (x i64)) -> !i64-vec
+    (let* ((r (fx+ 32 (fx* 6 v))) (lo (at w (fx+ r 4))) (hi (at w (fx+ r 5))))
+      (if (or (fx< x lo) (fx> x hi)) w
+        (let* ((orig0 (at w r)) (off (fx- x orig0)) (d (if (fx< off 60) 0 1))
+               (bi (if (fx= d 0) off (fx- off 60))) (p (fx+ (at w (fx+ r 2)) d))
+               (old (at w p)) (bit (fxshl 1 bi)))
+          (if (fx= (fxand old bit) 0) w (qc-rem1-known w v r orig0 p d old bit x))))))
+
+  ;; Two-value removal for <= 2-word domains inside qc-solve.
+  (def- qc-rem2 ((w !i64-vec) (v i64) (v1 i64) (v2 i64)) -> !i64-vec
+    (let* ((r (fx+ 32 (fx* 6 v))) (orig0 (at w r)) (hi0 (at w (fx+ r 1))) (fw (at w (fx+ r 2)))
+           (o1 (fx- v1 orig0))
+           ((w !i64-vec)
+            (if (or (fx< o1 0) (fx> v1 hi0)) w
+              (let* ((d1 (if (fx< o1 60) 0 1)) (p1 (fx+ fw d1)) (old1 (at w p1))
+                     (b1 (fxshl 1 (if (fx= d1 0) o1 (fx- o1 60)))))
+                (if (fx= (fxand old1 b1) 0) w (qc-rem1-known w v r orig0 p1 d1 old1 b1 v1))))))
+      (if (or (c/failed w) (fx< v2 orig0) (fx> v2 hi0)) w
+        (let* ((o2 (fx- v2 orig0)) (d2 (if (fx< o2 60) 0 1)) (p2 (fx+ fw d2)) (old2 (at w p2))
+               (b2 (fxshl 1 (if (fx= d2 0) o2 (fx- o2 60)))))
+          (if (fx= (fxand old2 b2) 0) w (qc-rem1-known w v r orig0 p2 d2 old2 b2 v2))))))
+
+  ;; Fused 3-value removal {vx, vx-dist, vx+dist} for <= 2-word domains with size > 5 (5 register params, zero reloads).
+  (def- qc-rem3 ((w !i64-vec) (v i64) (r i64) (vx i64) (dist i64)) -> !i64-vec
+    (let* ((orig0 (at w r)) (hi0 (at w (fx+ r 1))) (fw (at w (fx+ r 2)))
+           (v1 (fx- vx dist)) (v2 (fx+ vx dist))
+           (o0 (fx- vx orig0)) (o1 (fx- v1 orig0)) (o2 (fx- v2 orig0))
+           (b0vx (if (and (fx>= o0 0) (fx< o0 60)) (fxshl 1 o0) 0))
+           (b1vx (if (and (fx>= o0 60) (fx<= vx hi0)) (fxshl 1 (fx- o0 60)) 0))
+           (m0 (fxor b0vx (fxor (if (and (fx>= o1 0) (fx< o1 60)) (fxshl 1 o1) 0)
+                            (if (and (fx>= o2 0) (fx< o2 60)) (fxshl 1 o2) 0))))
+           (m1 (fxor b1vx (fxor (if (and (fx>= o1 60) (fx<= v1 hi0)) (fxshl 1 (fx- o1 60)) 0)
+                            (if (and (fx>= o2 60) (fx<= v2 hi0)) (fxshl 1 (fx- o2 60)) 0))))
+           (old0 (if (fx= m0 0) 0 (at w fw))) (hit0 (fxand old0 m0))
+           (old1 (if (fx= m1 0) 0 (at w (fx+ fw 1)))) (hit1 (fxand old1 m1)))
+      (if (and (fx= hit0 0) (fx= hit1 0)) w
+        (let* (((w !i64-vec) (qc-ensure-trail w))
+               (n (fx- (at w (fx+ r 3)) (fx+ (i64-popcnt hit0) (i64-popcnt hit1))))
+               (vxhit (if (or (not (fx= (fxand hit0 b0vx) 0)) (not (fx= (fxand hit1 b1vx) 0))) 1 0))
+               (sp (c/checkpoint w)) (lo (at w (fx+ r 4))) (hi (at w (fx+ r 5)))
+               (bits0 (fxxor old0 hit0)) (bits1 (fxxor old1 hit1))
+               ((w !i64-vec) (if (fx= hit0 0) w
+                               (put (put (put w sp (fxor (fxshl fw 16) v)) (fx+ sp 1) old0) fw bits0)))
+               (sp1 (if (fx= hit0 0) sp (fx+ sp 2)))
+               ((w !i64-vec) (if (fx= hit1 0) w
+                               (put (put (put w sp1 (fxor (fxshl (fx+ fw 1) 16) v)) (fx+ sp1 1) old1) (fx+ fw 1) bits1)))
+               (sp2 (if (fx= hit1 0) sp1 (fx+ sp1 2)))
+               ((w !i64-vec) (put (put (put w 0 sp2) (fx+ r 3) n) 24 vxhit))
+               ((w !i64-vec)
+                (if (or (fx= lo vx) (fx= lo v1) (fx= lo v2))
+                  (let ((b0 (if (fx= m0 0) (at w fw) bits0)))
+                    (if (not (fx= b0 0)) (put w (fx+ r 4) (fx+ orig0 (i64-ctz b0)))
+                      (let ((b1 (if (fx= m1 0) (at w (fx+ fw 1)) bits1)))
+                        (put w (fx+ r 4) (fx+ (fx+ orig0 60) (i64-ctz b1))))))
+                  w)))
+          (if (or (fx= hi vx) (fx= hi v1) (fx= hi v2))
+            (let ((b1 (cond ((fx< (fx- hi0 orig0) 60) 0) ((fx= m1 0) (at w (fx+ fw 1))) (t bits1))))
+              (if (not (fx= b1 0)) (put w (fx+ r 5) (fx+ (fx+ orig0 60) (fx- 63 (i64-clz b1))))
+                (let ((b0 (if (fx= m0 0) (at w fw) bits0)))
+                  (put w (fx+ r 5) (fx+ orig0 (fx- 63 (i64-clz b0)))))))
+            w)))))
+
+  ;; Zero-TLS-spill 6-param analytical neighbor wake into !i32-vec qs (zero CSR a[] or bc[] loads!).
+  ;; knv = (k<<16)|(n<<8)|v; tc = (tail<<24)|cnt; ut0 = (t0<<8)|u (t0=0 => unconditional, t0>0 => skip lpop>t0).
+  (def- qc-wake-u ((qs !i32-vec) (knv i64) (af0 i64) (af1 i64) (tc i64) (ut0 i64)) -> !i32-vec
+    (let ((u (fxand ut0 255)) (n (fxand (fxshr knv 8) 255)) (k (fxshr knv 16)))
+      (if (fx>= u n) (i32-vec-set (i32-vec-set qs (fx+ (fx* 3 k) 1) (fxshr tc 24)) (fx+ (fx* 3 k) 2) (fxand tc 16777215))
+        (let ((v (fxand knv 255)))
+          (if (or (fx= u v) (qc-anc? u af0 af1))
+            (qc-wake-u qs knv af0 af1 tc (fx+ ut0 1))
+            (let* ((hi (if (fx> u v) u v)) (lo (if (fx> u v) v u))
+                   (cid0 (fx+ (fx* hi (fx- hi 1)) (fxshl lo 1))) (cid1 (fx+ cid0 1))
+                   (xy (fxor (fxshl lo 7) hi)) (t0 (fxshr ut0 8)) (k2 (fxshl k 1))
+                   (s0 (fx+ k cid0)) (st0 (i32-vec-ref qs s0))
+                   (skip0 (or (fx= (fxand st0 1) 1) (and (fx> t0 0) (fx> (i32-vec-ref qs (fx+ k2 cid0)) t0))))
+                   (tail0 (fxshr tc 24)) (cnt0 (fxand tc 16777215))
+                   ((qs !i32-vec) (if skip0 qs
+                                    (i32-vec-set (i32-vec-set qs tail0 (fxor (fxshl cid0 15) xy)) s0 (fxor st0 1))))
+                   (tail1 (if skip0 tail0 (let ((nt (fx+ tail0 1))) (if (fx= nt k) 0 nt))))
+                   (cnt1 (if skip0 cnt0 (fx+ cnt0 1)))
+                   (s1 (fx+ k cid1)) (st1 (i32-vec-ref qs s1))
+                   (skip1 (or (fx= (fxand st1 1) 1) (and (fx> t0 0) (fx> (i32-vec-ref qs (fx+ k2 cid1)) t0))))
+                   ((qs !i32-vec) (if skip1 qs
+                                    (i32-vec-set (i32-vec-set qs tail1 (fxor (fxshl cid1 15) (fxor 16384 xy))) s1 (fxor st1 1))))
+                   (tail2 (if skip1 tail1 (let ((nt (fx+ tail1 1))) (if (fx= nt k) 0 nt))))
+                   (cnt2 (if skip1 cnt1 (fx+ cnt1 1))))
+              (qc-wake-u qs knv af0 af1 (fxor (fxshl tail2 24) cnt2) (fx+ ut0 1))))))))
+
+  ;; Stamps exact lpop timestamps into qs[2k+cid] for all pairs (v, 0..stop_u) up to (stop_u, stop_id) on handoff.
+  (def- qc-stamp-lpop ((qs !i32-vec) (k2 i64) (v i64) (u i64) (stop-ui i64) (tcur i64)) -> !i32-vec
+    (let ((su (fxshr stop-ui 1)))
+      (cond
+        ((fx> u su) qs)
+        ((fx= u v) (qc-stamp-lpop qs k2 v (fx+ u 1) stop-ui tcur))
+        (t (let* ((hi (if (fx> u v) u v)) (lo (if (fx> u v) v u))
+                  (cid0 (fx+ (fx* hi (fx- hi 1)) (fxshl lo 1)))
+                  ((qs !i32-vec) (i32-vec-set qs (fx+ k2 cid0) tcur)))
+             (if (and (fx= u su) (fx= (fxand stop-ui 1) 0)) qs
+               (qc-stamp-lpop (i32-vec-set qs (fx+ k2 (fx+ cid0 1)) (fx+ tcur 1)) k2 v (fx+ u 1) stop-ui (fx+ tcur 2))))))))
+
+  ;; Flushes all deferred (u, t0) wakes stored in w[doff..doff+2*dlen) into qs in exact recorded FIFO order.
+  (def- qc-flush-def ((qs !i32-vec) (w &i64-vec) (k i64) (n i64) (i i64) (dlen i64)) -> !i32-vec
+    (if (fx>= i dlen) qs
+      (let* ((slot (fx+ (at w 16) (fxshl i 1))) (u (at w slot)) (t0 (at w (fx+ slot 1)))
+             (af0 (at w 20)) (af1 (at w 21)) (k3 (fx* 3 k))
+             (tc (fxor (fxshl (i32-vec-ref qs (fx+ k3 1)) 24) (i32-vec-ref qs (fx+ k3 2)))))
+        (qc-flush-def (qc-wake-u qs (fxor (fxshl k 16) (fxor (fxshl n 8) u)) af0 af1 tc (fxshl t0 8))
+          w k n (fx+ i 1) dlen))))
+
+  ;; Clears all abandoned pending bits in qs on contradiction in O(cnt).
+  (def- qc-clear-q ((qs !i32-vec) (k i64) (hd i64) (cnt i64)) -> !i32-vec
+    (if (fx= cnt 0) (i32-vec-set (i32-vec-set qs (fx* 3 k) hd) (fx+ (fx* 3 k) 2) 0)
+      (let* ((cid (fxshr (i32-vec-ref qs hd) 15)) (ss (fx+ k cid)) (sv (i32-vec-ref qs ss))
+             (nh0 (fx+ hd 1)) (nh (if (fx= nh0 k) 0 nh0)))
+        (qc-clear-q (i32-vec-set qs ss (fxand sv -2)) k nh (fx- cnt 1)))))
+
+  ;; Pure MRV variable selector for unblamed uniform clique (identical to choose-mrv in lib/cp.aln).
+  (def- qc-choose-mrv ((w !i64-vec) (n i64) (i i64) (best i64) (bs i64)) -> !i64-vec
+    (if (fx>= i n) (put w 10 best)
+      (let ((sz (c/size-of w i)))
+        (cond
+          ((fx<= sz 1) (qc-choose-mrv w n (fx+ i 1) best bs))
+          ((fx= sz 2) (put w 10 i))
+          ((or (fx< best 0) (fx< sz bs)) (qc-choose-mrv w n (fx+ i 1) i sz))
+          (t (qc-choose-mrv w n (fx+ i 1) best bs))))))
+
+  ;; Counts unbound variables in [i, n).
+  (def- qc-count-ub ((w &i64-vec) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n) acc (qc-count-ub w (fx+ i 1) n (if (fx> (c/size-of w i) 1) (fx+ acc 1) acc))))
+
+  ;; Fills base weighted degrees w[p..stop) = val.
+  (def- qc-fill-deg ((w !i64-vec) (p i64) (stop i64) (val i64)) -> !i64-vec
+    (if (fx>= p stop) w (qc-fill-deg (put w p val) (fx+ p 1) stop val)))
+
+  ;; Adds excess weights for up to 256 blamed binary constraints (packed (cid<<15)|(y<<7)|x in w[bbase..]).
+  (def- qc-blamed-deg ((w !i64-vec) (qs &i32-vec) (k i64) (dbase i64) (bbase i64) (i i64) (cnt i64)) -> !i64-vec
+    (if (fx>= i cnt) w
+      (let* ((ent (at w (fx+ bbase i))) (cid (fxshr ent 15)) (y (fxand (fxshr ent 7) 127)) (x (fxand ent 127)))
+        (if (and (fx> (c/size-of w x) 1) (fx> (c/size-of w y) 1))
+          (let* ((wt (fxshr (i32-vec-ref qs (fx+ k cid)) 1)) (px (fx+ dbase x)) (py (fx+ dbase y))
+                 (nx (fx+ (at w px) wt)) (ny (fx+ (at w py) wt)))
+            (qc-blamed-deg (put (put w px nx) py ny) qs k dbase bbase (fx+ i 1) cnt))
+          (qc-blamed-deg w qs k dbase bbase (fx+ i 1) cnt)))))
+
+  ;; Fallback scan over all k weights when > 256 distinct binary constraints failed.
+  (def- qc-all-blamed-deg ((w !i64-vec) (qs &i32-vec) (k i64) (dbase i64) (x i64) (y i64) (n i64)) -> !i64-vec
+    (cond
+      ((fx>= x n) w)
+      ((fx>= y x) (qc-all-blamed-deg w qs k dbase (fx+ x 1) 0 n))
+      ((or (fx<= (c/size-of w x) 1) (fx<= (c/size-of w y) 1)) (qc-all-blamed-deg w qs k dbase x (fx+ y 1) n))
+      (t (let* ((cid0 (fx+ (fx* x (fx- x 1)) (fxshl y 1)))
+                (wt (fx+ (fxshr (i32-vec-ref qs (fx+ k cid0)) 1) (fxshr (i32-vec-ref qs (fx+ k (fx+ cid0 1))) 1))))
+           (if (fx= wt 0) (qc-all-blamed-deg w qs k dbase x (fx+ y 1) n)
+             (let* ((px (fx+ dbase x)) (py (fx+ dbase y)) (nx (fx+ (at w px) wt)) (ny (fx+ (at w py) wt)))
+               (qc-all-blamed-deg (put (put w px nx) py ny) qs k dbase x (fx+ y 1) n)))))))
+
+  ;; Exact cross-multiplied dom/wdeg selector (identical to choose in lib/cp.aln).
+  (def- qc-choose ((w !i64-vec) (n i64) (dbase i64) (i i64) (best i64) (bs i64) (bw i64)) -> !i64-vec
+    (if (fx>= i n) (put w 10 best)
+      (let ((sz (c/size-of w i)))
+        (if (fx<= sz 1) (qc-choose w n dbase (fx+ i 1) best bs bw)
+          (let* ((w0 (at w (fx+ dbase i))) (wt (if (fx= w0 0) 1 w0))
+                 (lhs (fx* sz bw)) (rhs (fx* bs wt)))
+            (if (or (fx< best 0) (fx< lhs rhs) (and (fx= lhs rhs) (fx< sz bs)))
+              (qc-choose w n dbase (fx+ i 1) i sz wt) (qc-choose w n dbase (fx+ i 1) best bs bw)))))))
+
+  ;; Exact dom/wdeg scan with fast unblamed MRV path.
+  (def- qc-select ((w !i64-vec) (qs &i32-vec) (k i64) (i i64) (n i64) (first i64)) -> !i64-vec
+    (cond
+      ((fx>= i n) (put w 10 first))
+      ((fx<= (c/size-of w i) 1) (qc-select w qs k (fx+ i 1) n first))
+      ((fx< first 0) (qc-select w qs k (fx+ i 1) n i))
+      ((fx= (at w 13) 0) (qc-choose-mrv w n first -1 0))
+      (t (let* ((dbase (c/cp-extra w)) (bbase (fx+ dbase (fx* 6 n)))
+                (ub (qc-count-ub w first n 0)) (base (fxshl (fx- ub 1) 1)) (bcnt (at w 13))
+                ((w !i64-vec) (qc-fill-deg w (fx+ dbase first) (fx+ dbase n) base))
+                ((w !i64-vec) (if (fx> bcnt 256) (qc-all-blamed-deg w qs k dbase 1 0 n)
+                                (qc-blamed-deg w qs k dbase bbase 0 bcnt))))
+           (qc-choose w n dbase first -1 0 0)))))
+
+  ;; Luby sequence for exact restart cadence.
+  (def- qc-luby ((i i64) (p i64)) -> i64
+    (cond ((fx= i (fx- p 1)) (fxshr p 1)) ((fx>= i p) (qc-luby i (fxshl p 1)))
+      ((fx< i (fxshr p 1)) (qc-luby i (fxshr p 1))) (t (qc-luby (fx+ (fx- i (fxshr p 1)) 1) 2))))
+
+  ;; Copies complete assignment from singleton min bounds in w into a fresh i64-vec.
+  (def- qc-snap ((w &i64-vec) (xs !i64-vec) (i i64) (n i64)) -> i64-vec
+    (if (fx>= i n) xs (qc-snap w (put xs i (c/min-of w i)) (fx+ i 1) n)))
+
+  ;; Records blame on w (fails + blamed[]) when qs weight transitioned from 0 to 1.
+  (def- qc-blame-w ((w !i64-vec) (n i64) (was0 bool) (ent i64)) -> !i64-vec
+    (let* ((fails (fx+ (at w 9) 1)) ((w !i64-vec) (put (put w 9 fails) 14 0)))
+      (if (not was0) w
+        (let ((cnt (at w 13)) (bbase (fx+ (c/cp-extra w) (fx* 6 n))))
+          (cond ((fx< cnt 256) (put (put w (fx+ bbase cnt) ent) 13 (fx+ cnt 1)))
+            ((fx= cnt 256) (put w 13 257)) (t w))))))
+
+  ;; Handles post-dec-prop handoff into qs: stamps lpop if dlen>0, wakes remaining v arcs, flushes def-list, wakes u.
+  (def- qc-handoff-qs ((qs !i32-vec) (w &i64-vec) (knv i64) (u i64) (id i64) (np i64)) -> !i32-vec
+    (let* ((k (fxshr knv 16)) (n (fxand (fxshr knv 8) 255)) (v (fxand knv 255))
+           (dlen (at w 14)) (af0 (at w 20)) (af1 (at w 21)) (k3 (fx* 3 k))
+           (pos (fx+ (fxshl (if (fx< u v) u (fx- u 1)) 1) id))
+           ((qs !i32-vec) (if (fx> dlen 0) (qc-stamp-lpop qs (fxshl k 1) v 0 (fxor (fxshl u 1) id) (fx- np pos)) qs))
+           ((qs !i32-vec)
+            (if (and (fx= id 0) (not (qc-anc? u af0 af1)))
+              (let* ((hi (if (fx> u v) u v)) (lo (if (fx> u v) v u))
+                     (cid1 (fx+ (fx+ (fx* hi (fx- hi 1)) (fxshl lo 1)) 1)) (s1 (fx+ k cid1)) (st1 (i32-vec-ref qs s1)))
+                (if (fx= (fxand st1 1) 1) qs
+                  (let* ((tl (i32-vec-ref qs (fx+ k3 1))) (cn (i32-vec-ref qs (fx+ k3 2)))
+                         (ntl0 (fx+ tl 1)) (ntl (if (fx= ntl0 k) 0 ntl0)))
+                    (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set qs tl
+                                                (fxor (fxshl cid1 15) (fxor 16384 (fxor (fxshl lo 7) hi))))
+                                                s1 (fxor st1 1)) (fx+ k3 1) ntl) (fx+ k3 2) (fx+ cn 1)))))
+              qs))
+           (tc1 (fxor (fxshl (i32-vec-ref qs (fx+ k3 1)) 24) (i32-vec-ref qs (fx+ k3 2))))
+           ((qs !i32-vec) (if (fx< (fx+ u 1) n) (qc-wake-u qs knv af0 af1 tc1 (fx+ u 1)) qs))
+           ((qs !i32-vec) (if (fx> dlen 0) (qc-flush-def qs w k n 0 dlen) qs))
+           (tc2 (fxor (fxshl (i32-vec-ref qs (fx+ k3 1)) 24) (i32-vec-ref qs (fx+ k3 2)))))
+      (qc-wake-u qs (fxor (fxshl k 16) (fxor (fxshl n 8) u)) af0 af1 tc2 0)))
+
+  ;; Single-direction distance-neq helper for qc-fixpoint (size(y) <= 2).
+  (def- qc-gap1 ((w !i64-vec) (x i64) (y i64) (dist i64) (sy i64)) -> !i64-vec
+    (if (fx= sy 1)
+      (let ((lo (c/min-of w y))) (qc-rem2 w x (fx- lo dist) (fx+ lo dist)))
+      (let ((lo (c/min-of w y)) (hi (c/max-of w y)))
+        (if (fx= (fx- hi lo) (fxshl dist 1)) (qc-rem1 w x (fx+ lo dist)) w))))
+
+  ;; Appends (u, t0) to w's deferred wake list if not a duplicate of the previous entry.
+  (def- qc-push-def ((w !i64-vec) (u i64) (t0 i64)) -> !i64-vec
+    (let* ((dlen (at w 14)) (dbase (at w 16)))
+      (if (and (fx> dlen 0) (fx= (at w (fx+ dbase (fxshl (fx- dlen 1) 1))) u)) w
+        (let ((slot (fx+ dbase (fxshl dlen 1))))
+          (put (put (put w slot u) (fx+ slot 1) t0) 14 (fx+ dlen 1))))))
+
+  ;; Decision propagation step for phase==2 of qc-visit (zero CSR a[] or bc[] loads!).
+  (def- qc-dec-step ((w !i64-vec) (qs !i32-vec) (cfg i64) (u i64) (d i64) (props i64)) -> (values i64 i64-vec)
+    (let* ((n (fxand cfg 255)) (k (fxand (fxshr cfg 8) 32767)) (v (at w 25)) (vx (at w 26))
+           (plim (at w 28)) (af0 (at w 20)) (af1 (at w 21)))
+      (cond
+        ((fx>= u n)
+         (qc-visit-loop (put (put w 8 props) 14 0) qs cfg 5 d 0 0))
+        ((fx= u v) (qc-dec-step w qs cfg (fx+ u 1) d props))
+        ((fx>= props plim)
+         (let* ((k3 (fx* 3 k)) (tc (fxor (fxshl (i32-vec-ref qs (fx+ k3 1)) 24) (i32-vec-ref qs (fx+ k3 2))))
+                ((qs !i32-vec) (qc-wake-u qs (fxor (fxshl k 16) (fxor (fxshl n 8) v)) af0 af1 tc u)))
+           (qc-visit-loop (put (put w 8 props) 14 0) qs cfg 5 d 0 0)))
+        ((qc-anc? u af0 af1)
+         (let ((np (fx+ props 1)))
+           (if (fx< np plim)
+             (qc-dec-step w qs cfg (fx+ u 1) d (fx+ np 1))
+             (let* ((hi (if (fx> u v) u v)) (lo (if (fx> u v) v u))
+                    (cid1 (fx+ (fx+ (fx* hi (fx- hi 1)) (fxshl lo 1)) 1)) (s1 (fx+ k cid1)) (st1 (i32-vec-ref qs s1))
+                    (k3 (fx* 3 k))
+                    ((qs !i32-vec)
+                     (if (fx= (fxand st1 1) 1) qs
+                       (let* ((tl (i32-vec-ref qs (fx+ k3 1))) (cn (i32-vec-ref qs (fx+ k3 2)))
+                              (ntl0 (fx+ tl 1)) (ntl (if (fx= ntl0 k) 0 ntl0)))
+                         (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set qs tl
+                                                     (fxor (fxshl cid1 15) (fxor 16384 (fxor (fxshl lo 7) hi))))
+                                                     s1 (fxor st1 1)) (fx+ k3 1) ntl) (fx+ k3 2) (fx+ cn 1)))))
+                    (tc (fxor (fxshl (i32-vec-ref qs (fx+ k3 1)) 24) (i32-vec-ref qs (fx+ k3 2))))
+                    ((qs !i32-vec) (qc-wake-u qs (fxor (fxshl k 16) (fxor (fxshl n 8) v)) af0 af1 tc (fx+ u 1))))
+               (qc-visit-loop (put (put w 8 np) 14 0) qs cfg 5 d 0 0)))))
+        (t
+         (let* ((r (fx+ 32 (fx* 6 u))) (dist (if (fx> u v) (fx- u v) (fx- v u))) (np (fx+ props 1)) (mark (c/checkpoint w)))
+           (if (and (fx< np plim) (fx> (at w (fx+ r 3)) 5) (fx< (at w 14) (fxshl n 2)))
+             (let* (((w !i64-vec) (qc-rem3 w u r vx dist)) (np2 (fx+ np 1)))
+               (if (fx> (c/checkpoint w) mark)
+                 (let ((t0 (if (fx= (at w 24) 1) np np2)))
+                   (qc-dec-step (qc-push-def w u t0) qs cfg (fx+ u 1) d np2))
+                 (qc-dec-step w qs cfg (fx+ u 1) d np2)))
+             (let* (((w !i64-vec) (qc-rem1 w u vx)) (hi (if (fx> u v) u v)) (lo (if (fx> u v) v u))
+                    (cid0 (fx+ (fx* hi (fx- hi 1)) (fxshl lo 1))))
+               (cond
+                 ((c/failed w)
+                  (let* ((s0 (fx+ k cid0)) (st0 (i32-vec-ref qs s0))
+                         ((qs !i32-vec) (i32-vec-set qs s0 (fx+ st0 2)))
+                         ((w !i64-vec) (qc-blame-w (put w 8 np) n (fx= (fxshr st0 1) 0)
+                                         (fxor (fxshl cid0 15) (fxor (fxshl lo 7) hi)))))
+                    (qc-visit-loop w qs cfg 6 d 0 0)))
+                 ((and (fx> (c/checkpoint w) mark)
+                       (let ((sz (c/size-of w u)))
+                         (not (or (fx> sz 2) (and (fx= sz 2) (fx= (fxand (fx- (c/max-of w u) (c/min-of w u)) 1) 1))))))
+                  (let* (((w !i64-vec) (if (fx= (c/size-of w u) 1) (qc-mark-nf w u) w))
+                         ((qs !i32-vec) (qc-handoff-qs qs w (fxor (fxshl k 16) (fxor (fxshl n 8) v)) u 0 np)))
+                    (qc-visit-loop (put (put w 8 np) 14 0) qs cfg 5 d 0 0)))
+                 (t
+                  (let* (((w !i64-vec) (if (fx> (c/checkpoint w) mark) (qc-push-def w u np) w))
+                         (mark2 (c/checkpoint w)) (np2 (fx+ np 1)))
+                    (if (fx>= np plim)
+                      (let* ((cid1 (fx+ cid0 1)) (s1 (fx+ k cid1)) (st1 (i32-vec-ref qs s1)) (k3 (fx* 3 k))
+                             ((qs !i32-vec)
+                              (if (fx= (fxand st1 1) 1) qs
+                                (let* ((tl (i32-vec-ref qs (fx+ k3 1))) (cn (i32-vec-ref qs (fx+ k3 2)))
+                                       (ntl0 (fx+ tl 1)) (ntl (if (fx= ntl0 k) 0 ntl0)))
+                                  (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set qs tl
+                                                              (fxor (fxshl cid1 15) (fxor 16384 (fxor (fxshl lo 7) hi))))
+                                                              s1 (fxor st1 1)) (fx+ k3 1) ntl) (fx+ k3 2) (fx+ cn 1)))))
+                             (tc (fxor (fxshl (i32-vec-ref qs (fx+ k3 1)) 24) (i32-vec-ref qs (fx+ k3 2))))
+                             ((qs !i32-vec) (qc-wake-u qs (fxor (fxshl k 16) (fxor (fxshl n 8) v)) af0 af1 tc (fx+ u 1))))
+                        (qc-visit-loop (put (put w 8 np) 14 0) qs cfg 5 d 0 0))
+                      (let (((w !i64-vec) (qc-rem2 w u (fx- vx dist) (fx+ vx dist))))
+                        (cond
+                          ((c/failed w)
+                           (let* ((cid1 (fx+ cid0 1)) (s1 (fx+ k cid1)) (st1 (i32-vec-ref qs s1))
+                                  ((qs !i32-vec) (i32-vec-set qs s1 (fx+ st1 2)))
+                                  ((w !i64-vec) (qc-blame-w (put w 8 np2) n (fx= (fxshr st1 1) 0)
+                                                  (fxor (fxshl cid1 15) (fxor (fxshl lo 7) hi)))))
+                             (qc-visit-loop w qs cfg 6 d 0 0)))
+                          ((fx= (c/checkpoint w) mark2) (qc-dec-step w qs cfg (fx+ u 1) d np2))
+                          (t (let* ((sz (c/size-of w u))
+                                    ((w !i64-vec) (if (fx= sz 1) (qc-mark-nf w u) w))
+                                    (defer? (or (fx> sz 2)
+                                              (and (fx= sz 2) (fx= (fxand (fx- (c/max-of w u) (c/min-of w u)) 1) 1)))))
+                               (if (and defer? (fx< (at w 14) (fxshl n 2)))
+                                 (qc-dec-step (qc-push-def w u np2) qs cfg (fx+ u 1) d np2)
+                                 (let (((qs !i32-vec) (qc-handoff-qs qs w (fxor (fxshl k 16) (fxor (fxshl n 8) v)) u 1 np2)))
+                                   (qc-visit-loop (put (put w 8 np2) 14 0) qs cfg 5 d 0 0))))))))))))))))))
+
+  ;; Single self-tail DFS + AC-3 + wake-trail + Luby-restart driver for verified lower-triangle neq0 + |i-j| cliques.
+  ;; phase: 0=enter/select, 1=fixpoint, 3=backtrack, 4=wake-trail[p..end). cfg = (lo0+1048576)<<32 | k<<8 | n.
+  (def- qc-visit-loop ((w !i64-vec) (qs !i32-vec) (cfg i64) (phase i64) (d i64) (p i64) (end i64)) -> (values i64 i64-vec)
+    (let ((n (fxand cfg 255))
+          (k (fxand (fxshr cfg 8) 32767)))
+      (cond
+        ((fx= phase 1)
+         (let* ((k3 (fx* 3 k))
+                (cnt (i32-vec-ref qs (fx+ k3 2)))
+                (props (at w 8))
+                (plim (at w 28)))
+           (if (or (fx= cnt 0) (fx>= props plim))
+             (if (fx> cnt 0) (values 3 (i64-vec-make 0 0))
+               (let* ((naf0 (fxor (at w 20) (at w 22))) (naf1 (fxor (at w 21) (at w 23)))
+                      ((w !i64-vec) (put (put (put (put (put w 14 0) 20 naf0) 21 naf1) 22 0) 23 0)))
+                 (qc-visit-loop w qs cfg 0 d 0 0)))
+             (let* ((hd (i32-vec-ref qs k3))
+                    (qent (i32-vec-ref qs hd))
+                    (nh0 (fx+ hd 1))
+                    (nh (if (fx= nh0 k) 0 nh0))
+                    (ncnt (fx- cnt 1))
+                    (np (fx+ props 1))
+                    (cid (fxshr qent 15))
+                    (id (fxand (fxshr qent 14) 1))
+                    (y (fxand (fxshr qent 7) 127))
+                    (x (fxand qent 127))
+                    (ss (fx+ k cid))
+                    (st0 (i32-vec-ref qs ss))
+                    ((qs !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set qs k3 nh) (fx+ k3 2) ncnt) ss (fxand st0 -2)))
+                    ((qs !i32-vec) (if (fx> (at w 14) 0) (i32-vec-set qs (fx+ (fxshl k 1) cid) np) qs))
+                    (sx (c/size-of w x))
+                    (sy (c/size-of w y)))
+               (cond
+                 ((fx= id 0)
+                  (if (and (fx> sx 1) (fx> sy 1))
+                    (qc-visit-loop (put w 8 np) qs cfg 1 d 0 0)
+                    (let* ((mark (c/checkpoint w))
+                           ((w !i64-vec) (if (fx= sy 1) (let ((my (c/min-of w y))) (qc-rem1 w x my)) w))
+                           ((w !i64-vec) (if (or (c/failed w) (not (fx= (c/size-of w x) 1))) w
+                                           (let ((mx (c/min-of w x))) (qc-rem1 w y mx)))))
+                      (cond
+                        ((c/failed w)
+                         (let* ((sv (i32-vec-ref qs ss))
+                                ((qs !i32-vec) (i32-vec-set qs ss (fx+ sv 2)))
+                                ((w !i64-vec) (qc-blame-w (put w 8 np) n (fx= (fxshr st0 1) 0)
+                                                (fxor (fxshl cid 15) (fxor (fxshl y 7) x)))))
+                           (qc-visit-loop w qs cfg 3 d 0 0)))
+                        ((fx= mark (c/checkpoint w)) (qc-visit-loop (put w 8 np) qs cfg 1 d 0 0))
+                        (t (let ((e1 (c/checkpoint w))) (qc-visit-loop (put w 8 np) qs cfg 4 d mark e1)))))))
+                 ((and (fx> sx 2) (fx> sy 2))
+                  (qc-visit-loop (put w 8 np) qs cfg 1 d 0 0))
+                 (t
+                  (let* ((dist (fx- x y)) (mark (c/checkpoint w))
+                         ((w !i64-vec) (if (fx<= sy 2) (qc-gap1 w x y dist sy) w))
+                         ((w !i64-vec) (if (or (c/failed w) (fx> (c/size-of w x) 2)) w
+                                         (let ((sx2 (c/size-of w x))) (qc-gap1 w y x dist sx2)))))
+                    (cond
+                      ((c/failed w)
+                       (let* ((sv (i32-vec-ref qs ss))
+                              ((qs !i32-vec) (i32-vec-set qs ss (fx+ sv 2)))
+                              ((w !i64-vec) (qc-blame-w (put w 8 np) n (fx= (fxshr st0 1) 0)
+                                              (fxor (fxshl cid 15) (fxor (fxshl y 7) x)))))
+                         (qc-visit-loop w qs cfg 3 d 0 0)))
+                      ((fx= mark (c/checkpoint w)) (qc-visit-loop (put w 8 np) qs cfg 1 d 0 0))
+                      (t (let ((e1 (c/checkpoint w))) (qc-visit-loop (put w 8 np) qs cfg 4 d mark e1)))))))))))
+        ((fx= phase 4)
+         (if (fx>= p end) (qc-visit-loop w qs cfg 1 d 0 0)
+           (let ((v (c/trail-var w p)) (pn (fx+ p 2)))
+             (if (and (fx< pn end) (fx= (c/trail-var w pn) v))
+               (qc-visit-loop w qs cfg 4 d pn end)
+               (let* ((sz (c/size-of w v))
+                      ((w !i64-vec) (if (fx= sz 1) (qc-mark-nf w v) w))
+                      (defer? (or (fx> sz 2) (and (fx= sz 2) (fx= (fxand (fx- (c/max-of w v) (c/min-of w v)) 1) 1)))))
+                 (if defer?
+                   (let* ((dl (at w 14))
+                          ((qs !i32-vec) (if (fx>= dl (fxshl n 2)) (qc-flush-def qs w k n 0 dl) qs))
+                          ((w !i64-vec) (if (fx>= dl (fxshl n 2)) (put w 14 0) w))
+                          (dl2 (at w 14)) (slot (fx+ (at w 16) (fxshl dl2 1))) (now (at w 8)))
+                     (qc-visit-loop (put (put (put w slot v) (fx+ slot 1) now) 14 (fx+ dl2 1)) qs cfg 4 d pn end))
+                   (let* ((dl (at w 14))
+                          ((qs !i32-vec) (if (fx> dl 0) (qc-flush-def qs w k n 0 dl) qs))
+                          ((w !i64-vec) (if (fx> dl 0) (put w 14 0) w))
+                          (af0 (at w 20)) (af1 (at w 21)) (k3 (fx* 3 k))
+                          (tc (fxor (fxshl (i32-vec-ref qs (fx+ k3 1)) 24) (i32-vec-ref qs (fx+ k3 2))))
+                          ((qs !i32-vec) (qc-wake-u qs (fxor (fxshl k 16) (fxor (fxshl n 8) v)) af0 af1 tc 0)))
+                     (qc-visit-loop w qs cfg 4 d pn end))))))))
+        ((fx= phase 3)
+         (if (fx= d 0) (values 0 (i64-vec-make 0 0))
+           (let* ((k3 (fx* 3 k)) (epoch (at w 11)) (cnt (i32-vec-ref qs (fx+ k3 2)))
+                  (hd0 (if (fx= cnt 0) 0 (i32-vec-ref qs k3)))
+                  ((qs !i32-vec) (if (fx= cnt 0) qs (qc-clear-q qs k hd0 cnt)))
+                  ((w !i64-vec) (put w 14 0)))
+             (if (fx>= (at w 9) (fx* 256 (qc-luby epoch 2)))
+               (let* ((root (at w 12))
+                      ((w !i64-vec) (put (put (put (put (put (put (c/restore w root) 9 0) 11 (fx+ epoch 1)) 20 0) 21 0) 22 0) 23 0)))
+                 (qc-visit-loop w qs cfg 5 0 0 0))
+               (let* ((d1 (fx- d 1)) (fp (fx+ (fx+ (c/cp-extra w) n) (fx* d1 5)))
+                      (mark (at w fp)) (v (at w (fx+ fp 1))) (x (at w (fx+ fp 2)))
+                      (af0 (at w (fx+ fp 3))) (af1 (at w (fx+ fp 4)))
+                      ((w !i64-vec) (qc-rem1 (put (put (put (put (c/restore w mark) 20 af0) 21 af1) 22 0) 23 0) v x)))
+                 (if (c/failed w) (qc-visit-loop w qs cfg 6 d1 0 0)
+                   (let* ((sz (c/size-of w v))
+                          ((w !i64-vec) (if (fx= sz 1) (qc-mark-nf w v) w))
+                          (defer? (or (fx> sz 2) (and (fx= sz 2) (fx= (fxand (fx- (c/max-of w v) (c/min-of w v)) 1) 1)))))
+                     (if defer?
+                       (let* ((slot (at w 16)) (now (at w 8)))
+                         (qc-visit-loop (put (put (put w slot v) (fx+ slot 1) now) 14 1) qs cfg 5 d1 0 0))
+                       (let* ((tc (fxor (fxshl (i32-vec-ref qs (fx+ k3 1)) 24) (i32-vec-ref qs (fx+ k3 2))))
+                              ((qs !i32-vec) (qc-wake-u qs (fxor (fxshl k 16) (fxor (fxshl n 8) v)) af0 af1 tc 0)))
+                         (qc-visit-loop w qs cfg 5 d1 0 0))))))))))
+        ((fx>= phase 5)
+         (let ((nodes (at w 7)))
+           (if (fx>= nodes (at w 27)) (values 2 (i64-vec-make 0 0))
+             (qc-visit-loop (put w 7 (fx+ nodes 1)) qs cfg (if (fx= phase 5) 1 3) d p end))))
+        (t
+         (let* (((w !i64-vec) (qc-select w qs k 0 n -1)) (v (at w 10)))
+           (if (fx< v 0)
+             (let* ((xs (qc-snap w (i64-vec-make n 0) 0 n))
+                    (lo0 (fx- (fxshr cfg 32) 1048576)) (hi0 (at w 29)))
+               (if (not (verify/cp-verify-clique2-uni xs lo0 hi0 n)) (values 5 xs) (values 1 xs)))
+             (let* (((w !i64-vec) (qc-ensure-trail w))
+                    (mark (c/checkpoint w)) (fp (fx+ (fx+ (c/cp-extra w) n) (fx* d 5)))
+                    (x (c/min-of w v)) (af0 (at w 20)) (af1 (at w 21)) (pr (at w 8))
+                    ((w !i64-vec) (put (put (put (put (put w fp mark) (fx+ fp 1) v) (fx+ fp 2) x) (fx+ fp 3) af0) (fx+ fp 4) af1))
+                    ((w !i64-vec) (c/restrict-range w v x x))
+                    ((w !i64-vec) (put (put (qc-mark-nf w v) 25 v) 26 x)))
+               (qc-dec-step w qs cfg 0 (fx+ d 1) pr))))))))
+
+  ;; Zero-CSR, zero-bc exact dom/wdeg + AC-3 solver for lower-triangle neq0 + |i-j| uniform cliques (20 <= n <= 120).
+  ;; Returns (values st xs): 0=unsat, 1=sat, 2=limit-nodes, 3=limit-props, 5=internal, 7=ineligible (fallback).
+  (def qc-solve ((m c/CpModel) (n i64) (k i64) (nodes i64) (props i64)) -> (values i64 i64-vec)
+    (if (or (fx< n 20) (fx> n 120) (not (fx= k (fx* n (fx- n 1))))
+            (not (fx= (c/cp-gen-count m) 0)) (not (fx= (c/cp-any-bin-count m) 0)) (fx<= (c/cp-min-span m) 2))
+      (values 7 (i64-vec-make 0 0))
+      (match (c/cp-vars-list m)
+        ((c/VarCons lo0 hi0 rest)
+         (if (or (fx>= (fx- hi0 lo0) 120) (fx< lo0 -1048576) (fx> lo0 1048575)
+                 (not (qc-vars-uni? rest lo0 hi0))
+                 (not (qc-check-cons? (c/cp-cons-list m) (fx- n 1) (fx- n 2))))
+           (values 7 (i64-vec-make 0 0))
+           (let* ((span (fx+ (fx- hi0 lo0) 1)) (wc (if (fx<= span 60) 1 2))
+                  (ext (fx+ (fx+ 32 (fx* 6 n)) (fx* wc n)))
+                  (extra (fx+ (fx* n 14) 256)) (tbase (fx+ ext extra))
+                  ((w !i64-vec) (i64-vec-make (fx+ tbase 12288) 0))
+                  ((w !i64-vec) (put (put (put (put w 0 tbase) 1 0) 2 n) 3 ext))
+                  ((w !i64-vec) (qc-init-vars w lo0 hi0 wc n 0))
+                  (doff (fx+ (fx+ ext (fx* 6 n)) 256))
+                  ((w !i64-vec) (put (put (put (put (put (put w 11 1) 12 tbase) 16 doff) 27 nodes) 28 props) 29 hi0))
+                  ((qs !i32-vec) (i32-vec-make (fx+ (fx* 3 k) 4) 0))
+                  (cfg (fxor (fxshl (fx+ lo0 1048576) 32) (fxor (fxshl k 8) n))))
+             (qc-visit-loop w qs cfg 5 0 0 0))))
+        (_ (values 7 (i64-vec-make 0 0))))))
+
+  ;; Zero-TLS-spill 6-param fused bc + CSR fill + lower-triangle uniform check (xyrm = m<<36 | rep<<24 | x<<12 | y).
+  (def- build-uni-lower-6 ((bc !i64-vec) (a !i32-vec) (cs c/CpCons) (xyrm i64) (i i64)) -> (values i64-vec i32-vec i64)
     (match cs
       ((c/ConBin code rest)
-       (let ((ab (fxand code 16777215)))
+       (let ((x (fxand (fxshr xyrm 12) 4095)) (y (fxand xyrm 4095)) (ab (fxand code 16777215)))
          (if (not (or (fx= ab (fxor (fxshl y 12) x)) (fx= ab (fxor (fxshl x 12) y))))
            (values bc a 0)
            (let* ((cx (fxand code 4095)) (cy (fxand (fxshr code 12) 4095))
@@ -706,9 +1674,17 @@
                   (px (fx- (at a cx) 1))
                   ((a !i32-vec) (put (put a cx px) px (fxor (fxshl cy 16) i)))
                   ((bc !i64-vec) (put bc i code))
-                  (nrep (fx+ rep 1)))
+                  (m (fxshr xyrm 36)) (nrep (fx+ (fxand (fxshr xyrm 24) 4095) 1)))
              (cond
-               ((fx< nrep m) (build-uni-lower bc a rest m x y nrep (fx- i 1)))
-               ((fx> y 0) (build-uni-lower bc a rest m x (fx- y 1) 0 (fx- i 1)))
-               (t (build-uni-lower bc a rest m (fx- x 1) (fx- x 2) 0 (fx- i 1))))))))
-      (_ (values bc a (if (fx= i -1) m 0))))))
+               ((fx< nrep m) (build-uni-lower-6 bc a rest (fx+ xyrm 16777216) (fx- i 1)))
+               ((fx> y 0) (build-uni-lower-6 bc a rest (fxor (fxshl m 36) (fxor (fxshl x 12) (fx- y 1))) (fx- i 1)))
+               (t (let ((x1 (fx- x 1)))
+                    (build-uni-lower-6 bc a rest
+                      (fxor (fxshl m 36) (fxor (fxshl x1 12) (if (fx> x1 0) (fx- x1 1) 0))) (fx- i 1)))))))))
+      (_ (values bc a (if (fx= i -1) (fxshr xyrm 36) 0)))))
+
+  ;; Single-pass fused bc + CSR fill + lower-triangle uniform check for pure neq/dist-neq complete binary models.
+  ;; Returns (values bc a ok-um) where ok-um == m iff every pair matched (x=n-1..1, y=x-1..0, m copies each).
+  (def build-uni-lower ((bc !i64-vec) (a !i32-vec) (cs c/CpCons) (m i64)
+                        (x i64) (y i64) (rep i64) (i i64)) -> (values i64-vec i32-vec i64)
+    (build-uni-lower-6 bc a cs (fxor (fxshl m 36) (fxor (fxshl rep 24) (fxor (fxshl x 12) y))) i)))
