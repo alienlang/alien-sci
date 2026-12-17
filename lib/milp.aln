@@ -307,9 +307,16 @@
   ;; Leftist best-bound heap. Null bounds sort first because the branch still has an unresolved ray.
   (data Frontier (Vacant) (Queued (rank i64) (cells i64) (job Work) (left Frontier) (right Frontier)))
 
-  ;; Constants and coordinate metadata shared by every node of the search (caches cost scaling and identity-transform flag).
-  (struct Search (model MilpModel) (limits MilpLimits) (c f64-vec) (dc f64) (neg-c f64-vec) (flags u8-vec)
-    (offset f64-vec) (sign f64-vec) (mirror i32-vec) (id-tr bool) (shift f64)
+  ;; Verifies every entry of c is an exact binary64 integer <= 2^24 (internal to begin-search on validated model cost).
+  (def- c-all-int24? ((c &f64-vec) (j i64) (w i64)) -> bool
+    (or (fx>= j w)
+      (let ((ax (abs-f (f64-vec-ref c j))))
+        (and (f64< ax 16777216.5) (f64= (f64- (f64+ ax 4503599627370496.0) 4503599627370496.0) ax)
+             (c-all-int24? c (fx+ j 1) w)))))
+
+  ;; Constants and coordinate metadata shared by every node of the search (caches cost scaling, int24 flag, and flat box).
+  (struct Search (model MilpModel) (limits MilpLimits) (c f64-vec) (dc f64) (c-int24 bool) (neg-c f64-vec) (flags u8-vec)
+    (offset f64-vec) (sign f64-vec) (mirror i32-vec) (lo-f64 f64-vec) (hi-f64 f64-vec) (id-tr bool) (shift f64)
     (max-nodes i64) (max-pivots i64) (max-cuts i64) (max-cells i64))
 
   ;; Includes closed subtrees when calculating the final global dual bound.
@@ -379,35 +386,63 @@
            (res/Ok (Optimal v (incumbent-point b) d (progress-nodes p) (progress-cuts p)))
            (res/Err "milp: final gap exceeds tolerance"))))))
 
-  ;; All heuristic points check objective improvement first, then certify feasibility against the already-validated source model.
+  ;; Inline nearest-integer rounding matching cut/snap for already-validated finite in-grid x (single hardware roundsd!).
+  (def- snap-fast ((x &f64-vec) (f &u8-vec) (j i64) (out !f64-vec)) -> f64-vec
+    (if (fx>= j (len x)) out
+      (let* ((v (f64-vec-ref x j))
+             (q (if (fx= (u8-vec-ref f j) 0) v
+                  (let ((lo (f64-floor v))) (if (f64< (f64- v lo) 0.5) lo (f64+ lo 1.0))))))
+        (snap-fast x f (fx+ j 1) (f64-vec-set out j q)))))
+
+  ;; Local 5-arg zero-TLS unboxed exact dot(c, x) for integer incumbents with pre-validated exact-int24 c (zero cross-module boxing!).
+  (def- inc-dot-int ((c &f64-vec) (x &f64-vec) (j i64) (acc f64) (sabs f64)) -> f64
+    (if (fx>= j (len c)) (if (f64< sabs 4503599627370496.0) acc (f64/ 0.0 0.0))
+      (let ((xj (f64-vec-ref x j)))
+        (if (f64= xj 0.0) (inc-dot-int c x (fx+ j 1) acc sabs)
+          (let ((ax (abs-f xj)))
+            (if (and (f64< ax 16777216.5) (f64= (f64- (f64+ ax 4503599627370496.0) 4503599627370496.0) ax))
+              (let* ((pr (f64* (f64-vec-ref c j) xj)) (ns (f64+ sabs (abs-f pr))))
+                (if (f64< ns 4503599627370496.0) (inc-dot-int c x (fx+ j 1) (f64+ acc pr) ns) (f64/ 0.0 0.0)))
+              (f64/ 0.0 0.0)))))))
+
+  ;; All heuristic points check objective improvement first via local unboxed exact binary64 dot, then certify feasibility with flat box.
   (def- accept-point ((s Search) (v f64-vec) (p Progress)) -> Progress
-    (let* ((m (search-model s))
-           (obj (ex/dot-upper (at m 3) v)))
+    (let* ((m (search-model s)) (mc (at m 3))
+           (obj0 (if (search-c-int24 s) (inc-dot-int mc v 0 0.0 0.0) (f64/ 0.0 0.0)))
+           (obj (if (finite-f? obj0) obj0 (sx/fast-dot-upper mc v))))
       (if (and (finite-f? obj)
                (match (progress-best p) ((res/None) t) ((res/Some best) (f64< obj (incumbent-objective best)))))
-        (if (sx/primal-feasible-checked? m v t)
+        (if (sx/primal-feasible-flat? m (search-lo-f64 s) (search-hi-f64 s) v t)
           (make-progress (res/Some (make-incumbent obj v)) (progress-closed p) (progress-nodes p)
             (progress-cuts p) (progress-ticket p))
           (accept-point-clamped m v p))
         p)))
 
-  ;; Tries simple rounding everywhere (zero-copy when already integral!) and one fix-and-optimize dive at the root.
+  ;; Tries simple rounding everywhere (zero-copy when integral, inline hardware-floor snap when fractional) + root dive.
   (def- try-incumbent ((s Search) (x f64-vec) (integral bool) (p Progress)) -> Progress
     (let ((rounded (if integral
                      (accept-point s x p)
-                     (match (cut/round-point x (at (search-model s) 7))
-                       ((res/Err _) p) ((res/Ok v) (accept-point s v p))))))
+                     (accept-point s (snap-fast x (at (search-model s) 7) 0 (f64-vec-make (len x) 0.0)) p))))
       (if (and (fx= (progress-nodes p) 1) (fx> (search-max-cuts s) 0) (res/none-p (progress-best rounded)))
         (match (cut/milp-dive (search-model s) x (search-limits s))
           ((res/Err _) rounded)
           ((res/Ok d) (match d ((res/None) rounded) ((res/Some v) (accept-point s v rounded)))))
         rounded)))
 
-  ;; Branch on the largest distance to an integer, with deterministic lowest-index ties.
+  ;; Fused single-latch #505-BCE branch-grid range check + largest integer-distance branch selector (-2 out-of-grid, -1 integral).
+  (def- fractional-checked ((x &f64-vec) (f &u8-vec) (j i64) (best i64) (score f64)) -> i64
+    (if (fx>= j (len x)) best
+      (let* ((v (f64-vec-ref x j)) (is-i (not (fx= (u8-vec-ref f j) 0))))
+        (if (and is-i (f64> (abs-f v) 4503599627370496.0)) -2
+          (let* ((d (if is-i (min-f (f64- v (f64-floor v)) (f64- (f64-ceil v) v)) 0.0))
+                 (win (f64> d score)))
+            (fractional-checked x f (fx+ j 1) (if win j best) (if win d score)))))))
+
+  ;; Branch on the largest distance to an integer, with deterministic lowest-index ties (hardware roundsd floor/ceil!).
   (def- fractional ((x f64-vec) (f u8-vec) (j i64) (best i64) (score f64)) -> i64
-    (if (fx= j (len x)) best
-      (let* ((v (f64-vec-ref x j)) (d (if (fx= (at f j) 0) 0.0
-                 (min-f (f64- v (sx/floor-int v)) (f64- (sx/ceil-int v) v)))))
+    (if (fx>= j (len x)) best
+      (let* ((v (f64-vec-ref x j))
+             (d (if (fx= (at f j) 0) 0.0 (min-f (f64- v (f64-floor v)) (f64- (f64-ceil v) v)))))
         (fractional x f (fx+ j 1) (if (f64> d score) j best) (max-f score d)))))
 
   ;; Guard the branch grid before converting any integer coordinate or rounding it.
@@ -433,7 +468,7 @@
   (def- split-node ((s Search) (q Frontier) (p Progress) (a f64-vec) (b f64-vec) (caps f64-vec) (hint (? tab/Hint))
                     (x f64-vec) (j i64) (bound (? f64))) -> BbStep
     (let* ((w (len (search-c s))) (h (len b)) (size (fx* (fx+ h 3) (fx+ w 2)))
-           (charge (fx+ (fx+ size (len a)) (fx+ (len b) w))) (v (f64-vec-ref x j)) (f (sx/floor-int v)) (c (sx/ceil-int v))
+           (charge (fx+ (fx+ size (len a)) (fx+ (len b) w))) (v (f64-vec-ref x j)) (f (f64-floor v)) (c (f64+ (f64-ceil v) 0.0))
            (ticket (progress-ticket p)) (down (not (f64> (f64- v f) 0.5))))
       (if (or (> size (search-max-cells s)) (> size 16000000)
               (> (+ (frontier-cells q) (* 2 charge)) (search-max-cells s)))
@@ -549,9 +584,9 @@
 
   ;; Process one LP optimum: update the incumbent, fathom by its gap, or enqueue both disjuncts.
   (def- handle-optimal ((s Search) (q Frontier) (p Progress) (a f64-vec) (b f64-vec) (caps f64-vec) (x f64-vec)
-                       (d f64) (hint (? tab/Hint)) (inherited (? f64))) -> BbStep
-    (let* ((f (at (search-model s) 7)) (d0 (if (f64= (search-shift s) 0.0) d (ex/add-lower d (search-shift s))))
-           (lb (if (null inherited) d0 (max-f inherited d0))) (j (fractional x f 0 -1 0.0))
+                       (d f64) (hint (? tab/Hint)) (inherited (? f64)) (j i64)) -> BbStep
+    (let* ((d0 (if (f64= (search-shift s) 0.0) d (ex/add-lower d (search-shift s))))
+           (lb (if (null inherited) d0 (max-f inherited d0)))
            (best (try-incumbent s x (fx< j 0) p)))
       (cond
         ((not (finite-f? lb)) (BbDone (res/Err "milp: original bound overflow")))
@@ -572,8 +607,10 @@
          (match (sx/to-original-checked z (search-offset s) (search-sign s) (search-mirror s) nil (search-id-tr s))
            ((res/Err e) (BbDone (res/Err e)))
            ((res/Ok x)
-            (if (point-range? x (at (search-model s) 7) 0) (handle-optimal s q p a b caps x d hint inherited)
-              (BbDone (res/Err "milp: integer point exceeds the branch grid"))))))
+            (let ((j (fractional-checked x (at (search-model s) 7) 0 -1 0.0)))
+              (if (fx= j -2)
+                (BbDone (res/Err "milp: integer point exceeds the branch grid"))
+                (handle-optimal s q p a b caps x d hint inherited j))))))
         ((sx/LpUnbounded z ray)
          (match (sx/to-original-checked z (search-offset s) (search-sign s) (search-mirror s) nil (search-id-tr s))
            ((res/Err e) (BbDone (res/Err e)))
@@ -632,10 +669,12 @@
               (shift (if id-tr 0.0 (ex/dot-lower (at m 3) o))))
          (if (not (finite-f? shift)) (res/Err "milp: objective offset overflow")
            (bind ((dc f64) (neg-c f64-vec)) (sx/prepare-cost c)
-             (let* ((s (make-search m limits c dc neg-c flags o signs mirror id-tr shift (fx+ (at caps 1) 0)
-                         (fx+ (at caps 2) 0) (fx+ (at caps 3) 0) (fx+ (at caps 0) 0)))
-                    (j (make-work a b lazy-caps nil (f64-vec-make 0 0.0) 0.0 0 nil (len a))))
-               (run-search s (queue-work j (Vacant) (Vacant)) (make-progress (res/None) nil 0 0 1)))))))))
+             (bind ((lo-f64 f64-vec) (hi-f64 f64-vec)) (sx/pack-box-bounds m)
+               (let* ((mc (at m 3))
+                      (s (make-search m limits c dc (c-all-int24? mc 0 (len mc)) neg-c flags o signs mirror lo-f64 hi-f64 id-tr shift (fx+ (at caps 1) 0)
+                           (fx+ (at caps 2) 0) (fx+ (at caps 3) 0) (fx+ (at caps 0) 0)))
+                      (j (make-work a b lazy-caps nil (f64-vec-make 0 0.0) 0.0 0 nil (len a))))
+                 (run-search s (queue-work j (Vacant) (Vacant)) (make-progress (res/None) nil 0 0 1))))))))))
 
   ;; Only called after the generic model or limits handle has passed its runtime validation.
   (def- (checked-cast a b) ((v a)) -> b (let ((k 1)) (vec-ref (vec 0 v) k)))
