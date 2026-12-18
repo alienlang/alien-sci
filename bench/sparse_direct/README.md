@@ -17,38 +17,38 @@ Head-to-head single-core pinned (`taskset -c`) comparison of pure Alien (`sparse
 
 ## Results (7 Rotated Pinned Rounds After Warmup, from [`results.json`](results.json))
 
-Recorded on an x86-64 EPYC host pinned to CPU 132 (`OPENBLAS_NUM_THREADS=1`, `OMP_NUM_THREADS=1`, `GOMAXPROCS=1`; `c_sanitizer_pass: true` ASan+UBSan+LSan clean across all 3 workloads in `results.json`; run invoked GCC 15.2.1 `-O3 -march=native` and Clang 21.1.0 for sanitizers, though this suite schema omits `tool_versions`). Median **in-process compute time (ms)** (excluding process startup and `import numpy, scipy`):
+Recorded on an x86-64 EPYC host pinned to CPU 130 (`OPENBLAS_NUM_THREADS=1`, `OMP_NUM_THREADS=1`, `GOMAXPROCS=1`; `c_sanitizer_pass: true` ASan+UBSan+LSan clean across all 3 workloads in `results.json`; note that this suite's JSON schema omits `tool_versions` and per-sample arrays, recording medians only; the run invoked GCC 15.2.1 `-O3 -march=native` and Clang 21.1.0 for sanitizers). Median **in-process compute time (ms)** (excluding process startup and `import numpy, scipy`):
 
-- **`chol64` (Active WIP vs C; beats Rust, Go, Python/SciPy, Node V8):**
-  - **Alien -O2 (ms):** 6.13 (**1.05x** Rust `6.42 ms`, **1.40x** Go, **3.55x** Python/SciPy, **16.68x** Node V8; trails C `5.40 ms`, `1.14x`)
-  - **C -O3 (ms):** 5.40
-  - **Rust -O3 (ms):** 6.42
-  - **Go (ms):** 8.57
-  - **Node V8 (ms):** 102.19
-  - **Python/SciPy (ms):** 21.73
+- **`chol64` (Active WIP vs C/Rust; beats Go, Python/SciPy, Node V8):**
+  - **Alien -O2 (ms):** 6.53 (**1.31x** Go, **3.45x** Python/SciPy, **15.67x** Node V8; trails C `5.44 ms`, `1.20x`, and Rust `6.39 ms`, `1.02x`)
+  - **C -O3 (ms):** 5.44
+  - **Rust -O3 (ms):** 6.39
+  - **Go (ms):** 8.58
+  - **Node V8 (ms):** 102.42
+  - **Python/SciPy (ms):** 22.54
   - **Quantized Checksum:** `738756502`
 - **`eig10k` (#1 overall):**
-  - **Alien -O2 (ms):** 148.34 (**1.11x** C, **1.38x** Rust, **1.95x** Python/SciPy, **2.84x** Go, **6.20x** Node V8)
-  - **C -O3 (ms):** 164.28
-  - **Rust -O3 (ms):** 204.94
-  - **Go (ms):** 420.79
-  - **Node V8 (ms):** 919.30
-  - **Python/SciPy (ms):** 289.28
+  - **Alien -O2 (ms):** 148.96 (**1.10x** C, **1.38x** Rust, **1.83x** Python/SciPy, **2.86x** Go, **6.01x** Node V8)
+  - **C -O3 (ms):** 164.12
+  - **Rust -O3 (ms):** 206.08
+  - **Go (ms):** 426.09
+  - **Node V8 (ms):** 895.65
+  - **Python/SciPy (ms):** 272.39
   - **Quantized Checksum:** `423189333`
 - **`svds2k` (#1 overall):**
-  - **Alien -O2 (ms):** 15.28 (**1.13x** C, **1.42x** Rust, **2.71x** Go, **3.65x** Python/SciPy, **12.50x** Node V8)
-  - **C -O3 (ms):** 17.32
-  - **Rust -O3 (ms):** 21.69
-  - **Go (ms):** 41.46
-  - **Node V8 (ms):** 190.99
-  - **Python/SciPy (ms):** 55.74
+  - **Alien -O2 (ms):** 17.07 (**1.06x** C, **1.35x** Rust, **2.48x** Go, **3.24x** Python/SciPy, **11.40x** Node V8)
+  - **C -O3 (ms):** 18.11
+  - **Rust -O3 (ms):** 23.06
+  - **Go (ms):** 42.30
+  - **Node V8 (ms):** 194.68
+  - **Python/SciPy (ms):** 55.39
   - **Quantized Checksum:** `773046999`
 
 Notes:
 - All 6 arms matched the exact quantized checksum on every workload and every round (`738756502`, `423189333`, `773046999`), and C ASan+UBSan+LSan passed on all 3 workloads.
 - Reorthogonalization algorithm note: Alien's `sparse_eigen` uses Classical Gram-Schmidt with Daniel-Gragg-Kaufman-Stewart selective second pass (CGS2, with 4-way fused 256-bit AVX2 `axpy4-loop` and 4x4 cache-blocked thick-restart Ritz updates) and Gram/Householder+QL SVD pre-rotation before one-sided Jacobi, while the C/Rust/Go/Node baselines use Modified Gram-Schmidt with DGKS (MGS-DGKS) and plain one-sided Jacobi; both enforce full `O(eps)` orthogonality and converge to identical eigenvalues and singular values.
-- Pure Alien (`--caps none --strict-types` libraries) ranks `#1` overall on `eig10k` and `svds2k`, beats Rust across all 3 workloads (`1.05x-1.42x`), and outperforms Python/SciPy (SuperLU + Fortran ARPACK) by `1.95x-3.65x` and Node V8 by `6.20x-16.68x`.
-- Open Compiler Optimization Opportunities (Active WIP): on `chol64` (`1.14x` of C), the remaining gap stems from per-lane indirect index bounds checks in AMD graph elimination and up-looking sparse Cholesky scatter/gather loops where index ranges are invariant from validated matrix metadata.
+- Pure Alien (`--caps none --strict-types` libraries) ranks `#1` overall on `eig10k` and `svds2k`, outperforms Python/SciPy (SuperLU + Fortran ARPACK) by `1.83x-3.45x` and Node V8 by `6.01x-15.67x`.
+- Open Compiler Optimization Opportunities (Active WIP): on `chol64` (`1.20x` of C), the remaining gap stems from per-lane indirect index bounds checks in AMD graph elimination and up-looking sparse Cholesky scatter/gather loops where index ranges are invariant from validated matrix metadata.
 
 ## Reproduction
 

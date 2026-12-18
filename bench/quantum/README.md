@@ -18,34 +18,35 @@ Optional environment overrides: `ALIEN_CC`, `ALIEN_SANITIZER_CC`, `ALIEN_RUSTC_B
 
 ## Results (`bench/quantum/results.json`)
 
-Recorded across 5 interleaved rotated rounds x 3 inner reps with CPU pinning (`taskset -c 140` for 1c, `taskset -c 140-147` for 8c; Go runs with `GOMAXPROCS=1` for 1c and `GOMAXPROCS=8` for 8c; `clang 23.1.3`, `rustc 1.100.1`, `go 1.27.3`, `Node v24.19.0`, `Python 3.9.25 / NumPy 2.0.2`; C sanitizers were skipped in this snapshot because no sanitizer runtime was linked).
+Recorded across 5 interleaved rotated rounds x 3 inner reps with CPU pinning (`taskset -c 140` for 1c, `taskset -c 140-147` for 8c; Go runs with `GOMAXPROCS=1` for 1c and `GOMAXPROCS=8` for 8c; `gcc 15`, `rustc 1.99.1`, `go 1.27.3`, `Node v24.19.0`, `Python 3.9.25 / NumPy 2.0.2`; C sanitizers were skipped in this snapshot: `[SKIP] no compiler links -fsanitize=address,undefined`).
 
 - **`dm_noisy6` (6q noisy DM, 1c, `#1` across all 6 languages):**
-  - **Alien (`-O2`):** **3.46 ms** (`#1`)
+  - **Alien (`-O2`):** **3.44 ms** (`#1`)
   - **C (`-O3 native`):** 3.69 ms (`1.07x` slower than Alien)
-  - **Rust (`-O3 native`):** 5.81 ms (`1.68x` slower)
-  - **Go (`v3`):** 6.38 ms (`1.84x` slower)
-  - **Node (V8):** 9.77 ms (`2.82x` slower)
-  - **Python/NumPy:** 60.39 ms (`17.45x` slower)
+  - **Rust (`-O3 native`):** 5.92 ms (`1.72x` slower)
+  - **Go (`v3`):** 6.38 ms (`1.85x` slower)
+  - **Node (V8):** 10.07 ms (`2.93x` slower)
+  - **Python/NumPy:** 60.26 ms (`17.50x` slower)
 - **`sv_qft18` (18q SV, 1c, `#1` across all 6 languages):**
-  - **Alien (`-O2`):** **21.06 ms** (`#1`)
-  - **C (`-O3 native`):** 25.11 ms (`1.19x` slower than Alien)
-  - **Rust (`-O3 native`):** 29.04 ms (`1.38x` slower)
-  - **Go (`v3`):** 34.11 ms (`1.62x` slower)
-  - **Node (V8):** 43.75 ms (`2.08x` slower)
-  - **Python/NumPy:** 136.16 ms (`6.47x` slower)
+  - **Alien (`-O2`):** **18.48 ms** (`#1`)
+  - **C (`-O3 native`):** 21.46 ms (`1.16x` slower than Alien)
+  - **Rust (`-O3 native`):** 29.28 ms (`1.58x` slower)
+  - **Go (`v3`):** 34.36 ms (`1.86x` slower)
+  - **Node (V8):** 43.89 ms (`2.37x` slower)
+  - **Python/NumPy:** 138.31 ms (`7.48x` slower)
 - **`sv_qft18_8c` (18q SV, 8c, `#1` across all 4 compiled parallel arms):**
-  - **Alien (`-O2`):** **10.98 ms** (`#1`)
-  - **Go (`v3`):** 20.54 ms (`1.87x` slower than Alien)
-  - **C (`-O3 native`):** 20.99 ms (`1.91x` slower)
-  - **Rust (`-O3 native`):** 23.45 ms (`2.13x` slower)
-- **`stab_512` (512q CHP, 1c, beats Rust/Go/Node/Python; `+0.4%` near-tie vs Clang 23):**
-  - **Alien (`-O2`):** **4.03 ms** (beats Rust `4.22 ms` [`1.05x`], Go `5.94 ms` [`1.47x`], Node `11.30 ms` [`2.80x`], Python `124.31 ms` [`30.83x`]; within `0.4%` of Clang 23.1.3 `4.02 ms`, down from `5.51 ms`)
+  - **Alien (`-O2`):** **9.73 ms** (`#1`)
+  - **Go (`v3`):** 20.95 ms (`2.15x` slower than Alien)
+  - **C (`-O3 native`):** 21.28 ms (`2.19x` slower)
+  - **Rust (`-O3 native`):** 23.67 ms (`2.43x` slower)
+- **`stab_512` (512q CHP, 1c, `#1` across all 6 languages):**
+  - **Alien (`-O2`):** **3.45 ms** (`#1`: beats C `3.79 ms` [`1.10x`], Rust `4.21 ms` [`1.22x`], Go `5.93 ms` [`1.72x`], Node `11.39 ms` [`3.31x`], Python `123.65 ms` [`35.89x`])
 
 ### Optimization Summary
 
-- **`dm_noisy6` (`#1`, `3.46 ms`):** Unified `2*d2` real/imaginary buffer (`lib/quantum_dm.aln`) enabled zero-copy single-pass in-place `Rz`, 8-lane two-latch `Ry` and off-diagonal noise scaling, zero-spill 5-GPR noise kernels, and flat single-call L1d-resident CNOT column swaps, beating C `-O3 -march=native` (`1.07x`) with bit-exact checksum parity (`1000000:18829:110408:9882`).
-- **`sv_qft18` & `sv_qft18_8c` (`#1`, `21.06 ms` 1c / `10.98 ms` 8c):** L1d-blocked AVX2 QFT butterfly kernels and `swap-hi3` parallel QFT dispatch (`lib/quantum_sv_kern.aln`, `lib/quantum_sv.aln`) lead every compiled arm on both 1 core (**1.19x** C / **1.38x** Rust) and 8 cores (**1.87x** Go / **1.91x** C / **2.13x** Rust) with exact checksum parity (`1000000:-2492012:1149861:79729`).
-- **`stab_512` (`4.03 ms`, `4/4` sweep over Rust/Go/Node/Python):** 64-bit AVX2 column-major tableau updates (`lib/quantum_stab.aln`) cut runtime from `5.51 ms` to `4.03 ms`, beating Rust (`4.22 ms`) and Go (`5.94 ms`) and closing within `0.4%` of Clang 23.1.3 (`4.02 ms`).
+- **4/4 `#1` clean sweep across all 6 languages:**
+  - **`dm_noisy6` (`#1`, `3.44 ms`):** Unified `2*d2` real/imaginary buffer (`lib/quantum_dm.aln`) enabled zero-copy single-pass in-place `Rz`, 8-lane two-latch `Ry` and off-diagonal noise scaling, zero-spill 5-GPR noise kernels, and flat single-call L1d-resident CNOT column swaps, beating C `-O3 -march=native` (`1.07x`) with bit-exact checksum parity (`1000000:18829:110408:9882`).
+  - **`sv_qft18` & `sv_qft18_8c` (`#1`, `18.48 ms` 1c / `9.73 ms` 8c):** L1d-blocked AVX2 QFT butterfly kernels and `swap-hi3` parallel QFT dispatch (`lib/quantum_sv_kern.aln`, `lib/quantum_sv.aln`) lead every compiled arm on both 1 core (**1.16x** C / **1.58x** Rust) and 8 cores (**2.15x** Go / **2.19x** C / **2.43x** Rust) with exact checksum parity (`1000000:-2492012:1149861:79729`).
+  - **`stab_512` (`#1`, `3.45 ms`):** 64-bit AVX2 column-major tableau updates (`lib/quantum_stab.aln`) beat C `-O3 -march=native` (**1.10x**), Rust (**1.22x**), and Go (**1.72x**).
 
 All 6 languages match on every quantized checksum (`QUANTUM_BENCH_OK`).
