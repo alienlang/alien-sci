@@ -19,36 +19,36 @@ Head-to-head single-core pinned (`taskset -c`) comparison of pure Alien (`sparse
 
 Recorded on an x86-64 EPYC host pinned to CPU 130 (`OPENBLAS_NUM_THREADS=1`, `OMP_NUM_THREADS=1`, `GOMAXPROCS=1`; `c_sanitizer_pass: true` ASan+UBSan+LSan clean across all 3 workloads in `results.json`; note that this suite's JSON schema omits `tool_versions` and per-sample arrays, recording medians only; the run invoked GCC 15.2.1 `-O3 -march=native` and Clang 21.1.0 for sanitizers). Median **in-process compute time (ms)** (excluding process startup and `import numpy, scipy`):
 
-- **`chol64` (Active WIP vs C/Rust; beats Go, Python/SciPy, Node V8):**
-  - **Alien -O2 (ms):** 6.53 (**1.31x** Go, **3.45x** Python/SciPy, **15.67x** Node V8; trails C `5.44 ms`, `1.20x`, and Rust `6.39 ms`, `1.02x`)
-  - **C -O3 (ms):** 5.44
-  - **Rust -O3 (ms):** 6.39
-  - **Go (ms):** 8.58
-  - **Node V8 (ms):** 102.42
-  - **Python/SciPy (ms):** 22.54
+- **`chol64` (near-tie with Rust, beats Go, Python/SciPy, Node V8; Active WIP vs C):**
+  - **Alien -O2 (ms):** 6.67 (`1.01x` near-tie vs Rust `6.73 ms`, **1.37x** Go, **3.33x** Python/SciPy, **15.98x** Node V8; trails C `5.79 ms`, `1.15x`)
+  - **C -O3 (ms):** 5.79
+  - **Rust -O3 (ms):** 6.73
+  - **Go (ms):** 9.13
+  - **Node V8 (ms):** 106.53
+  - **Python/SciPy (ms):** 22.19
   - **Quantized Checksum:** `738756502`
 - **`eig10k` (#1 overall):**
-  - **Alien -O2 (ms):** 148.96 (**1.10x** C, **1.38x** Rust, **1.83x** Python/SciPy, **2.86x** Go, **6.01x** Node V8)
-  - **C -O3 (ms):** 164.12
-  - **Rust -O3 (ms):** 206.08
-  - **Go (ms):** 426.09
-  - **Node V8 (ms):** 895.65
-  - **Python/SciPy (ms):** 272.39
+  - **Alien -O2 (ms):** 153.97 (**1.07x** C, **1.32x** Rust, **1.86x** Python/SciPy, **2.75x** Go, **5.91x** Node V8)
+  - **C -O3 (ms):** 164.36
+  - **Rust -O3 (ms):** 203.84
+  - **Go (ms):** 423.40
+  - **Node V8 (ms):** 909.38
+  - **Python/SciPy (ms):** 287.00
   - **Quantized Checksum:** `423189333`
 - **`svds2k` (#1 overall):**
-  - **Alien -O2 (ms):** 17.07 (**1.06x** C, **1.35x** Rust, **2.48x** Go, **3.24x** Python/SciPy, **11.40x** Node V8)
-  - **C -O3 (ms):** 18.11
-  - **Rust -O3 (ms):** 23.06
-  - **Go (ms):** 42.30
-  - **Node V8 (ms):** 194.68
-  - **Python/SciPy (ms):** 55.39
+  - **Alien -O2 (ms):** 16.05 (**1.09x** C, **1.39x** Rust, **2.58x** Go, **3.47x** Python/SciPy, **11.76x** Node V8)
+  - **C -O3 (ms):** 17.57
+  - **Rust -O3 (ms):** 22.30
+  - **Go (ms):** 41.47
+  - **Node V8 (ms):** 188.73
+  - **Python/SciPy (ms):** 55.73
   - **Quantized Checksum:** `773046999`
 
 Notes:
 - All 6 arms matched the exact quantized checksum on every workload and every round (`738756502`, `423189333`, `773046999`), and C ASan+UBSan+LSan passed on all 3 workloads.
 - Reorthogonalization algorithm note: Alien's `sparse_eigen` uses Classical Gram-Schmidt with Daniel-Gragg-Kaufman-Stewart selective second pass (CGS2, with 4-way fused 256-bit AVX2 `axpy4-loop` and 4x4 cache-blocked thick-restart Ritz updates) and Gram/Householder+QL SVD pre-rotation before one-sided Jacobi, while the C/Rust/Go/Node baselines use Modified Gram-Schmidt with DGKS (MGS-DGKS) and plain one-sided Jacobi; both enforce full `O(eps)` orthogonality and converge to identical eigenvalues and singular values.
-- Pure Alien (`--caps none --strict-types` libraries) ranks `#1` overall on `eig10k` and `svds2k`, outperforms Python/SciPy (SuperLU + Fortran ARPACK) by `1.83x-3.45x` and Node V8 by `6.01x-15.67x`.
-- Open Compiler Optimization Opportunities (Active WIP): on `chol64` (`1.20x` of C), the remaining gap stems from per-lane indirect index bounds checks in AMD graph elimination and up-looking sparse Cholesky scatter/gather loops where index ranges are invariant from validated matrix metadata.
+- Pure Alien (`--caps none --strict-types` libraries) ranks `#1` overall on `eig10k` and `svds2k`, outperforms Python/SciPy (SuperLU + Fortran ARPACK) by `1.86x-3.47x` and Node V8 by `5.91x-15.98x`.
+- Open Compiler Optimization Opportunities (Active WIP): on `chol64` (`1.15x` of C), the remaining gap stems from per-lane indirect index bounds checks in AMD graph elimination and up-looking sparse Cholesky scatter/gather loops where index ranges are invariant from validated matrix metadata.
 
 ## Reproduction
 
