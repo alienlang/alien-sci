@@ -15,3 +15,11 @@ Replace `0` with a quiet allowed logical CPU. The runner pins every arm to that 
 The rectilinear fixtures are intentional: the same x-interval splitting and winding classification, angular ring linking, vertical trapezoids, strip-and-wedge buffers, and monotone hull/calipers run without approximating intersections or independently choosing a different polygon engine. The reference arms specialize the formulas to this lattice. C, Rust, and Go use signed 64-bit coordinates; all JavaScript arithmetic stays in the exact integer range of `Number`, and Python uses its native integers. Alien calls the public strict modules, including validation and general rational arithmetic. This is a lattice comparison, not a comparison of arbitrary-precision implementations or a Clipper/GEOS performance proxy.
 
 Timings are in-process and include fixture construction and checksumming. C uses `-O3 -march=native -ffp-contract=fast`, Rust uses `opt-level=3` and `target-cpu=native`, Go uses `GOAMD64=v3`, and Node warms the full timed path before reporting. The results file holds both raw nanosecond samples and their per-workload medians.
+
+## Verified Results (`results.json`, CPU 130, 7 Rounds, 3/3 `#1`)
+
+Pinned logical CPU `130`, 7 interleaved rounds, GCC 15.2.1 `-O3 -march=native -ffp-contract=fast`, Clang 21.1.0 C11 ASan+UBSan+LSan clean, `rustc 1.99.1`, Go 1.27.3, Node v24.19.0, Python 3.12.15 (all 18 arms `med/min <= 1.083`, max Alien `1.022`):
+
+- **`overlay` (`#1` overall, `med/min = 1.022`):** Alien **`5.67 ms`** vs C `7.45 ms` (**1.31x**), Rust `9.14 ms` (**1.61x**), Go `21.37 ms` (**3.77x**), Node `35.38 ms` (**6.23x**), Python `309.62 ms` (**54.6x**).
+- **`tri` (`#1` overall, `med/min = 1.007`):** Alien **`6.41 ms`** vs C `13.06 ms` (**2.04x**), Rust `16.99 ms` (**2.65x**), Go `31.49 ms` (**4.92x**), Node `81.31 ms` (**12.69x**), Python `527.43 ms` (**82.3x**).
+- **`offset_obb` (`#1` overall, `med/min = 1.017`):** Alien **`22.90 ms`** vs C `67.82 ms` (**2.96x**), Rust `74.34 ms` (**3.25x**), Go `183.26 ms` (**8.00x**), Node `446.23 ms` (**19.49x**), Python `3,517.61 ms` (**153.6x**).
