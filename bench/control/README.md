@@ -18,32 +18,32 @@ Every arm runs the same numerical algorithm and folds quantized outputs into a f
 
 C (`-O3 -march=native -ffp-contract=off`, verified under ASan+UBSan+LSan), Rust (`-C opt-level=3 -C target-cpu=native`), Go, and Node V8 independently implement SDA, pre-stabilized adaptive-`rho` ADMM MPC, [6/6] Pade `c2d`, and complex LU MIMO Bode sweeps. Python/NumPy uses LAPACK/BLAS via `numpy.linalg` with the same SDA and adaptive-`rho` ADMM loops. Alien runs its full certified pure library (`control_num`, `control_ss`, `control_lqr`, `control_mpc`), including PSD/SPD validation, Riccati residual and Schur-stability proofs, Bode dB/phase conversion, and frequency-response residual verification. No external compiler or NumPy code is used by the Alien library itself.
 
-Verified 11-round pinned medians on an x86-64 Linux host (`results.json`, pinned CPU 102, process wall time including ELF startup, GCC 15.2.1, `rustc 1.99.1`, Go 1.27.3, Node v24.19.0, Python 3.9.25 / NumPy 2.0.2, verified under Clang 21.1.0 C ASan+UBSan+LSan; Alien `med/min = 1.053` on `dare`, `1.119` on `mpc`, `1.110` on `bode`):
+Verified 9-round pinned medians on an x86-64 Linux host (`results.json`, pinned CPU 150, process wall time including ELF startup, GCC 15.2.1, `rustc 1.99.1`, Go 1.27.3, Node v24.19.0, Python 3.12.15 / NumPy 2.5.5, verified under Clang 21.1.0 C ASan+UBSan+LSan; Alien `med/min = 1.071` on `dare`, `1.127` on `mpc`, `1.042` on `bode`; rival noise on C `dare` `1.194` and Node `mpc` `1.404`, disclosed):
 
-- **`dare` (noise-margin near-tie vs C; beats Rust, Go, Node, Python):**
-  - **Alien -O2 (ms):** **6.26** (min `5.950 ms`; median `1.033x` vs C `6.47 ms`, while C's fastest sample `5.558 ms` beats Alien's `5.950 ms`; beats Rust **1.41x** and Go **1.92x** while executing full PSD/SPD, Riccati residual, and Gelfand Schur-stability certifications)
-  - **C -O3 (ms):** 6.47 (min `5.558 ms`)
-  - **Rust -O3 (ms):** 8.80
-  - **Go (ms):** 12.04
-  - **Node V8 (ms):** 75.94
-  - **Python/NumPy (ms):** 119.02
+- **`dare` (leads median by `1.07x` vs C; overlapping min sample; beats Rust, Go, Node, Python):**
+  - **Alien -O2 (ms):** **6.04** (min `5.64 ms`; median `1.074x` vs C `6.49 ms`, while C's fastest sample `5.43 ms` beats Alien's `5.64 ms`; beats Rust **1.41x** and Go **1.95x** while executing full PSD/SPD, Riccati residual, and Gelfand Schur-stability certifications)
+  - **C -O3 (ms):** 6.49 (min `5.43 ms`)
+  - **Rust -O3 (ms):** 8.51
+  - **Go (ms):** 11.79
+  - **Node V8 (ms):** 75.70
+  - **Python/NumPy (ms):** 121.78
   - **Checksum:** `64219031`
 - **`mpc` (noise-margin near-tie vs C; beats Rust, Go, Node, Python):**
-  - **Alien -O2 (ms):** **7.26** (min `6.486 ms`, `med/min = 1.119`; median `1.037x` vs C `7.53 ms` [min `6.977 ms`], within the run's noise band; beats Rust **1.16x** and Go **1.31x**)
-  - **C -O3 (ms):** 7.53
-  - **Rust -O3 (ms):** 8.40
-  - **Go (ms):** 9.53
-  - **Node V8 (ms):** 113.35
-  - **Python/NumPy (ms):** 127.13
+  - **Alien -O2 (ms):** **7.40** (min `6.57 ms`, `med/min = 1.127`; median `1.009x` vs C `7.47 ms` [min `6.92 ms`], within the run's noise band; beats Rust **1.11x** and Go **1.29x**)
+  - **C -O3 (ms):** 7.47
+  - **Rust -O3 (ms):** 8.18
+  - **Go (ms):** 9.57
+  - **Node V8 (ms):** 118.56
+  - **Python/NumPy (ms):** 131.21
   - **Checksum:** `1998891979`
-- **`bode` (within-3% / noise-margin near-tie vs Rust/C; beats Go, Node, Python):**
-  - **Alien -O2 (ms):** **5.92** (min `5.332 ms`, `med/min = 1.110`; median `1.028x` vs Rust `6.08 ms` [min `5.599 ms`] and `1.038x` vs C `6.14 ms` [min `5.803 ms`], within the run's noise band; beats Go **1.11x**, Node `96.20 ms`, and Python/NumPy `99.54 ms`)
-  - **C -O3 (ms):** 6.14
-  - **Rust -O3 (ms):** 6.08
+- **`bode` (leads median by `1.07x` vs Rust / `1.08x` vs C; beats Go, Node, Python):**
+  - **Alien -O2 (ms):** **5.54** (min `5.31 ms`, `med/min = 1.042`; median `1.070x` vs Rust `5.92 ms` [min `5.26 ms`] and `1.078x` vs C `5.97 ms` [min `5.54 ms`]; beats Go **1.19x**, Node `98.50 ms`, and Python/NumPy `102.05 ms`)
+  - **C -O3 (ms):** 5.97
+  - **Rust -O3 (ms):** 5.92
   - **Go (ms):** 6.57
-  - **Node V8 (ms):** 96.20
-  - **Python/NumPy (ms):** 99.54
+  - **Node V8 (ms):** 98.50
+  - **Python/NumPy (ms):** 102.05
   - **Checksum:** `1280334034`
 
 Summary:
-- **Within-3% / noise-margin near-tie vs C/Rust (`Active WIP` for decisive `#1` separation):** Alien leads on median across all 3 workloads (`2.8%-3.8%` margins) while executing full PSD/SPD, Riccati residual, and Gelfand Schur-stability certifications that the C/Rust baselines omit, but the margins sit inside the `1.110-1.119` Alien `med/min` noise band (and C holds the fastest individual `dare` sample at `5.558` vs `5.950 ms`).
+- **`3/3` lowest medians (`1.05x` suite geomean vs best native; `mpc` noise-margin near-tie vs C):** Alien leads on median across all 3 workloads (`+7.4%` on `dare`, `+7.0%` vs Rust / `+7.8%` vs C on `bode`, `+0.9%` on `mpc`) while executing full PSD/SPD, Riccati residual, and Gelfand Schur-stability certifications that the C/Rust baselines omit; `mpc` (`7.40` vs C `7.47 ms`) remains inside the `1.127` Alien `med/min` noise band (and C/Rust hold slightly lower single-sample mins on `dare`/`bode`).
