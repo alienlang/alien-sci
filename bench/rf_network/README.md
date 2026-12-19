@@ -19,10 +19,10 @@ The checksum sums every output lane (including all four dense outputs) with lane
 
 The timed region includes the checksums, excludes process startup and one full warmup, and pins each process to the same logical CPU. Node also warms each workload on 500 short calls. Baselines use GCC `-O3 -march=native -ffp-contract=fast`, Rust `-C opt-level=3 -C target-cpu=native`, and Go `GOAMD64=v3`. The [results](results.json) record raw nanoseconds, medians, versions, and `uptime` before and after every round.
 
-## Latest Verified Results (CPU 145, 5 Rounds, GCC 15.2.1, Rust 1.99.1, Python 3.12.15 / NumPy 2.5.5, Clang 21.1.0 C ASan+UBSan+LSan Clean)
+## Latest Verified Results (CPU 38, 7 Rounds, GCC 15.2.1, Rust 1.99.1, Go 1.27.3, Node v24.19.0, Python 3.12.15 / NumPy 2.5.5, Clang 21.1.0 C ASan+UBSan+LSan Clean)
 
-Alien sweeps **3/3 (100%) `#1` overall** across all six languages (`med/min <= 1.15`, exact quantized checksum parity):
+Alien sweeps **3/3 (100%) `#1` overall** across all six languages (all 18 arms `med/min <= 1.052`, max Alien `1.018`, `2.47x` equal-suite geomean vs best native, exact quantized checksum parity):
 
-- **10-stage lossy Redheffer cascade (`w0`, `#1` overall):** Alien **0.93 ms** (**1.80x** faster than Rust `1.68 ms`, **1.87x** C `1.73 ms`, **3.09x** NumPy `2.87 ms`).
-- **Four-port `S -> Z -> Y -> S` + renormalization (`w1`, `#1` overall):** Alien **1.96 ms** (**1.35x** faster than Rust `2.65 ms`, **1.60x** C `3.13 ms`, **3.22x** Go `6.30 ms`).
-- **Planar 16x16 array factor (`w2`, `#1` overall):** Alien **3.38 ms** (**1.20x** faster than C `4.05 ms`, **1.22x** Rust `4.13 ms`, **1.32x** Node `4.44 ms`).
+- **10-stage lossy Redheffer cascade (`w0`, `#1` overall):** Alien **0.825 ms** (**2.02x** faster than Rust `1.671 ms`, **2.09x** C `1.727 ms`, **3.30x** NumPy `2.725 ms`, **3.75x** Go `3.096 ms`, **13.37x** Node `11.030 ms`).
+- **Four-port `S -> Z -> Y -> S` + renormalization (`w1`, `#1` overall):** Alien **2.03 ms** (**1.32x** faster than Rust `2.67 ms`, **1.49x** C `3.03 ms`, **3.08x** Go `6.25 ms`, **8.14x** NumPy `16.50 ms`, **8.73x** Node `17.69 ms`).
+- **Planar 16x16 array factor (`w2`, `#1` overall):** Alien **0.708 ms** (**5.67x** faster than C `4.017 ms`, **5.84x** Rust `4.135 ms`, **6.19x** Node `4.382 ms`, **6.26x** NumPy `4.434 ms`, **6.28x** Go `4.445 ms`).
