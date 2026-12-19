@@ -21,10 +21,10 @@ The runner rotates arm order and records `uptime` around each round. One logical
 - Node and NumPy: actual interpreter executables rather than launch wrappers.
 - Clang C11 separately checks all outputs under `-Wall -Wextra -Werror` and ASan, UBSan and LSan. Sanitizer timings are not samples.
 
-## Verified Results (`results.json`, CPU 161, 5 Rounds, GCC 15.2.1, Clang 21.1.0 C ASan+UBSan+LSan Pass)
+## Verified Results (`results.json`, CPU 16, 7 Rounds, GCC 15.2.1, Rust 1.99.1, Go 1.27.3, Node v24.19.0, Python 3.12.15 / NumPy 2.5.5, Clang 21.1.0 C ASan+UBSan+LSan Pass)
 
-All three workloads rank **`#1` overall** across all 6 languages (`3/3 = 100% #1`, `med/min <= 1.087`, exact quantized checksum parity):
+All three workloads rank **`#1` overall** across all 6 languages (`3/3 = 100% #1`, all 18 arms `med/min <= 1.094`, max Alien `1.026`, `1.67x` equal-suite geomean vs best native, exact quantized checksum parity):
 
-- **64-bus AC Newton-Raphson (20 scenarios, `#1` overall; disclosed sparse AMD LU vs dense baselines):** Alien **`6.55 ms`** beats C `15.55 ms` (**2.37x**), Rust `19.05 ms` (**2.91x**), Go `45.92 ms` (**7.01x**), Node `63.37 ms` (**9.68x**), and Python/NumPy `269.46 ms` (**41.15x**). Porting sparse AMD LU to the comparison baselines for matched-solver parity remains Active WIP.
-- **64-bus 100-branch DC PTDF and N-1 LODF (`#1` overall; matched dense solver):** Alien **`0.155 ms`** (`155 us`) beats C `0.204 ms` (**1.32x**), Rust `0.287 ms` (**1.86x**), Go `0.362 ms` (**2.34x**), Node `0.566 ms` (**3.66x**), and Python/NumPy `9.02 ms` (**58.34x**).
-- **64-bus sequence Zbus and all-bus SLG/3-phase fault sweep (`#1` overall; disclosed sparse AMD LU vs dense baselines):** Alien **`0.512 ms`** (`512 us`) beats C `0.547 ms` (**1.07x**), Rust `0.748 ms` (**1.46x**), Go `1.705 ms` (**3.33x**), Node `2.426 ms` (**4.74x**), and Python/NumPy `29.895 ms` (**58.41x**).
+- **64-bus AC Newton-Raphson (20 scenarios, `#1` overall; disclosed sparse AMD LU vs dense baselines):** Alien **`6.04 ms`** beats C `15.07 ms` (**2.49x**), Rust `18.35 ms` (**3.04x**), Go `44.26 ms` (**7.32x**), Node `59.77 ms` (**9.89x**), and Python/NumPy `255.70 ms` (**42.31x**). Porting sparse AMD LU to the comparison baselines for matched-solver parity remains Active WIP.
+- **64-bus 100-branch DC PTDF and N-1 LODF (`#1` overall; matched dense solver):** Alien **`0.140 ms`** (`140 us`) beats C `0.189 ms` (**1.35x**), Rust `0.269 ms` (**1.92x**), Go `0.345 ms` (**2.46x**), Node `0.564 ms` (**4.03x**), and Python/NumPy `8.773 ms` (**62.63x**).
+- **64-bus sequence Zbus and all-bus SLG/3-phase fault sweep (`#1` overall; disclosed sparse AMD LU vs dense baselines):** Alien **`0.398 ms`** (`398 us`) beats C `0.553 ms` (**1.39x**), Rust `0.743 ms` (**1.87x**), Go `1.656 ms` (**4.16x**), Node `2.328 ms` (**5.85x**), and Python/NumPy `29.773 ms` (**74.82x**).
