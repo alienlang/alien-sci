@@ -444,12 +444,32 @@
           (candidate (make-terrain x y (narrow water) c (f64/ (m/sin phi) (m/cos phi)) gamma j) x0 x1 sag)
           (r/Err "geotech: invalid circular terrain, slices, or limits")))))
 
-  ;; Precompute the interslice shape factor once per slice count for half-sine circle searches.
-  (def- fill-shape ((out !f64-vec) (i i64) (n i64)) -> f64-vec
-    (if (fx>= i n) out
-      (let* ((i1 (fx+ i 1))
-             (val (if (fx= i1 n) 0.0 (m/sin (f64* 3.141592653589793 (f64/ (f64 i1) (f64 n)))))))
-        (fill-shape (f64-vec-set out i val) i1 n))))
+  ;; Pack invariant material, seismic, and water parameters once per search.
+  (def- make-fast-mat ((c f64) (tp f64) (gamma f64) (kh f64) (w GeotechWater)) -> f64-vec
+    (let ((ru (geotechwater-ru w)))
+      (f64-vec-from-list (list c tp gamma kh ru (f64- 1.0 ru)
+                           (geotechwater-intercept w) (geotechwater-grade w) (geotechwater-gamma w) (f64/ c gamma)))))
+
+  ;; Precompute polyline segment slopes (dy/dx) once per search to eliminate per-slice interpolation divisions.
+  (def- fill-slopes! ((tx f64-vec) (ty f64-vec) (out !f64-vec) (i i64) (m1 i64)) -> (values bool f64-vec)
+    (if (fx>= i m1) (values t out)
+      (let* ((j (fx+ i 1)) (sl (f64/ (f64- (v ty j) (v ty i)) (f64- (v tx j) (v tx i)))))
+        (if (fin sl) (fill-slopes! tx ty (f64-vec-set out i sl) j m1) (values nil out)))))
+
+  ;; Precompute midpoint indices (ba+320) and half-sine shape factors (ba+384) across AoSoA-64 blocks once per search.
+  (def- fill-ba-init! ((ba !f64-vec) (i i64) (n i64) (hs bool)) -> !f64-vec
+    (if (fx>= i n) ba
+      (let* ((idx (fx+ (fxshl (fxshr i 6) 9) (fxand i 63)))
+             ((b0 !f64-vec) (f64-vec-set ba (fx+ idx 320) (f64+ (f64 i) 0.5)))
+             (i1 (fx+ i 1)))
+        (if hs
+          (let ((sh (if (fx= i1 n) 0.0 (m/sin (f64* 3.141592653589793 (f64/ (f64 i1) (f64 n)))))))
+            (fill-ba-init! (f64-vec-set b0 (fx+ idx 384) sh) i1 n hs))
+          (fill-ba-init! b0 i1 n hs)))))
+
+  ;; Immutable configuration for the unified AoSoA-64 SIMD circular search fast path.
+  (struct FastCfg (search Search) (slopes f64-vec) (mat f64-vec) (n i64) (nb i64) (ts i64)
+                  (end0 i64) (rem0 i64) (mcode i64) (has-gw bool))
 
   ;; Interpolate the validated terrain polyline at z using its already located bracketing segment i.
   (def- interp ((x f64-vec) (y f64-vec) (z f64) (i i64)) -> f64
@@ -467,780 +487,605 @@
                  (yb (f64+ y0 (f64* d (f64/ (f64+ u0 u) (f64+ c0 c))))))
             (and (fin yb) (f64> (v ty i) yb) (search-buried? tx ty (fx+ i 1) m x0 x1 y0 cx r u0 c0)))))))
 
-  ;; Evaluate piecewise-linear ground elevations at slice midpoints into ys[0..n-1] in O(n + m) with zero calls.
-  (def- search-surface-ys ((tx f64-vec) (ty f64-vec) (seg-last i64) (x0 f64) (dx f64) (n i64)
-                           (i i64) (seg i64) (ys !f64-vec)) -> !f64-vec
-    (if (fx>= i n) ys
-      (let ((x (f64+ x0 (f64* dx (f64+ (f64 i) 0.5)))))
-        (if (and (fx< seg seg-last) (f64>= x (v tx (fx+ seg 1))))
-          (search-surface-ys tx ty seg-last x0 dx n i (fx+ seg 1) ys)
-          (let* ((j (fx+ seg 1))
-                 (c (f64/ (f64- x (v tx seg)) (f64- (v tx j) (v tx seg))))
-                 (y (f64+ (f64* (f64- 1.0 c) (v ty seg)) (f64* c (v ty j)))))
-            (search-surface-ys tx ty seg-last x0 dx n (fx+ i 1) seg (f64-vec-set ys i y)))))))
+  ;; Division-free O(n + m) terrain elevation evaluation at slice midpoints directly into ba[off+256+j].
+  (def- surface-ys-fast! ((tx f64-vec) (ty f64-vec) (slopes f64-vec) (seg-last i64) (x0 f64) (dx f64)
+                          (i i64) (end i64) (rem i64) (seg i64) (ba !f64-vec)) -> !f64-vec
+    (cond
+      ((fx< i end)
+       (let ((x (f64+ x0 (f64* dx (v ba (fx+ i 320))))))
+         (if (and (fx< seg seg-last) (f64>= x (v tx (fx+ seg 1))))
+           (surface-ys-fast! tx ty slopes seg-last x0 dx i end rem (fx+ seg 1) ba)
+           (let ((y (f64+ (v ty seg) (f64* (f64- x (v tx seg)) (v slopes seg)))))
+             (surface-ys-fast! tx ty slopes seg-last x0 dx (fx+ i 1) end rem seg (f64-vec-set ba (fx+ i 256) y))))))
+      ((fx<= rem 0) ba)
+      (t
+       (let ((nxt (fx+ end 448)) (cnt (if (fx> rem 64) 64 rem)))
+         (surface-ys-fast! tx ty slopes seg-last x0 dx nxt (fx+ nxt cnt) (fx- rem cnt) seg ba)))))
 
-  ;; Store two f64 results into a reusable !f64-vec (single-block tail exit so hot loops get loop-BCE).
-  (def- scratch-put2 ((out !f64-vec) (a f64) (b f64)) -> !f64-vec
-    (let (((s0 !f64-vec) (f64-vec-set out 0 (f64- a 0.0))))
-      (f64-vec-set s0 1 (f64- b 0.0))))
+  ;; Store one f64 value into wb tail scratch at index idx (keeps Wasm32 compact by sharing write guards).
+  (def- wb-set1 ((wb !f64-vec) (idx i64) (a f64)) -> !f64-vec
+    (f64-vec-set wb idx (f64- a 0.0)))
 
-  ;; Store four f64 results into a reusable !f64-vec (single-block tail exit for fused Jacobian loops).
-  (def- scratch-put4 ((out !f64-vec) (a f64) (b f64) (c f64) (d f64)) -> !f64-vec
-    (let* (((s0 !f64-vec) (f64-vec-set out 0 (f64- a 0.0)))
-           ((s1 !f64-vec) (f64-vec-set s0 1 (f64- b 0.0)))
-           ((s2 !f64-vec) (f64-vec-set s1 2 (f64- c 0.0))))
-      (f64-vec-set s2 3 (f64- d 0.0))))
+  ;; Store two f64 values into wb tail scratch at [ts..ts+1].
+  (def- wb-put2 ((wb !f64-vec) (ts i64) (a f64) (b f64)) -> !f64-vec
+    (wb-set1 (wb-set1 wb ts a) (fx+ ts 1) b))
 
-  ;; One-pass exact Bishop lower-bound screen for any uniform-ru polyline; reads (y0,cx,r,u0,c0,dx) from arc[0..5].
-  (def- search-bishop-need-ru ((tx f64-vec) (ty f64-vec) (mat f64-vec) (arc &f64-vec) (seg-last i64) (n i64)
-                               (x0 f64) (best-fs f64) (i i64) (seg i64) (drive f64) (sum-b f64)) -> bool
-    (if (fx>= i n)
-      (not (and (fin drive) (f64> drive 0.0) (fin sum-b) (f64> (f64- sum-b drive) (f64* drive 1e-12))))
-      (let* ((dx (v arc 5)) (x (f64+ x0 (f64* dx (f64+ (f64 i) 0.5)))))
-        (if (and (fx< seg seg-last) (f64>= x (v tx (fx+ seg 1))))
-          (search-bishop-need-ru tx ty mat arc seg-last n x0 best-fs i (fx+ seg 1) drive sum-b)
-          (let* ((c-soil (v mat 0)) (tp (v mat 1)) (gamma (v mat 2)) (kh (v mat 3)) (ru (v mat 4))
-                 (y0 (v arc 0)) (cx (v arc 1)) (r (v arc 2)) (u0 (v arc 3)) (c0 (v arc 4))
-                 (r-ok (f64> r 1e-300)) (inv-r (if r-ok (f64/ 1.0 r) 0.0))
-                 (d (f64- x x0)) (uc (if r-ok (f64* (f64- d cx) inv-r) (f64/ (f64- d cx) r))) (s (f64- 0.0 uc))
-                 (c (f64sqrt (f64* (f64- 1.0 uc) (f64+ 1.0 uc))))
-                 (c0c (f64+ c0 c)) (cc (f64* c c0c)) (cc-ok (f64> cc 1e-300))
-                 (inv-cc (if cc-ok (f64/ 1.0 cc) 0.0))
-                 (inv-c (if cc-ok (f64* c0c inv-cc) 0.0)) (inv-c0c (if cc-ok (f64* c inv-cc) 0.0))
-                 (yb (f64+ y0 (f64* d (if cc-ok (f64* (f64+ u0 uc) inv-c0c) (f64/ (f64+ u0 uc) c0c)))))
-                 (jseg (fx+ seg 1))
-                 (frac (f64/ (f64- x (v tx seg)) (f64- (v tx jseg) (v tx seg))))
-                 (ys (f64+ (f64* (f64- 1.0 frac) (v ty seg)) (f64* frac (v ty jseg))))
-                 (h (f64- ys yb)) (w (f64* (f64* gamma h) dx))
-                 (u (if cc-ok (f64* (f64* ru w) inv-c) (f64/ (f64* ru w) c)))
-                 (cl (if cc-ok (f64* (f64* c-soil dx) inv-c) (f64/ (f64* c-soil dx) c)))
-                 (dh (f64- c (if r-ok (f64* (f64* 0.5 h) inv-r) (f64/ (f64* 0.5 h) r)))))
-            (if (and (f64= (f64+ (f64+ (f64- c c) (f64- w w)) (f64+ (f64- u u) (f64+ (f64- cl cl) (f64- dh dh)))) 0.0)
-                  (f64> c 0.0) (f64> w 0.0) (not (f64< u 0.0)) (not (f64< cl 0.0)))
-              (let* ((t0s (f64* tp s)) (b (f64+ (f64* best-fs c) t0s))
-                     (net (f64- w (f64* u c))) (contact (f64- (f64* best-fs net) (f64* cl s)))
-                     (pole-ok (or (not (f64< s 0.0)) (not (f64> c 1e-13))
-                                  (f64> (f64* best-fs (f64- c 1e-13)) (f64- 0.0 t0s)))))
-                (if (and pole-ok (f64= (f64+ (f64- b b) (f64- contact contact)) 0.0) (f64> b (f64* best-fs 1e-14)))
-                  (let ((q (if (f64> contact 0.0) (f64/ (f64+ (f64* cl c) (f64* net tp)) b) (f64/ cl best-fs)))
-                        (drv (f64+ (f64* w s) (f64* (f64* kh w) dh))))
-                    (search-bishop-need-ru tx ty mat arc seg-last n x0 best-fs (fx+ i 1) seg
-                      (f64+ drive drv) (f64+ sum-b q)))
-                  t))
-              nil))))))
+  ;; Store four f64 values into wb tail scratch at [ts..ts+3].
+  (def- wb-put4 ((wb !f64-vec) (ts i64) (a f64) (b f64) (c f64) (d f64)) -> !f64-vec
+    (wb-put2 (wb-put2 wb ts a b) (fx+ ts 2) c d))
 
-  ;; Pack one circle slice and its solver-invariant derived lanes into AoS workspace ws[j..j+10] in place.
-  (defmacro pack-search (ws j s c w u cl tp kh dh)
-    `(let* ((net# (f64- ,w (f64* ,u ,c)))
-            (t0s# (f64* ,tp ,s))
-            (a0a# (f64+ (f64* ,cl ,c) (f64* net# ,tp)))
-            (cls# (f64* ,cl ,s))
-            (drv# (f64+ (f64* ,w ,s) (f64* (f64* ,kh ,w) ,dh)))
-            (clut# (f64- ,cl (f64* ,u ,tp)))
-            ((v0# !f64-vec) (f64-vec-set ,ws ,j (f64- ,s 0.0)))
-            ((v1# !f64-vec) (f64-vec-set v0# (fx+ ,j 1) (f64- ,c 0.0)))
-            ((v2# !f64-vec) (f64-vec-set v1# (fx+ ,j 2) (f64- ,w 0.0)))
-            ((v3# !f64-vec) (f64-vec-set v2# (fx+ ,j 3) (f64- ,u 0.0)))
-            ((v4# !f64-vec) (f64-vec-set v3# (fx+ ,j 4) (f64- ,cl 0.0)))
-            ((v5# !f64-vec) (f64-vec-set v4# (fx+ ,j 5) net#))
-            ((v6# !f64-vec) (f64-vec-set v5# (fx+ ,j 6) t0s#))
-            ((v7# !f64-vec) (f64-vec-set v6# (fx+ ,j 7) a0a#))
-            ((v8# !f64-vec) (f64-vec-set v7# (fx+ ,j 8) cls#))
-            ((v9# !f64-vec) (f64-vec-set v8# (fx+ ,j 9) drv#)))
-       (f64-vec-set v9# (fx+ ,j 10) clut#)))
-
-  ;; Fill reusable AoS slice workspace for uniform-ru pore pressure (1 combined division per slice instead of 5).
-  (def- search-fill-ru ((ys &f64-vec) (mat f64-vec) (n i64)
-                        (x0 f64) (y0 f64) (cx f64) (inv-r f64) (u0 f64) (c0 f64) (dx f64)
-                        (ws !f64-vec) (i i64)) -> !f64-vec
-    (if (fx>= i n) ws
-      (let* ((c-soil (v mat 0)) (tp (v mat 1)) (gamma (v mat 2)) (kh (v mat 3)) (ru (v mat 4))
-             (d (f64* dx (f64+ (f64 i) 0.5)))
-             (uc (f64* (f64- d cx) inv-r)) (s (f64- 0.0 uc))
-             (c (f64sqrt (f64* (f64- 1.0 uc) (f64+ 1.0 uc))))
-             (c0c (f64+ c0 c)) (cc (f64* c c0c)) (cc-ok (f64> cc 1e-300))
-             (inv-cc (if cc-ok (f64/ 1.0 cc) 0.0))
-             (inv-c (if cc-ok (f64* c0c inv-cc) 0.0)) (inv-c0c (if cc-ok (f64* c inv-cc) 0.0))
-             (yb (f64+ y0 (f64* d (if cc-ok (f64* (f64+ u0 uc) inv-c0c) (f64/ (f64+ u0 uc) c0c)))))
-             (h (f64- (v ys i) yb)) (w (f64* (f64* gamma h) dx))
-             (u (if cc-ok (f64* (f64* ru w) inv-c) (f64/ (f64* ru w) c)))
-             (cl (if cc-ok (f64* (f64* c-soil dx) inv-c) (f64/ (f64* c-soil dx) c)))
-             (dh (f64- c (f64* (f64* 0.5 h) inv-r))))
-        (if (and (f64= (f64+ (f64+ (f64- c c) (f64- w w)) (f64+ (f64- u u) (f64+ (f64- cl cl) (f64- dh dh)))) 0.0)
-              (f64> c 0.0) (f64> w 0.0) (not (f64< u 0.0)) (not (f64< cl 0.0)))
-          (let ((j (fx* 11 i)))
-            (search-fill-ru ys mat n x0 y0 cx inv-r u0 c0 dx
-              (pack-search ws j s c w u cl tp kh dh) (fx+ i 1)))
-          (scratch-put2 ws (f64/ 0.0 0.0) 0.0)))))
-
-  ;; Direct-division uniform-ru slice fill for subnormal circle radii (r <= 1e-300) where 1.0/r overflows to +Inf.
-  (def- search-fill-ru-direct ((ys &f64-vec) (mat f64-vec) (n i64)
-                               (x0 f64) (y0 f64) (cx f64) (r f64) (u0 f64) (c0 f64) (dx f64)
-                               (ws !f64-vec) (i i64)) -> !f64-vec
-    (if (fx>= i n) ws
-      (let* ((c-soil (v mat 0)) (tp (v mat 1)) (gamma (v mat 2)) (kh (v mat 3)) (ru (v mat 4))
-             (d (f64* dx (f64+ (f64 i) 0.5)))
-             (uc (f64/ (f64- d cx) r)) (s (f64- 0.0 uc))
+  ;; Vectorized 8-wide AoSoA-64 circular geometry block: writes s (0), c (64), h (128), yb (192) into ba.
+  (def- soa-geom-blk! ((y0 f64) (cx f64) (inv-r f64) (u0 f64) (c0 f64) (dx f64)
+                       (ba !f64-vec) (i i64) (end i64)) -> !f64-vec
+    (if (fx>= i end) ba
+      (let* ((d (f64* dx (v ba (fx+ i 320))))
+             (ys (v ba (fx+ i 256)))
+             (uc (f64* (f64- d cx) inv-r))
              (c (f64sqrt (f64* (f64- 1.0 uc) (f64+ 1.0 uc))))
              (yb (f64+ y0 (f64* d (f64/ (f64+ u0 uc) (f64+ c0 c)))))
-             (h (f64- (v ys i) yb)) (w (f64* (f64* gamma h) dx))
-             (u (f64/ (f64* ru w) c)) (cl (f64/ (f64* c-soil dx) c))
-             (dh (f64- c (f64/ (f64* 0.5 h) r))))
-        (if (and (f64= (f64+ (f64+ (f64- c c) (f64- w w)) (f64+ (f64- u u) (f64+ (f64- cl cl) (f64- dh dh)))) 0.0)
-              (f64> c 0.0) (f64> w 0.0) (not (f64< u 0.0)) (not (f64< cl 0.0)))
-          (let ((j (fx* 11 i)))
-            (search-fill-ru-direct ys mat n x0 y0 cx r u0 c0 dx
-              (pack-search ws j s c w u cl tp kh dh) (fx+ i 1)))
-          (scratch-put2 ws (f64/ 0.0 0.0) 0.0)))))
+             ((b0 !f64-vec) (f64-vec-set ba i (f64- 0.0 uc)))
+             ((b1 !f64-vec) (f64-vec-set b0 (fx+ i 64) c))
+             ((b2 !f64-vec) (f64-vec-set b1 (fx+ i 128) (f64- ys yb))))
+        (soa-geom-blk! y0 cx inv-r u0 c0 dx (f64-vec-set b2 (fx+ i 192) yb) (fx+ i 1) end))))
 
-  ;; Fill reusable AoS slice workspace for phreatic-line pore pressure using precomputed surface elevations ys[0..n-1].
-  (def- search-fill-line ((ys &f64-vec) (mat f64-vec) (n i64)
-                          (x0 f64) (y0 f64) (cx f64) (r f64) (u0 f64) (c0 f64) (dx f64)
-                          (ws !f64-vec) (i i64)) -> !f64-vec
-    (if (fx>= i n) ws
-      (let* ((c-soil (v mat 0)) (tp (v mat 1)) (gamma (v mat 2)) (kh (v mat 3))
-             (wi (v mat 5)) (wg (v mat 6)) (gw (v mat 7))
-             (x (f64+ x0 (f64* dx (f64+ (f64 i) 0.5))))
-             (d (f64- x x0)) (uc (f64/ (f64- d cx) r)) (s (f64- 0.0 uc))
-             (c (f64sqrt (f64* (f64- 1.0 uc) (f64+ 1.0 uc))))
-             (yb (f64+ y0 (f64* d (f64/ (f64+ u0 uc) (f64+ c0 c)))))
-             (h (f64- (v ys i) yb)) (w (f64* (f64* gamma h) dx))
-             (head (f64- (f64+ wi (f64* wg x)) yb))
-             (u (if (fin head) (f64* (f64* gw (maxf 0.0 head)) (f64/ dx c)) head))
-             (cl (f64* c-soil (f64/ dx c)))
-             (dh (f64- c (f64/ (f64* 0.5 h) r))))
-        (if (and (f64= (f64+ (f64+ (f64- c c) (f64- w w)) (f64+ (f64- u u) (f64+ (f64- cl cl) (f64- dh dh)))) 0.0)
-              (f64> c 0.0) (f64> w 0.0) (not (f64< u 0.0)) (not (f64< cl 0.0)))
-          (let ((j (fx* 11 i)))
-            (search-fill-line ys mat n x0 y0 cx r u0 c0 dx
-              (pack-search ws j s c w u cl tp kh dh) (fx+ i 1)))
-          (scratch-put2 ws (f64/ 0.0 0.0) 0.0)))))
+  ;; Run vectorized circular geometry over all 64-slice blocks of ba.
+  (def- soa-geom-all! ((y0 f64) (cx f64) (inv-r f64) (u0 f64) (c0 f64) (dx f64)
+                       (ba !f64-vec) (b i64) (nb i64) (n i64)) -> !f64-vec
+    (if (fx>= b nb) ba
+      (let* ((off (fxshl b 9)) (rem (fx- n (fxshl b 6)))
+             (cnt (if (fx> rem 64) 64 rem)) (cnp (fxand (fx+ cnt 7) -8)))
+        (soa-geom-all! y0 cx inv-r u0 c0 dx (soa-geom-blk! y0 cx inv-r u0 c0 dx ba off (fx+ off cnp)) (fx+ b 1) nb n))))
 
-  ;; Accumulate total weight, drive, ordinary resistance, pole, and cohesion flag from AoS workspace into scratch.
-  (def- search-totals ((ws &f64-vec) (kh f64) (tp f64) (janbu bool) (k i64) (n i64)
-                       (w f64) (d f64) (s f64) (pole f64) (has-c bool) (scratch !f64-vec)) -> !f64-vec
-    (if (fx>= k n)
-      (let* (((s0 !f64-vec) (f64-vec-set scratch 0 w))
-             ((s1 !f64-vec) (f64-vec-set s0 1 d))
-             ((s2 !f64-vec) (f64-vec-set s1 2 s))
-             ((s3 !f64-vec) (f64-vec-set s2 3 pole)))
-        (f64-vec-set s3 4 (if has-c 1.0 0.0)))
-      (let* ((i (fx* 11 k))
-             (sa (lane ws i 0)) (ca (lane ws i 1)) (wi (lane ws i 2)) (hi (f64* kh wi))
-             (u (lane ws i 3)) (cl (lane ws i 4))
-             (drive (if janbu (f64+ hi (f64* wi (f64/ sa ca))) (lane ws i 9)))
-             (n0 (f64- (f64* wi ca) (f64* hi sa)))
-             (resist (f64+ cl (f64* tp (maxf 0.0 (f64- n0 u)))))
-             (pole1 (if (f64< sa 0.0) (maxf pole (f64/ (f64- 0.0 (lane ws i 6)) (f64- ca 1e-13))) (f64- pole 0.0))))
-        (search-totals ws kh tp janbu (fx+ k 1) n (f64+ w wi) (f64+ d drive) (f64+ s resist) pole1
-          (or has-c (f64> cl 0.0)) scratch))))
+  ;; Verify all n slices across AoSoA-64 blocks have positive finite base cosine and height.
+  (def- soa-geom-ok? ((ba &f64-vec) (i i64) (end i64) (rem i64)) -> bool
+    (cond
+      ((fx< i end)
+       (let ((c (v ba (fx+ i 64))) (h (v ba (fx+ i 128))))
+         (and (f64= (f64+ (f64- c c) (f64- h h)) 0.0) (f64> c 0.0) (f64> h 0.0) (soa-geom-ok? ba (fx+ i 1) end rem))))
+      ((fx<= rem 0) t)
+      (t
+       (let ((nxt (fx+ end 448)) (cnt (if (fx> rem 64) 64 rem)))
+         (soa-geom-ok? ba nxt (fx+ nxt cnt) (fx- rem cnt))))))
 
-  ;; Evaluate Bishop sum and derivative into scratch[0..1] over AoS workspace (1 division per slice instead of 2).
-  (def- search-bishop-pair ((ws &f64-vec) (fs f64) (eps-b f64) (k i64) (n i64)
-                            (acc f64) (deriv f64) (scratch !f64-vec)) -> !f64-vec
-    (if (fx>= k n)
-      (scratch-put2 scratch (if (and (fin acc) (fin deriv)) (f64- acc 0.0) (f64/ 0.0 0.0)) deriv)
-      (let* ((i (fx* 11 k))
-             (c (lane ws i 1))
-             (b (f64+ (f64* fs c) (lane ws i 6)))
-             (contact (f64- (f64* fs (lane ws i 5)) (lane ws i 8))))
-        (if (and (f64= (f64+ (f64- b b) (f64- contact contact)) 0.0) (f64> b eps-b))
-          (cond
-            ((f64> contact 0.0)
-             (if (f64> b 1e-300)
-               (let* ((inv-b (f64/ 1.0 b)) (q (f64* (lane ws i 7) inv-b)))
-                 (search-bishop-pair ws fs eps-b (fx+ k 1) n (f64+ acc q) (f64+ deriv (f64* q (f64* c inv-b))) scratch))
-               (let ((q (f64/ (lane ws i 7) b)))
-                 (search-bishop-pair ws fs eps-b (fx+ k 1) n (f64+ acc q) (f64+ deriv (f64/ (f64* q c) b)) scratch))))
-            ((f64> fs 1e-300)
-             (let* ((inv-fs (f64/ 1.0 fs)) (q (f64* (lane ws i 4) inv-fs)))
-               (search-bishop-pair ws fs eps-b (fx+ k 1) n (f64+ acc q) (f64+ deriv (f64* q inv-fs)) scratch)))
-            (t
-             (let ((q (f64/ (lane ws i 4) fs)))
-               (search-bishop-pair ws fs eps-b (fx+ k 1) n (f64+ acc q) (f64+ deriv (f64/ q fs)) scratch))))
-          (scratch-put2 scratch (f64/ 0.0 0.0) 0.0)))))
+  ;; Vectorized 8-wide exact uniform-ru Bishop lower-bound screen (handles active and inactive contact): writes 0=drv/gdx, 64=q/gdx, 128=chk.
+  (def- soa-bishop-screen-blk! ((ba &f64-vec) (cg f64) (cg-if f64) (tp f64) (tp-o f64) (kh f64) (kh-hr f64)
+                                (best-fs f64) (ob !f64-vec) (i i64) (end i64)) -> !f64-vec
+    (if (fx>= i end) ob
+      (let* ((s (v ba i)) (c (v ba (fx+ i 64))) (h (v ba (fx+ i 128)))
+             (drv (f64* h (f64+ s (f64- (f64* kh c) (f64* kh-hr h)))))
+             (t0s (f64* tp s))
+             (b (f64+ (f64* best-fs c) t0s))
+             (qa (f64/ (f64+ cg (f64* tp-o h)) b))
+             (qi (f64/ cg-if c))
+             (q (if (f64> qa qi) qa qi))
+             (chk (f64+ (f64* best-fs (f64- c 1.0e-13)) t0s))
+             ((o0 !f64-vec) (f64-vec-set ob i drv))
+             ((o1 !f64-vec) (f64-vec-set o0 (fx+ i 64) q)))
+        (soa-bishop-screen-blk! ba cg cg-if tp tp-o kh kh-hr best-fs (f64-vec-set o1 (fx+ i 128) chk) (fx+ i 1) end))))
 
-  ;; Evaluate Janbu sum and derivative into scratch[0..1] from the precomputed AoS search workspace.
-  (def- search-janbu-pair ((ws &f64-vec) (fs f64) (eps-b f64) (k i64) (n i64)
-                           (acc f64) (deriv f64) (scratch !f64-vec)) -> !f64-vec
-    (if (fx>= k n)
-      (scratch-put2 scratch (if (and (fin acc) (fin deriv)) (f64- acc 0.0) (f64/ 0.0 0.0)) deriv)
-      (let* ((i (fx* 11 k)) (c (lane ws i 1)) (b (f64+ (f64* fs c) (lane ws i 6)))
-             (contact (f64- (f64* fs (lane ws i 5)) (lane ws i 8))))
-        (if (and (f64= (f64+ (f64- b b) (f64- contact contact)) 0.0) (f64> b eps-b))
-          (let* ((active (f64> contact 0.0)) (den (if active b (f64- fs 0.0)))
-                 (a0 (if active (lane ws i 7) (lane ws i 4)))
-                 (q (f64/ (f64/ a0 c) den))
-                 (rate (f64/ (if active c 1.0) den)))
-            (search-janbu-pair ws fs eps-b (fx+ k 1) n (f64+ acc q) (f64+ deriv (f64* q rate)) scratch))
-          (scratch-put2 scratch (f64/ 0.0 0.0) 0.0)))))
+  ;; Run scaled uniform-ru Bishop screen across all AoSoA-64 blocks.
+  (def- soa-bishop-screen-all! ((ba &f64-vec) (cg f64) (cg-if f64) (tp f64) (tp-o f64) (kh f64) (kh-hr f64)
+                                (best-fs f64) (ob !f64-vec) (b i64) (nb i64) (n i64)) -> !f64-vec
+    (if (fx>= b nb) ob
+      (let* ((off (fxshl b 9)) (rem (fx- n (fxshl b 6)))
+             (cnt (if (fx> rem 64) 64 rem)) (cnp (fxand (fx+ cnt 7) -8)))
+        (soa-bishop-screen-all! ba cg cg-if tp tp-o kh kh-hr best-fs
+          (soa-bishop-screen-blk! ba cg cg-if tp tp-o kh kh-hr best-fs ob off (fx+ off cnp)) (fx+ b 1) nb n))))
 
-  ;; Safeguarded Newton-bisection root finder over the search workspace, writing the converged or bracket-pinned factor into scratch[0].
-  (def- search-bracket ((ws &f64-vec) (d f64) (janbu bool) (lo f64) (hi f64) (x f64) (left i64) (n-cnt i64)
-                        (scratch !f64-vec)) -> !f64-vec
-    (let* (((s1 !f64-vec) (if janbu (search-janbu-pair ws x (f64* x 1e-14) 0 n-cnt 0.0 0.0 scratch)
-                            (search-bishop-pair ws x (f64* x 1e-14) 0 n-cnt 0.0 0.0 scratch)))
-           (sum (v s1 0)) (df (v s1 1)) (f (f64- d sum)) (eps (f64* d 2e-15)))
-      (cond ((not (fin sum)) (f64-vec-set s1 0 0.0))
-            ((f64<= (ab f) eps) (f64-vec-set s1 0 (f64- x 0.0)))
-            ((fx= left 0) (f64-vec-set s1 0 0.0))
+  ;; Vectorized 8-wide uniform-ru slice forces into disjoint bb (0=w, 64=u, 128=cl, 192=drv).
+  (def- soa-fill-b-ru-blk! ((ba &f64-vec) (gdx f64) (cdx f64) (ru f64) (kh f64) (hr f64)
+                            (bb !f64-vec) (i i64) (end i64)) -> !f64-vec
+    (if (fx>= i end) bb
+      (let* ((s (v ba i)) (c (v ba (fx+ i 64))) (h (v ba (fx+ i 128)))
+             (w (f64* gdx h)) (ic (f64/ 1.0 c)) (u (f64* (f64* ru w) ic)) (cl (f64* cdx ic))
+             (drv (f64* w (f64+ s (f64* kh (f64- c (f64* hr h))))))
+             ((b0 !f64-vec) (f64-vec-set bb i w))
+             ((b1 !f64-vec) (f64-vec-set b0 (fx+ i 64) u))
+             ((b2 !f64-vec) (f64-vec-set b1 (fx+ i 128) cl)))
+        (soa-fill-b-ru-blk! ba gdx cdx ru kh hr (f64-vec-set b2 (fx+ i 192) drv) (fx+ i 1) end))))
+
+  ;; Vectorized 8-wide phreatic-line pore force overwrite into bb[i+64].
+  (def- soa-fill-u-line-blk! ((ba &f64-vec) (gwdx f64) (wi0 f64) (wgdx f64)
+                              (bb !f64-vec) (i i64) (end i64)) -> !f64-vec
+    (if (fx>= i end) bb
+      (let* ((head (f64- (f64+ wi0 (f64* wgdx (v ba (fx+ i 320)))) (v ba (fx+ i 192))))
+             (z 0.0)
+             (hp (if (f64> head z) head z))
+             (u (f64/ (f64* gwdx hp) (v ba (fx+ i 64)))))
+        (soa-fill-u-line-blk! ba gwdx wi0 wgdx (f64-vec-set bb (fx+ i 64) u) (fx+ i 1) end))))
+
+  ;; Vectorized 8-wide Janbu horizontal drive overwrite bb[i+192] = w*(kh + s/c).
+  (def- soa-janbu-drv-blk! ((ba &f64-vec) (kh f64) (bb !f64-vec) (i i64) (end i64)) -> !f64-vec
+    (if (fx>= i end) bb
+      (let ((drv (f64* (v bb i) (f64+ kh (f64/ (v ba i) (v ba (fx+ i 64)))))))
+        (soa-janbu-drv-blk! ba kh (f64-vec-set bb (fx+ i 192) drv) (fx+ i 1) end))))
+
+  ;; Fill slice forces across all AoSoA-64 blocks for uniform ru or phreatic line (plus optional Janbu drive).
+  (def- soa-fill-b-all! ((cfg FastCfg) (ba &f64-vec) (x0 f64) (step f64) (hr f64)
+                         (bb !f64-vec) (b i64)) -> !f64-vec
+    (let ((nb (fastcfg-nb cfg)))
+      (if (fx>= b nb) bb
+        (let* ((mat (fastcfg-mat cfg)) (n (fastcfg-n cfg))
+               (off (fxshl b 9)) (rem (fx- n (fxshl b 6)))
+               (cnt (if (fx> rem 64) 64 rem)) (cnp (fxand (fx+ cnt 7) -8)) (end (fx+ off cnp))
+               (gdx (f64* (v mat 2) step)) (cdx (f64* (v mat 0) step)) (kh (v mat 3))
+               ((b1 !f64-vec) (soa-fill-b-ru-blk! ba gdx cdx (v mat 4) kh hr bb off end))
+               ((b2 !f64-vec) (if (fastcfg-has-gw cfg)
+                                (soa-fill-u-line-blk! ba (f64* (v mat 8) step) (f64+ (v mat 6) (f64* (v mat 7) x0))
+                                  (f64* (v mat 7) step) b1 off end)
+                                b1))
+               ((b3 !f64-vec) (if (fx= (fastcfg-mcode cfg) 2) (soa-janbu-drv-blk! ba kh b2 off end) b2)))
+          (soa-fill-b-all! cfg ba x0 step hr b3 (fx+ b 1))))))
+
+  ;; Vectorized 8-wide M-P constants part 1 into disjoint bc (0=pk, 64=qk, 128=a0a, 192=bk).
+  (def- soa-fill-c1-blk! ((ba &f64-vec) (bb &f64-vec) (tp f64) (kh f64)
+                          (bc !f64-vec) (i i64) (end i64)) -> !f64-vec
+    (if (fx>= i end) bc
+      (let* ((s (v ba i)) (c (v ba (fx+ i 64)))
+             (w (v bb i)) (u (v bb (fx+ i 64))) (cl (v bb (fx+ i 128)))
+             (hi (f64* kh w))
+             (pk (f64+ (f64* c hi) (f64* s w)))
+             (qk (f64- (f64* tp (f64+ (f64- (f64* s hi) (f64* c w)) u)) cl))
+             (a0a (f64+ (f64* cl c) (f64* tp (f64- w (f64* u c)))))
+             (bk (f64- (f64* tp (f64+ hi (f64* u s))) (f64* cl s)))
+             ((c0 !f64-vec) (f64-vec-set bc i pk))
+             ((c1 !f64-vec) (f64-vec-set c0 (fx+ i 64) qk))
+             ((c2 !f64-vec) (f64-vec-set c1 (fx+ i 128) a0a)))
+        (soa-fill-c1-blk! ba bb tp kh (f64-vec-set c2 (fx+ i 192) bk) (fx+ i 1) end))))
+
+  ;; Vectorized 8-wide M-P constants part 2 into disjoint bc (256=net, 320=hus, 384=cls, 448=clc).
+  (def- soa-fill-c2-blk! ((ba &f64-vec) (bb &f64-vec) (kh f64)
+                          (bc !f64-vec) (i i64) (end i64)) -> !f64-vec
+    (if (fx>= i end) bc
+      (let* ((s (v ba i)) (c (v ba (fx+ i 64)))
+             (w (v bb i)) (u (v bb (fx+ i 64))) (cl (v bb (fx+ i 128)))
+             (net (f64- w (f64* u c)))
+             (hus (f64+ (f64* kh w) (f64* u s)))
+             ((c0 !f64-vec) (f64-vec-set bc (fx+ i 256) net))
+             ((c1 !f64-vec) (f64-vec-set c0 (fx+ i 320) hus))
+             ((c2 !f64-vec) (f64-vec-set c1 (fx+ i 384) (f64* cl s))))
+        (soa-fill-c2-blk! ba bb kh (f64-vec-set c2 (fx+ i 448) (f64* cl c)) (fx+ i 1) end))))
+
+  ;; Fill all 8 derived M-P planes in bc across all AoSoA-64 blocks.
+  (def- soa-fill-c-all! ((ba &f64-vec) (bb &f64-vec) (tp f64) (kh f64)
+                         (bc !f64-vec) (b i64) (nb i64) (n i64)) -> !f64-vec
+    (if (fx>= b nb) bc
+      (let* ((off (fxshl b 9)) (rem (fx- n (fxshl b 6)))
+             (cnt (if (fx> rem 64) 64 rem)) (cnp (fxand (fx+ cnt 7) -8)) (end (fx+ off cnp))
+             ((c1 !f64-vec) (soa-fill-c1-blk! ba bb tp kh bc off end)))
+        (soa-fill-c-all! ba bb tp kh (soa-fill-c2-blk! ba bb kh c1 off end) (fx+ b 1) nb n))))
+
+  ;; Unified 8-wide exact Bishop/Janbu evaluator over ba and bb (active+inactive via max): writes 0=q, 64=dq, 128=chk.
+  (def- soa-bishop-eval-blk! ((ba &f64-vec) (bb &f64-vec) (fs f64) (inv-fs f64) (tp f64)
+                              (wb !f64-vec) (i i64) (end i64)) -> !f64-vec
+    (if (fx>= i end) wb
+      (let* ((s (v ba i)) (c (v ba (fx+ i 64)))
+             (w (v bb i)) (u (v bb (fx+ i 64))) (cl (v bb (fx+ i 128)))
+             (t0s (f64* tp s)) (b (f64+ (f64* fs c) t0s)) (ib (f64/ 1.0 b))
+             (a0a (f64+ (f64* cl c) (f64* (f64- w (f64* u c)) tp)))
+             (qa (f64* a0a ib)) (qi (f64* cl inv-fs))
+             (q (if (f64> qa qi) qa qi))
+             (dq (f64* q (f64* c ib)))
+             (chk (f64+ (f64* fs (f64- c 1.0e-13)) t0s))
+             ((o0 !f64-vec) (f64-vec-set wb i q))
+             ((o1 !f64-vec) (f64-vec-set o0 (fx+ i 64) dq)))
+        (soa-bishop-eval-blk! ba bb fs inv-fs tp (f64-vec-set o1 (fx+ i 128) chk) (fx+ i 1) end))))
+
+  ;; Run unified vectorized Bishop/Janbu evaluator across all AoSoA-64 blocks.
+  (def- soa-bishop-eval-all! ((ba &f64-vec) (bb &f64-vec) (fs f64) (inv-fs f64) (tp f64)
+                              (wb !f64-vec) (b i64) (nb i64) (n i64)) -> !f64-vec
+    (if (fx>= b nb) wb
+      (let* ((off (fxshl b 9)) (rem (fx- n (fxshl b 6)))
+             (cnt (if (fx> rem 64) 64 rem)) (cnp (fxand (fx+ cnt 7) -8)))
+        (soa-bishop-eval-all! ba bb fs inv-fs tp
+          (soa-bishop-eval-blk! ba bb fs inv-fs tp wb off (fx+ off cnp)) (fx+ b 1) nb n))))
+
+  ;; Vectorized 8-wide constant-shape M-P residual block into ob (0=invm, 64=de, 128=sh, 192=chk).
+  (def- soa-mp-res-blk! ((ba &f64-vec) (bc &f64-vec) (f f64) (l f64) (tp f64) (eps f64)
+                         (ob !f64-vec) (i i64) (end i64)) -> !f64-vec
+    (if (fx>= i end) ob
+      (let* ((s (v ba i)) (c (v ba (fx+ i 64)))
+             (bf (f64+ (f64* f c) (f64* tp s)))
+             (dl (f64- (f64* tp c) (f64* f s)))
+             (mden (f64+ bf (f64* l dl)))
+             (iv (f64/ 1.0 mden))
+             (de (f64* (f64+ (f64* f (v bc i)) (v bc (fx+ i 64))) iv))
+             (sh (f64* (f64+ (v bc (fx+ i 128)) (f64* l (v bc (fx+ i 192)))) iv))
+             (fcont (f64- (f64* f (f64+ (v bc (fx+ i 256)) (f64* l (v bc (fx+ i 320)))))
+                          (f64+ (v bc (fx+ i 384)) (f64* l (v bc (fx+ i 448))))))
+             (bm (f64- bf eps)) (mm (f64- mden eps))
+             (m0 (if (f64< bm mm) bm mm))
+             (chk (if (f64< fcont m0) fcont m0))
+             ((o0 !f64-vec) (f64-vec-set ob i iv))
+             ((o1 !f64-vec) (f64-vec-set o0 (fx+ i 64) de))
+             ((o2 !f64-vec) (f64-vec-set o1 (fx+ i 128) sh)))
+        (soa-mp-res-blk! ba bc f l tp eps (f64-vec-set o2 (fx+ i 192) chk) (fx+ i 1) end))))
+
+  ;; Run vectorized constant-shape M-P residual pass across all AoSoA-64 blocks.
+  (def- soa-mp-res-all! ((ba &f64-vec) (bc &f64-vec) (f f64) (l f64) (tp f64) (eps f64)
+                         (ob !f64-vec) (b i64) (nb i64) (n i64)) -> !f64-vec
+    (if (fx>= b nb) ob
+      (let* ((off (fxshl b 9)) (rem (fx- n (fxshl b 6)))
+             (cnt (if (fx> rem 64) 64 rem)) (cnp (fxand (fx+ cnt 7) -8)))
+        (soa-mp-res-all! ba bc f l tp eps (soa-mp-res-blk! ba bc f l tp eps ob off (fx+ off cnp)) (fx+ b 1) nb n))))
+
+  ;; Vectorized 8-wide analytical constant-shape M-P Jacobian block (0 divisions): reads 0..128, writes 256..448.
+  (def- soa-mp-jac-blk! ((ba &f64-vec) (bc &f64-vec) (f f64) (l f64) (tp f64)
+                         (wb !f64-vec) (i i64) (end i64)) -> !f64-vec
+    (if (fx>= i end) wb
+      (let* ((s (v ba i)) (c (v ba (fx+ i 64)))
+             (cs (f64- c (f64* l s)))
+             (dl (f64- (f64* tp c) (f64* f s)))
+             (iv (v wb i)) (de (v wb (fx+ i 64))) (sh (v wb (fx+ i 128)))
+             (def0 (f64* (f64- (v bc i) (f64* de cs)) iv))
+             (del0 (f64* (f64- 0.0 (f64* de dl)) iv))
+             (dmf0 (f64* (f64- 0.0 (f64* sh cs)) iv))
+             (dml0 (f64* (f64- (v bc (fx+ i 192)) (f64* sh dl)) iv))
+             ((j0 !f64-vec) (f64-vec-set wb (fx+ i 256) def0))
+             ((j1 !f64-vec) (f64-vec-set j0 (fx+ i 320) del0))
+             ((j2 !f64-vec) (f64-vec-set j1 (fx+ i 384) dmf0)))
+        (soa-mp-jac-blk! ba bc f l tp (f64-vec-set j2 (fx+ i 448) dml0) (fx+ i 1) end))))
+
+  ;; Run vectorized constant-shape M-P Jacobian pass across all AoSoA-64 blocks.
+  (def- soa-mp-jac-all! ((ba &f64-vec) (bc &f64-vec) (f f64) (l f64) (tp f64)
+                         (wb !f64-vec) (b i64) (nb i64) (n i64)) -> !f64-vec
+    (if (fx>= b nb) wb
+      (let* ((off (fxshl b 9)) (rem (fx- n (fxshl b 6)))
+             (cnt (if (fx> rem 64) 64 rem)) (cnp (fxand (fx+ cnt 7) -8)))
+        (soa-mp-jac-all! ba bc f l tp (soa-mp-jac-blk! ba bc f l tp wb off (fx+ off cnp)) (fx+ b 1) nb n))))
+
+  ;; Sum two planes of vv at offsets o0 and o1 across all AoSoA-64 blocks into wb[ts..ts+1].
+  (def- sum2-off ((vv &f64-vec) (o0 i64) (o1 i64) (i i64) (end i64) (rem i64)
+                  (a0 f64) (a1 f64) (wb !f64-vec) (ts i64)) -> !f64-vec
+    (cond
+      ((fx< i end)
+       (sum2-off vv o0 o1 (fx+ i 1) end rem (f64+ a0 (v vv (fx+ i o0))) (f64+ a1 (v vv (fx+ i o1))) wb ts))
+      ((fx<= rem 0) (wb-put2 wb ts a0 a1))
+      (t
+       (let ((nxt (fx+ end 448)) (cnt (if (fx> rem 64) 64 rem)))
+         (sum2-off vv o0 o1 nxt (fx+ nxt cnt) (fx- rem cnt) a0 a1 wb ts)))))
+
+  ;; Fused single-pass sum of two wb planes (o0, o1) and min of a check plane (omin) across all blocks into wb[ts..ts+2].
+  (def- sum2-min ((wb !f64-vec) (o0 i64) (o1 i64) (omin i64) (i i64) (end i64) (rem i64)
+                  (a0 f64) (a1 f64) (m f64) (ts i64)) -> !f64-vec
+    (cond
+      ((fx< i end)
+       (let ((x0 (v wb (fx+ i o0))) (x1 (v wb (fx+ i o1))) (xm (v wb (fx+ i omin))))
+         (sum2-min wb o0 o1 omin (fx+ i 1) end rem (f64+ a0 x0) (f64+ a1 x1) (if (f64< xm m) xm m) ts)))
+      ((fx<= rem 0) (wb-put4 wb ts a0 a1 m 0.0))
+      (t
+       (let ((nxt (fx+ end 448)) (cnt (if (fx> rem 64) 64 rem)))
+         (sum2-min wb o0 o1 omin nxt (fx+ nxt cnt) (fx- rem cnt) a0 a1 m ts)))))
+
+  ;; Fused single-pass Janbu sum of wb[i]/ba[i+64] and min of wb[i+128] across all blocks into wb[ts..ts+1].
+  (def- sum1-div-min ((ba &f64-vec) (wb !f64-vec) (i i64) (end i64) (rem i64)
+                      (a0 f64) (m f64) (ts i64)) -> !f64-vec
+    (cond
+      ((fx< i end)
+       (let ((q (f64/ (v wb i) (v ba (fx+ i 64)))) (xm (v wb (fx+ i 128))))
+         (sum1-div-min ba wb (fx+ i 1) end rem (f64+ a0 q) (if (f64< xm m) xm m) ts)))
+      ((fx<= rem 0) (wb-put2 wb ts a0 m))
+      (t
+       (let ((nxt (fx+ end 448)) (cnt (if (fx> rem 64) 64 rem)))
+         (sum1-div-min ba wb nxt (fx+ nxt cnt) (fx- rem cnt) a0 m ts)))))
+
+  ;; Sum four Jacobian planes (256, 320, 384, 448) of wb across all AoSoA-64 blocks into wb[ts..ts+3].
+  (def- sum4-self ((wb !f64-vec) (i i64) (end i64) (rem i64)
+                   (a0 f64) (a1 f64) (a2 f64) (a3 f64) (ts i64)) -> !f64-vec
+    (cond
+      ((fx< i end)
+       (let ((x0 (v wb (fx+ i 256))) (x1 (v wb (fx+ i 320))) (x2 (v wb (fx+ i 384))) (x3 (v wb (fx+ i 448))))
+         (sum4-self wb (fx+ i 1) end rem (f64+ a0 x0) (f64+ a1 x1) (f64+ a2 x2) (f64+ a3 x3) ts)))
+      ((fx<= rem 0) (wb-put4 wb ts a0 a1 a2 a3))
+      (t
+       (let ((nxt (fx+ end 448)) (cnt (if (fx> rem 64) 64 rem)))
+         (sum4-self wb nxt (fx+ nxt cnt) (fx- rem cnt) a0 a1 a2 a3 ts)))))
+
+  ;; Accumulate ordinary resistance and positive-m_alpha pole across all AoSoA-64 blocks into wb[ts..ts+1].
+  (def- soa-ord-pole ((ba &f64-vec) (bb &f64-vec) (tp f64) (kh f64) (i i64) (end i64) (rem i64)
+                      (ord f64) (pole f64) (wb !f64-vec) (ts i64)) -> !f64-vec
+    (cond
+      ((fx< i end)
+       (let* ((s (v ba i)) (c (v ba (fx+ i 64)))
+              (w (v bb i)) (u (v bb (fx+ i 64))) (cl (v bb (fx+ i 128)))
+              (d0 (f64- (f64- (f64* w c) (f64* (f64* kh w) s)) u))
+              (r0 (f64+ cl (f64* tp (if (f64> d0 0.0) d0 0.0))))
+              (p1 (if (f64< s 0.0)
+                    (let ((cand (f64/ (f64- 0.0 (f64* tp s)) (f64- c 1.0e-13))))
+                      (if (f64> cand pole) cand pole))
+                    pole)))
+         (soa-ord-pole ba bb tp kh (fx+ i 1) end rem (f64+ ord r0) p1 wb ts)))
+      ((fx<= rem 0) (wb-put2 wb ts ord pole))
+      (t
+       (let ((nxt (fx+ end 448)) (cnt (if (fx> rem 64) 64 rem)))
+         (soa-ord-pole ba bb tp kh nxt (fx+ nxt cnt) (fx- rem cnt) ord pole wb ts)))))
+
+  ;; Exact scalar SoA Bishop or Janbu evaluation directly from ba and bb across all blocks into wb[ts..ts+1].
+  (def- soa-scalar ((ba &f64-vec) (bb &f64-vec) (fs f64) (tp f64) (eps-b f64) (janbu bool)
+                    (i i64) (end i64) (rem i64) (acc f64) (deriv f64) (wb !f64-vec) (ts i64)) -> !f64-vec
+    (cond
+      ((fx< i end)
+       (let* ((s (v ba i)) (c (v ba (fx+ i 64)))
+              (w (v bb i)) (u (v bb (fx+ i 64))) (cl (v bb (fx+ i 128)))
+              (b (f64+ (f64* fs c) (f64* tp s)))
+              (net (f64- w (f64* u c)))
+              (fcont (f64- (f64* fs net) (f64* cl s))))
+         (if (and (f64= (f64+ (f64- b b) (f64- fcont fcont)) 0.0) (f64> b eps-b))
+           (if (f64> fcont 0.0)
+             (let* ((a0 (f64+ (f64* cl c) (f64* net tp))) (ib (f64/ 1.0 b))
+                    (q (f64* (if janbu (f64/ a0 c) a0) ib)))
+               (soa-scalar ba bb fs tp eps-b janbu (fx+ i 1) end rem (f64+ acc q) (f64+ deriv (f64* q (f64* c ib))) wb ts))
+             (let* ((if0 (f64/ 1.0 fs)) (q (f64* (if janbu (f64/ cl c) cl) if0)))
+               (soa-scalar ba bb fs tp eps-b janbu (fx+ i 1) end rem (f64+ acc q) (f64+ deriv (f64* q if0)) wb ts)))
+           (wb-put2 wb ts (f64/ 0.0 0.0) 0.0))))
+      ((fx<= rem 0)
+       (wb-put2 wb ts (if (and (fin acc) (fin deriv)) acc (f64/ 0.0 0.0)) deriv))
+      (t
+       (let ((nxt (fx+ end 448)) (cnt (if (fx> rem 64) 64 rem)))
+         (soa-scalar ba bb fs tp eps-b janbu nxt (fx+ nxt cnt) (fx- rem cnt) acc deriv wb ts)))))
+
+  ;; Safeguarded Newton-bisection Bishop/Janbu root finder over AoSoA-64 workspace; writes factor (or 0.0) to wb[ts].
+  (def- soa-scalar-bracket ((cfg FastCfg) (ba &f64-vec) (bb &f64-vec) (d f64) (tp f64) (janbu bool)
+                            (lo f64) (hi f64) (x f64) (left i64) (wb !f64-vec)) -> !f64-vec
+    (let* ((ts (fastcfg-ts cfg))
+           ((w1 !f64-vec) (soa-scalar ba bb x tp (f64* x 1.0e-14) janbu 0 (fastcfg-end0 cfg) (fastcfg-rem0 cfg) 0.0 0.0 wb ts))
+           (sum (v w1 ts)) (df (v w1 (fx+ ts 1))) (f (f64- d sum)) (eps (f64* d 2.0e-15)))
+      (cond ((not (fin sum)) (wb-set1 w1 ts 0.0))
+            ((f64<= (ab f) eps) (wb-set1 w1 ts x))
+            ((fx= left 0) (wb-set1 w1 ts 0.0))
             (else (let* ((l (if (f64< f 0.0) (f64- x 0.0) (f64- lo 0.0)))
                          (h (if (f64> f 0.0) (f64- x 0.0) (f64- hi 0.0)))
                          (nx (f64- x (f64/ f df)))
                          (y (if (and (f64> df 0.0) (f64> nx l) (f64< nx h)) nx (f64+ l (f64* 0.5 (f64- h l))))))
-                    (if (f64= y x) (f64-vec-set s1 0 (f64- x 0.0))
-                      (search-bracket ws d janbu l h y (fx- left 1) n-cnt s1)))))))
+                    (if (f64= y x) (wb-set1 w1 ts x)
+                      (soa-scalar-bracket cfg ba bb d tp janbu l h y (fx- left 1) w1)))))))
 
-  ;; Grow a finite upper bound in search mode, checking both finite sum and finite derivative at each probe.
-  (def- search-upper ((ws &f64-vec) (d f64) (janbu bool) (lo f64) (hi f64) (seed f64) (left i64) (n-cnt i64)
-                      (scratch !f64-vec)) -> !f64-vec
-    (let* (((s1 !f64-vec) (if janbu (search-janbu-pair ws hi (f64* hi 1e-14) 0 n-cnt 0.0 0.0 scratch)
-                            (search-bishop-pair ws hi (f64* hi 1e-14) 0 n-cnt 0.0 0.0 scratch)))
-           (sum (v s1 0)))
-      (cond ((not (and (fin sum) (fin hi))) (f64-vec-set s1 0 0.0))
-            ((f64>= d sum) (let ((x (if (and (f64> seed lo) (f64< seed hi)) (f64- seed 0.0) (f64+ lo (f64* 0.5 (f64- hi lo))))))
-                             (search-bracket ws d janbu lo hi x 72 n-cnt s1)))
-            ((fx= left 0) (f64-vec-set s1 0 0.0))
-            (else (search-upper ws d janbu lo (f64* 2.0 hi) seed (fx- left 1) n-cnt s1)))))
+  ;; Grow finite upper bound for AoSoA-64 Bishop/Janbu root finder; writes factor (or 0.0) to wb[ts].
+  (def- soa-scalar-upper ((cfg FastCfg) (ba &f64-vec) (bb &f64-vec) (d f64) (tp f64) (janbu bool)
+                          (lo f64) (hi f64) (seed f64) (left i64) (wb !f64-vec)) -> !f64-vec
+    (let* ((ts (fastcfg-ts cfg))
+           ((w1 !f64-vec) (soa-scalar ba bb hi tp (f64* hi 1.0e-14) janbu 0 (fastcfg-end0 cfg) (fastcfg-rem0 cfg) 0.0 0.0 wb ts))
+           (sum (v w1 ts)))
+      (cond ((not (and (fin sum) (fin hi))) (wb-set1 w1 ts 0.0))
+            ((f64>= d sum)
+             (let ((x (if (and (f64> seed lo) (f64< seed hi)) (f64- seed 0.0) (f64+ lo (f64* 0.5 (f64- hi lo))))))
+               (soa-scalar-bracket cfg ba bb d tp janbu lo hi x 72 w1)))
+            ((fx= left 0) (wb-set1 w1 ts 0.0))
+            (else (soa-scalar-upper cfg ba bb d tp janbu lo (f64* 2.0 hi) seed (fx- left 1) w1)))))
 
-  ;; Positive-m_alpha scalar root finder over the search workspace, writing the factor (or 0.0) into scratch[0].
-  (def- search-scalar-root ((ws &f64-vec) (d f64) (ordinary f64) (p f64) (janbu bool) (friction bool) (n-cnt i64)
-                            (scratch !f64-vec)) -> !f64-vec
-    (if (not (and (fin d) (f64> d 0.0) (fin ordinary) (fin p)))
-      (f64-vec-set scratch 0 0.0)
-      (let* ((seed (f64/ ordinary d))
-             (lo (maxf 1e-65 p)))
-        (if (and (not janbu) (not friction) (fin seed) (f64> seed 0.0))
-          (f64-vec-set scratch 0 seed)
-          (let* (((s1 !f64-vec) (if janbu (search-janbu-pair ws lo (f64* lo 1e-14) 0 n-cnt 0.0 0.0 scratch)
-                                  (search-bishop-pair ws lo (f64* lo 1e-14) 0 n-cnt 0.0 0.0 scratch)))
-                 (sum (v s1 0)))
-            (if (and (fin sum) (f64> sum d))
-              (search-upper ws d janbu lo (maxf 1.0 (maxf (f64* 2.0 lo) seed)) seed 64 n-cnt s1)
-              (f64-vec-set s1 0 0.0)))))))
-
-  ;; M-P sweep at lam = 0 without populating f-cache (1 division per slice via inv-fs and inv-b).
-  (def- search-mp-zero ((ws &f64-vec) (kh f64) (inv-fs f64) (tp-fs f64) (total-w f64)
-                        (k i64) (n i64) (e f64) (mom f64) (scratch !f64-vec)) -> !f64-vec
-    (if (fx>= k n)
-      (let ((a0 (f64/ e total-w)) (b0 (f64/ mom total-w)))
-        (scratch-put2 scratch (if (and (fin e) (fin mom) (fin a0) (fin b0)) a0 (f64/ 0.0 0.0)) b0))
-      (let* ((i (fx* 11 k)) (s (lane ws i 0)) (c (lane ws i 1)) (w (lane ws i 2)) (h (f64* kh w))
-             (u (lane ws i 3)) (cl-f (f64* (lane ws i 4) inv-fs))
-             (contact (f64- w (f64+ (f64* u c) (f64* cl-f s)))))
-        (if (f64= (f64- contact contact) 0.0)
+  ;; Vectorized 8-wide unbracketed Bishop Newton (active+inactive via max) on the monotone branch; returns <= 0.0 to invoke bracketed fallback.
+  (def- soa-bishop-fast-loop ((cfg FastCfg) (ba &f64-vec) (bb &f64-vec) (drive f64) (tp f64) (lo f64) (hi-cap f64)
+                              (tol f64) (x f64) (left i64) (wb !f64-vec)) -> !f64-vec
+    (let ((ts (fastcfg-ts cfg)))
+      (if (or (fx<= left 0) (not (and (fin x) (f64> x lo) (f64< x hi-cap))))
+        (wb-set1 wb ts 0.0)
+        (let* (((w1 !f64-vec) (soa-bishop-eval-all! ba bb x (f64/ 1.0 x) tp wb 0 (fastcfg-nb cfg) (fastcfg-n cfg)))
+               ((w2 !f64-vec) (sum2-min w1 0 64 128 0 (fastcfg-end0 cfg) (fastcfg-rem0 cfg) 0.0 0.0 1.0e300 ts))
+               (sum (v w2 ts)) (df (v w2 (fx+ ts 1))) (mchk (v w2 (fx+ ts 2))) (f (f64- drive sum)))
           (cond
-            ((f64> contact 0.0)
-             (let* ((kv (f64* (lane ws i 10) inv-fs))
-                    (aa (f64- s (f64* tp-fs c))) (b (f64+ c (f64* tp-fs s))))
-               (if (f64> b 1e-14)
-                 (let* ((inv-b (f64/ 1.0 b))
-                        (en (f64+ e (f64* (f64- (f64+ (f64* b h) (f64* aa w)) kv) inv-b)))
-                        (nv (f64* (f64- w (f64* kv s)) inv-b))
-                        (tm (f64- (f64+ kv (f64* tp-fs nv)) (lane ws i 9))))
-                   (search-mp-zero ws kh inv-fs tp-fs total-w (fx+ k 1) n en (f64+ mom tm) scratch))
-                 (scratch-put2 scratch (f64/ 0.0 0.0) 0.0))))
-            ((f64> c 1e-14)
-             (let* ((inv-c (f64/ 1.0 c))
-                    (en (f64+ e (f64* (f64- (f64+ (f64* c h) (f64* s w)) cl-f) inv-c)))
-                    (nv (f64* (f64- w (f64* cl-f s)) inv-c))
-                    (tm (f64- (f64+ cl-f (f64* 0.0 nv)) (lane ws i 9))))
-               (search-mp-zero ws kh inv-fs tp-fs total-w (fx+ k 1) n en (f64+ mom tm) scratch)))
-            (t (scratch-put2 scratch (f64/ 0.0 0.0) 0.0)))
-          (scratch-put2 scratch (f64/ 0.0 0.0) 0.0)))))
-
-  ;; M-P sweep at lam = 0 that also caches f-invariant AoS (cl/f, cl_ut0/f, aa, b) in scratch[6+4k..9+4k] (1 div/slice).
-  (def- search-mp-zero-cache ((ws &f64-vec) (kh f64) (inv-fs f64) (tp-fs f64) (total-w f64)
-                              (k i64) (n i64) (e f64) (mom f64) (scratch !f64-vec)) -> !f64-vec
-    (if (fx>= k n)
-      (let ((a0 (f64/ e total-w)) (b0 (f64/ mom total-w)))
-        (scratch-put2 scratch (if (and (fin e) (fin mom) (fin a0) (fin b0)) a0 (f64/ 0.0 0.0)) b0))
-      (let* ((i (fx* 11 k)) (fc (fx+ 6 (fx* 4 k)))
-             (s (lane ws i 0)) (c (lane ws i 1)) (w (lane ws i 2)) (h (f64* kh w))
-             (u (lane ws i 3)) (cl-f (f64* (lane ws i 4) inv-fs))
-             (kv-a (f64* (lane ws i 10) inv-fs))
-             (aa-a (f64- s (f64* tp-fs c))) (b-a (f64+ c (f64* tp-fs s)))
-             ((sc0 !f64-vec) (f64-vec-set scratch fc (f64- cl-f 0.0)))
-             ((sc1 !f64-vec) (f64-vec-set sc0 (fx+ fc 1) (f64- kv-a 0.0)))
-             ((sc2 !f64-vec) (f64-vec-set sc1 (fx+ fc 2) (f64- aa-a 0.0)))
-             ((sc3 !f64-vec) (f64-vec-set sc2 (fx+ fc 3) (f64- b-a 0.0)))
-             (contact (f64- w (f64+ (f64* u c) (f64* cl-f s)))))
-        (if (f64= (f64- contact contact) 0.0)
-          (cond
-            ((f64> contact 0.0)
-             (if (f64> b-a 1e-14)
-               (let* ((inv-b (f64/ 1.0 b-a))
-                      (en (f64+ e (f64* (f64- (f64+ (f64* b-a h) (f64* aa-a w)) kv-a) inv-b)))
-                      (nv (f64* (f64- w (f64* kv-a s)) inv-b))
-                      (tm (f64- (f64+ kv-a (f64* tp-fs nv)) (lane ws i 9))))
-                 (search-mp-zero-cache ws kh inv-fs tp-fs total-w (fx+ k 1) n en (f64+ mom tm) sc3))
-               (scratch-put2 sc3 (f64/ 0.0 0.0) 0.0)))
-            ((f64> c 1e-14)
-             (let* ((inv-c (f64/ 1.0 c))
-                    (en (f64+ e (f64* (f64- (f64+ (f64* c h) (f64* s w)) cl-f) inv-c)))
-                    (nv (f64* (f64- w (f64* cl-f s)) inv-c))
-                    (tm (f64- (f64+ cl-f (f64* 0.0 nv)) (lane ws i 9))))
-               (search-mp-zero-cache ws kh inv-fs tp-fs total-w (fx+ k 1) n en (f64+ mom tm) sc3)))
-            (t (scratch-put2 sc3 (f64/ 0.0 0.0) 0.0)))
-          (scratch-put2 sc3 (f64/ 0.0 0.0) 0.0)))))
-
-  ;; Constant-shape M-P sweep reusing cached AoS f-invariant (cl/f, cl_ut0/f, aa, b) (1 combined div/slice).
-  (def- search-mp-const-cached ((ws &f64-vec) (kh f64) (lam f64) (tp-fs f64) (total-w f64)
-                                (k i64) (n i64) (e f64) (mom f64) (scratch !f64-vec)) -> !f64-vec
-    (if (fx>= k n)
-      (let ((a0 (f64/ e total-w)) (b0 (f64/ mom total-w)))
-        (scratch-put2 scratch (if (and (fin e) (fin mom) (fin a0) (fin b0)) a0 (f64/ 0.0 0.0)) b0))
-      (let* ((i (fx* 11 k)) (fc (fx+ 6 (fx* 4 k)))
-             (s (lane ws i 0)) (c (lane ws i 1)) (w (lane ws i 2)) (h (f64* kh w))
-             (u (lane ws i 3)) (cl-f (f64-vec-ref scratch fc))
-             (contact (f64- (f64+ w (f64* lam h))
-                        (f64+ (f64* u (f64- c (f64* lam s))) (f64* cl-f (f64+ s (f64* lam c)))))))
-        (if (f64= (f64- contact contact) 0.0)
-          (if (f64> contact 0.0)
-            (let* ((kv (f64-vec-ref scratch (fx+ fc 1)))
-                   (aa (f64-vec-ref scratch (fx+ fc 2)))
-                   (b (f64-vec-ref scratch (fx+ fc 3)))
-                   (den (f64- b (f64* aa lam))))
-              (if (and (f64> den 1e-14) (f64> b 1e-14))
-                (let* ((inv-db (f64/ 1.0 (f64* den b))) (inv-den (f64* b inv-db)) (inv-b (f64* den inv-db))
-                       (en (f64+ e (f64* (f64- (f64+ (f64* b h) (f64* aa w)) kv) inv-den)))
-                       (nv (f64* (f64+ (f64- (f64- w (f64* kv s)) (f64* e lam)) (f64* en lam)) inv-b))
-                       (tm (f64- (f64+ kv (f64* tp-fs nv)) (lane ws i 9))))
-                  (search-mp-const-cached ws kh lam tp-fs total-w (fx+ k 1) n en (f64+ mom tm) scratch))
-                (scratch-put2 scratch (f64/ 0.0 0.0) 0.0)))
-            (let ((den (f64- c (f64* s lam))))
-              (if (and (f64> den 1e-14) (f64> c 1e-14))
-                (let* ((inv-dc (f64/ 1.0 (f64* den c))) (inv-den (f64* c inv-dc)) (inv-c (f64* den inv-dc))
-                       (en (f64+ e (f64* (f64- (f64+ (f64* c h) (f64* s w)) cl-f) inv-den)))
-                       (nv (f64* (f64+ (f64- (f64- w (f64* cl-f s)) (f64* e lam)) (f64* en lam)) inv-c))
-                       (tm (f64- (f64+ cl-f (f64* 0.0 nv)) (lane ws i 9))))
-                  (search-mp-const-cached ws kh lam tp-fs total-w (fx+ k 1) n en (f64+ mom tm) scratch))
-                (scratch-put2 scratch (f64/ 0.0 0.0) 0.0))))
-          (scratch-put2 scratch (f64/ 0.0 0.0) 0.0)))))
-
-  ;; Constant-shape M-P sweep that also caches f-invariant AoS (cl/f, cl_ut0/f, aa, b) (1 combined div/slice).
-  (def- search-mp-const-cache ((ws &f64-vec) (kh f64) (inv-fs f64) (lam f64) (tp-fs f64) (total-w f64)
-                               (k i64) (n i64) (e f64) (mom f64) (scratch !f64-vec)) -> !f64-vec
-    (if (fx>= k n)
-      (let ((a0 (f64/ e total-w)) (b0 (f64/ mom total-w)))
-        (scratch-put2 scratch (if (and (fin e) (fin mom) (fin a0) (fin b0)) a0 (f64/ 0.0 0.0)) b0))
-      (let* ((i (fx* 11 k)) (fc (fx+ 6 (fx* 4 k)))
-             (s (lane ws i 0)) (c (lane ws i 1)) (w (lane ws i 2)) (h (f64* kh w))
-             (u (lane ws i 3)) (cl-f (f64* (lane ws i 4) inv-fs))
-             (kv-a (f64* (lane ws i 10) inv-fs))
-             (aa-a (f64- s (f64* tp-fs c))) (b-a (f64+ c (f64* tp-fs s)))
-             ((sc0 !f64-vec) (f64-vec-set scratch fc (f64- cl-f 0.0)))
-             ((sc1 !f64-vec) (f64-vec-set sc0 (fx+ fc 1) (f64- kv-a 0.0)))
-             ((sc2 !f64-vec) (f64-vec-set sc1 (fx+ fc 2) (f64- aa-a 0.0)))
-             ((sc3 !f64-vec) (f64-vec-set sc2 (fx+ fc 3) (f64- b-a 0.0)))
-             (contact (f64- (f64+ w (f64* lam h))
-                        (f64+ (f64* u (f64- c (f64* lam s))) (f64* cl-f (f64+ s (f64* lam c)))))))
-        (if (f64= (f64- contact contact) 0.0)
-          (if (f64> contact 0.0)
-            (let ((den (f64- b-a (f64* aa-a lam))))
-              (if (and (f64> den 1e-14) (f64> b-a 1e-14))
-                (let* ((inv-db (f64/ 1.0 (f64* den b-a))) (inv-den (f64* b-a inv-db)) (inv-b (f64* den inv-db))
-                       (en (f64+ e (f64* (f64- (f64+ (f64* b-a h) (f64* aa-a w)) kv-a) inv-den)))
-                       (nv (f64* (f64+ (f64- (f64- w (f64* kv-a s)) (f64* e lam)) (f64* en lam)) inv-b))
-                       (tm (f64- (f64+ kv-a (f64* tp-fs nv)) (lane ws i 9))))
-                  (search-mp-const-cache ws kh inv-fs lam tp-fs total-w (fx+ k 1) n en (f64+ mom tm) sc3))
-                (scratch-put2 sc3 (f64/ 0.0 0.0) 0.0)))
-            (let ((den (f64- c (f64* s lam))))
-              (if (and (f64> den 1e-14) (f64> c 1e-14))
-                (let* ((inv-dc (f64/ 1.0 (f64* den c))) (inv-den (f64* c inv-dc)) (inv-c (f64* den inv-dc))
-                       (en (f64+ e (f64* (f64- (f64+ (f64* c h) (f64* s w)) cl-f) inv-den)))
-                       (nv (f64* (f64+ (f64- (f64- w (f64* cl-f s)) (f64* e lam)) (f64* en lam)) inv-c))
-                       (tm (f64- (f64+ cl-f (f64* 0.0 nv)) (lane ws i 9))))
-                  (search-mp-const-cache ws kh inv-fs lam tp-fs total-w (fx+ k 1) n en (f64+ mom tm) sc3))
-                (scratch-put2 sc3 (f64/ 0.0 0.0) 0.0))))
-          (scratch-put2 sc3 (f64/ 0.0 0.0) 0.0)))))
-
-  ;; Constant-shape M-P sweep over AoS workspace without modifying f-cache (1 combined div/slice).
-  (def- search-mp-const ((ws &f64-vec) (kh f64) (inv-fs f64) (lam f64) (tp-fs f64) (total-w f64)
-                         (k i64) (n i64) (e f64) (mom f64) (scratch !f64-vec)) -> !f64-vec
-    (if (fx>= k n)
-      (let ((a0 (f64/ e total-w)) (b0 (f64/ mom total-w)))
-        (scratch-put2 scratch (if (and (fin e) (fin mom) (fin a0) (fin b0)) a0 (f64/ 0.0 0.0)) b0))
-      (let* ((i (fx* 11 k)) (s (lane ws i 0)) (c (lane ws i 1)) (w (lane ws i 2)) (h (f64* kh w))
-             (u (lane ws i 3)) (cl-f (f64* (lane ws i 4) inv-fs))
-             (contact (f64- (f64+ w (f64* lam h))
-                        (f64+ (f64* u (f64- c (f64* lam s))) (f64* cl-f (f64+ s (f64* lam c)))))))
-        (if (f64= (f64- contact contact) 0.0)
-          (if (f64> contact 0.0)
-            (let* ((kv (f64* (lane ws i 10) inv-fs))
-                   (aa (f64- s (f64* tp-fs c))) (b (f64+ c (f64* tp-fs s))) (den (f64- b (f64* aa lam))))
-              (if (and (f64> den 1e-14) (f64> b 1e-14))
-                (let* ((inv-db (f64/ 1.0 (f64* den b))) (inv-den (f64* b inv-db)) (inv-b (f64* den inv-db))
-                       (en (f64+ e (f64* (f64- (f64+ (f64* b h) (f64* aa w)) kv) inv-den)))
-                       (nv (f64* (f64+ (f64- (f64- w (f64* kv s)) (f64* e lam)) (f64* en lam)) inv-b))
-                       (tm (f64- (f64+ kv (f64* tp-fs nv)) (lane ws i 9))))
-                  (search-mp-const ws kh inv-fs lam tp-fs total-w (fx+ k 1) n en (f64+ mom tm) scratch))
-                (scratch-put2 scratch (f64/ 0.0 0.0) 0.0)))
-            (let ((den (f64- c (f64* s lam))))
-              (if (and (f64> den 1e-14) (f64> c 1e-14))
-                (let* ((inv-dc (f64/ 1.0 (f64* den c))) (inv-den (f64* c inv-dc)) (inv-c (f64* den inv-dc))
-                       (en (f64+ e (f64* (f64- (f64+ (f64* c h) (f64* s w)) cl-f) inv-den)))
-                       (nv (f64* (f64+ (f64- (f64- w (f64* cl-f s)) (f64* e lam)) (f64* en lam)) inv-c))
-                       (tm (f64- (f64+ cl-f (f64* 0.0 nv)) (lane ws i 9))))
-                  (search-mp-const ws kh inv-fs lam tp-fs total-w (fx+ k 1) n en (f64+ mom tm) scratch))
-                (scratch-put2 scratch (f64/ 0.0 0.0) 0.0))))
-          (scratch-put2 scratch (f64/ 0.0 0.0) 0.0)))))
-
-  ;; Fused constant-shape M-P Jacobian sweep at lam = 0 (2 independent divisions per slice instead of 6).
-  (def- search-mp-jac-zero ((ws &f64-vec) (kh f64) (inv-ff f64) (lh f64) (tp-ff f64)
-                            (k i64) (n i64) (e1 f64) (m1 f64) (e2 f64) (m2 f64) (scratch !f64-vec)) -> !f64-vec
-    (if (fx>= k n)
-      (let* ((tw (f64-vec-ref scratch 1)) (tw-ok (f64> tw 1e-300)) (inv-tw (if tw-ok (f64/ 1.0 tw) 0.0))
-             (a1 (if tw-ok (f64* e1 inv-tw) (f64/ e1 tw))) (b1 (if tw-ok (f64* m1 inv-tw) (f64/ m1 tw)))
-             (a2 (if tw-ok (f64* e2 inv-tw) (f64/ e2 tw))) (b2 (if tw-ok (f64* m2 inv-tw) (f64/ m2 tw))))
-        (if (and (fin e1) (fin m1) (fin a1) (fin b1) (fin e2) (fin m2) (fin a2) (fin b2))
-          (scratch-put4 scratch a1 b1 a2 b2)
-          (scratch-put4 scratch (f64/ 0.0 0.0) 0.0 0.0 0.0)))
-      (let* ((i (fx* 11 k)) (fc (fx+ 6 (fx* 4 k))) (tp-f (f64-vec-ref scratch 0))
-             (s (lane ws i 0)) (c (lane ws i 1)) (w (lane ws i 2)) (h (f64* kh w))
-             (u (lane ws i 3)) (drv (lane ws i 9))
-             (cl1 (f64-vec-ref scratch fc))
-             (ct1 (f64- (f64+ w (f64* lh h))
-                    (f64+ (f64* u (f64- c (f64* lh s))) (f64* cl1 (f64+ s (f64* lh c))))))
-             (cl2 (f64* (lane ws i 4) inv-ff))
-             (ct2 (f64- w (f64+ (f64* u c) (f64* cl2 s)))))
-        (if (and (f64= (f64- ct1 ct1) 0.0) (f64= (f64- ct2 ct2) 0.0))
-          (if (and (f64> ct1 0.0) (f64> ct2 0.0))
-            (let* ((kv1 (f64-vec-ref scratch (fx+ fc 1)))
-                   (aa1 (f64-vec-ref scratch (fx+ fc 2)))
-                   (b1 (f64-vec-ref scratch (fx+ fc 3)))
-                   (den1 (f64- b1 (f64* aa1 lh)))
-                   (kv2 (f64* (lane ws i 10) inv-ff))
-                   (aa2 (f64- s (f64* tp-ff c))) (b2 (f64+ c (f64* tp-ff s))))
-              (if (and (f64> den1 1e-14) (f64> b1 1e-14) (f64> b2 1e-14))
-                (let* ((inv1 (f64/ 1.0 (f64* den1 b1))) (inv-den1 (f64* b1 inv1)) (inv-b1 (f64* den1 inv1))
-                       (inv-b2 (f64/ 1.0 b2))
-                       (en1 (f64+ e1 (f64* (f64- (f64+ (f64* b1 h) (f64* aa1 w)) kv1) inv-den1)))
-                       (en2 (f64+ e2 (f64* (f64- (f64+ (f64* b2 h) (f64* aa2 w)) kv2) inv-b2)))
-                       (nv1 (f64* (f64+ (f64- (f64- w (f64* kv1 s)) (f64* e1 lh)) (f64* en1 lh)) inv-b1))
-                       (nv2 (f64* (f64- w (f64* kv2 s)) inv-b2))
-                       (tm1 (f64- (f64+ kv1 (f64* tp-f nv1)) drv))
-                       (tm2 (f64- (f64+ kv2 (f64* tp-ff nv2)) drv)))
-                  (search-mp-jac-zero ws kh inv-ff lh tp-ff (fx+ k 1) n
-                    en1 (f64+ m1 tm1) en2 (f64+ m2 tm2) scratch))
-                (scratch-put4 scratch (f64/ 0.0 0.0) 0.0 0.0 0.0)))
-            (let* ((act1 (f64> ct1 0.0))
-                   (kv1 (if act1 (f64-vec-ref scratch (fx+ fc 1)) cl1))
-                   (aa1 (if act1 (f64-vec-ref scratch (fx+ fc 2)) s))
-                   (b1 (if act1 (f64-vec-ref scratch (fx+ fc 3)) c))
-                   (tp1 (if act1 (f64- tp-f 0.0) 0.0))
-                   (den1 (f64- b1 (f64* aa1 lh)))
-                   (act2 (f64> ct2 0.0))
-                   (kv2 (if act2 (f64* (lane ws i 10) inv-ff) cl2))
-                   (tp2 (if act2 (f64- tp-ff 0.0) 0.0))
-                   (aa2 (if act2 (f64- s (f64* tp-ff c)) s))
-                   (b2 (if act2 (f64+ c (f64* tp-ff s)) c)))
-              (if (and (f64> den1 1e-14) (f64> b1 1e-14) (f64> b2 1e-14))
-                (let* ((inv1 (f64/ 1.0 (f64* den1 b1))) (inv-den1 (f64* b1 inv1)) (inv-b1 (f64* den1 inv1))
-                       (inv-b2 (f64/ 1.0 b2))
-                       (en1 (f64+ e1 (f64* (f64- (f64+ (f64* b1 h) (f64* aa1 w)) kv1) inv-den1)))
-                       (en2 (f64+ e2 (f64* (f64- (f64+ (f64* b2 h) (f64* aa2 w)) kv2) inv-b2)))
-                       (nv1 (f64* (f64+ (f64- (f64- w (f64* kv1 s)) (f64* e1 lh)) (f64* en1 lh)) inv-b1))
-                       (nv2 (f64* (f64- w (f64* kv2 s)) inv-b2))
-                       (tm1 (f64- (f64+ kv1 (f64* tp1 nv1)) drv))
-                       (tm2 (f64- (f64+ kv2 (f64* tp2 nv2)) drv)))
-                  (search-mp-jac-zero ws kh inv-ff lh tp-ff (fx+ k 1) n
-                    en1 (f64+ m1 tm1) en2 (f64+ m2 tm2) scratch))
-                (scratch-put4 scratch (f64/ 0.0 0.0) 0.0 0.0 0.0))))
-          (scratch-put4 scratch (f64/ 0.0 0.0) 0.0 0.0 0.0)))))
-
-  ;; Fused constant-shape M-P Jacobian sweep (2 independent divisions per slice instead of 6).
-  (def- search-mp-jac-const ((ws &f64-vec) (kh f64) (inv-ff f64) (lam f64) (lh f64)
-                             (k i64) (n i64) (e1 f64) (m1 f64) (e2 f64) (m2 f64) (scratch !f64-vec)) -> !f64-vec
-    (if (fx>= k n)
-      (let* ((tw (f64-vec-ref scratch 2)) (tw-ok (f64> tw 1e-300)) (inv-tw (if tw-ok (f64/ 1.0 tw) 0.0))
-             (a1 (if tw-ok (f64* e1 inv-tw) (f64/ e1 tw))) (b1 (if tw-ok (f64* m1 inv-tw) (f64/ m1 tw)))
-             (a2 (if tw-ok (f64* e2 inv-tw) (f64/ e2 tw))) (b2 (if tw-ok (f64* m2 inv-tw) (f64/ m2 tw))))
-        (if (and (fin e1) (fin m1) (fin a1) (fin b1) (fin e2) (fin m2) (fin a2) (fin b2))
-          (scratch-put4 scratch a1 b1 a2 b2)
-          (scratch-put4 scratch (f64/ 0.0 0.0) 0.0 0.0 0.0)))
-      (let* ((i (fx* 11 k)) (fc (fx+ 6 (fx* 4 k)))
-             (tp-f (f64-vec-ref scratch 0)) (tp-ff (f64-vec-ref scratch 1))
-             (s (lane ws i 0)) (c (lane ws i 1)) (w (lane ws i 2)) (h (f64* kh w))
-             (u (lane ws i 3)) (drv (lane ws i 9))
-             (cl1 (f64-vec-ref scratch fc))
-             (ct1 (f64- (f64+ w (f64* lh h))
-                    (f64+ (f64* u (f64- c (f64* lh s))) (f64* cl1 (f64+ s (f64* lh c))))))
-             (cl2 (f64* (lane ws i 4) inv-ff))
-             (ct2 (f64- (f64+ w (f64* lam h))
-                    (f64+ (f64* u (f64- c (f64* lam s))) (f64* cl2 (f64+ s (f64* lam c)))))))
-        (if (and (f64= (f64- ct1 ct1) 0.0) (f64= (f64- ct2 ct2) 0.0))
-          (if (and (f64> ct1 0.0) (f64> ct2 0.0))
-            (let* ((kv1 (f64-vec-ref scratch (fx+ fc 1)))
-                   (aa1 (f64-vec-ref scratch (fx+ fc 2)))
-                   (b1 (f64-vec-ref scratch (fx+ fc 3)))
-                   (den1 (f64- b1 (f64* aa1 lh)))
-                   (kv2 (f64* (lane ws i 10) inv-ff))
-                   (aa2 (f64- s (f64* tp-ff c))) (b2 (f64+ c (f64* tp-ff s)))
-                   (den2 (f64- b2 (f64* aa2 lam))))
-              (if (and (f64> den1 1e-14) (f64> b1 1e-14) (f64> den2 1e-14) (f64> b2 1e-14))
-                (let* ((inv1 (f64/ 1.0 (f64* den1 b1))) (inv-den1 (f64* b1 inv1)) (inv-b1 (f64* den1 inv1))
-                       (inv2 (f64/ 1.0 (f64* den2 b2))) (inv-den2 (f64* b2 inv2)) (inv-b2 (f64* den2 inv2))
-                       (en1 (f64+ e1 (f64* (f64- (f64+ (f64* b1 h) (f64* aa1 w)) kv1) inv-den1)))
-                       (en2 (f64+ e2 (f64* (f64- (f64+ (f64* b2 h) (f64* aa2 w)) kv2) inv-den2)))
-                       (nv1 (f64* (f64+ (f64- (f64- w (f64* kv1 s)) (f64* e1 lh)) (f64* en1 lh)) inv-b1))
-                       (nv2 (f64* (f64+ (f64- (f64- w (f64* kv2 s)) (f64* e2 lam)) (f64* en2 lam)) inv-b2))
-                       (tm1 (f64- (f64+ kv1 (f64* tp-f nv1)) drv))
-                       (tm2 (f64- (f64+ kv2 (f64* tp-ff nv2)) drv)))
-                  (search-mp-jac-const ws kh inv-ff lam lh (fx+ k 1) n
-                    en1 (f64+ m1 tm1) en2 (f64+ m2 tm2) scratch))
-                (scratch-put4 scratch (f64/ 0.0 0.0) 0.0 0.0 0.0)))
-            (let* ((act1 (f64> ct1 0.0))
-                   (kv1 (if act1 (f64-vec-ref scratch (fx+ fc 1)) cl1))
-                   (aa1 (if act1 (f64-vec-ref scratch (fx+ fc 2)) s))
-                   (b1 (if act1 (f64-vec-ref scratch (fx+ fc 3)) c))
-                   (tp1 (if act1 (f64- tp-f 0.0) 0.0))
-                   (den1 (f64- b1 (f64* aa1 lh)))
-                   (act2 (f64> ct2 0.0))
-                   (kv2 (if act2 (f64* (lane ws i 10) inv-ff) cl2))
-                   (tp2 (if act2 (f64- tp-ff 0.0) 0.0))
-                   (aa2 (if act2 (f64- s (f64* tp-ff c)) s))
-                   (b2 (if act2 (f64+ c (f64* tp-ff s)) c))
-                   (den2 (f64- b2 (f64* aa2 lam))))
-              (if (and (f64> den1 1e-14) (f64> b1 1e-14) (f64> den2 1e-14) (f64> b2 1e-14))
-                (let* ((inv1 (f64/ 1.0 (f64* den1 b1))) (inv-den1 (f64* b1 inv1)) (inv-b1 (f64* den1 inv1))
-                       (inv2 (f64/ 1.0 (f64* den2 b2))) (inv-den2 (f64* b2 inv2)) (inv-b2 (f64* den2 inv2))
-                       (en1 (f64+ e1 (f64* (f64- (f64+ (f64* b1 h) (f64* aa1 w)) kv1) inv-den1)))
-                       (en2 (f64+ e2 (f64* (f64- (f64+ (f64* b2 h) (f64* aa2 w)) kv2) inv-den2)))
-                       (nv1 (f64* (f64+ (f64- (f64- w (f64* kv1 s)) (f64* e1 lh)) (f64* en1 lh)) inv-b1))
-                       (nv2 (f64* (f64+ (f64- (f64- w (f64* kv2 s)) (f64* e2 lam)) (f64* en2 lam)) inv-b2))
-                       (tm1 (f64- (f64+ kv1 (f64* tp1 nv1)) drv))
-                       (tm2 (f64- (f64+ kv2 (f64* tp2 nv2)) drv)))
-                  (search-mp-jac-const ws kh inv-ff lam lh (fx+ k 1) n
-                    en1 (f64+ m1 tm1) en2 (f64+ m2 tm2) scratch))
-                (scratch-put4 scratch (f64/ 0.0 0.0) 0.0 0.0 0.0))))
-          (scratch-put4 scratch (f64/ 0.0 0.0) 0.0 0.0 0.0)))))
-
-  ;; Half-sine M-P sweep using precomputed f-shape[k] over AoS circular workspace; writes to scratch[0..1].
-  (def- search-mp-shape ((ws &f64-vec) (f-shape f64-vec) (kh f64) (fs f64) (lam f64) (tp-fs f64) (total-w f64)
-                         (k i64) (n i64) (prior-g f64) (e f64) (mom f64) (scratch !f64-vec)) -> !f64-vec
-    (if (fx>= k n)
-      (let ((a0 (f64/ e total-w)) (b0 (f64/ mom total-w)))
-        (scratch-put2 scratch (if (and (fin e) (fin mom) (fin a0) (fin b0)) a0 (f64/ 0.0 0.0)) b0))
-      (let* ((i (fx* 11 k)) (s (lane ws i 0)) (c (lane ws i 1)) (w (lane ws i 2)) (h (f64* kh w))
-             (g (f64* lam (v f-shape k))) (u (lane ws i 3)) (cl-f (f64/ (lane ws i 4) fs))
-             (contact (f64- (f64+ w (f64+ (f64* (f64- g prior-g) e) (f64* g h)))
-                        (f64+ (f64* u (f64- c (f64* g s))) (f64* cl-f (f64+ s (f64* g c))))))
-             (active (f64> contact 0.0))
-             (tp (if active (f64- tp-fs 0.0) 0.0)) (kv (if active (f64/ (lane ws i 10) fs) cl-f))
-             (aa (f64- s (f64* tp c))) (b (f64+ c (f64* tp s))) (den (f64- b (f64* aa g))))
-        (if (and (f64= (f64+ (f64- contact contact) (f64+ (f64- den den) (f64- b b))) 0.0)
-              (f64> den 1e-14) (f64> b 1e-14))
-          (let* ((en (f64/ (f64- (f64+ (f64* e (f64- b (f64* aa prior-g))) (f64+ (f64* b h) (f64* aa w))) kv) den))
-                 (nv (f64/ (f64+ (f64- (f64- w (f64* kv s)) (f64* e prior-g)) (f64* en g)) b))
-                 (tm (f64- (f64+ kv (f64* tp nv)) (lane ws i 9))))
-            (search-mp-shape ws f-shape kh fs lam tp-fs total-w (fx+ k 1) n g en (f64+ mom tm) scratch))
-          (scratch-put2 scratch (f64/ 0.0 0.0) 0.0)))))
-
-  ;; Dispatch normalized M-P residual evaluation into scratch[0..1], precomputing inv-fs = 1/f once per sweep.
-  (def- search-mp-norm ((ws &f64-vec) (f-shape f64-vec) (is-const bool) (mode i64) (kh f64) (t0 f64)
-                        (f f64) (l f64) (total-w f64) (n i64) (scratch !f64-vec)) -> !f64-vec
-    (if (and (fin f) (f64> f 0.0) (fin l) (f64<= (ab l) 4.0) (fin total-w) (f64> total-w 0.0))
-      (let* ((inv-f (f64/ 1.0 f)) (tp-fs (f64* t0 inv-f)))
-        (cond
-          ((not (and (fin inv-f) (fin (f64* 8.0 tp-fs))))
-           (search-mp-shape ws f-shape kh f l (f64/ t0 f) total-w 0 n 0.0 0.0 0.0 scratch))
-          ((not is-const)
-           (if (f64= l 0.0)
-             (search-mp-zero ws kh inv-f tp-fs total-w 0 n 0.0 0.0 scratch)
-             (search-mp-shape ws f-shape kh f l tp-fs total-w 0 n 0.0 0.0 0.0 scratch)))
-          ((fx= mode 2) (search-mp-const-cached ws kh l tp-fs total-w 0 n 0.0 0.0 scratch))
-          ((f64= l 0.0)
-           (if (fx= mode 1)
-             (search-mp-zero-cache ws kh inv-f tp-fs total-w 0 n 0.0 0.0 scratch)
-             (search-mp-zero ws kh inv-f tp-fs total-w 0 n 0.0 0.0 scratch)))
-          ((fx= mode 1) (search-mp-const-cache ws kh inv-f l tp-fs total-w 0 n 0.0 0.0 scratch))
-          (else (search-mp-const ws kh inv-f l tp-fs total-w 0 n 0.0 0.0 scratch))))
-      (scratch-put2 scratch (f64/ 0.0 0.0) 0.0)))
-
-  ;; Zero-alloc backtracking line search for search-mp-newton (7 f64 args, 0 boxing); skips cache fill on near-converged steps.
-  (def- search-mp-line ((ws &f64-vec) (mat f64-vec) (f-shape f64-vec) (is-const bool) (fill-cache bool) (w f64) (n i64)
-                        (f f64) (l f64) (df f64) (dl f64) (target f64) (step f64) (i i64) (scratch !f64-vec)) -> !f64-vec
-    (let* ((x (f64+ f (f64* step df))) (y (f64+ l (f64* step dl)))
-           (mode (if fill-cache 1 0))
-           ((s1 !f64-vec) (search-mp-norm ws f-shape is-const mode (v mat 3) (v mat 1) x y w n scratch))
-           (h (v s1 0)) (m0 (v s1 1)))
-      (cond ((and (fin h) (f64< (maxf (ab h) (ab m0)) target))
-             (let* (((r0 !f64-vec) (f64-vec-set s1 0 (f64- step 0.0)))
-                    ((r1 !f64-vec) (f64-vec-set r0 1 x))
-                    ((r2 !f64-vec) (f64-vec-set r1 2 y))
-                    ((r3 !f64-vec) (f64-vec-set r2 3 h)))
-               (f64-vec-set r3 4 m0)))
-            ((fx= i 0) (f64-vec-set s1 0 0.0))
-            (else (search-mp-line ws mat f-shape is-const fill-cache w n f l df dl target (f64* 0.5 step) (fx- i 1) s1)))))
-
-  ;; Zero-alloc coupled F/lambda finite-difference Newton solver (5 f64 args, 0 boxing); writes (factor, unadj, lam, force, mom) to scratch.
-  (def- search-mp-newton ((ws &f64-vec) (mat f64-vec) (f-shape f64-vec) (is-const bool) (w f64) (n i64)
-                          (f f64) (l f64) (fr f64) (mr f64) (locked bool) (cached bool) (left i64)
-                          (scratch !f64-vec)) -> !f64-vec
-    (let ((err (maxf (ab fr) (ab mr))))
-      (cond ((f64<= err 2e-14)
-             (let* (((r0 !f64-vec) (f64-vec-set scratch 0 (f64- f 0.0)))
-                    ((r1 !f64-vec) (f64-vec-set r0 1 (f64- f 0.0)))
-                    ((r2 !f64-vec) (f64-vec-set r1 2 (f64- l 0.0)))
-                    ((r3 !f64-vec) (f64-vec-set r2 3 (f64- fr 0.0))))
-               (f64-vec-set r3 4 (f64- mr 0.0))))
-            ((fx= left 0) (f64-vec-set scratch 0 0.0))
+            ((not (and (f64> mchk 0.0) (fin sum) (fin df) (f64> df 0.0))) (wb-set1 w2 ts 0.0))
+            ((and (f64<= (ab f) (f64* drive tol)) (f64> x (f64* lo 1.0000000001)))
+             (wb-set1 w2 ts x))
             (else
-              (let* ((t0 (v mat 1)) (kh (v mat 3))
-                     (hf (f64* 1e-5 f)) (hl (if (f64>= l 0.0) -1e-5 1e-5))
-                     (ff (f64+ f hf)) (lh (f64+ l hl))
-                     (inv-f (f64/ 1.0 f)) (inv-ff (f64/ 1.0 ff))
-                     (tp-f (f64* t0 inv-f)) (tp-ff (f64* t0 inv-ff))
-                     (fused (and is-const cached (not locked) (fin ff) (f64> ff 0.0) (fin inv-ff) (fin lh) (f64<= (ab lh) 4.0)
-                              (fin (f64* 8.0 tp-f)) (fin (f64* 8.0 tp-ff))))
-                     ((sj !f64-vec)
-                       (if fused
-                         (if (f64= l 0.0)
-                           (let (((p0 !f64-vec) (scratch-put2 scratch tp-f w)))
-                             (search-mp-jac-zero ws kh inv-ff lh tp-ff 0 n 0.0 0.0 0.0 0.0 p0))
-                           (let (((p0 !f64-vec) (scratch-put4 scratch tp-f tp-ff w 0.0)))
-                             (search-mp-jac-const ws kh inv-ff l lh 0 n 0.0 0.0 0.0 0.0 p0)))
-                         (let* ((dl-mode (if cached 2 0))
-                                ((s1 !f64-vec) (search-mp-norm ws f-shape is-const dl-mode kh t0 f lh w n scratch))
-                                (xl0 (v s1 0)) (yl0 (v s1 1)))
-                           (if (not (fin xl0)) (f64-vec-set s1 0 (f64/ 0.0 0.0))
-                             (let* (((s2 !f64-vec) (if locked s1 (search-mp-norm ws f-shape is-const 0 kh t0 ff l w n s1)))
-                                    (xf0 (if locked (f64- fr 0.0) (v s2 0))) (yf0 (if locked (f64+ mr hf) (v s2 1))))
-                               (if (or locked (fin xf0))
-                                 (scratch-put4 s2 xl0 yl0 xf0 yf0)
-                                 (f64-vec-set s2 0 (f64/ 0.0 0.0))))))))
-                     (xl (v sj 0)))
-                (if (not (fin xl)) (f64-vec-set sj 0 0.0)
-                  (let* ((yl (v sj 1)) (xf (v sj 2)) (yf (v sj 3))
-                         (a0 (f64/ (f64- xf fr) hf)) (b (f64/ (f64- xl fr) hl))
-                         (c (f64/ (f64- yf mr) hf)) (d (f64/ (f64- yl mr) hl))
-                         (det (f64- (f64* a0 d) (f64* b c)))
-                         (df (if locked 0.0 (f64/ (f64- (f64* b mr) (f64* d fr)) det)))
-                         (dl (if locked (f64/ (f64- 0.0 fr) b) (f64/ (f64- (f64* c fr) (f64* a0 mr)) det))))
-                    (if (and (fin df) (fin dl))
-                      (let* ((fill-c (and is-const (not locked)))
-                             ((s3 !f64-vec) (search-mp-line ws mat f-shape is-const fill-c w n f l df dl err 1.0 14 sj)))
-                        (if (f64> (v s3 0) 0.0)
-                          (search-mp-newton ws mat f-shape is-const w n
-                            (v s3 1) (v s3 2) (v s3 3) (v s3 4) locked fill-c (fx- left 1) s3)
-                          (f64-vec-set s3 0 0.0)))
-                      (f64-vec-set sj 0 0.0)))))))))
+              (let ((nx (f64- x (f64/ f df))))
+                (if (f64= nx x)
+                  (wb-set1 w2 ts
+                    (if (and (f64<= (ab f) (f64* drive 1.0e-13)) (f64> x (f64* lo 1.0000000001))) x 0.0))
+                  (soa-bishop-fast-loop cfg ba bb drive tp lo hi-cap tol nx (fx- left 1) w2)))))))))
 
-  ;; Solve one populated circular search workspace into scratch[0..4]; skips non-improving Bishop/Janbu circles.
-  (def- search-solve ((ws &f64-vec) (mat f64-vec) (f-shape f64-vec) (method sym) (is-const bool)
-                      (ratio f64) (n i64) (best-fs f64) (scratch !f64-vec)) -> !f64-vec
-    (let* ((tp (v mat 1)) (kh (v mat 3)) (janbu (eq method 'janbu)) (has-t (f64> tp 0.0))
-           ((s1 !f64-vec) (search-totals ws kh tp janbu 0 n 0.0 0.0 0.0 0.0 nil scratch))
-           (w (v s1 0)) (drive (v s1 1)) (ord (v s1 2)) (pole (v s1 3)) (has-c (f64> (v s1 4) 0.0))
-           ((s1b !f64-vec)
-             (if (and (eq method 'bishop) (fin w) (f64> w 0.0) (fin drive) (f64> drive 0.0)
-                   (fin best-fs) (f64> best-fs (maxf 1e-65 pole)))
-               (search-bishop-pair ws best-fs (f64* best-fs 1e-14) 0 n 0.0 0.0 s1)
-               (f64-vec-set s1 0 (f64/ 0.0 0.0))))
-           (sb (v s1b 0)))
-      (if (and (fin sb) (f64> (f64- sb drive) (f64* drive 1e-12)))
-        (f64-vec-set s1b 0 0.0)
-        (let* (((s2 !f64-vec) (if (eq method 'fellenius) (f64-vec-set s1b 0 (f64/ ord drive))
-                                (search-scalar-root ws drive ord pole janbu has-t n s1b)))
-               (f (v s2 0)))
+  ;; Exact positive-m_alpha Bishop or Janbu root over AoSoA-64 workspace; uses 8-wide SIMD Newton with bracketed fallback.
+  (def- fast-scalar-root ((cfg FastCfg) (ba &f64-vec) (bb &f64-vec) (tw f64) (drive f64)
+                          (janbu bool) (tol f64) (wb !f64-vec)) -> !f64-vec
+    (let* ((mat (fastcfg-mat cfg)) (tp (v mat 1)) (kh (v mat 3)) (ts (fastcfg-ts cfg))
+           (end0 (fastcfg-end0 cfg)) (rem0 (fastcfg-rem0 cfg))
+           ((w1 !f64-vec) (soa-ord-pole ba bb tp kh 0 end0 rem0 0.0 0.0 wb ts))
+           (ord (v w1 ts)) (pole (v w1 (fx+ ts 1)))
+           (seed (f64/ ord drive)) (lo (maxf 1.0e-65 pole)))
+      (cond
+        ((not (and (fin tw) (f64> tw 0.0) (fin drive) (f64> drive 0.0) (fin ord) (fin pole)))
+         (wb-set1 w1 ts 0.0))
+        ((and (not janbu) (not (f64> tp 0.0)) (fin seed) (f64> seed 0.0))
+         (wb-set1 w1 ts seed))
+        (else
+          (let* ((hi0 (maxf 1.0 (maxf (f64* 2.0 lo) seed)))
+                 ((w2 !f64-vec)
+                   (if (and (not janbu) (fin seed) (f64> seed (f64* lo 1.000001)))
+                     (soa-bishop-fast-loop cfg ba bb drive tp lo (f64* hi0 1.0e18) tol seed 10 w1)
+                     (wb-set1 w1 ts 0.0))))
+            (if (f64> (v w2 ts) 0.0) w2
+              (let (((w3 !f64-vec) (soa-scalar ba bb lo tp (f64* lo 1.0e-14) janbu 0 end0 rem0 0.0 0.0 w2 ts)))
+                (if (and (fin (v w3 ts)) (f64> (v w3 ts) drive))
+                  (soa-scalar-upper cfg ba bb drive tp janbu lo hi0 seed 64 w3)
+                  (wb-set1 w3 ts 0.0)))))))))
+
+  ;; Patch only inactive-contact slices (wb[i+192] <= 0) after vectorized M-P residual pass; sets wb[ts+5] to 0.0 on inadmissible slice.
+  (def- soa-mp-patch-res ((ba &f64-vec) (bb &f64-vec) (bc &f64-vec) (f f64) (l f64) (invf f64)
+                          (i i64) (end i64) (rem i64) (wb !f64-vec) (ts i64)) -> !f64-vec
+    (cond
+      ((fx< i end)
+       (if (f64> (v wb (fx+ i 192)) 0.0)
+         (soa-mp-patch-res ba bb bc f l invf (fx+ i 1) end rem wb ts)
+         (let* ((s (v ba i)) (c (v ba (fx+ i 64)))
+                (fcont (f64- (f64* f (f64+ (v bc (fx+ i 256)) (f64* l (v bc (fx+ i 320)))))
+                             (f64+ (v bc (fx+ i 384)) (f64* l (v bc (fx+ i 448))))))
+                (cs (f64- c (f64* l s))))
+           (if (and (fin fcont) (not (f64> fcont 0.0)) (f64> cs 1.0e-14) (f64> c 1.0e-14))
+             (let* ((cl (v bb (fx+ i 128))) (iv (f64/ 1.0 (f64* f cs)))
+                    (de (f64* (f64- (f64* f (v bc i)) cl) iv)) (sh (f64* cl invf)))
+               (soa-mp-patch-res ba bb bc f l invf (fx+ i 1) end rem (wb-set1 (wb-set1 wb (fx+ i 64) de) (fx+ i 128) sh) ts))
+             (wb-set1 wb (fx+ ts 5) 0.0)))))
+      ((fx<= rem 0) (wb-set1 wb (fx+ ts 5) 1.0))
+      (t
+       (let ((nxt (fx+ end 448)) (cnt (if (fx> rem 64) 64 rem)))
+         (soa-mp-patch-res ba bb bc f l invf nxt (fx+ nxt cnt) (fx- rem cnt) wb ts)))))
+
+  ;; Patch only inactive-contact slices (wb[i+192] <= 0) after vectorized M-P Jacobian pass.
+  (def- soa-mp-patch-jac ((ba &f64-vec) (bb &f64-vec) (f f64) (l f64) (invf f64)
+                          (i i64) (end i64) (rem i64) (wb !f64-vec)) -> !f64-vec
+    (cond
+      ((fx< i end)
+       (if (f64> (v wb (fx+ i 192)) 0.0)
+         (soa-mp-patch-jac ba bb f l invf (fx+ i 1) end rem wb)
+         (let* ((s (v ba i)) (c (v ba (fx+ i 64)))
+                (iv (f64/ 1.0 (f64* f (f64- c (f64* l s)))))
+                (de (v wb (fx+ i 64))) (sh (v wb (fx+ i 128)))
+                ((w0 !f64-vec) (wb-set1 wb (fx+ i 256) (f64* sh iv)))
+                ((w1 !f64-vec) (wb-set1 w0 (fx+ i 320) (f64* (f64* de (f64* f s)) iv)))
+                ((w2 !f64-vec) (wb-set1 w1 (fx+ i 384) (f64- 0.0 (f64* sh invf)))))
+           (soa-mp-patch-jac ba bb f l invf (fx+ i 1) end rem (wb-set1 w2 (fx+ i 448) 0.0)))))
+      ((fx<= rem 0) wb)
+      (t
+       (let ((nxt (fx+ end 448)) (cnt (if (fx> rem 64) 64 rem)))
+         (soa-mp-patch-jac ba bb f l invf nxt (fx+ nxt cnt) (fx- rem cnt) wb)))))
+
+  ;; Single-pass analytical residual and Jacobian sweep for half-sine M-P across all blocks; writes (e, mom) to wb[ts..ts+1] and (ef, el, mf, ml) to wb[ts+17..ts+20].
+  (def- soa-hs-sweep ((ba &f64-vec) (bb &f64-vec) (bc &f64-vec) (f f64) (l f64) (tp f64) (eps f64)
+                      (i i64) (end i64) (rem i64) (fp f64) (e f64) (mom f64) (ef f64) (el f64) (mf f64) (ml f64)
+                      (wb !f64-vec) (ts i64)) -> !f64-vec
+    (cond
+      ((fx< i end)
+       (let* ((s (v ba i)) (c (v ba (fx+ i 64))) (fk (v ba (fx+ i 384)))
+              (g (f64* l fk)) (pg (f64* l fp))
+              (fcont (f64- (f64* f (f64+ (v bc (fx+ i 256)) (f64+ (f64* (f64- g pg) e) (f64* g (v bc (fx+ i 320))))))
+                           (f64+ (v bc (fx+ i 384)) (f64* g (v bc (fx+ i 448)))))))
+         (cond
+           ((not (f64= (f64- fcont fcont) 0.0)) (wb-put2 wb ts (f64/ 0.0 0.0) 0.0))
+           ((f64> fcont 0.0)
+            (let* ((bf (f64+ (f64* f c) (f64* tp s))) (af (f64- (f64* f s) (f64* tp c)))
+                   (den (f64- bf (f64* af g))) (nump (f64- bf (f64* af pg))))
+              (if (and (f64= (f64+ (f64- bf bf) (f64- den den)) 0.0) (f64> bf eps) (f64> den eps))
+                (let* ((inv-db (f64/ 1.0 (f64* den bf))) (inv-den (f64* bf inv-db)) (inv-bf (f64* den inv-db))
+                       (pk (v bc i))
+                       (en (f64* (f64+ (f64* e nump) (f64+ (f64* f pk) (v bc (fx+ i 64)))) inv-den))
+                       (sh (f64* (f64+ (v bc (fx+ i 128)) (f64* tp (f64- (f64* en g) (f64* e pg)))) inv-bf))
+                       (en-f (f64* (f64- (f64+ (f64+ (f64* ef nump) (f64* e (f64- c (f64* pg s)))) pk)
+                                         (f64* en (f64- c (f64* g s)))) inv-den))
+                       (en-l (f64* (f64- (f64* el nump) (f64* af (f64- (f64* e fp) (f64* en fk)))) inv-den))
+                       (sh-f (f64* (f64- (f64* tp (f64- (f64* en-f g) (f64* ef pg))) (f64* sh c)) inv-bf))
+                       (sh-l (f64* (f64* tp (f64- (f64+ (f64* en-l g) (f64* en fk)) (f64+ (f64* el pg) (f64* e fp)))) inv-bf)))
+                  (soa-hs-sweep ba bb bc f l tp eps (fx+ i 1) end rem fk en (f64+ mom sh) en-f en-l (f64+ mf sh-f) (f64+ ml sh-l) wb ts))
+                (wb-put2 wb ts (f64/ 0.0 0.0) 0.0))))
+           (t
+            (let ((cs (f64- c (f64* g s))) (csp (f64- c (f64* pg s))))
+              (if (and (f64> cs 1.0e-14) (f64> c 1.0e-14))
+                (let* ((invf (f64/ 1.0 f)) (cl-f (f64* (v bb (fx+ i 128)) invf)) (ics (f64/ 1.0 cs))
+                       (en (f64* (f64- (f64+ (f64* e csp) (v bc i)) cl-f) ics))
+                       (clf2 (f64* cl-f invf))
+                       (en-f (f64* (f64+ (f64* ef csp) clf2) ics))
+                       (en-l (f64* (f64+ (f64- (f64* el csp) (f64* (f64* e fp) s)) (f64* (f64* en fk) s)) ics)))
+                  (soa-hs-sweep ba bb bc f l tp eps (fx+ i 1) end rem fk en (f64+ mom cl-f) en-f en-l (f64- mf clf2) ml wb ts))
+                (wb-put2 wb ts (f64/ 0.0 0.0) 0.0)))))))
+      ((fx<= rem 0) (wb-put4 (wb-put2 wb ts e mom) (fx+ ts 17) ef el mf ml))
+      (t
+       (let ((nxt (fx+ end 448)) (cnt (if (fx> rem 64) 64 rem)))
+         (soa-hs-sweep ba bb bc f l tp eps nxt (fx+ nxt cnt) (fx- rem cnt) fp e mom ef el mf ml wb ts)))))
+
+  ;; Evaluate constant-shape (8-wide SIMD + sparse patch) or half-sine (1-pass analytical) M-P residuals into wb[ts..ts+5].
+  (def- soa-mp-eval ((cfg FastCfg) (ba &f64-vec) (bb &f64-vec) (bc &f64-vec) (tp f64) (tw f64) (drive f64)
+                     (f f64) (l f64) (wb !f64-vec)) -> !f64-vec
+    (let ((ts (fastcfg-ts cfg)) (end0 (fastcfg-end0 cfg)) (rem0 (fastcfg-rem0 cfg)))
+      (if (fx= (fastcfg-mcode cfg) 3)
+        (let* (((w1 !f64-vec) (soa-mp-res-all! ba bc f l tp (f64* f 1.0e-14) wb 0 (fastcfg-nb cfg) (fastcfg-n cfg)))
+               ((w2 !f64-vec) (sum2-min w1 64 128 192 0 end0 rem0 0.0 0.0 1.0e300 ts))
+               (all-act (f64> (v w2 (fx+ ts 2)) 0.0))
+               ((w3 !f64-vec) (if all-act w2 (soa-mp-patch-res ba bb bc f l (f64/ 1.0 f) 0 end0 rem0 w2 ts)))
+               (pok (or all-act (f64> (v w3 (fx+ ts 5)) 0.5)))
+               ((w4 !f64-vec) (if (or all-act (not pok)) w3 (sum2-min w3 64 128 192 0 end0 rem0 0.0 0.0 1.0e300 ts)))
+               (e0 (if pok (v w4 ts) 0.0)) (m0 (if pok (f64- (v w4 (fx+ ts 1)) drive) 0.0))
+               (fr (f64/ e0 tw)) (mr (f64/ m0 tw)))
+          (wb-put2 (wb-put4 w4 ts e0 m0 fr mr) (fx+ ts 4)
+            (if all-act 1.0 0.0) (if (and pok (fin fr) (fin mr)) 1.0 0.0)))
+        (let* (((w1 !f64-vec) (soa-hs-sweep ba bb bc f l tp (f64* f 1.0e-14) 0 end0 rem0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 wb ts))
+               (e0 (v w1 ts)) (m0 (f64- (v w1 (fx+ ts 1)) drive))
+               (fr (f64/ e0 tw)) (mr (f64/ m0 tw)))
+          (wb-put2 (wb-put4 w1 ts e0 m0 fr mr) (fx+ ts 4)
+            0.0 (if (and (fin e0) (fin fr) (fin mr)) 1.0 0.0))))))
+
+  ;; Backtracking damped line search for constant and half-sine M-P matching reference mp-line; wb[ts+5] > 0 on accepted step.
+  (def- soa-mp-line ((cfg FastCfg) (ba &f64-vec) (bb &f64-vec) (bc &f64-vec) (tp f64) (tw f64) (drive f64)
+                     (f f64) (l f64) (df f64) (dl f64) (target f64) (step f64) (i i64) (wb !f64-vec)) -> !f64-vec
+    (let* ((ts (fastcfg-ts cfg))
+           (x (f64+ f (f64* step df)))
+           (y (f64+ l (f64* step dl))))
+      (cond
+        ((and (fin x) (f64> x 1.0e-100) (f64< x 1.0e100) (fin y) (f64<= (ab y) 4.0))
+         (let* (((w1 !f64-vec) (soa-mp-eval cfg ba bb bc tp tw drive x y wb))
+                (ok (f64> (v w1 (fx+ ts 5)) 0.5))
+                (fr (v w1 (fx+ ts 2))) (mr (v w1 (fx+ ts 3))))
+           (cond
+             ((and ok (f64< (maxf (ab fr) (ab mr)) target)) (wb-put2 w1 (fx+ ts 6) x y))
+             ((fx= i 0) (wb-set1 w1 (fx+ ts 5) 0.0))
+             (else (soa-mp-line cfg ba bb bc tp tw drive f l df dl target (f64* 0.5 step) (fx- i 1) w1)))))
+        ((fx= i 0) (wb-set1 wb (fx+ ts 5) 0.0))
+        (t
+         (soa-mp-line cfg ba bb bc tp tw drive f l df dl target (f64* 0.5 step) (fx- i 1) wb)))))
+
+  ;; Damped analytical Newton solver for both constant (8-wide SIMD) and half-sine (1-pass) M-P seeded from (F_bishop, 0.0).
+  (def- soa-mp-newton ((cfg FastCfg) (ba &f64-vec) (bb &f64-vec) (bc &f64-vec) (tp f64) (tw f64) (drive f64)
+                       (f f64) (l f64) (e0 f64) (m0 f64) (fr f64) (mr f64) (all-act bool) (left i64)
+                       (wb !f64-vec)) -> !f64-vec
+    (let ((ts (fastcfg-ts cfg)) (err (maxf (ab fr) (ab mr))))
+      (cond
+        ((f64<= err 2.0e-14) (wb-put4 wb ts f l fr mr))
+        ((fx<= left 0) (wb-set1 wb ts -1.0))
+        (else
+          (let* ((is-c (fx= (fastcfg-mcode cfg) 3)) (end0 (fastcfg-end0 cfg)) (rem0 (fastcfg-rem0 cfg))
+                 ((w1 !f64-vec)
+                   (if is-c
+                     (let* (((wj0 !f64-vec) (soa-mp-jac-all! ba bc f l tp wb 0 (fastcfg-nb cfg) (fastcfg-n cfg)))
+                            ((wj1 !f64-vec) (if all-act wj0 (soa-mp-patch-jac ba bb f l (f64/ 1.0 f) 0 end0 rem0 wj0))))
+                       (sum4-self wj1 0 end0 rem0 0.0 0.0 0.0 0.0 ts))
+                     wb))
+                 (jo (if is-c ts (fx+ ts 17)))
+                 (a0 (v w1 jo)) (b0 (v w1 (fx+ jo 1))) (c0 (v w1 (fx+ jo 2))) (d0 (v w1 (fx+ jo 3)))
+                 (det (f64- (f64* a0 d0) (f64* b0 c0)))
+                 (df (f64/ (f64- (f64* b0 m0) (f64* d0 e0)) det))
+                 (dl (f64/ (f64- (f64* c0 e0) (f64* a0 m0)) det)))
+            (if (and (fin df) (fin dl))
+              (let (((w2 !f64-vec) (soa-mp-line cfg ba bb bc tp tw drive f l df dl err 1.0 14 w1)))
+                (if (f64> (v w2 (fx+ ts 5)) 0.5)
+                  (soa-mp-newton cfg ba bb bc tp tw drive (v w2 (fx+ ts 6)) (v w2 (fx+ ts 7))
+                    (v w2 ts) (v w2 (fx+ ts 1)) (v w2 (fx+ ts 2)) (v w2 (fx+ ts 3))
+                    (f64> (v w2 (fx+ ts 4)) 0.5) (fx- left 1) w2)
+                  (wb-set1 w2 ts -1.0)))
+              (wb-set1 w1 ts -1.0)))))))
+
+  ;; Fallback single-circle evaluator using the reference candidate + solve path for improving or boundary circles.
+  (def- eval-ref-circle ((p Search) (x f64) (y f64) (z f64)) -> (r/Result GeotechCritical str)
+    (match (candidate (search-terrain p) x y z)
+      ((r/Err e) (r/Err e))
+      ((r/Ok sl)
+       (match (solve sl (search-method p) (search-kh p) (search-plane p))
+         ((r/Err e) (r/Err e))
+         ((r/Ok eqv) (r/Ok (make-geotechcritical x y z eqv)))))))
+
+  ;; Evaluate a circle with the reference candidate+solve path and keep whichever factor is smaller.
+  (def- accept-ref ((p Search) (x f64) (y f64) (z f64) (best-fs f64)
+                    (best (r/Result GeotechCritical str))) -> (values f64 (r/Result GeotechCritical str))
+    (match (eval-ref-circle p x y z)
+      ((r/Err _) (values best-fs best))
+      ((r/Ok cr)
+       (let ((rf (geotechequilibrium-factor (geotechcritical-equilibrium cr))))
+         (if (f64< rf best-fs) (values rf (r/Ok cr)) (values best-fs best))))))
+
+  ;; Dispatch unpruned fast-path M-P solve (constant or half-sine); writes >0 factor, 0.0 skip, or -1.0 ref fallback to wb[ts].
+  (def- solve-fast-mp ((cfg FastCfg) (ba &f64-vec) (bb &f64-vec) (bc &f64-vec)
+                       (tw f64) (drive f64) (wb !f64-vec)) -> !f64-vec
+    (let ((ts (fastcfg-ts cfg)) (tp (v (fastcfg-mat cfg) 1)))
+      (if (not (and (f64> tp 0.0) (fin tw) (f64> tw 1.0e-100) (f64< tw 1.0e100) (fin drive) (f64> drive 0.0)))
+        (wb-set1 wb ts -1.0)
+        (let* (((w1 !f64-vec) (fast-scalar-root cfg ba bb tw drive nil 1.0e-10 wb))
+               (fb (v w1 ts)))
           (cond
-            ((not (and (fin w) (f64> w 0.0) (fin drive) (f64> drive 0.0) (fin f) (f64> f 0.0)))
-             (f64-vec-set s2 0 0.0))
-            ((eq method 'fellenius)
-             (let* (((r0 !f64-vec) (f64-vec-set s2 0 f)) ((r1 !f64-vec) (f64-vec-set r0 1 f))
-                    ((r2 !f64-vec) (f64-vec-set r1 2 0.0)) ((r3 !f64-vec) (f64-vec-set r2 3 0.0)))
-               (f64-vec-set r3 4 0.0)))
-            ((and (eq method 'bishop) (not (f64< f best-fs)))
-             (f64-vec-set s2 0 0.0))
-            ((eq method 'janbu)
-             (let* ((b (if has-c (if has-t 0.5 0.69) 0.31))
-                    (out (f64* f (f64+ 1.0 (f64* b (f64* ratio (f64- 1.0 (f64* 1.4 ratio))))))))
-               (if (not (and (fin out) (f64< out best-fs))) (f64-vec-set s2 0 0.0)
-                 (let* (((s3 !f64-vec) (search-mp-norm ws f-shape is-const 0 kh tp f 0.0 w n s2))
-                        (fr (v s3 0)) (mr (v s3 1)))
-                   (if (fin fr)
-                     (let* (((r0 !f64-vec) (f64-vec-set s3 0 out)) ((r1 !f64-vec) (f64-vec-set r0 1 f))
-                            ((r2 !f64-vec) (f64-vec-set r1 2 0.0)) ((r3 !f64-vec) (f64-vec-set r2 3 fr)))
-                       (f64-vec-set r3 4 mr))
-                     (f64-vec-set s3 0 0.0))))))
+            ((not (f64> fb 0.0)) (wb-set1 w1 ts 0.0))
+            ((not (and (f64> fb 1.0e-100) (f64< fb 1.0e100))) (wb-set1 w1 ts -1.0))
             (else
-             (let* ((is-mp (eq method 'mp)) (mode (if (and is-mp is-const) 1 0))
-                    ((s3 !f64-vec) (search-mp-norm ws f-shape is-const mode kh tp f 0.0 w n s2))
-                    (fr (v s3 0)) (mr (v s3 1)))
-               (cond
-                 ((not (fin fr)) (f64-vec-set s3 0 0.0))
-                 (is-mp (search-mp-newton ws mat f-shape is-const w n f 0.0 fr mr (not has-t) is-const 36 s3))
-                 (else (let* (((r0 !f64-vec) (f64-vec-set s3 0 f)) ((r1 !f64-vec) (f64-vec-set r0 1 f))
-                              ((r2 !f64-vec) (f64-vec-set r1 2 0.0)) ((r3 !f64-vec) (f64-vec-set r2 3 fr)))
-                         (f64-vec-set r3 4 mr)))))))))))
-
-  ;; Validate trial circle, screen Bishop lower bound, and write midpoint elevations + arc parameters into scratch[0..n+5].
-  (def- search-prep-ys ((p Terrain) (mat f64-vec) (x0 f64) (x1 f64) (sag f64) (is-bishop bool) (best-fs f64)
-                        (scratch !f64-vec)) -> !f64-vec
-    (let* ((tx (terrain-x p)) (ty (terrain-y p)) (m (len tx)) (m-last (fx- m 1)) (seg-last (fx- m 2))
-           (n (terrain-n p)))
-      (if (and (fin x0) (fin x1) (f64< x0 x1) (f64>= x0 (v tx 0)) (f64<= x1 (v tx m-last)) (fin sag) (f64> sag 0.0))
-        (let* ((seg0 (segment tx x0 0 m-last)) (y0 (interp tx ty x0 seg0))
-               (seg1 (segment tx x1 0 m-last)) (y1 (interp tx ty x1 seg1))
-               (dx (f64- x1 x0)) (dy (f64- y1 y0)) (l (hyp dx dy)) (r0 (f64/ sag l)))
-          (if (and (fin l) (f64> l 0.0) (f64> r0 0.0) (f64< r0 0.5))
-            (let* ((h (f64- (f64/ 0.125 r0) (f64* 0.5 r0))) (rr (f64+ h r0)) (r (f64* l rr))
-                   (ux (f64/ dx l)) (uy (f64/ dy l))
-                   (c0 (f64/ (f64+ (f64* h ux) (f64* 0.5 uy)) rr))
-                   (c1 (f64/ (f64- (f64* h ux) (f64* 0.5 uy)) rr))
-                   (cx (f64- (f64* 0.5 dx) (f64* h dy))) (u0 (f64/ (f64- 0.0 cx) r))
-                   (step (f64/ dx (f64 n))))
-              (if (and (fin r) (f64> r 0.0) (fin cx) (f64> c0 1e-8) (f64> c1 1e-8) (f64< (ab u0) 1.0)
-                    (f64> step 0.0) (search-buried? tx ty (fx+ 1 seg0) m x0 x1 y0 cx r u0 c0))
-                (let* (((a0 !f64-vec) (f64-vec-set scratch 0 y0))
-                       ((a1 !f64-vec) (f64-vec-set a0 1 cx))
-                       ((a2 !f64-vec) (f64-vec-set a1 2 r))
-                       ((a3 !f64-vec) (f64-vec-set a2 3 u0))
-                       ((a4 !f64-vec) (f64-vec-set a3 4 c0))
-                       ((a5 !f64-vec) (f64-vec-set a4 5 step)))
-                  (if (and (f64= (v mat 7) 0.0) is-bishop (fin best-fs) (f64> best-fs 1e-65)
-                        (not (search-bishop-need-ru tx ty mat a5 seg-last n x0 best-fs 0 seg0 0.0 0.0)))
-                    (scratch-put2 a5 (f64/ 0.0 0.0) 0.0)
-                    (let* (((s0 !f64-vec) (search-surface-ys tx ty seg-last x0 step n 0 seg0 a5))
-                           ((s1 !f64-vec) (f64-vec-set s0 n y0))
-                           ((s2 !f64-vec) (f64-vec-set s1 (fx+ n 1) cx))
-                           ((s3 !f64-vec) (f64-vec-set s2 (fx+ n 2) r))
-                           ((s4 !f64-vec) (f64-vec-set s3 (fx+ n 3) u0))
-                           ((s5 !f64-vec) (f64-vec-set s4 (fx+ n 4) c0)))
-                      (f64-vec-set s5 (fx+ n 5) step))))
-                (scratch-put2 scratch (f64/ 0.0 0.0) 0.0)))
-            (scratch-put2 scratch (f64/ 0.0 0.0) 0.0)))
-        (scratch-put2 scratch (f64/ 0.0 0.0) 0.0))))
-
-  ;; Fill reusable AoS slice workspace ws from precomputed surface elevations and arc parameters in prep[0..n+5].
-  (def- search-fill-ws ((prep &f64-vec) (mat f64-vec) (n i64) (x0 f64) (ws !f64-vec)) -> !f64-vec
-    (let ((y0 (v prep n)) (cx (v prep (fx+ n 1))) (r (v prep (fx+ n 2)))
-          (u0 (v prep (fx+ n 3))) (c0 (v prep (fx+ n 4))) (step (v prep (fx+ n 5))))
-      (if (f64= (v mat 7) 0.0)
-        (if (f64> r 1e-300)
-          (search-fill-ru prep mat n x0 y0 cx (f64/ 1.0 r) u0 c0 step ws 0)
-          (search-fill-ru-direct prep mat n x0 y0 cx r u0 c0 step ws 0))
-        (search-fill-line prep mat n x0 y0 cx r u0 c0 step ws 0))))
-
-  ;; Pack invariant material, seismic, and water parameters once per search to keep fill-loop parameters unboxed.
-  (def- make-mat ((c f64) (tp f64) (gamma f64) (kh f64) (w GeotechWater)) -> f64-vec
-    (let* (((m0 !f64-vec) (f64-vec-make 8 0.0))
-           ((m1 !f64-vec) (f64-vec-set m0 0 (f64- c 0.0)))
-           ((m2 !f64-vec) (f64-vec-set m1 1 (f64- tp 0.0)))
-           ((m3 !f64-vec) (f64-vec-set m2 2 (f64- gamma 0.0)))
-           ((m4 !f64-vec) (f64-vec-set m3 3 (f64- kh 0.0)))
-           ((m5 !f64-vec) (f64-vec-set m4 4 (geotechwater-ru w)))
-           ((m6 !f64-vec) (f64-vec-set m5 5 (geotechwater-intercept w)))
-           ((m7 !f64-vec) (f64-vec-set m6 6 (geotechwater-grade w))))
-      (f64-vec-set m7 7 (geotechwater-gamma w))))
-
-  ;; Compute the chord-to-sagitta ratio of an already validated trial circle (used only for Janbu correction).
-  (def- arc-ratio-of ((p Terrain) (x0 f64) (x1 f64) (sag f64)) -> f64
-    (let* ((tx (terrain-x p)) (ty (terrain-y p)) (m-last (fx- (len tx) 1))
-           (y0 (interp tx ty x0 (segment tx x0 0 m-last)))
-           (y1 (interp tx ty x1 (segment tx x1 0 m-last))))
-      (f64/ sag (hyp (f64- x1 x0) (f64- y1 y0)))))
+              (let (((w2 !f64-vec) (soa-mp-eval cfg ba bb bc tp tw drive fb 0.0 w1)))
+                (if (f64> (v w2 (fx+ ts 5)) 0.5)
+                  (soa-mp-newton cfg ba bb bc tp tw drive fb 0.0
+                    (v w2 ts) (v w2 (fx+ ts 1)) (v w2 (fx+ ts 2)) (v w2 (fx+ ts 3))
+                    (f64> (v w2 (fx+ ts 4)) 0.5) 36 w2)
+                  (wb-set1 w2 ts 0.0)))))))))
 
   ;; Endpoints are included; a single-sample dimension uses its midpoint.
   (def- grid-coordinate ((bounds f64-vec) (off i64) (i i64) (n i64)) -> f64
@@ -1252,73 +1097,185 @@
     (let* ((lo (v b j)) (hi (v b (fx+ j 1))) (q (f64+ x (f64* dx (f64 k)))))
       (cond ((f64< q lo) (f64- lo 0.0)) ((f64> q hi) (f64- hi 0.0)) (else (f64- q 0.0)))))
 
-  ;; Visit a 3x3x3 neighborhood around the fixed incumbent for one refinement stage, reusing ws and scratch.
-  (def- neighbors ((p Search) (mat f64-vec) (f-shape f64-vec) (is-const bool) (center GeotechCritical)
-                   (dx f64) (dy f64) (dz f64) (i i64) (rounds i64)
-                   (ws !f64-vec) (scratch !f64-vec) (best-fs f64) (best (r/Result GeotechCritical str))) -> (r/Result GeotechCritical str)
-    (cond
-      ((fx>= i 27)
-       (refine p mat f-shape is-const best-fs best (f64* 0.5 dx) (f64* 0.5 dy) (f64* 0.5 dz) (fx- rounds 1) ws scratch))
-      ((fx= i 13)
-       (neighbors p mat f-shape is-const center dx dy dz (fx+ i 1) rounds ws scratch best-fs best))
-      (t
-       (let* ((b (search-bounds p)) (t0 (search-terrain p)) (kh (search-kh p))
-              (x (clipped b 0 (geotechcritical-entry center) dx (fx- (fxmod i 3) 1)))
-              (y (clipped b 2 (geotechcritical-exit center) dy (fx- (fxmod (fx/ i 3) 3) 1)))
-              (z (clipped b 4 (geotechcritical-sag center) dz (fx- (fx/ i 9) 1)))
-              ((sc0 !f64-vec) (search-prep-ys t0 mat x y z (eq (search-method p) 'bishop) best-fs scratch)))
-         (if (not (fin (v sc0 0)))
-           (neighbors p mat f-shape is-const center dx dy dz (fx+ i 1) rounds ws sc0 best-fs best)
-           (let* ((n (terrain-n t0))
-                  ((ws1 !f64-vec) (search-fill-ws sc0 mat n x ws)))
-             (if (not (fin (v ws1 0)))
-               (neighbors p mat f-shape is-const center dx dy dz (fx+ i 1) rounds ws1 sc0 best-fs best)
-               (let* ((meth (search-method p))
-                      (ratio (if (eq meth 'janbu) (arc-ratio-of t0 x y z) 0.0))
-                      ((sc1 !f64-vec) (search-solve ws1 mat f-shape meth is-const ratio n best-fs sc0))
-                      (f (v sc1 0)))
-                 (if (and (f64> f 0.0) (f64< f best-fs))
-                   (let ((u1 (v sc1 1)) (l1 (v sc1 2)) (fr1 (v sc1 3)) (mr1 (v sc1 4)))
-                     (neighbors p mat f-shape is-const center dx dy dz (fx+ i 1) rounds ws1 sc1 f
-                       (r/Ok (make-geotechcritical x y z (make-geotechequilibrium f u1 l1 fr1 mr1)))))
-                   (neighbors p mat f-shape is-const center dx dy dz (fx+ i 1) rounds ws1 sc1 best-fs best))))))))))
+  ;; Validate one trial circle and write arc parameters into wb[ts+8..ts+16]; wb[ts+8] is NaN (invalid), -1.0 (ref), or 1.0 (fast).
+  (def- prep-arc-fast! ((cfg FastCfg) (x0 f64) (x1 f64) (sag f64) (wb !f64-vec)) -> !f64-vec
+    (let* ((p (search-terrain (fastcfg-search cfg))) (ts (fastcfg-ts cfg)) (o (fx+ ts 8))
+           (tx (terrain-x p)) (ty (terrain-y p)) (m (len tx)) (m-last (fx- m 1)) (n (terrain-n p)))
+      (if (not (and (fin x0) (fin x1) (f64< x0 x1) (f64>= x0 (v tx 0)) (f64<= x1 (v tx m-last)) (fin sag) (f64> sag 0.0)))
+        (wb-set1 wb o (f64/ 0.0 0.0))
+        (let* ((seg0 (segment tx x0 0 m-last)) (y0 (interp tx ty x0 seg0))
+               (seg1 (segment tx x1 0 m-last)) (y1 (interp tx ty x1 seg1))
+               (dx (f64- x1 x0)) (dy (f64- y1 y0)) (l (hyp dx dy)) (r0 (f64/ sag l)))
+          (if (not (and (fin l) (f64> l 0.0) (f64> r0 0.0) (f64< r0 0.5)))
+            (wb-set1 wb o (f64/ 0.0 0.0))
+            (let* ((h (f64- (f64/ 0.125 r0) (f64* 0.5 r0))) (rr (f64+ h r0)) (r (f64* l rr))
+                   (ux (f64/ dx l)) (uy (f64/ dy l))
+                   (c0 (f64/ (f64+ (f64* h ux) (f64* 0.5 uy)) rr))
+                   (c1 (f64/ (f64- (f64* h ux) (f64* 0.5 uy)) rr))
+                   (cx (f64- (f64* 0.5 dx) (f64* h dy))) (u0 (f64/ (f64- 0.0 cx) r))
+                   (step (f64/ dx (f64 n))) (mat (fastcfg-mat cfg)))
+              (cond
+                ((not (and (fin r) (f64> r 0.0) (fin cx) (f64> c0 1.0e-8) (f64> c1 1.0e-8) (f64< (ab u0) 1.0)
+                        (f64> step 0.0) (search-buried? tx ty (fx+ 1 seg0) m x0 x1 y0 cx r u0 c0)))
+                 (wb-set1 wb o (f64/ 0.0 0.0)))
+                ((or (not (and (f64> r 1.0e-300) (f64< r 1.0e300)))
+                     (and (fastcfg-has-gw cfg)
+                          (not (and (fin (f64+ (v mat 6) (f64* (v mat 7) x0)))
+                                    (fin (f64+ (v mat 6) (f64* (v mat 7) x1)))))))
+                 (wb-set1 wb o -1.0))
+                (else
+                  (wb-set1 (wb-put4 (wb-put4 wb o 1.0 y0 cx r) (fx+ o 4) u0 c0 step (f64 seg0)) (fx+ o 8) r0)))))))))
 
-  ;; Halve the local mesh after every round without discarding the coarse-grid incumbent.
-  (def- refine ((p Search) (mat f64-vec) (f-shape f64-vec) (is-const bool) (best-fs f64) (best (r/Result GeotechCritical str))
-                (dx f64) (dy f64) (dz f64) (left i64) (ws !f64-vec) (scratch !f64-vec)) -> (r/Result GeotechCritical str)
-    (if (fx<= left 0) best
-      (match best ((r/Err _) best)
-        ((r/Ok b) (neighbors p mat f-shape is-const b dx dy dz 0 left ws scratch best-fs best)))))
+  ;; Check uniform-ru Bishop lower-bound screen across all blocks; sets wb[ts] to 1.0 if pruned else 0.0.
+  (def- try-bishop-screen-ru ((cfg FastCfg) (ba &f64-vec) (hr f64) (best-fs f64) (wb !f64-vec)) -> !f64-vec
+    (let ((ts (fastcfg-ts cfg)))
+      (if (not (and (fin best-fs) (f64> best-fs 1.0e-65)))
+        (wb-set1 wb ts 0.0)
+        (let* ((mat (fastcfg-mat cfg)) (cg (v mat 9)) (tp (v mat 1)) (kh (v mat 3)) (omru (v mat 5))
+               ((w0 !f64-vec) (soa-bishop-screen-all! ba cg (f64/ cg best-fs) tp (f64* tp omru) kh (f64* kh hr)
+                                best-fs wb 0 (fastcfg-nb cfg) (fastcfg-n cfg)))
+               ((w1 !f64-vec) (sum2-min w0 0 64 128 0 (fastcfg-end0 cfg) (fastcfg-rem0 cfg) 0.0 0.0 1.0e300 ts))
+               (d0 (v w1 ts)) (q0 (v w1 (fx+ ts 1))) (mchk (v w1 (fx+ ts 2)))
+               (pruned (and (f64> mchk 0.0) (fin d0) (f64> d0 0.0) (fin q0) (f64> (f64- q0 d0) (f64* d0 1.0e-12)))))
+          (wb-set1 w1 ts (if pruned 1.0 0.0))))))
 
-  ;; Exhaust the finite Cartesian grid using reusable workspaces, then hand off directly to local refinement.
-  (def- grid ((p Search) (mat f64-vec) (f-shape f64-vec) (is-const bool) (i i64) (total i64) (rounds i64)
-              (ws !f64-vec) (scratch !f64-vec) (best-fs f64) (out (r/Result GeotechCritical str)))
+  ;; Check phreatic Bishop or Janbu lower-bound screen via unified soa-bishop-eval-all!; sets wb[ts] to 1.0 if pruned.
+  (def- try-screen-u ((cfg FastCfg) (ba &f64-vec) (bb &f64-vec) (drv f64) (thresh f64) (janbu bool)
+                      (wb !f64-vec)) -> !f64-vec
+    (let ((ts (fastcfg-ts cfg)))
+      (if (not (and (fin drv) (f64> drv 0.0) (fin thresh) (f64> thresh 1.0e-65)))
+        (wb-set1 wb ts 0.0)
+        (let* ((tp (v (fastcfg-mat cfg) 1)) (end0 (fastcfg-end0 cfg)) (rem0 (fastcfg-rem0 cfg))
+               ((w0 !f64-vec) (soa-bishop-eval-all! ba bb thresh (f64/ 1.0 thresh) tp wb 0 (fastcfg-nb cfg) (fastcfg-n cfg)))
+               ((w1 !f64-vec) (if janbu
+                                (sum1-div-min ba w0 0 end0 rem0 0.0 1.0e300 ts)
+                                (sum2-min w0 0 64 128 0 end0 rem0 0.0 0.0 1.0e300 ts)))
+               (q0 (v w1 ts)) (mchk (v w1 (fx+ ts (if janbu 1 2))))
+               (pruned (and (f64> mchk 0.0) (fin q0) (f64> (f64- q0 drv) (f64* drv 1.0e-12)))))
+          (wb-set1 w1 ts (if pruned 1.0 0.0))))))
+
+  ;; Compute Janbu correction factor from circle ratio and material flags; returns 0.0 if unresolved or subnormal cohesion.
+  (def- janbu-corr ((mat f64-vec) (step f64) (r0 f64)) -> f64
+    (let ((c-soil (v mat 0)) (tp (v mat 1)))
+      (if (and (f64> c-soil 0.0) (not (f64> (f64* c-soil step) 0.0))) 0.0
+        (let* ((bj (if (f64> c-soil 0.0) (if (f64> tp 0.0) 0.5 0.69) 0.31))
+               (corr (f64+ 1.0 (f64* bj (f64* r0 (f64- 1.0 (f64* 1.4 r0)))))))
+          (if (and (fin corr) (f64> corr 0.0)) corr 0.0)))))
+
+  ;; Evaluate non-M-P methods (Fellenius, Bishop, Janbu) after bb is filled; writes >0 factor, 0.0 skip/pruned, or -1.0 ref to wb[ts].
+  (def- solve-fast-nonmp ((cfg FastCfg) (ba &f64-vec) (bb &f64-vec) (tw f64) (drv f64) (step f64) (r0 f64)
+                          (best-fs f64) (wb !f64-vec)) -> !f64-vec
+    (let* ((mcode (fastcfg-mcode cfg)) (ts (fastcfg-ts cfg)) (mat (fastcfg-mat cfg))
+           (end0 (fastcfg-end0 cfg)) (rem0 (fastcfg-rem0 cfg)))
+      (cond
+        ((fx= mcode 0)
+         (let* (((w1 !f64-vec) (soa-ord-pole ba bb (v mat 1) (v mat 3) 0 end0 rem0 0.0 0.0 wb ts))
+                (fv (f64/ (v w1 ts) drv)))
+           (wb-set1 w1 ts (if (and (fin tw) (f64> tw 0.0) (fin drv) (f64> drv 0.0) (fin fv) (f64> fv 0.0)) fv 0.0))))
+        ((fx= mcode 1)
+         (let (((w1 !f64-vec) (if (fastcfg-has-gw cfg) (try-screen-u cfg ba bb drv best-fs nil wb) (wb-set1 wb ts 0.0))))
+           (if (f64> (v w1 ts) 0.5) (wb-set1 w1 ts 0.0)
+             (fast-scalar-root cfg ba bb tw drv nil 2.0e-15 w1))))
+        (else
+          (let ((corr (janbu-corr mat step r0)))
+            (if (not (f64> corr 0.0)) (wb-set1 wb ts -1.0)
+              (let (((w1 !f64-vec) (try-screen-u cfg ba bb drv (f64/ best-fs corr) t wb)))
+                (if (f64> (v w1 ts) 0.5) (wb-set1 w1 ts 0.0)
+                  (let* (((w2 !f64-vec) (fast-scalar-root cfg ba bb tw drv t 2.0e-15 w1))
+                         (fv (v w2 ts)) (out (f64* fv corr)))
+                    (wb-set1 w2 ts (if (and (f64> fv 0.0) (fin out)) out 0.0)))))))))))
+
+  ;; Compute (x, y, z) coordinates for grid (mode=0) or 3x3x3 refinement (mode=1) iteration i.
+  (def- trial-coords ((p Search) (mode i64) (i i64) (dx f64) (dy f64) (dz f64)
+                      (center (r/Result GeotechCritical str))) -> (values f64 f64 f64)
+    (let ((b (search-bounds p)))
+      (if (fx= mode 0)
+        (let* ((nx (search-nx p)) (ny (search-ny p)) (jg (fx/ i nx)))
+          (values (grid-coordinate b 0 (fxmod i nx) nx) (grid-coordinate b 2 (fxmod jg ny) ny)
+            (grid-coordinate b 4 (fx/ jg ny) (search-nz p))))
+        (match center
+          ((r/Err _) (values 0.0 0.0 0.0))
+          ((r/Ok c) (values (clipped b 0 (geotechcritical-entry c) dx (fx- (fxmod i 3) 1))
+                            (clipped b 2 (geotechcritical-exit c) dy (fx- (fxmod (fx/ i 3) 3) 1))
+                            (clipped b 4 (geotechcritical-sag c) dz (fx- (fx/ i 9) 1))))))))
+
+  ;; Strictly self-tail-recursive zero-allocation AoSoA-64 SIMD search loop over grid (mode=0) and 3x3x3 refinement (mode=1).
+  (def- search-loop ((cfg FastCfg) (mode i64) (i i64) (total i64) (rounds i64)
+                     (dx f64) (dy f64) (dz f64)
+                     (ba !f64-vec) (bb !f64-vec) (bc !f64-vec) (wb !f64-vec)
+                     (best-fs f64) (center (r/Result GeotechCritical str)) (best (r/Result GeotechCritical str)))
     -> (r/Result GeotechCritical str)
-    (if (fx>= i total)
-      (if (fx<= rounds 0) out
-        (let ((b (search-bounds p)))
-          (refine p mat f-shape is-const best-fs out (spacing b 0 (search-nx p)) (spacing b 2 (search-ny p))
-            (spacing b 4 (search-nz p)) rounds ws scratch)))
-      (let* ((b (search-bounds p)) (nx (search-nx p)) (ny (search-ny p)) (nz (search-nz p)) (j (fx/ i nx))
-             (x (grid-coordinate b 0 (fxmod i nx) nx)) (y (grid-coordinate b 2 (fxmod j ny) ny))
-             (z (grid-coordinate b 4 (fx/ j ny) nz))
-             (t0 (search-terrain p)) (kh (search-kh p))
-             ((sc0 !f64-vec) (search-prep-ys t0 mat x y z (eq (search-method p) 'bishop) best-fs scratch)))
-        (if (not (fin (v sc0 0)))
-          (grid p mat f-shape is-const (fx+ i 1) total rounds ws sc0 best-fs out)
-          (let* ((n (terrain-n t0))
-                 ((ws1 !f64-vec) (search-fill-ws sc0 mat n x ws)))
-            (if (not (fin (v ws1 0)))
-              (grid p mat f-shape is-const (fx+ i 1) total rounds ws1 sc0 best-fs out)
-              (let* ((meth (search-method p))
-                     (ratio (if (eq meth 'janbu) (arc-ratio-of t0 x y z) 0.0))
-                     ((sc1 !f64-vec) (search-solve ws1 mat f-shape meth is-const ratio n best-fs sc0))
-                     (f (v sc1 0)))
-                (if (and (f64> f 0.0) (f64< f best-fs))
-                  (let ((u1 (v sc1 1)) (l1 (v sc1 2)) (fr1 (v sc1 3)) (mr1 (v sc1 4)))
-                    (grid p mat f-shape is-const (fx+ i 1) total rounds ws1 sc1 f
-                      (r/Ok (make-geotechcritical x y z (make-geotechequilibrium f u1 l1 fr1 mr1)))))
-                  (grid p mat f-shape is-const (fx+ i 1) total rounds ws1 sc1 best-fs out)))))))))
+    (let* ((p (fastcfg-search cfg)) (t0 (search-terrain p)) (n (fastcfg-n cfg)) (nb (fastcfg-nb cfg))
+           (ts (fastcfg-ts cfg)) (end0 (fastcfg-end0 cfg)) (rem0 (fastcfg-rem0 cfg))
+           (mcode (fastcfg-mcode cfg)) (mat (fastcfg-mat cfg)))
+      (if (fx>= i total)
+        (if (or (fx<= rounds 0) (and (fx= mode 1) (fx<= rounds 1))) best
+          (match best
+            ((r/Err _) best)
+            ((r/Ok _)
+             (let ((b (search-bounds p)))
+               (search-loop cfg 1 0 27 (if (fx= mode 0) rounds (fx- rounds 1))
+                 (if (fx= mode 0) (spacing b 0 (search-nx p)) (f64* 0.5 dx))
+                 (if (fx= mode 0) (spacing b 2 (search-ny p)) (f64* 0.5 dy))
+                 (if (fx= mode 0) (spacing b 4 (search-nz p)) (f64* 0.5 dz))
+                 ba bb bc wb (f64- best-fs 0.0) best best)))))
+        (bind (x y z) (trial-coords p mode i dx dy dz center)
+          (let* ((skip-c (and (fx= mode 1) (fx= i 13)))
+                 ((wb0 !f64-vec) (if skip-c wb (prep-arc-fast! cfg x y z wb)))
+                 (o (fx+ ts 8)) (st (if skip-c (f64/ 0.0 0.0) (v wb0 o))) (fast-ok (f64> st 0.0))
+                 (y0 (v wb0 (fx+ o 1))) (cx (v wb0 (fx+ o 2))) (r (v wb0 (fx+ o 3)))
+                 (u0 (v wb0 (fx+ o 4))) (c0 (v wb0 (fx+ o 5))) (step (v wb0 (fx+ o 6)))
+                 (seg0 (if fast-ok (f64->int (v wb0 (fx+ o 7))) 0)) (r0 (v wb0 (fx+ o 8)))
+                 (inv-r (if fast-ok (f64/ 1.0 r) 0.0)) (hr (f64* 0.5 inv-r))
+                 (tx (terrain-x t0)) (ty (terrain-y t0))
+                 ((ba1 !f64-vec)
+                   (if fast-ok
+                     (soa-geom-all! y0 cx inv-r u0 c0 step
+                       (surface-ys-fast! tx ty (fastcfg-slopes cfg) (fx- (len tx) 2) x step 0 end0 rem0 seg0 ba) 0 nb n)
+                     ba))
+                 (gok (and fast-ok (soa-geom-ok? ba1 0 end0 rem0)))
+                 (ru-scr (and gok (fx= mcode 1) (not (fastcfg-has-gw cfg))))
+                 ((wb1 !f64-vec) (if ru-scr (try-bishop-screen-ru cfg ba1 hr best-fs wb0) wb0))
+                 (need-b (and gok (not (and ru-scr (f64> (v wb1 ts) 0.5)))))
+                 ((bb1 !f64-vec) (if need-b (soa-fill-b-all! cfg ba1 x step hr bb 0) bb))
+                 ((wb2 !f64-vec) (if need-b (sum2-off bb1 0 192 0 end0 rem0 0.0 0.0 wb1 ts) wb1))
+                 (tw1 (v wb2 ts)) (drv1 (v wb2 (fx+ ts 1)))
+                 (need-c (and need-b (fx>= mcode 3)))
+                 ((bc1 !f64-vec) (if need-c (soa-fill-c-all! ba1 bb1 (v mat 1) (v mat 3) bc 0 nb n) bc))
+                 ((wb3 !f64-vec)
+                   (cond
+                     ((not need-b) wb2)
+                     (need-c (solve-fast-mp cfg ba1 bb1 bc1 tw1 drv1 wb2))
+                     (else (solve-fast-nonmp cfg ba1 bb1 tw1 drv1 step r0 best-fs wb2))))
+                 (fv (cond ((f64< st 0.0) -1.0) ((not need-b) 0.0) (else (v wb3 ts))))
+                 (need-ref (or (f64< fv 0.0)
+                               (and (f64> fv 0.0) (or (not (fin best-fs)) (f64< fv (f64* best-fs 1.000000001)))))))
+            (bind (bf1 b1) (if need-ref (accept-ref p x y z (f64- best-fs 0.0) best) (values (f64- best-fs 0.0) best))
+              (search-loop cfg mode (fx+ i 1) total rounds (f64- dx 0.0) (f64- dy 0.0) (f64- dz 0.0)
+                ba1 bb1 bc1 wb3 (f64- bf1 0.0) center b1)))))))
+
+  ;; Strictly self-tail-recursive reference search loop (grid + 3x3x3 refinement) for extreme n > 4096 or non-finite slope fallback.
+  (def- search-ref ((p Search) (mode i64) (i i64) (total i64) (rounds i64)
+                    (dx f64) (dy f64) (dz f64) (best-fs f64)
+                    (center (r/Result GeotechCritical str)) (best (r/Result GeotechCritical str))) -> (r/Result GeotechCritical str)
+    (cond
+      ((fx>= i total)
+       (if (or (fx<= rounds 0) (and (fx= mode 1) (fx<= rounds 1))) best
+         (match best
+           ((r/Err _) best)
+           ((r/Ok _)
+            (let ((b (search-bounds p)))
+              (search-ref p 1 0 27 (if (fx= mode 0) rounds (fx- rounds 1))
+                (if (fx= mode 0) (spacing b 0 (search-nx p)) (f64* 0.5 dx))
+                (if (fx= mode 0) (spacing b 2 (search-ny p)) (f64* 0.5 dy))
+                (if (fx= mode 0) (spacing b 4 (search-nz p)) (f64* 0.5 dz))
+                best-fs best best))))))
+      ((and (fx= mode 1) (fx= i 13))
+       (search-ref p mode (fx+ i 1) total rounds dx dy dz best-fs center best))
+      (t
+       (bind (x y z) (trial-coords p mode i dx dy dz center)
+         (bind (bf1 b1) (accept-ref p x y z best-fs best)
+           (search-ref p mode (fx+ i 1) total rounds dx dy dz bf1 center b1))))))
 
   ;; Every search dimension is an ordered finite interval; the terrain bounds and sag sign are checked separately.
   (def- intervals? ((b f64-vec) (i i64)) -> bool
@@ -1328,6 +1285,15 @@
   ;; Starting refinement spacing, one half of the corresponding coarse mesh width.
   (def- spacing ((b f64-vec) (i i64) (n i64)) -> f64
     (f64/ (f64* 0.5 (f64- (v b (fx+ i 1)) (v b i))) (if (fx= n 1) 1.0 (f64 (fx- n 1)))))
+
+  ;; Map method and shape symbols to a compact dispatch code for the fast search engine.
+  (def- method-code ((method sym) (shape sym)) -> i64
+    (cond
+      ((eq method 'fellenius) 0)
+      ((eq method 'bishop) 1)
+      ((eq method 'janbu) 2)
+      ((eq shape 'constant) 3)
+      (else 4)))
 
   ;; Search a finite grid over entry/exit/sag bounds, then refine locally. No claim about unsampled continuous minima.
   (def (geotech-slope-search a b) ((x f64-vec) (y f64-vec) (bounds f64-vec) (nx int) (ny int) (nz int) (rounds int) (n int)
@@ -1346,12 +1312,22 @@
               (let* ((tp (f64/ (m/sin phi) (m/cos phi)))
                      ((w0 GeotechWater) (narrow water))
                      (p (make-search (make-terrain x y w0 c tp gamma s) bounds method shape kh i j k))
-                     (mat (make-mat c tp gamma kh w0))
-                     (is-const (eq shape 'constant))
-                     (f-shape (if is-const (f64-vec-make s 1.0) (fill-shape (f64-vec-make s 0.0) 0 s)))
-                     ((ws !f64-vec) (f64-vec-make (fx* 11 s) 0.0))
-                     ((scratch !f64-vec) (f64-vec-make (fx+ 6 (fx* 4 s)) 0.0)))
-                (grid p mat f-shape is-const 0 (fx* i (fx* j k)) (narrow rounds) ws scratch (f64/ 1.0 0.0)
-                  (r/Err "geotech: no admissible candidate circle")))
+                     (total (fx* i (fx* j k)))
+                     (mcode (method-code method shape))
+                     (has-gw (not (f64= (geotechwater-gamma w0) 0.0)))
+                     (empty (r/Err "geotech: no admissible candidate circle")))
+                (if (fx<= s 4096)
+                  (bind (sok slopes) (fill-slopes! x y (f64-vec-make (fx- (len x) 1) 0.0) 0 (fx- (len x) 1))
+                    (if sok
+                      (let* ((nb (fx/ (fx+ s 63) 64)) (ts (fx* nb 512))
+                             (end0 (if (fx> s 64) 64 s)) (rem0 (fx- s end0))
+                             (mat (make-fast-mat c tp gamma kh w0))
+                             (cfg (make-fastcfg p slopes mat s nb ts end0 rem0 mcode has-gw))
+                             ((ba !f64-vec) (fill-ba-init! (f64-vec-make ts 0.0) 0 s (fx= mcode 4))))
+                        (search-loop cfg 0 0 total (narrow rounds) 0.0 0.0 0.0
+                          ba (f64-vec-make ts 0.0) (f64-vec-make (if (fx>= mcode 3) ts 1) 0.0)
+                          (f64-vec-make (fx+ ts 32) 0.0) (f64/ 1.0 0.0) empty empty))
+                      (search-ref p 0 0 total (narrow rounds) 0.0 0.0 0.0 (f64/ 1.0 0.0) empty empty)))
+                  (search-ref p 0 0 total (narrow rounds) 0.0 0.0 0.0 (f64/ 1.0 0.0) empty empty)))
               (r/Err "geotech: circle grid exceeds work budget")))
           (r/Err "geotech: invalid circle search domain or counts"))))))
