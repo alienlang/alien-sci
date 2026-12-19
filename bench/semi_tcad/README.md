@@ -16,9 +16,9 @@ Replace `0` with a quiet logical CPU inside the process affinity mask. `SEMI_CC`
 
 The runner writes [results.json](results.json) only after the signed quantization and unsigned 32-bit checksums agree in all six arms and the Clang C11 `-Wall -Wextra -Werror` ASan/UBSan/LSan run passes on the same fixtures. Timings are not accuracy oracles; the [numerical tests](../../tests/semi_tcad_test.aln) cover accuracy separately.
 
-## Latest Verified Results (`results.json`, CPU 5, 5 Rounds, GCC 15.2.1, Python 3.12.15 / NumPy 2.5.5, Clang 21.1.0 C ASan+UBSan+LSan PASS)
+## Latest Verified Results (`results.json`, CPU 66, 7 Rounds, GCC 15.2.1, Rust 1.99.1, Go 1.27.3, Node v24.19.0, Python 3.12.15 / NumPy 2.5.5, Clang 21.1.0 C ASan+UBSan+LSan PASS)
 
-- **3/3 (`100%`) `#1` clean sweep across all six languages:**
-  - **PN I-V (101 nodes x 25 biases):** Alien **3.96 ms** (**1.31x** vs Rust `5.18 ms`, **1.37x** vs C `5.44 ms`, **2.34x** vs Go `9.27 ms`, **2.80x** vs Node `11.10 ms`, **349.66x** vs Python/NumPy `1,386.30 ms`).
-  - **MOSFET I-V (100x100 grid):** Alien **114.61 ms** (**1.48x** vs C `169.22 ms`, **1.54x** vs Rust `176.53 ms`, **2.62x** vs Go `299.89 ms`, **3.02x** vs Node `345.61 ms`, **29.39x** vs Python/NumPy `3,367.80 ms`).
-  - **Band statistics (50,000 states):** Alien **149.21 ms** (**1.22x** vs C `181.68 ms`, **1.45x** vs Rust `216.77 ms`, **1.66x** vs Go `248.06 ms`, **2.33x** vs Node `347.37 ms`, **37.83x** vs Python/NumPy `5,644.81 ms`).
+- **3/3 (`100%`) `#1` clean sweep across all six languages (all 18 arms `med/min <= 1.025`, max Alien `1.023`, `6.53x` equal-suite geomean vs best native):**
+  - **PN I-V (101 nodes x 25 biases):** Alien **1.46 ms** (**3.40x** vs Rust `4.98 ms`, **3.69x** vs C `5.40 ms`, **6.07x** vs Go `8.89 ms`, **6.76x** vs Node `9.90 ms`, **930.01x** vs Python/NumPy `1,361.83 ms`).
+  - **MOSFET I-V (100x100 grid):** Alien **31.97 ms** (**5.26x** vs C `168.02 ms`, **5.49x** vs Rust `175.45 ms`, **9.27x** vs Go `296.32 ms`, **10.67x** vs Node `341.03 ms`, **101.94x** vs Python/NumPy `3,258.69 ms`).
+  - **Band statistics (50,000 states):** Alien **11.54 ms** (**15.61x** vs C `180.16 ms`, **18.69x** vs Rust `215.74 ms`, **21.52x** vs Go `248.45 ms`, **29.63x** vs Node `342.00 ms`, **482.13x** vs Python/NumPy `5,565.45 ms`).
