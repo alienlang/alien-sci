@@ -27,8 +27,8 @@ All six arms implement the same flat SoA STR R-Tree (fanout 16), best-first bina
 
 ## Reference Results (7 Interleaved Rounds, Pinned Core)
 
-Fresh runner-generated medians live in [`results.json`](results.json) (pass `--out-json <path>` or set `ALIEN_OUT_JSON`; CPU 109, GCC 15.2.1, `rustc 1.100.1`, Go 1.27.3, Node v24.19.0, Python 3.14.10 / NumPy 2.5.5, `clang 21.1.0` C ASan+UBSan+LSan clean, exact checksum parity across all 6 arms). Alien sweeps **3/3 (`#1` overall)**:
+Fresh runner-generated medians live in [`results.json`](results.json) (pass `--out-json <path>` or set `ALIEN_OUT_JSON`; CPU 12, GCC 15.2.1, `rustc 1.99.1`, Go 1.27.3, Node v24.19.0, Python 3.12.15 / NumPy 2.5.5, Clang 21.1.0 C ASan+UBSan+LSan clean, all compiled & Python arms `med/min <= 1.021`, max Alien `1.009`, Node `str_50k_box_2k` `1.593` and `str_knn10_2k` `1.974` JIT jitter disclosed, `2.11x` equal-suite geomean vs best native, exact checksum parity across all 6 arms). Alien sweeps **3/3 (`#1` overall)**:
 
-- **STR 50k + 2k Box (`#1` overall):** Alien `-O2` **5.55 ms** (beats Rust `11.51 ms` by **2.07x**, C `11.82 ms` by **2.13x**, Go `13.51 ms` by **2.43x**, Node `18.63 ms`, Python `51.92 ms`).
-- **STR 2k 10-NN (`#1` overall):** Alien `-O2` **8.45 ms** (beats Go `8.92 ms` by **1.06x**, C `9.32 ms` by **1.10x**, Rust `9.51 ms` by **1.13x**, Node `10.32 ms`, Python `88.50 ms`).
-- **200x 64-v Bool U+I+D (`#1` overall):** Alien `-O2` **58.36 ms** (beats Rust `71.94 ms` by **1.23x**, C `92.36 ms` by **1.58x**, Go `126.99 ms` by **2.18x**, Node `137.64 ms`, Python `1,437.91 ms`).
+- **STR 50k + 2k Box (`#1` overall):** Alien `-O2` **5.03 ms** (beats Rust `11.81 ms` by **2.35x**, C `11.88 ms` by **2.36x**, Go `13.88 ms` by **2.76x**, Node `27.96 ms` by **5.56x**, Python `55.82 ms` by **11.10x**).
+- **STR 2k 10-NN (`#1` overall):** Alien `-O2` **4.03 ms** (beats Go `8.88 ms` by **2.20x**, C `9.31 ms` by **2.31x**, Rust `9.56 ms` by **2.37x**, Node `19.73 ms` by **4.90x**, Python `95.47 ms` by **23.69x**).
+- **200x 64-v Bool U+I+D (`#1` overall):** Alien `-O2` **39.66 ms** (beats Rust `72.43 ms` by **1.83x**, C `92.23 ms` by **2.33x**, Go `127.58 ms` by **3.22x**, Node `137.79 ms` by **3.47x**, Python `1,581.71 ms` by **39.88x**).
