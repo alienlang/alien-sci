@@ -18,10 +18,10 @@ Exact cross-arm keys are checked on every sample. CMA-ES uses a relative converg
 
 Timings include workspace creation and objective calls, but exclude compilation, process startup, and Node's two in-process warmup passes. All arms are pinned to the same logical CPU in interleaved rounds. C uses `-O3 -march=native -ffp-contract=fast`, Rust uses `-C opt-level=3 -C target-cpu=native`, and Go uses `GOAMD64=v3`. A separate Clang C11 build must pass `-Wall -Wextra -Werror` and run clean under ASan, UBSan and LSan before timings are recorded.
 
-## Verified Results (`results.json`, CPU 160, 5 Rounds, GCC 15.2.1, Clang C ASan+UBSan+LSan Pass)
+## Verified Results (`results.json`, CPU 77, 7 Rounds, GCC 15.2.1, Clang 21.1.0 C ASan+UBSan+LSan Pass)
 
-Alien sweeps **3/3 (`100% #1`)** across all six arms (all arms `med/min <= 1.04`, exact quantized numerical keys matched on every round):
+Alien sweeps **3/3 (`100% #1`)** across all six arms (all 18 arms `med/min <= 1.078`, max Alien `1.041`, exact quantized numerical keys matched on every round):
 
-- **Active CMA-ES (`#1` overall):** Alien `-O2` **`15.04 ms`** beats Rust `17.53 ms` (**1.17x**), C `19.36 ms` (**1.29x**), Go `30.73 ms` (**2.04x**), Node `46.64 ms` (**3.10x**), and Python/NumPy `7,544.76 ms` (**501.6x**).
-- **SHADE (`#1` overall):** Alien `-O2` **`14.95 ms`** beats Rust `17.44 ms` (**1.17x**), C `18.23 ms` (**1.22x**), Go `22.86 ms` (**1.53x**), Node `55.36 ms` (**3.70x**), and Python/NumPy `1,346.75 ms` (**90.1x**).
-- **DIRECT (`#1` overall):** Alien `-O2` **`2.48 ms`** beats C `2.57 ms` (**1.04x**), Rust `2.70 ms` (**1.09x**), Go `4.36 ms` (**1.76x**), Node `4.57 ms` (**1.84x**), and Python/NumPy `384.00 ms` (**154.8x**).
+- **Active CMA-ES (`#1` overall):** Alien `-O2` **`14.82 ms`** beats Rust `17.76 ms` (**1.20x**), C `19.33 ms` (**1.30x**), Go `30.80 ms` (**2.08x**), Node `46.12 ms` (**3.11x**), and Python/NumPy `7,571.28 ms` (**511.04x**).
+- **SHADE (`#1` overall):** Alien `-O2` **`14.48 ms`** beats Rust `17.42 ms` (**1.20x**), C `18.23 ms` (**1.26x**), Go `22.99 ms` (**1.59x**), Node `54.54 ms` (**3.77x**), and Python/NumPy `1,363.85 ms` (**94.21x**).
+- **DIRECT (`#1` overall):** Alien `-O2` **`2.54 ms`** beats C `2.66 ms` (**1.05x**), Rust `2.76 ms` (**1.09x**), Go `4.40 ms` (**1.73x**), Node `5.04 ms` (**1.98x**), and Python/NumPy `385.76 ms` (**151.92x**).
