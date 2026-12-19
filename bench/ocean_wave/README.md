@@ -18,9 +18,11 @@ Every baseline uses the same numerical algorithms, fixture constants and output 
 
 [`results.json`](results.json) records exact quantized checksums, all measured samples, medians, compiler flags and the load snapshots. These are workload-specific timings, not a blanket comparison of the languages or their numerical libraries.
 
-## Latest Verified Results (`results.json`, CPU 0, 5 Rounds, GCC 15.2.1, Python 3.12.15 / NumPy 2.5.5, Clang 21.1.0 C ASan+UBSan+LSan PASS)
+## Latest Verified Results (`results.json`, CPU 38, 7 Rounds, GCC 15.2.1, Rust 1.99.1, Go 1.27.3, Node v24.19.0, Python 3.12.15 / NumPy 2.5.5, Clang 21.1.0 C ASan+UBSan+LSan PASS)
+
+All 18 arms `med/min <= 1.041`, exact 6-language checksum parity (`607835515`, `538847646`, `799988431`), `5.26x` equal-suite geomean vs best native:
 
 - **3/3 (`100%`) `#1` clean sweep across all six languages:**
-  - **`rays` (50,000 rays):** Alien **11.20 ms** (**1.15x** vs C `12.85 ms`, **1.25x** vs Rust `14.04 ms`, **1.43x** vs Go `16.00 ms`, **1.68x** vs Node `18.78 ms`, **19.48x** vs Python/NumPy `218.30 ms`).
-  - **`seas` (200 states):** Alien **115.29 ms** (**1.33x** vs Rust `153.08 ms`, **1.40x** vs C `161.90 ms`, **1.67x** vs Node `192.82 ms`, **1.70x** vs Go `196.46 ms`, **3.63x** vs Python/NumPy `418.12 ms`).
-  - **`pile` (5,000 phases x 32 GL nodes):** Alien **1.24 ms** (**2.03x** vs Rust `2.53 ms`, **2.15x** vs C `2.67 ms`, **4.18x** vs Go `5.20 ms`, **5.51x** vs Python/NumPy `6.84 ms`, **8.76x** vs Node `10.88 ms`).
+  - **`rays` (50,000 rays):** Alien **7.63 ms** (**1.50x** vs C `11.49 ms`, **1.67x** vs Rust `12.74 ms`, **1.92x** vs Go `14.65 ms`, **2.22x** vs Node `16.93 ms`, **23.44x** vs Python/NumPy `178.90 ms`).
+  - **`seas` (200 states):** Alien **6.80 ms** (**21.14x** vs Rust `143.79 ms`, **22.36x** vs C `152.03 ms`, **26.90x** vs Node `182.94 ms`, **28.72x** vs Go `195.28 ms`, **51.89x** vs Python/NumPy `352.86 ms`).
+  - **`pile` (5,000 phases x 32 GL nodes):** Alien **0.463 ms** (**4.58x** vs Rust `2.118 ms`, **4.82x** vs C `2.231 ms`, **10.02x** vs Go `4.635 ms`, **11.59x** vs Python/NumPy `5.360 ms`, **18.63x** vs Node `8.617 ms`).
