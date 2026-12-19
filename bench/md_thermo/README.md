@@ -39,3 +39,11 @@ All arms must exactly match the three unsigned 32-bit quantized digests in
 forces, energy/virial and trajectory diagnostics, plus both phase compositions,
 compressibility factors, molar departures, and vapor fraction for every flash.
 The result file records all raw samples and medians in nanoseconds.
+
+## Verified Results (`results.json`, CPU 136, 7 Rounds, 3/3 `#1`)
+
+Pinned logical CPU `136`, 7 interleaved rounds, GCC 15.2.1 `-O3 -march=native -ffp-contract=fast`, Clang 21.1.0 C11 ASan+UBSan+LSan PASS, `rustc 1.99.1`, Go 1.27.3, Node v24.19.0, Python 3.12.15 / NumPy 2.5.5 (all 18 arms `med/min <= 1.031`, max Alien `1.019`):
+
+- **`nve` (`#1` overall):** Alien **`32.44 ms`** vs C `44.74 ms` (**1.38x**), Rust `50.08 ms` (**1.54x**), Go `73.93 ms` (**2.28x**), Node `149.92 ms` (**4.62x**), Python/NumPy `4,042.83 ms` (**124.6x**).
+- **`baoab` (`#1` overall):** Alien **`31.32 ms`** vs C `40.53 ms` (**1.29x**), Rust `43.71 ms` (**1.40x**), Go `63.11 ms` (**2.01x**), Node `126.03 ms` (**4.02x**), Python/NumPy `3,270.29 ms` (**104.4x**).
+- **`flash` (`#1` overall):** Alien **`13.10 ms`** vs C `13.78 ms` (**1.05x**), Rust `15.26 ms` (**1.17x**), Go `19.04 ms` (**1.45x**), Node `45.91 ms` (**3.51x**), Python/NumPy `622.29 ms` (**47.5x**).

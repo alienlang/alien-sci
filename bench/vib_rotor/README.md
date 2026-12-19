@@ -8,8 +8,10 @@ Run `./bench/vib_rotor/run.aln` from the repository root with `build/alien` and 
 
 Every arm uses scalar binary64 operations; Python uses NumPy to load the shared matrices and prepare samples, then the same scalar kernels. The Alien arm retains the production kernels' input checks and allocation behavior; standalone baselines use known dimensions and reusable scratch. Node warms each kernel with 600 calls and uses `Math.imul` for the unsigned 32-bit checksum, not BigInt. No baseline delegates the numerical kernels to a different language or calls a BLAS/LAPACK solver. Numerical coverage of the public APIs, including branch tracking and the independently derived oracles, is in `./tests/run_pkg_test.aln vib_rotor`.
 
-## Verified Results & Open Optimization Opportunities (CPU 140, 7 rounds, GCC 15.2.1)
+## Verified Results (`results.json`, CPU 136, 7 Rounds, GCC 15.2.1, Clang 21.1.0 ASan+UBSan+LSan Clean, 3/3 `#1`)
 
-- **Synchronous FRF (`#1`, `9.81 ms` Alien vs `10.56 ms` C [`1.08x`], Rust `16.05 ms` [`1.64x`], Go `32.48 ms` [`3.31x`]):** Interleaved complex row-major layout with bit-exact 256-bit AVX2 assembly, 4/2/1-row elimination batching, and single-latch BCE back-substitution now leads all 6 languages.
-- **Smallwood SRS (`#1`, `1.75 ms` Alien vs `1.81 ms` Rust [`1.04x`], `1.93 ms` C [`1.10x`], `1.93 ms` Node, `2.11 ms` Go):** Leads all 6 languages.
-- **Campbell poles (`10.77 ms` Alien vs `8.90 ms` C, beating Rust `14.26 ms` and Go `16.37 ms`, WIP (optimization in progress)):** On Campbell (Clang ASan+UBSan+LSan clean), 3-wide Francis QR bulge-chasing (`chase-row3`/`chase-col3`) still emits scalar `mulsd`/`addsd` with non-unit-stride bounds checks in `chase-col3`; closing the remaining gap to C requires AVX2+FMA3 vectorization of small row sweeps and strided column-loop bounds-check elimination.
+All 18 arms have `med/min <= 1.021` (max Alien `1.014`):
+
+- **Campbell poles (`#1` overall):** Alien **`8.11 ms`** vs C `8.83 ms` (**1.09x**), Rust `14.12 ms` (**1.74x**), Go `16.43 ms` (**2.03x**), Node `24.03 ms` (**2.96x**), Python/NumPy `1,422.52 ms` (**175.5x**).
+- **Synchronous FRF (`#1` overall):** Alien **`9.81 ms`** vs C `10.65 ms` (**1.09x**), Rust `16.05 ms` (**1.64x**), Go `32.89 ms` (**3.35x**), Node `43.76 ms` (**4.46x**), Python/NumPy `3,154.52 ms` (**321.5x**).
+- **Smallwood SRS (`#1` overall):** Alien **`1.74 ms`** vs Rust `1.80 ms` (**1.04x**), C `1.93 ms` (**1.11x**), Node `1.94 ms` (**1.12x**), Go `2.10 ms` (**1.21x**), Python/NumPy `120.26 ms` (**69.3x**).
