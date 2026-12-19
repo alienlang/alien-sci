@@ -44,10 +44,10 @@ Clang C11 ASan, UBSan and LSan enabled. The separate
 [`oracle.py`](oracle.py) computes the high-precision broadcast and atmosphere
 unit-test references without using the timed kernels or Alien.
 
-## Latest Verified Results (CPU 145, 5 Rounds, GCC 15.2.1, Rust 1.99.1, Python 3.12.15 / NumPy 2.5.5, Clang 21.1.0 C ASan+UBSan+LSan Clean)
+## Latest Verified Results (CPU 54, 7 Rounds, GCC 15.2.1, Rust 1.99.1, Go 1.27.3, Node v24.19.0, Python 3.12.15 / NumPy 2.5.5, Clang 21.1.0 C ASan+UBSan+LSan Clean)
 
-Alien sweeps **3/3 (100%) `#1` overall** across all six languages (`med/min <= 1.15`, exact 32-bit quantized checksum parity):
+Alien sweeps **3/3 (100%) `#1` overall** across all six languages (all 18 arms `med/min <= 1.018`, max Alien `1.013`, `3.86x` equal-suite geomean vs best native, exact 32-bit quantized checksum parity):
 
-- **32,000 GPS LNAV ephemeris propagations (`ephemeris`, `#1` overall):** Alien **4.12 ms** (**1.55x** faster than C `6.38 ms`, **1.78x** Rust `7.32 ms`, **2.96x** Go `12.20 ms`).
-- **2,000 12-SV WLS/DOP/RAIM epochs (`spp_raim`, `#1` overall):** Alien **40.78 ms** (**1.33x** faster than Go `54.07 ms`, **1.40x** Rust `56.97 ms`).
-- **10,000 IMU + 1,000 GNSS ESKF steps (`eskf`, `#1` overall):** Alien **7.39 ms** (**1.55x** faster than Rust `11.43 ms`, **1.55x** C `11.47 ms`, **4.17x** Go `30.79 ms`).
+- **32,000 GPS LNAV ephemeris propagations (`ephemeris`, `#1` overall):** Alien **4.43 ms** (**1.43x** faster than C `6.32 ms`, **1.64x** Rust `7.28 ms`, **2.71x** Go `11.99 ms`, **6.17x** Node `27.36 ms`, **39.00x** Python/NumPy `172.86 ms`).
+- **2,000 12-SV WLS/DOP/RAIM epochs (`spp_raim`, `#1` overall):** Alien **5.30 ms** (**10.23x** faster than Go `54.26 ms`, **10.40x** Rust `55.13 ms`, **10.82x** Node `57.39 ms`, **11.93x** C `63.26 ms`, **190.94x** Python/NumPy `1,012.37 ms`).
+- **10,000 IMU + 1,000 GNSS ESKF steps (`eskf`, `#1` overall):** Alien **2.86 ms** (**3.95x** faster than Rust `11.28 ms`, **4.02x** C `11.48 ms`, **10.45x** Go `29.85 ms`, **26.00x** Node `74.25 ms`, **268.04x** Python/NumPy `765.32 ms`).

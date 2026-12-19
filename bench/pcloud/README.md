@@ -39,3 +39,11 @@ lane. The checks cover KD distances and IDs, the final ICP pose and RMS,
 and all normal and curvature lanes. The benchmark does not compare calls
 against Open3D or SciPy; the independent geometric oracles run with
 `./tests/run_pkg_test.aln pcloud`.
+
+## Latest Verified Results (`results.json`, CPU 54, 7 Rounds, GCC 15.2.1, Rust 1.99.1, Go 1.27.3, Node v24.19.0, Python 3.12.15 / NumPy 2.5.5, Clang 21.1.0 C ASan+UBSan+LSan PASS)
+
+All 18 arms `med/min <= 1.029`, exact 6-language FNV-1a checksum parity (`2923437788`, `1847375999`, `2743683812`), `2.51x` equal-suite geomean vs best native (`3/3 #1` clean sweep):
+
+- **KD-tree (`kd_50000_build_10000x8`, `#1` overall, matched algorithm):** Alien **30.00 ms** (**1.60x** vs C `48.12 ms`, **1.75x** Rust `52.41 ms`, **2.18x** Go `65.51 ms`, **3.39x** Node `101.64 ms`, **64.23x** Python/NumPy `1,926.83 ms`).
+- **Huber Point-to-Plane ICP (`plane_icp_4096_huber_20`, `#1` overall, matched algorithm):** Alien **22.33 ms** (**7.89x** vs C `176.27 ms`, **9.34x** Rust `208.53 ms`, **14.40x** Go `321.52 ms`, **27.93x** Node `623.60 ms`, **682.16x** Python/NumPy `15,230.39 ms`).
+- **PCA Normals (`pca_normals_10000x16`, `#1` overall, radius-certified 3D grid disclosed above):** Alien **15.04 ms** (**1.25x** vs C `18.79 ms`, **1.39x** Rust `20.96 ms`, **2.41x** Go `36.23 ms`, **3.24x** Node `48.79 ms`, **141.27x** Python/NumPy `2,124.24 ms`).
