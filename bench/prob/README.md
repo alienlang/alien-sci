@@ -14,40 +14,39 @@ Choose a quiet host and four consecutive CPU IDs on distinct physical cores. The
 
 Each real-valued checksum is multiplied by 100,000 and truncated toward zero. The benchmark requires identical quantized checksums across all available arms and CPU placements. The `prob` test suite separately compares full floating-point draw bits. Timings are implementation comparisons, not claims about package-level performance of Stan, hmmlearn or pgmpy.
 
-## Measured Results (CPU 24 / 24-27, Full `-O2`)
+## Measured Results (CPU 28 / 28-31, Full `-O2`)
 
-All four workloads compile cleanly at `-O2` from `bench/prob/alien_arm.aln`. AMD EPYC Genoa host pinned to sibling-clean CPU 24 (1 core) and CPUs 24-27 (4 cores), 7 interleaved rounds, end-to-end process wall medians in milliseconds (all 24 arms `med/min <= 1.139`, max Alien `1.090` on `hmc4`; GCC 15.2.1, Rust 1.99.1, Go 1.27.3, Node v24.19.0, Python 3.12.15 / NumPy 2.5.5; Clang 21.1.0 C ASan+UBSan+LSan clean on all 4 workloads); full raw samples in [`results.json`](results.json).
+All four workloads compile cleanly at `-O2` from `bench/prob/alien_arm.aln`. AMD EPYC Genoa host pinned to sibling-clean CPU 28 (1 core) and CPUs 28-31 (4 cores), 7 interleaved rounds, end-to-end process wall medians in milliseconds (all 24 arms `med/min <= 1.100`, max Alien `1.100` on `bn`; GCC 15.2.1, Rust 1.99.1, Go 1.27.3, Node v24.19.0, Python 3.12.15 / NumPy 2.5.5; Clang 21.1.0 C ASan+UBSan+LSan clean on all 4 workloads); full raw samples in [`results.json`](results.json).
 
 - **`hmm` (50,000 observations, 32 states, 8 symbols, `#1` overall):**
-  - **Alien -O2:** **89.61 ms** (**1.09x** faster than Rust, **1.13x** faster than C, **1.78x** faster than Go; unit-stride 256-bit AVX2 `row-tree8!`/`scaled-gamma!`/`weigh-norm!`/`weigh-in!`/`scale-in!`/`weigh-sum` + split-group `vit-pair!`, preserving all `> 1e-50` underflow guards)
-  - **Rust -O:** 97.39 ms
-  - **C -O3:** 101.59 ms
-  - **Go:** 159.23 ms
-  - **Node V8:** 331.37 ms
-  - **Python/NumPy:** 795.61 ms
-- **`bn` (200 exact queries on 20-node cascade, `#1` overall):**
-  - **Alien -O2:** **5.88 ms** (**1.05x** faster than Go `6.19 ms`, **1.11x** Rust `6.50 ms`, **1.11x** C `6.51 ms`, **13.13x** Node V8, **25.26x** Python; flat-slab VE in `lib/bayes_net.aln` while validating the graph and using min-fill log-space elimination)
-  - **Go:** 6.19 ms
-  - **Rust -O:** 6.50 ms
-  - **C -O3:** 6.51 ms
-  - **Node V8:** 77.20 ms
-  - **Python/NumPy:** 148.47 ms
-- **`hmc1` (4 chains x 5,000 draws, 1 core; beats C `-O3` and Go, `+2.1%` near-tie vs Rust):**
-  - **Rust -O:** **16.36 ms**
-  - **Alien -O2:** 16.71 ms (beats C `-O3` `17.52 ms` [`1.05x`] and Go `20.62 ms` [`1.23x`]; within `+2.1%` of Rust `-O`)
-  - **C -O3:** 17.52 ms
-  - **Go:** 20.62 ms
-  - **Node V8:** 227.70 ms
-  - **Python/NumPy:** 727.07 ms
-- **`hmc4` (4 chains x 5,000 draws, 4 cores; beats Go, Active WIP vs C/Rust):**
-  - **C -O3:** **9.09 ms**
-  - **Rust -O:** 9.28 ms
-  - **Alien -O2:** 11.70 ms (beats Go `11.80 ms` [`1.01x`]; Active WIP vs C/Rust on end-to-end 4-core process wall time)
-  - **Go:** 11.80 ms
-  - **Node V8:** 200.86 ms
-  - **Python/NumPy:** 352.45 ms
+  - **Alien -O2:** **66.10 ms** (**1.48x** faster than Rust, **1.55x** faster than C, **2.41x** faster than Go, **5.00x** Node V8, **12.24x** Python/NumPy; unit-stride 256-bit AVX2 `row-tree8!`/`scaled-gamma!`/`weigh-norm!`/`weigh-in!`/`scale-in!`/`weigh-sum` + split-group `vit-pair!`, preserving all `> 1e-50` underflow guards)
+  - **Rust -O:** 98.04 ms
+  - **C -O3:** 102.75 ms
+  - **Go:** 159.29 ms
+  - **Node V8:** 330.51 ms
+  - **Python/NumPy:** 808.95 ms
+- **`bn` (200 exact queries on 20-node cascade; Active WIP vs Rust/C, `+1.4%` vs Go):**
+  - **Rust -O:** **6.07 ms**
+  - **C -O3:** 6.33 ms
+  - **Go:** 6.50 ms
+  - **Alien -O2:** 6.59 ms (**11.54x** Node V8, **22.43x** Python; flat-slab VE in `lib/bayes_net.aln` validating the graph and using min-fill log-space elimination; `+1.4%` vs Go, `+4.1%` vs C, `+8.5%` vs Rust on end-to-end process wall time)
+  - **Node V8:** 76.00 ms
+  - **Python/NumPy:** 147.74 ms
+- **`hmc1` (4 chains x 5,000 draws, 1 core; beats Go, Active WIP vs Rust/C):**
+  - **Rust -O:** **16.33 ms**
+  - **C -O3:** 17.32 ms
+  - **Alien -O2:** 19.00 ms (beats Go `20.78 ms` [`1.09x`], Node `228.85 ms` [`12.05x`], Python `736.88 ms` [`38.79x`]; Active WIP vs C/Rust on end-to-end process wall time)
+  - **Go:** 20.78 ms
+  - **Node V8:** 228.85 ms
+  - **Python/NumPy:** 736.88 ms
+- **`hmc4` (4 chains x 5,000 draws, 4 cores; Active WIP vs Rust/C/Go):**
+  - **Rust -O:** **9.48 ms**
+  - **C -O3:** 9.53 ms
+  - **Go:** 11.94 ms
+  - **Alien -O2:** 14.21 ms (beats Node `200.06 ms` [`14.07x`] and Python `361.39 ms` [`25.42x`]; Active WIP vs Rust/C/Go on end-to-end 4-core process wall time)
+  - **Node V8:** 200.06 ms
+  - **Python/NumPy:** 361.39 ms
 
 ### Open Compiler Optimization Opportunities
 
-- **4-core HMC dispatch (`hmc4`, Active WIP):** `hmc1` (`16.71 ms`) now beats GCC 15.2.1 `-O3` (`17.52 ms`) and sits within `+2.1%` of Rust (`16.36 ms`), and `hmc4` (`11.70 ms`) beats Go (`11.80 ms`); closing the remaining gap on `hmc4` vs C (`9.09 ms`) and Rust (`9.28 ms`) requires further reducing end-to-end 4-core ELF startup and worker-pool dispatch overhead.
-- **Viterbi argmax vectorization (`hmm`):** `row-tree8!` and the linear normalization sweeps lower to 256-bit AVX2 (`vmulpd`/`vaddpd`), keeping `hmm` at `#1` overall (`89.61 ms` vs Rust `97.39 ms` and C `101.59 ms`); adding SIMD `vmaxpd` + argmax mask tracking for `vit-pair!` remains an active compiler opportunity.
+- **Process startup & HMC/BN end-to-end overhead (`bn`, `hmc1`, `hmc4`, Active WIP):** `hmm` now leads Rust by `1.48x` (`66.10` vs `98.04 ms`) and GCC 15.2.1 `-O3` by `1.55x` (`102.75 ms`); closing the remaining end-to-end process wall gap on `bn` (`6.59` vs Rust `6.07` / C `6.33 ms`), `hmc1` (`19.00` vs Rust `16.33` / C `17.32 ms`), and `hmc4` (`14.21` vs Rust `9.48` / C `9.53 ms`) requires reducing ELF startup / `rt_freeze_const_globals` overhead and 4-core worker-pool dispatch cost.
