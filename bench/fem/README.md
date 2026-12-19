@@ -20,8 +20,8 @@ The PCG recurrence target is `1e-10` relative to the right-hand side in all arms
 
 ## Current Results
 
-Latest CPU-72 GCC 15.2.1 measurements (`results.json`, C ASan+UBSan+LSan pass, Alien #1 on 3 of 3 workloads):
+Latest CPU-77 GCC 15.2.1 measurements (`results.json`, 7 rounds, Clang 21.1.0 C ASan+UBSan+LSan pass, Alien `#1` on 3 of 3 workloads):
 
-- **`poisson`:** Alien **26.00 ms** (#1 vs C 31.13 ms, Rust 35.32 ms, Go 48.33 ms, Node 84.09 ms, NumPy 103.18 ms)
-- **`elastic`:** Alien **31.98 ms** (#1 vs C 36.64 ms, Rust 41.20 ms, Go 56.85 ms, Node 102.16 ms, NumPy 116.90 ms)
-- **`heat`:** Alien **33.04 ms** (#1 vs C 35.58 ms, Rust 47.38 ms, Go 63.68 ms, Node 114.87 ms, NumPy 144.19 ms)
+- **`poisson` (`#1` overall):** Alien **12.84 ms** (**2.45x** C `31.46 ms`, **2.81x** Rust `36.06 ms`, **3.81x** Go `48.94 ms`, **6.74x** Node `86.48 ms`, **8.82x** NumPy `113.28 ms`)
+- **`elastic` (`#1` overall):** Alien **13.36 ms** (**2.79x** C `37.27 ms`, **3.11x** Rust `41.59 ms`, **4.31x** Go `57.55 ms`, **7.61x** Node `101.71 ms`, **8.81x** NumPy `117.63 ms`)
+- **`heat` (`#1` overall):** Alien **14.38 ms** (**2.45x** C `35.23 ms`, **3.28x** Rust `47.15 ms`, **4.48x** Go `64.40 ms`, **8.08x** Node `116.19 ms`, **10.16x** NumPy `146.10 ms`)
