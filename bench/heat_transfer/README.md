@@ -15,10 +15,10 @@ Use an available, idle logical CPU, ideally with its SMT sibling idle. The harne
 
 The benchmark excludes process startup and warmup. Node runs 550 kernel calls before a full untimed run of each workload. The NumPy arm batches independent equations without changing the discretization or elimination algorithm. The Alien arm calls the checked public APIs; other arms use the same known-valid fixtures directly. Every numerical output lane is quantized to six fractional digits and folded into a fixed-width checksum. All six arms and the Clang C11 ASan/UBSan/LSan runs must reproduce the same three checksums before the harness writes [results.json](results.json). The results contain raw samples, medians, selected flags, and `uptime` before and after measurement.
 
-## Latest Verified Results (CPU 104, 7 Rounds, GCC 15.2.1, Rust 1.99.1, Go 1.27.3, Node v24.19.0, Python 3.12.15 / NumPy 2.5.5, Clang 21.1.0 C ASan+UBSan+LSan Clean, All Arms `med/min <= 1.066`)
+## Latest Verified Results (CPU 16, 7 Rounds, GCC 15.2.1, Rust 1.99.1, Go 1.27.3, Node v24.19.0, Python 3.12.15 / NumPy 2.5.5, Clang 21.1.0 C ASan+UBSan+LSan Clean, All 18 Arms `med/min <= 1.069`)
 
-Alien sweeps **3/3 (100%) `#1` overall** across all six languages ([`results.json`](results.json)):
+Alien sweeps **3/3 (100%) `#1` overall** across all six languages (`1.95x` equal-suite geomean vs best native; [`results.json`](results.json)):
 
-- **ADI (`adi`):** Alien `-O2` **3.83 ms** (**1.50x** faster than C `5.73 ms`, **1.88x** Go `7.19 ms`, **2.00x** Rust `7.67 ms`, **2.16x** Node `8.28 ms`, **31.71x** Python/NumPy `121.33 ms`).
-- **Radiosity (`radiosity`):** Alien `-O2` **0.447 ms** (**1.13x** faster than C `0.505 ms`, **1.52x** Rust `0.681 ms`, **2.61x** Go `1.167 ms`, **4.95x** Node `2.214 ms`, **76.88x** Python/NumPy `34.374 ms`).
-- **Rating (`rating`):** Alien `-O2` **9.22 ms** (**2.14x** faster than Rust `19.73 ms`, **2.26x** C `20.80 ms`, **2.51x** Go `23.19 ms`, **2.56x** Node `23.59 ms`, **73.76x** Python/NumPy `680.27 ms`).
+- **ADI (`adi`):** Alien `-O2` **3.23 ms** (**1.79x** faster than C `5.78 ms`, **2.24x** Go `7.24 ms`, **2.39x** Rust `7.72 ms`, **2.59x** Node `8.37 ms`, **37.33x** Python/NumPy `120.44 ms`).
+- **Radiosity (`radiosity`):** Alien `-O2` **0.324 ms** (**1.61x** faster than C `0.521 ms`, **2.02x** Rust `0.654 ms`, **3.64x** Go `1.177 ms`, **6.87x** Node `2.223 ms`, **105.70x** Python/NumPy `34.199 ms`).
+- **Rating (`rating`):** Alien `-O2` **7.72 ms** (**2.57x** faster than Rust `19.82 ms`, **2.71x** C `20.92 ms`, **3.03x** Go `23.36 ms`, **3.10x** Node `23.92 ms`, **87.46x** Python/NumPy `675.46 ms`).
