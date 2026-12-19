@@ -18,34 +18,36 @@ The runner builds all six independent implementations, verifies the C reference 
   - **Grid and steps:** 256 x 256, 300 steps
   - **Physics and numerical method:** 2D staggered velocity-stress acoustic FDTD, heterogeneous impedance interface (`c = 1.5, rho = 2.0` for `x >= 148`), 12-cell Roden-Gedney CPML on all 4 sides, soft Ricker pressure source
 
-## Recorded Medians (ms, 5 rotated rounds; 1-core baselines vs 1-core & 8-core `pmap-vec` Alien)
+## Recorded Medians (ms, 7 rotated rounds on CPU 158 / 8 distinct cores, GCC 15.2.1, Clang 21.1.0 C ASan+UBSan+LSan Clean, 3/3 `#1`)
 
-- **`maxwell2d`:**
-  - **Alien 1c:** 26.07
-  - **C:** 28.48
-  - **Rust:** 27.78
-  - **Go:** 67.65
-  - **Node:** 142.28
-  - **NumPy:** 186.33
-  - **Alien 8c:** 13.69
+All 21 arms have `med/min <= 1.114` (max 1c Alien `1.028`):
+
+- **`maxwell2d` (`#1` overall):**
+  - **Alien 1c:** **24.88** (**1.22x** Rust, **1.29x** C)
+  - **C:** 31.99
+  - **Rust:** 30.32
+  - **Go:** 69.81
+  - **Node:** 181.30
+  - **NumPy:** 232.88
+  - **Alien 8c:** 30.36
   - **Quantized checksums:** `35397:-15343:8211`
-- **`maxwell3d`:**
-  - **Alien 1c:** 26.64
-  - **C:** 27.32
-  - **Rust:** 27.69
-  - **Go:** 75.34
-  - **Node:** 147.98
-  - **NumPy:** 197.59
-  - **Alien 8c:** 20.84
+- **`maxwell3d` (`#1` overall):**
+  - **Alien 1c:** **29.78** (**1.22x** Rust, **1.39x** C)
+  - **C:** 41.43
+  - **Rust:** 36.21
+  - **Go:** 77.06
+  - **Node:** 164.69
+  - **NumPy:** 251.87
+  - **Alien 8c:** 73.03
   - **Quantized checksums:** `23545:12021:6131`
-- **`acoustic2d`:**
-  - **Alien 1c:** 32.26
-  - **C:** 33.54
-  - **Rust:** 34.18
-  - **Go:** 68.38
-  - **Node:** 141.17
-  - **NumPy:** 202.68
-  - **Alien 8c:** 14.88
+- **`acoustic2d` (`#1` overall):**
+  - **Alien 1c:** **30.56** (**1.19x** Rust, **1.28x** C)
+  - **C:** 39.07
+  - **Rust:** 36.37
+  - **Go:** 70.12
+  - **Node:** 172.79
+  - **NumPy:** 253.86
+  - **Alien 8c:** **20.85**
   - **Quantized checksums:** `115236:9536:87027`
 
 ## Methodology

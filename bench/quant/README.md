@@ -16,43 +16,39 @@ PATH="$PWD/build:$PATH" ./bench/quant/run.aln [--reps N] [--slow-reps N] [--cpu 
 
 ## Results
 
-AMD EPYC Genoa host pinned to CPU 0 (1 core) and CPUs 0-7 (8 cores); `--reps 5 --slow-reps 1`; GCC 15.2.1, Go 1.27.3, Node.js 24.19.0, Python 3.14.10, Clang 21.1.0 C ASan+UBSan+LSan clean. Kernel milliseconds, median of 5 samples (Python: 1 sample); full raw samples in [`results.json`](results.json). All 8 arms printed identical IEEE-754 bit checksums on all three workloads.
+AMD EPYC Genoa host pinned to CPU `144` (1 core) and CPUs `144-151` (8 cores); `--reps 5 --slow-reps 1`; GCC 15.2.1, Go 1.27.3, Node.js 24.19.0, Python 3.12.15, Clang 21.1.0 C ASan+UBSan+LSan CLEAN (all 24 arms `med/min <= 1.042`, max 1c Alien `1.007`). Kernel milliseconds, median of 5 samples (Python: 1 sample); full raw samples in [`results.json`](results.json). All 8 arms printed identical IEEE-754 bit checksums on all three workloads.
 
-- **Alien -O2, 1 core (#1 on Asian QMC and PSOR):**
-  - **Asian 524,288 x 12 (ms):** 409.0
-  - **PSOR 200 x 2,000 (ms):** 22.2
-  - **100,000 IV (ms):** 68.7
-- **Alien -O2, 8 cores (#1 on Asian QMC and PSOR):**
-  - **Asian 524,288 x 12 (ms):** 75.6
-  - **PSOR 200 x 2,000 (ms):** 21.4
-  - **100,000 IV (ms):** 12.6
+- **Alien -O2, 1 core (3/3 `#1` clean sweep):**
+  - **Asian 524,288 x 12 (ms):** **219.5** (**1.79x** C, **2.23x** Go)
+  - **PSOR 200 x 2,000 (ms):** **21.4** (**1.29x** Go, **1.58x** C)
+  - **100,000 IV (ms):** **50.1** (**1.08x** C, **1.38x** Go)
+- **Alien -O2, 8 cores (3/3 `#1` clean sweep):**
+  - **Asian 524,288 x 12 (ms):** **43.9** (**1.48x** C, **1.84x** Go)
+  - **PSOR 200 x 2,000 (ms):** **21.3** (**1.26x** Go, **1.58x** C)
+  - **100,000 IV (ms):** **9.2** (**1.02x** C, **1.37x** Go)
 - **C -O3 -march=native, 1 core:**
-  - **Asian 524,288 x 12 (ms):** 415.2
-  - **PSOR 200 x 2,000 (ms):** 34.4
-  - **100,000 IV (ms):** 55.9
+  - **Asian 524,288 x 12 (ms):** 393.9
+  - **PSOR 200 x 2,000 (ms):** 33.8
+  - **100,000 IV (ms):** 54.2
 - **C -O3 -march=native, 8 cores:**
-  - **Asian 524,288 x 12 (ms):** 97.3
-  - **PSOR 200 x 2,000 (ms):** 33.6
-  - **100,000 IV (ms):** 9.3
+  - **Asian 524,288 x 12 (ms):** 65.1
+  - **PSOR 200 x 2,000 (ms):** 33.7
+  - **100,000 IV (ms):** 9.4
 - **Go, 1 core:**
-  - **Asian 524,288 x 12 (ms):** 520.8
-  - **PSOR 200 x 2,000 (ms):** 28.5
-  - **100,000 IV (ms):** 73.8
+  - **Asian 524,288 x 12 (ms):** 489.7
+  - **PSOR 200 x 2,000 (ms):** 27.6
+  - **100,000 IV (ms):** 69.1
 - **Go, 8 cores:**
-  - **Asian 524,288 x 12 (ms):** 113.3
-  - **PSOR 200 x 2,000 (ms):** 26.8
-  - **100,000 IV (ms):** 12.6
+  - **Asian 524,288 x 12 (ms):** 80.9
+  - **PSOR 200 x 2,000 (ms):** 26.9
+  - **100,000 IV (ms):** 12.7
 - **Node.js, 1 core:**
-  - **Asian 524,288 x 12 (ms):** 1045.6
-  - **PSOR 200 x 2,000 (ms):** 61.6
-  - **100,000 IV (ms):** 243.4
+  - **Asian 524,288 x 12 (ms):** 918.7
+  - **PSOR 200 x 2,000 (ms):** 54.1
+  - **100,000 IV (ms):** 208.6
 - **Python, 1 core:**
-  - **Asian 524,288 x 12 (ms):** 18822.9
-  - **PSOR 200 x 2,000 (ms):** 686.1
-  - **100,000 IV (ms):** 2633.0
+  - **Asian 524,288 x 12 (ms):** 14,087.5
+  - **PSOR 200 x 2,000 (ms):** 554.5
+  - **100,000 IV (ms):** 2,040.8
 
-Checksums: Asian `401614f602ec417d` (5.520469709081564), PSOR `401aa38896cefa67` (6.659700733550017), IV sum `40e116f7630f6962` (34999.730842309786). Alien ranks #1 on Asian QMC (1c 409.0 vs C 415.2 ms; 8c 75.6 vs C 97.3 ms) and Crank-Nicolson PSOR (1c 22.2 vs Go 28.5 / C 34.4 ms; 8c 21.4 vs Go 26.8 / C 33.6 ms), and beats Go, Node.js, and Python on 1c IV while tying Go at 8c IV and trailing GCC 15.2.1 on 1c and 8c IV. Eliminating redundant `reprices-fused?` passes via tight residual+step convergence bounds (`check-iv-signed`) trimmed IV while preserving identical IEEE-754 bit checksums.
-
-### Open Compiler Optimization Opportunities
-
-- **1-core and 8-core IV (`68.7 ms` 1c vs C `55.9 ms`; `12.6 ms` 8c vs C `9.3 ms`, Active WIP):** `perf annotate` on `quant_bs/halley-raw` (44.6% of runtime) shows ~6 KB of inline near-range `black-near-t` + `norm-pdf-near-t` code spilling XMM temporaries (`-0x50..-0x100(%rbp)`) across the 8-XMM Halley loop. Tighter XMM live-range splitting and FMA-contracted scalar math options (for non-bit-pinned callers) remain active compiler opportunities.
+Checksums: Asian `401614f602ec417d` (5.520469709081564), PSOR `401aa38896cefa67` (6.659700733550017), IV sum `40e116f7630f6962` (34999.730842309786). Alien sweeps **3/3 `#1`** across both 1-core and 8-core arms on Asian QMC, Crank-Nicolson PSOR, and 100,000 implied-volatility inversions while preserving bit-identical IEEE-754 checksums.
