@@ -140,7 +140,7 @@
 
   ;; Computes out = alpha * A * x + beta * y (or out[i] = y[i] - (A*x)[i] when sub-p is t).
   (def- csr-mv-loop ((rptr &i64-vec) (cols &i64-vec) (vals &f64-vec) (x &f64-vec) (y &f64-vec)
-                     (out !f64-vec) (i i64) (m i64) (scale f64)) -> f64-vec
+                     (out !f64-vec) (i i64) (m i64) (scale f64)) -> !f64-vec
     (if (fx>= i m)
       out
       (let* ((lo (i64-vec-ref rptr i))
@@ -281,15 +281,11 @@
   ;; Solves (I + M_0)(zy, zx) = (ry, rx) using cached Cholesky factor L_K of (I_m + A*A^T).
   (def- (kkt-solve-m0 a) ((a-csr SdpCsr) (lk f64-vec) (ry f64-vec) (rx f64-vec) (m i64) (p i64) (lim a))
     -> (r/Result (pair f64-vec f64-vec) str)
-    (let* ((rptr (sdpcsr-row-ptr a-csr))
-           (cols (sdpcsr-col-idx a-csr))
-           (vals (sdpcsr-vals a-csr))
+    (let* ((rptr (sdpcsr-row-ptr a-csr)) (cols (sdpcsr-col-idx a-csr)) (vals (sdpcsr-vals a-csr))
            (rhs-y (csr-mv-loop rptr cols vals rx ry (f64-vec-make m 0.0) 0 m -1.0)))
       (match (sc/sdp-chol-solve lk rhs-y m lim)
         ((r/Err e) (r/Err e))
-        ((r/Ok zy)
-         (let ((zx (csr-tmv-loop rptr cols vals zy (f64-vec-scale rx 1.0) 0 m)))
-           (r/Ok (cons zy zx)))))))
+        ((r/Ok zy) (r/Ok (cons zy (csr-tmv-loop rptr cols vals zy (f64-vec-scale rx 1.0) 0 m)))))))
 
   ;; Builds equilibrated CSR problem, cached KKT Cholesky factor, and homogeneous direction g.
   (def- (admm-setup a) ((n i64) (m i64) (c-mat f64-vec) (amats (vec f64-vec)) (b-vec f64-vec) (lim a))
@@ -339,11 +335,6 @@
     (if (and (f64= a 1.0) (or (f64= b 1.0) (f64= b -1.0)))
       (f64-vec-axpy b v u)
       (f64-vec-axpy a u (f64-vec-scale v b))))
-
-  ;; Computes s - xh + x1 via AVX2+FMA3 f64-vec-axpy without redundant copy of s (bit-exact with scale-first).
-  (def- dual-update ((s f64-vec) (xh f64-vec) (x1 f64-vec)) -> f64-vec
-    (let (((t0 !f64-vec) (f64-vec-axpy -1.0 xh s)))
-      (f64-vec-axpy 1.0 x1 t0)))
 
   ;; Divides every entry of a vector directly by a positive scalar (safe against 1/s overflow).
   (def- div-vec-loop ((v &f64-vec) (dst !f64-vec) (s f64) (k i64) (n i64)) -> f64-vec
@@ -516,14 +507,15 @@
       dst
       (slice-f64 src off (f64-vec-set dst i (f64-vec-ref src (fx+ off i))) (fx+ i 1) cnt)))
 
-  ;; Packs DRS fixed-point vector z = (y[0..m-1], zx[0..p-1], zt) into a single length m+p+1 vector.
-  (def- pack-drs-z ((y f64-vec) (zx f64-vec) (zt f64) (m i64) (p i64)) -> f64-vec
-    (let* (((z0 !f64-vec) (lc/copy-f64-into y 0 (f64-vec-make (fx+ (fx+ m p) 1) 0.0) 0 0 m))
-           ((z1 !f64-vec) (lc/copy-f64-into zx 0 z0 m 0 p)))
-      (f64-vec-set z1 (fx+ m p) zt)))
+  ;; Fuses tx = qx - tt*gx and zxn = zx + 1.5*(tx - x) directly into tz[m..m+p) (8-wide ZMM, eliminates 5 temp vecs!).
+  (def- drs-pack-zxn! ((tz !f64-vec) (qx &f64-vec) (gx &f64-vec) (x &f64-vec) (zx &f64-vec) (tt f64) (m i64) (k i64) (p i64)) -> !f64-vec
+    (if (fx>= k p) tz
+      (let* ((tx (f64- (f64-vec-ref qx k) (f64* tt (f64-vec-ref gx k))))
+             (zxn (f64+ (f64-vec-ref zx k) (f64* 1.5 (f64- tx (f64-vec-ref x k))))))
+        (drs-pack-zxn! (f64-vec-set tz (fx+ m k) zxn) qx gx x zx tt m (fx+ k 1) p))))
 
-  ;; Evaluates one over-relaxed Douglas-Rachford HSDE step T(z) (alpha = 1.5), returning (tz, y, x, s, tau, kap).
-  (def- (drs-step a) ((wk AdmmWork) (z f64-vec) (lim a))
+  ;; Evaluates one over-relaxed Douglas-Rachford HSDE step T(z) (alpha = 1.5), fusing zx updates into tz.
+  (def- (drs-step a) ((wk AdmmWork) (z f64-vec) (need-s bool) (lim a))
     -> (r/Result (tuple f64-vec f64-vec f64-vec f64-vec f64 f64) str)
     (let* ((n (admmwork-n wk))
            (m (admmwork-m wk))
@@ -534,10 +526,9 @@
       (match (sc/sdp-project-psd-svec zx n lim)
         ((r/Err e) (r/Err e))
         ((r/Ok x)
-         (let* ((s (lincomb2 1.0 x -1.0 zx))
-                (tau (fmax 0.0 zt))
+         (let* ((tau (fmax 0.0 zt))
                 (kap (f64- tau zt))
-                (wx (lincomb2 1.0 x 1.0 s))
+                (wx (f64-vec-axpy -1.0 zx (f64-vec-scale x 2.0)))
                 (wt (f64+ tau kap)))
            (match (kkt-solve-m0 (admmwork-a-eq wk) (admmwork-lk wk) y wx m p lim)
              ((r/Err e) (r/Err e))
@@ -548,13 +539,14 @@
                                      (dot-full (admmwork-b-eq wk) qy 0 m 0.0))))
                      (tt (f64/ num (admmwork-gamma wk)))
                      (ty (lincomb2 1.0 qy (f64- 0.0 tt) (admmwork-gy wk)))
-                     (tx (lincomb2 1.0 qx (f64- 0.0 tt) (admmwork-gx wk)))
                      (yn (lincomb2 1.5 ty -0.5 y))
-                     (zxn (dual-update zx (f64-vec-scale x 1.5) (f64-vec-scale tx 1.5)))
                      (ztn (f64+ zt (f64* 1.5 (f64- tt tau))))
-                     (tz (pack-drs-z yn zxn ztn m p)))
+                     ((tz0 !f64-vec) (lc/copy-f64-into yn 0 (f64-vec-make (fx+ (fx+ m p) 1) 0.0) 0 0 m))
+                     ((tz1 !f64-vec) (drs-pack-zxn! tz0 qx (admmwork-gx wk) x zx tt m 0 p))
+                     (tz (f64-vec-set tz1 (fx+ m p) ztn)))
                 (if (and (lc/f64-finite-p ztn) (lc/f64-vec-all-finite-p tz))
-                  (r/Ok (vec tz y x s tau kap))
+                  (let ((s (if need-s (lincomb2 1.0 x -1.0 zx) (f64-vec-make 0 0.0))))
+                    (r/Ok (vec tz y x s tau kap)))
                   (r/Err "sdp-admm: numerical overflow during HSDE step"))))))))))
 
   ;; Drops the tail element when a history list exceeds cap entries.
@@ -597,7 +589,7 @@
       acc
       (aa-trace mmat k (fx+ i 1) (f64+ acc (f64-vec-ref mmat (fx+ (fx* i k) i))))))
 
-  ;; Accumulates out -= gj * dz - gj * dg in place via AVX2+FMA3 f64-vec-axpy.
+  ;; Accumulates out -= gj * dz - gj * dg in place via 512-bit ZMM f64-vec-axpy.
   (def- aa-axpy-pair ((out !f64-vec) (dz &f64-vec) (dg &f64-vec) (gj f64) (idx i64) (nv i64)) -> !f64-vec
     (let ((ng (f64- 0.0 gj)))
       (f64-vec-axpy ng dg (f64-vec-axpy ng dz out))))
@@ -667,32 +659,32 @@
                             (tz-safe f64-vec) (gn-safe f64) (dz-h (list f64-vec)) (dg-h (list f64-vec))
                             (tried-aa bool) (aa-cap i64) (tol f64) (iter i64) (max-iters i64) (lim b))
     -> (r/Result sc/SdpSolution str)
-    (match (drs-step wk z lim)
-      ((r/Err e) (r/Err e))
-      ((r/Ok st0)
-       (let* ((tz0 (at st0 0))
-              (g0 (lincomb2 1.0 tz0 -1.0 z))
-              (gn0 (sc/sdp-norm-fro g0))
-              (reject-aa (and tried-aa (f64> gn0 (f64* 1.2 gn-safe)))))
-         (if reject-aa
-           (admm-aa-loop prob wk tz-safe z-prev g-prev tz-safe gn-safe nil nil nil aa-cap tol iter max-iters lim)
-           (let* ((yk (at st0 1)) (xk (at st0 2)) (sk (at st0 3)) (tau (at st0 4)) (kap (at st0 5))
-                  (check-now (or (fx>= iter max-iters) (and (fx> iter 0) (fx= (fxmod iter 25) 0)))))
-             (match (if check-now (admm-check-term prob wk yk xk sk tau kap tol iter lim) (r/None))
-               ((r/Some res) res)
-               ((r/None)
-                (if (fx>= iter max-iters)
-                  (if (and (f64> kap 1.0e-12) (f64> kap (f64* 1.0e3 tau)))
-                    (match (admm-check-rays wk yk xk sk tol iter lim)
-                      ((r/Some res) res)
-                      ((r/None) (r/Err "sdp-admm: reached max-iters without convergence")))
-                    (r/Err "sdp-admm: reached max-iters without convergence"))
-                  (match (admm-aa-next z z-prev g-prev tz0 g0 gn0 dz-h dg-h aa-cap iter lim)
-                    ((r/Err e) (r/Err e))
-                    ((r/Ok nx)
-                     (admm-aa-loop prob wk (admmnext-z nx) (admmnext-z-prev nx) (admmnext-g-prev nx)
-                       (admmnext-tz-safe nx) (admmnext-gn-safe nx) (admmnext-dz-h nx) (admmnext-dg-h nx)
-                       (admmnext-did-aa nx) aa-cap tol (fx+ iter 1) max-iters lim))))))))))))
+    (let ((check-now (or (fx>= iter max-iters) (and (fx> iter 0) (fx= (fxmod iter 25) 0)))))
+      (match (drs-step wk z check-now lim)
+        ((r/Err e) (r/Err e))
+        ((r/Ok st0)
+         (let* ((tz0 (at st0 0))
+                (g0 (lincomb2 1.0 tz0 -1.0 z))
+                (gn0 (sc/sdp-norm-fro g0))
+                (reject-aa (and tried-aa (f64> gn0 (f64* 1.2 gn-safe)))))
+           (if reject-aa
+             (admm-aa-loop prob wk tz-safe z-prev g-prev tz-safe gn-safe nil nil nil aa-cap tol iter max-iters lim)
+             (let ((yk (at st0 1)) (xk (at st0 2)) (sk (at st0 3)) (tau (at st0 4)) (kap (at st0 5)))
+               (match (if check-now (admm-check-term prob wk yk xk sk tau kap tol iter lim) (r/None))
+                 ((r/Some res) res)
+                 ((r/None)
+                  (if (fx>= iter max-iters)
+                    (if (and (f64> kap 1.0e-12) (f64> kap (f64* 1.0e3 tau)))
+                      (match (admm-check-rays wk yk xk sk tol iter lim)
+                        ((r/Some res) res)
+                        ((r/None) (r/Err "sdp-admm: reached max-iters without convergence")))
+                      (r/Err "sdp-admm: reached max-iters without convergence"))
+                    (match (admm-aa-next z z-prev g-prev tz0 g0 gn0 dz-h dg-h aa-cap iter lim)
+                      ((r/Err e) (r/Err e))
+                      ((r/Ok nx)
+                       (admm-aa-loop prob wk (admmnext-z nx) (admmnext-z-prev nx) (admmnext-g-prev nx)
+                         (admmnext-tz-safe nx) (admmnext-gn-safe nx) (admmnext-dz-h nx) (admmnext-dg-h nx)
+                         (admmnext-did-aa nx) aa-cap tol (fx+ iter 1) max-iters lim)))))))))))))
 
   ;; Checks safe entry headroom across C, A_i, and b before HSDE-ADMM equilibration.
   (def- admm-data-ok? ((c f64-vec) (amats (vec f64-vec)) (bv f64-vec) (i i64) (m i64)) -> bool
