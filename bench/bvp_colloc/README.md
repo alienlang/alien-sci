@@ -20,17 +20,17 @@ Every arm implements the exact same power-of-two equilibrated in-place pivoted A
 
 For the ODE callback shape, `bvp-solve-vec` evaluates the ODE across the full mesh vector in one call (matching NumPy/SciPy's vectorized `fun(x, y)` interface while executing the exact same mathematical collocation, FD Jacobian, Lobatto RMS, and Newton work as the scalar `bvp-solve` API); scalar per-point `bvp-solve` produces bit-exact residuals and Jacobians.
 
-- **Pinned CPU 161 medians (`results.json`, 5 rounds, `med/min <= 1.15`, GCC 15.2.1, Rust 1.99.1, Go 1.27.3, Node v24.19.0, Python 3.12.15 / NumPy 2.5.5, Clang 21.1.0 C ASan+UBSan+LSan clean):** Alien sweeps **3/3 = 100% `#1`** across all six languages:
-- **`suite20` (`#1` overall):** Alien **9.51 ms** (1.16x faster than Rust `11.00 ms`, 1.22x faster than C `11.61 ms`, 2.62x faster than Go `24.91 ms`, 12.10x faster than Node `115.00 ms`, 170.2x faster than Python/NumPy `1617.91 ms`).
-- **`layer` (`#1` overall):** Alien **4.70 ms** (1.26x faster than Rust `5.94 ms`, 1.44x faster than C `6.78 ms`, 2.88x faster than Go `13.53 ms`, 3.65x faster than Node `17.17 ms`, 150.7x faster than Python/NumPy `708.11 ms`).
-- **`abd50` (`#1` overall):** Alien **15.15 ms** (1.07x faster than C `16.22 ms`, 1.20x faster than Rust `18.18 ms`, 1.85x faster than Go `27.97 ms`, 7.28x faster than Node `110.28 ms`, 122.4x faster than Python/NumPy `1854.37 ms`).
+- **Pinned CPU 84 medians (`results.json`, 5 rounds, all 15 compiled & Python arms `med/min <= 1.017` [max Alien `1.011`; Node `layer` `1.923` without affecting rank], GCC 15.2.1, Rust 1.99.1, Go 1.27.3, Node v24.19.0, Python 3.12.15 / NumPy 2.5.5, Clang 21.1.0 C ASan+UBSan+LSan clean):** Alien sweeps **3/3 = 100% `#1`** across all six languages (`1.37x` equal-suite geomean vs best native):
+- **`suite20` (`#1` overall):** Alien **7.68 ms** (**1.39x** faster than Rust `10.70 ms`, **1.49x** faster than C `11.43 ms`, **3.02x** faster than Go `23.21 ms`, **15.09x** faster than Node `115.83 ms`, **203.87x** faster than Python/NumPy `1,564.88 ms`).
+- **`layer` (`#1` overall):** Alien **4.45 ms** (**1.30x** faster than Rust `5.79 ms`, **1.49x** faster than C `6.64 ms`, **2.97x** faster than Go `13.20 ms`, **4.87x** faster than Node `21.68 ms`, **155.32x** faster than Python/NumPy `691.55 ms`).
+- **`abd50` (`#1` overall):** Alien **11.13 ms** (**1.42x** faster than C `15.84 ms`, **1.62x** faster than Rust `17.99 ms`, **2.42x** faster than Go `26.94 ms`, **9.72x** faster than Node `108.23 ms`, **161.76x** faster than Python/NumPy `1,800.29 ms`).
 
-## Open Compiler Optimization Opportunities (Active WIP)
+## Further Compiler Optimization Headroom
 
-Disassembly and `perf` analysis against GCC 15.2.1 and Rust identify three concrete compiler optimization opportunities behind the remaining 1.46x to 2.00x gap (after trimming `fs-col-loop`/`elim-col-apply` zero-branch bloat, extracting cold `fs-panel-finish`/`fs-advance-u`/`equil-4k2-finish`, and reducing `back-sweep-n4k2` to 4 XMMs while preserving bit-exact `factor+solve == factor-solve` parity):
+Although Alien leads 3/3 `#1` by `1.30x-1.42x` over the fastest native rival after stride-16 `%zmm` block LU/dtrsm/dgemm, 6 unit-stride 8-wide `%zmm` collocation loops, and removing all `with-arena` blocks, three compiler-level opportunities can widen the lead further:
 
-- **Cross-module transcendental ABI & XMM preservation (`suite20`, `layer`)**: Calling `ml.math_pure/{sin,cos,exp}` from user ODE loops uses the boxed cross-module ABI and clobbers caller-saved XMM registers, preventing PWF writability hoisting on `f64-vec-set` stores inside the ODE evaluation loops.
-- **Backward-indexed & strided BCE (`abd50`)**: Backward-indexed `back-sweep-n4k2` and strided `piv-scan` (`stride = 14`) still emit per-load bounds checks, accounting for the bulk of the cycle gap (`71.8M` vs `51.7M` cycles).
-- **Small-row in-place AVX2 elimination & LOS PWF hoisting (`abd50`)**: `fs-col-loop` operates on small trailing row slices (`rem = 10..13`) within a single aliased 89 KB LOS `u` buffer, where single-row AVX2 `axpy-1-step` pays 470-instruction alias/PWF entry overhead per row (regressing `abd50` from 23.5 ms to 33.5 ms) while scalar 4-row `axpy-4-step` emits zero AVX2/FMA ops and `fs-col-loop`/`fs-panel-cols` pay unhoisted LOS PWF checks across helper calls.
+- **Cross-module transcendental ABI & XMM preservation (`suite20`, `layer`)**: Calling `ml.math_pure/{sin,cos,exp}` from user ODE loops uses the boxed cross-module ABI and clobbers caller-saved XMM registers, preventing PWF writability hoisting on `f64-vec-set` stores inside ODE evaluation loops.
+- **Backward-indexed & strided BCE (`abd50`)**: Backward-indexed `back-sweep-n4k2` and strided `piv-scan` (`stride = 14`) still emit per-load bounds checks.
+- **Small-row in-place AVX2 elimination & LOS PWF hoisting (`abd50`)**: Hoisting LOS PWF checks across small trailing row slices (`rem = 10..13`) within the aliased `u` buffer can further trim `abd50` overhead.
 
 Raw timings, versions, flags, uptime, checksums, and sanitizer status are recorded in [`results.json`](results.json).
