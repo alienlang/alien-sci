@@ -23,8 +23,36 @@ ADAPTERS = '''
       (values j (n/scale2 y e) (b/ik-one v x 1 nil)))))
 (def- bench-carlson ((x f64) (y f64) (z f64) (p f64)) -> (values f64 f64 f64)
   (values (e/rf x y z) (e/rd x y z) (e/rj x y z p)))
+(def- bench-jacobi-phase ((u f64) (a f64) (b f64) (pow2 f64) (left i64)) -> (values f64 f64 f64)
+  (let* ((aa (f64* 0.5 (f64+ a b))) (c (f64* 0.5 (f64- a b))))
+    (if (or (fx= left 0) (f64< (n/abs c) (f64* 1e-16 aa)))
+      (let ((phi (f64* (f64* pow2 u) aa))) (values (m/sin phi) (m/cos phi) phi))
+      (bind ((s f64) (co f64) (phi f64)) (bench-jacobi-phase u aa (f64sqrt (f64* a b)) (f64* 2.0 pow2) (fx- left 1))
+        (let* ((k (f64/ c aa)) (h (f64* (f64/ a aa) (f64/ b aa)))
+               (ks (f64* k s)) (kc (f64* k co)) (cv (f64sqrt (f64+ h (f64* kc kc))))
+               (ph (f64* 0.5 (f64+ phi (g/geo-atan2 ks cv))))
+               (cos2 (f64- (f64* co cv) (f64* ks s)))
+               (sin2 (f64* s (if (f64< kc 0.0) (f64/ h (f64- cv kc)) (f64+ cv kc)))))
+          (if (f64< cos2 0.0)
+            (let ((sv (f64* (if (f64< (m/sin ph) 0.0) -1.0 1.0) (f64sqrt (f64* 0.5 (f64- 1.0 cos2))))))
+              (values sv (f64/ sin2 (f64* 2.0 sv)) ph))
+            (let ((cv1 (f64* (if (f64< (m/cos ph) 0.0) -1.0 1.0) (f64sqrt (f64* 0.5 (f64+ 1.0 cos2))))))
+              (values (f64/ sin2 (f64* 2.0 cv1)) cv1 ph))))))))
+(def- bench-jacobi-kernel ((u f64) (p f64)) -> (values f64 f64 f64 f64)
+  (cond
+    ((f64= p 0.0) (values (m/sin u) (m/cos u) 1.0 u))
+    ((f64= p 1.0)
+     (let* ((e (m/exp (f64* -1.0 (n/abs u)))) (d (f64/ (f64* 2.0 e) (f64+ 1.0 (f64* e e)))) (s (m/tanh u)))
+       (values s d d (g/geo-atan2 s d))))
+    (t (let* ((d0 (f64sqrt (f64- 1.0 p))) (neg (f64< p 0.0)) (b (if neg (f64/ 1.0 d0) d0))
+              (arg (if neg (f64* u d0) u)))
+         (bind ((s f64) (c f64) (phi f64)) (bench-jacobi-phase arg 1.0 b 1.0 32)
+           (let* ((sb (f64* b s)) (d (f64sqrt (f64+ (f64* c c) (f64* sb sb)))))
+             (if neg (values (f64/ sb d) (f64/ c d) (f64/ 1.0 d)
+                       (f64+ phi (g/geo-atan2 (f64* (f64- b 1.0) (f64* s c)) (f64+ (f64* c c) (f64* b (f64* s s))))))
+               (values s c d phi))))))))
 (def- bench-legendre-jacobi ((phi f64) (u f64) (p f64)) -> (values f64 f64 f64 f64 f64)
-  (bind ((a f64) (b f64) (c f64) (_ph f64)) (e/jacobi-kernel u p)
+  (bind ((a f64) (b f64) (c f64) (_ph f64)) (bench-jacobi-kernel u p)
     (values (e/legendre-inc phi p 0.0 0) (e/legendre-inc phi p 0.0 1) a b c)))
 (def- bench-other ((x f64) (ex f64) (dx f64) (s f64) (a f64)) -> (values f64 f64 f64 f64 f64)
   (values (o/lambert-kernel x nil) (o/lambert-kernel x t) (o/erfcx-pos ex)
@@ -107,6 +135,27 @@ def normalize(x):
         for coeff in reversed(coeffs):
             out = ['f64+', coeff, ['f64*', u, out]]
         return out
+    if op in ('rat5', 'rat6', 'rat7', 'rat8'):
+        deg = int(op[3:]) + 1
+        u, ps, qs = a[0], a[1:1 + deg], a[1 + deg:1 + 2 * deg]
+        return ['let*', [['__rx', u]], ['f64/', ['horner', '__rx', *ps], ['horner', '__rx', *qs]]]
+    if op in ('with-sc64', 'with-hankel-phase-sc'):
+        x0, sv, cv, *body = a
+        return ['let*', [['__sx', x0], [sv, ['m/sin', '__sx']], [cv, ['m/cos', '__sx']]], *body]
+    if op == 'fast-exp-m':
+        return ['m/exp', a[1]]
+    if op == 'fast-log-m':
+        return ['m/log', a[1]]
+    if op == 'fast-pow-neg-m':
+        return ['m/pow', a[3], a[2]]
+    if op == 'small-int-f64':
+        return ['f64', ['f64->int', a[0]]]
+    if op in ('let', 'let*'):
+        binds, *body = a
+        kept = [b for b in binds if not (isinstance(b, list) and len(b) == 2 and isinstance(b[1], list)
+                and b[1][:1] in (['exp2-tab'], ['mt/exp64-tab-9'], ['mt/log64-tab-6'], ['mt/sc64-tab'], ['h17-tab'], ['inv-k-tab']))]
+        if len(kept) != len(binds):
+            return [op, kept, *body] if kept else body[-1]
     if op in ('and', 'or'):
         if len(a) <= 1:
             return a[0] if a else ('t' if op == 'and' else 'nil')
