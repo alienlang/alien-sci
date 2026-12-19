@@ -61,11 +61,12 @@
             (f64- 1.0 rho)))
         (f64- 1.0 rho))))
 
-  ;; Positive definiteness reduces to |D12| < sqrt(D11 D22) and positive D66.
+  ;; Positive definiteness reduces to |D12| < sqrt(D11 D22) and positive D66 (sqrt-free interior fast path).
   (def- pd? ((a f64) (b f64) (x f64) (y f64) (z f64) (g f64)) -> bool
-    (and (pos a) (pos b) (pos x) (pos y) (fin z) (pos g)
-      (f64> (normal-gap x y z (f64sqrt x) (f64sqrt y)) 0.0)
-      (fin (f64+ z (f64* 2.0 g)))))
+    (and (pos a) (pos b) (pos x) (pos y) (fin z) (pos g) (fin (f64+ z (f64* 2.0 g)))
+      (or (and (f64> x 1.0e-100) (f64< x 1.0e100) (f64> y 1.0e-100) (f64< y 1.0e100)
+               (f64< (absf z) 1.0e100) (f64< (sq z) (f64* 0.98 (f64* x y))))
+          (f64> (normal-gap x y z (f64sqrt x) (f64sqrt y)) 0.0))))
 
   ;; Constructs a positive-definite specially orthotropic plate.
   (def comp-plate ((a f64) (b f64) (d11 f64) (d22 f64) (d12 f64) (d66 f64)) -> (r/Result CompPlate str)
@@ -150,6 +151,82 @@
       (f64- (response-my s) (f64+ (f64* (compplate-d12 p) xx) (f64* (compplate-d22 p) yy)))
       (f64- (response-mxy s) (f64* (f64* 2.0 (compplate-d66 p)) xy))))
 
+  ;; Fills vy[k] = ((2*k+1)*pi/b)^2 for k in 0..ny-1 (trailing padded lanes remain 0.0).
+  (def- fill-odd-yy ((vy !f64-vec) (k i64) (ny i64) (pib f64)) -> f64-vec
+    (if (fx>= k ny) vy
+      (fill-odd-yy (f64-vec-set vy k (sq (f64* pib (f64 (fx+ (fx* 2 k) 1))))) (fx+ k 1) ny pib)))
+
+  ;; 3-store 8-wide ZMM SLP step accumulating aw/axx/axy in slices [0, nyp, 2*nyp) of one !f64-vec.
+  (def- navier-step3 ((acc !f64-vec) (vy &f64-vec) (i i64) (nyp i64) (nyp2 i64)
+      (d11xx2 f64) (h2xx f64) (d22 f64) (qs f64) (qsxx f64) (qkxc f64)) -> !f64-vec
+    (if (fx>= i nyp) acc
+      (let* ((yy (f64-vec-ref vy i))
+             (inv (f64/ 1.0 (f64+ (f64+ d11xx2 (f64* h2xx yy)) (f64* d22 (f64* yy yy)))))
+             (i1 (fx+ i nyp)) (i2 (fx+ i nyp2))
+             ((a1 !f64-vec) (f64-vec-set acc i (f64+ (f64-vec-ref acc i) (f64* qs inv))))
+             ((a2 !f64-vec) (f64-vec-set a1 i1 (f64+ (f64-vec-ref a1 i1) (f64* qsxx inv))))
+             ((a3 !f64-vec) (f64-vec-set a2 i2 (f64+ (f64-vec-ref a2 i2) (f64* qkxc inv)))))
+        (navier-step3 a3 vy (fx+ i 1) nyp nyp2 d11xx2 h2xx d22 qs qsxx qkxc))))
+
+  ;; Contracts accumulated per-y-mode sums against y basis functions using angle-addition trig recurrence.
+  (def- navier-finish-y ((p CompPlate) (acc &f64-vec) (vy &f64-vec)
+      (k i64) (ny i64) (nyp i64) (spec bool) (y0 f64) (sy f64) (cy f64) (ds f64) (dc f64)
+      (rw f64) (sxx f64) (syy f64) (sxy f64)) -> (r/Result f64-vec str)
+    (if (fx>= k ny)
+      (let ((d11 (compplate-d11 p)) (d22 (compplate-d22 p)) (d12 (compplate-d12 p)))
+        (response-lanes rw (f64+ (f64* d11 sxx) (f64* d12 syy))
+          (f64+ (f64* d12 sxx) (f64* d22 syy)) (f64- 0.0 (f64* (f64* 2.0 (compplate-d66 p)) sxy))))
+      (let* ((n (fx+ (fx* 2 k) 1)) (z (f64* (pi) (f64 n))) (fy (f64/ 4.0 z))
+             (s0 (if spec (sin-at n z y0) sy)) (c0 (if spec (cos-at n z y0) cy))
+             (fs (f64* fy s0)) (yy (f64-vec-ref vy k))
+             (kw (f64-vec-ref acc k)) (kxx (f64-vec-ref acc (fx+ k nyp))) (kxy (f64-vec-ref acc (fx+ k (fxshl nyp 1))))
+             (nk (fx+ k 1)) (re (and (not spec) (fx< nk ny) (fx= (fxand nk 31) 0)))
+             (zn (if re (f64* (f64* (pi) (f64 (fx+ (fx* 2 nk) 1))) y0) 0.0))
+             (ns (cond (spec 0.0) (re (math/sin zn)) (t (f64+ (f64* sy dc) (f64* cy ds)))))
+             (nc (cond (spec 0.0) (re (math/cos zn)) (t (f64- (f64* cy dc) (f64* sy ds))))))
+        (navier-finish-y p acc vy nk ny nyp spec y0 ns nc ds dc
+          (f64+ rw (f64* kw fs)) (f64+ sxx (f64* kxx fs))
+          (f64+ syy (f64* (f64* kw fs) yy))
+          (f64+ sxy (f64* kxy (f64* (f64* fy (f64/ z (compplate-b p))) c0)))))))
+
+  ;; Sweeps odd x modes accumulating per-y-mode sums in 8-wide ZMM via navier-step3, then contracts y once.
+  (def- navier-unif-m ((p CompPlate) (acc !f64-vec) (vy f64-vec)
+      (m i64) (mi i64) (ny i64) (nyp i64) (spec bool) (rc i64)
+      (q0 f64) (x0 f64) (y0 f64) (sx f64) (cx f64) (ds f64) (dc f64)) -> (r/Result f64-vec str)
+    (if (fx> m mi)
+      (let* ((yspec (or (f64= y0 0.0) (f64= y0 1.0) (f64= y0 0.5)))
+             (sy1 (if yspec 0.0 (math/sin (f64* (pi) y0))))
+             (cy1 (if yspec 0.0 (math/cos (f64* (pi) y0)))))
+        (navier-finish-y p acc vy 0 ny nyp yspec y0 sy1 cy1
+          (if yspec 0.0 (f64* 2.0 (f64* sy1 cy1))) (if yspec 0.0 (f64- (sq cy1) (sq sy1)))
+          0.0 0.0 0.0 0.0))
+      (let* ((z (f64* (pi) (f64 m))) (q (f64* q0 (f64/ 4.0 z)))
+             (s0 (if spec (sin-at m z x0) sx)) (c0 (if spec (cos-at m z x0) cx))
+             (kx (f64/ z (compplate-a p))) (xx (sq kx))
+             (d11 (compplate-d11 p)) (d22 (compplate-d22 p)) (h2 (f64* 2.0 (h p)))
+             (qs (f64* q s0)) (nm (fx+ m 2)) (nrc (fx+ rc 1))
+             (re (and (not spec) (fx<= nm mi) (fx= (fxand nrc 31) 0)))
+             (zn (if re (f64* (f64* (pi) (f64 nm)) x0) 0.0))
+             (ns (cond (spec 0.0) (re (math/sin zn)) (t (f64+ (f64* sx dc) (f64* cx ds)))))
+             (nc (cond (spec 0.0) (re (math/cos zn)) (t (f64- (f64* cx dc) (f64* sx ds)))))
+             ((acc1 !f64-vec) (navier-step3 acc vy 0 nyp (fxshl nyp 1)
+                                (f64* d11 (sq xx)) (f64* h2 xx) d22 qs (f64* qs xx) (f64* (f64* q kx) c0))))
+        (navier-unif-m p acc1 vy nm mi ny nyp spec nrc q0 x0 y0 ns nc ds dc))))
+
+  ;; Launches the 8-wide ZMM uniform-load Navier solver for moderate-scale non-auxetic plates.
+  (def- navier-unif-fast ((p CompPlate) (q0 f64) (x f64) (y f64) (mi i64) (ni i64))
+    -> (r/Result f64-vec str)
+    (let* ((a (compplate-a p)) (b (compplate-b p))
+           (x0 (f64/ x a)) (y0 (f64/ y b))
+           (ny (fx+ (fx/ (fx- ni 1) 2) 1)) (nyp (fxand (fx+ ny 7) -8))
+           (vy (fill-odd-yy (f64-vec-make nyp 0.0) 0 ny (f64/ (pi) b)))
+           (xspec (or (f64= x0 0.0) (f64= x0 1.0) (f64= x0 0.5)))
+           (sx1 (if xspec 0.0 (math/sin (f64* (pi) x0))))
+           (cx1 (if xspec 0.0 (math/cos (f64* (pi) x0)))))
+      (navier-unif-m p (f64-vec-make (fx* nyp 3) 0.0) vy
+        1 mi ny nyp xspec 0 q0 x0 y0 sx1 cx1
+        (if xspec 0.0 (f64* 2.0 (f64* sx1 cx1))) (if xspec 0.0 (f64- (sq cx1) (sq sx1))))))
+
   ;; Precomputes active y-mode [fy, ky, yy, sy, cy] tuples once so O(m*n) Navier inner loops do zero trig.
   (def- build-ymodes ((p Navier) (n i64) (nmax i64) (step i64) (out !f64-vec) (cnt i64)) -> (pair f64-vec i64)
     (if (fx> n nmax) (cons out cnt)
@@ -161,53 +238,47 @@
                                   (fx+ o 1) ky) (fx+ o 2) yy) (fx+ o 3) sy) (fx+ o 4) cy)))
             (build-ymodes p (fx+ n step) nmax step o1 (fx+ cnt 1)))))))
 
-  ;; Accumulates all active y modes in registers with zero per-mode struct allocations (standard D12 >= 0 fast path).
-  (def- navier-row-std ((ym f64-vec) (k i64) (ny i64) (d11 f64) (d22 f64) (d12 f64) (h2 f64) (d66x2 f64)
-      (fx0 f64) (kx f64) (xx f64) (d11xx2 f64) (h2xx f64) (sx f64) (cx f64)
-      (rw f64) (rmx f64) (rmy f64) (rmxy f64)) -> (values f64 f64 f64 f64)
-    (if (fx>= k ny) (values rw rmx rmy rmxy)
-      (let* ((o (fx* k 5)) (fy (f64-vec-ref ym o)) (ky (f64-vec-ref ym (fx+ o 1)))
-             (yy (f64-vec-ref ym (fx+ o 2))) (sy (f64-vec-ref ym (fx+ o 3))) (cy (f64-vec-ref ym (fx+ o 4)))
-             (stiff (f64+ (f64+ d11xx2 (f64* h2xx (f64* xx yy))) (f64* d22 (sq yy))))
-             (w (f64/ (f64* fx0 fy) stiff))
-             (v (f64* (f64* w sx) sy))
-             (xy (f64* (f64* (f64* w kx) ky) (f64* cx cy)))
-             (cxx (f64* (f64- 0.0 xx) v)) (cyy (f64* (f64- 0.0 yy) v)))
-        (navier-row-std ym (fx+ k 1) ny d11 d22 d12 h2 d66x2 fx0 kx xx d11xx2 h2xx sx cx
-          (f64+ rw v) (f64- rmx (f64+ (f64* d11 cxx) (f64* d12 cyy)))
-          (f64- rmy (f64+ (f64* d12 cxx) (f64* d22 cyy))) (f64- rmxy (f64* d66x2 xy))))))
-
-  ;; Accumulates all active y modes for auxetic plates (D12 < 0) in registers with zero allocations.
-  (def- navier-row-aux ((model CompPlate) (ym f64-vec) (k i64) (ny i64)
+  ;; Accumulates active y modes in registers with zero allocations; applies plate constitutive moments once per row.
+  (def- navier-row ((model CompPlate) (ym f64-vec) (o i64) (ny5 i64) (aux bool)
+      (a0 f64) (a1 f64) (a2 f64) (a3 f64)
       (fx0 f64) (kx f64) (xx f64) (sx f64) (cx f64)
-      (rw f64) (rmx f64) (rmy f64) (rmxy f64)) -> (values f64 f64 f64 f64)
-    (if (fx>= k ny) (values rw rmx rmy rmxy)
-      (let* ((o (fx* k 5)) (fy (f64-vec-ref ym o)) (ky (f64-vec-ref ym (fx+ o 1)))
+      (rw f64) (sw f64) (syy f64) (sxy f64)
+      (rmx f64) (rmy f64) (rmxy f64)) -> (values f64 f64 f64 f64)
+    (if (fx>= o ny5)
+      (let ((cxx (f64* (f64- 0.0 xx) sw))
+            (d11 (compplate-d11 model)) (d22 (compplate-d22 model)) (d12 (compplate-d12 model)))
+        (values rw (f64- rmx (f64+ (f64* d11 cxx) (f64* d12 syy)))
+          (f64- rmy (f64+ (f64* d12 cxx) (f64* d22 syy)))
+          (f64- rmxy (f64* (f64* 2.0 (compplate-d66 model)) sxy))))
+      (let* ((fy (f64-vec-ref ym o)) (ky (f64-vec-ref ym (fx+ o 1)))
              (yy (f64-vec-ref ym (fx+ o 2))) (sy (f64-vec-ref ym (fx+ o 3))) (cy (f64-vec-ref ym (fx+ o 4)))
-             (w (f64/ (f64* fx0 fy) (auxetic-stiffness model xx yy)))
-             (v (f64* (f64* w sx) sy))
-             (xy (f64* (f64* (f64* w kx) ky) (f64* cx cy)))
-             (cxx (f64* (f64- 0.0 xx) v)) (cyy (f64* (f64- 0.0 yy) v)))
-        (navier-row-aux model ym (fx+ k 1) ny fx0 kx xx sx cx
-          (f64+ rw v) (f64- rmx (f64+ (f64* (compplate-d11 model) cxx) (f64* (compplate-d12 model) cyy)))
-          (f64- rmy (f64+ (f64* (compplate-d12 model) cxx) (f64* (compplate-d22 model) cyy)))
-          (f64- rmxy (f64* (f64* 2.0 (compplate-d66 model)) xy))))))
+             (stiff (if aux
+                      (let ((v0 (f64* a0 yy))) (f64+ (f64+ (sq (f64- a1 v0)) (f64* a2 v0)) (f64* a3 yy)))
+                      (f64+ (f64+ a0 (f64* a1 (f64* xx yy))) (f64* a2 (sq yy)))))
+             (w (f64/ (f64* fx0 fy) stiff))
+             (v (f64* (f64* w sx) sy)))
+        (navier-row model ym (fx+ o 5) ny5 aux a0 a1 a2 a3 fx0 kx xx sx cx
+          (f64+ rw v) (f64+ sw v) (f64- syy (f64* yy v))
+          (f64+ sxy (f64* (f64* (f64* w kx) ky) (f64* cx cy))) rmx rmy rmxy))))
 
-  ;; Traverses the x modes in ascending order; uniform/hydrostatic x loading has odd modes only.
-  (def- navier-rows ((p Navier) (ym f64-vec) (ny i64) (m i64) (last i64) (step i64)
-      (aux bool) (d11 f64) (d22 f64) (d12 f64) (h2 f64) (d66x2 f64)
+  ;; Traverses x modes in ascending order, dispatching to the unified register-resident y-mode loop.
+  (def- navier-rows ((p Navier) (model CompPlate) (ym f64-vec) (ny5 i64) (m i64) (last i64) (step i64)
+      (aux bool) (h2 f64) (sd11 f64) (sd22 f64) (gap2 f64)
       (rw f64) (rmx f64) (rmy f64) (rmxy f64)) -> (values f64 f64 f64 f64)
     (if (fx> m last) (values rw rmx rmy rmxy)
       (let* ((z (f64* (pi) (f64 m))) (q (load-x p m z)))
         (if (f64= q 0.0)
-          (navier-rows p ym ny (fx+ m step) last step aux d11 d22 d12 h2 d66x2 rw rmx rmy rmxy)
-          (let* ((model (navier-plate p)) (x (navier-x p)) (kx (f64/ z (compplate-a model))) (xx (sq kx))
-                 (sx (sin-at m z x)) (cx (cos-at m z x)))
+          (navier-rows p model ym ny5 (fx+ m step) last step aux h2 sd11 sd22 gap2 rw rmx rmy rmxy)
+          (let* ((x (navier-x p)) (kx (f64/ z (compplate-a model))) (xx (sq kx))
+                 (sx (sin-at m z x)) (cx (cos-at m z x))
+                 (u (if aux (f64* sd11 xx) 0.0))
+                 (a0 (if aux sd22 (f64* (compplate-d11 model) (sq xx))))
+                 (a1 (if aux u h2))
+                 (a2 (if aux (f64* gap2 u) (compplate-d22 model)))
+                 (a3 (if aux (f64* (f64* 4.0 (compplate-d66 model)) xx) 0.0)))
             (bind ((w1 f64) (mx1 f64) (my1 f64) (mxy1 f64))
-                  (if aux
-                    (navier-row-aux model ym 0 ny q kx xx sx cx rw rmx rmy rmxy)
-                    (navier-row-std ym 0 ny d11 d22 d12 h2 d66x2 q kx xx (f64* d11 (sq xx)) h2 sx cx rw rmx rmy rmxy))
-              (navier-rows p ym ny (fx+ m step) last step aux d11 d22 d12 h2 d66x2 w1 mx1 my1 mxy1)))))))
+                  (navier-row model ym 0 ny5 aux a0 a1 a2 a3 q kx xx sx cx rw 0.0 0.0 0.0 rmx rmy rmxy)
+              (navier-rows p model ym ny5 (fx+ m step) last step aux h2 sd11 sd22 gap2 w1 mx1 my1 mxy1)))))))
 
   ;; Exact load shape and geometry checks, before any indexing in the series.
   (def- load? ((p CompPlate) (kind sym) (v f64-vec)) -> bool
@@ -236,67 +307,116 @@
       (let (((p CompPlate) (narrow raw)) ((v f64-vec) (narrow data)))
         (if (and (inside? x (compplate-a p)) (inside? y (compplate-b p)) (load? p kind v))
           (let* ((ni (fx+ n 0)) (mi (fx+ m 0))
-                 (nav (make-navier p v kind (f64/ x (compplate-a p)) (f64/ y (compplate-b p)) ni))
-                 (ystep (if (eq kind 'uniform) 2 1))
-                 (xstep (if (or (eq kind 'uniform) (eq kind 'hydrostatic)) 2 1))
-                 (ycap (fx+ (fx/ (fx- ni 1) ystep) 1))
-                 (yp (build-ymodes nav 1 ni ystep (f64-vec-make (fx* ycap 5) 0.0) 0))
+                 (a0 (compplate-a p)) (b0 (compplate-b p))
                  (d11 (compplate-d11 p)) (d22 (compplate-d22 p)) (d12 (compplate-d12 p))
-                 (h2 (f64* 2.0 (h p))) (d66x2 (f64* 2.0 (compplate-d66 p))))
-            (bind ((rw f64) (rmx f64) (rmy f64) (rmxy f64))
-                  (navier-rows nav (car yp) (cdr yp) 1 mi xstep (f64< d12 0.0) d11 d22 d12 h2 d66x2 0.0 0.0 0.0 0.0)
-              (response-lanes rw rmx rmy rmxy)))
+                 (h2 (f64* 2.0 (h p))) (q0 (f64-vec-ref v 0)))
+            (if (and (eq kind 'uniform) (not (f64< d12 0.0)) (fx<= mi 4096) (fx<= ni 4096)
+                     (f64> a0 1.0e-40) (f64< a0 1.0e40) (f64> b0 1.0e-40) (f64< b0 1.0e40)
+                     (f64> d11 1.0e-40) (f64< d11 1.0e40) (f64> d22 1.0e-40) (f64< d22 1.0e40)
+                     (f64< h2 1.0e40) (f64< (absf q0) 1.0e40))
+              (navier-unif-fast p q0 x y mi ni)
+              (let* ((nav (make-navier p v kind (f64/ x a0) (f64/ y b0) ni))
+                     (ystep (if (eq kind 'uniform) 2 1))
+                     (xstep (if (or (eq kind 'uniform) (eq kind 'hydrostatic)) 2 1))
+                     (ycap (fx+ (fx/ (fx- ni 1) ystep) 1))
+                     (yp (build-ymodes nav 1 ni ystep (f64-vec-make (fx* ycap 5) 0.0) 0))
+                     (aux (f64< d12 0.0))
+                     (sd11 (if aux (f64sqrt d11) 0.0))
+                     (sd22 (if aux (f64sqrt d22) 0.0))
+                     (gap2 (if aux (f64* 2.0 (normal-gap d11 d22 d12 sd11 sd22)) 0.0)))
+                (bind ((rw f64) (rmx f64) (rmy f64) (rmxy f64))
+                      (navier-rows nav p (car yp) (fx* (cdr yp) 5) 1 mi xstep aux h2 sd11 sd22 gap2 0.0 0.0 0.0 0.0)
+                  (response-lanes rw rmx rmy rmxy)))))
           (r/Err "comp plate: invalid load or evaluation point")))
       (r/Err "comp plate: invalid plate, loads or mode limits")))
 
   ;; Calculates modal wave-number squared without an integer square.
   (def- wave2 ((k i64) (span f64)) -> f64 (sq (f64/ (f64* (pi) (f64 k)) span)))
 
+  ;; Evaluates one non-auxetic modal buckling load for mode index m and y wave-number square y2.
+  (def- buck-val ((m i64) (a f64) (d11 f64) (d22 f64) (h2 f64) (k f64) (y2 f64)) -> f64
+    (let ((x2 (wave2 m a)))
+      (f64/ (f64+ (f64+ (f64* d11 (sq x2)) (f64* h2 (f64* x2 y2))) (f64* d22 (sq y2)))
+            (f64+ x2 (f64* k y2)))))
+
+  ;; Certified O(1) analytical buckling minimum on n=1 using homogeneity f(x,y) = y*phi(x/y); returns nil on fallback.
+  (def- buckling-fast ((p CompPlate) (k f64) (mi i64) (ni i64)) -> (? (r/Result (pair f64 (pair int int)) str))
+    (let* ((a (compplate-a p)) (b (compplate-b p))
+           (d11 (compplate-d11 p)) (d22 (compplate-d22 p)) (h2 (f64* 2.0 (h p)))
+           (x1 (wave2 1 a)) (xm (wave2 mi a)) (y1 (wave2 1 b)) (yn (wave2 ni b)))
+      (if (not (and (f64> x1 1.0e-50) (f64< xm 1.0e50) (f64> y1 1.0e-50) (f64< yn 1.0e50)
+                    (f64> d11 1.0e-50) (f64< d11 1.0e50) (f64> d22 1.0e-50) (f64< d22 1.0e50)
+                    (f64< h2 1.0e50) (f64< k 1.0e50)))
+        nil
+        (let* ((hk (f64* h2 k)) (diff (f64- d22 hk))
+               (ts (cond
+                     ((f64= k 0.0) (f64sqrt (f64/ d22 d11)))
+                     ((f64> diff 0.0)
+                      (let ((c0 (f64+ (f64* d11 (sq k)) diff)))
+                        (f64/ diff (f64* d11 (f64+ (f64sqrt (f64/ c0 d11)) k)))))
+                     (t 0.0)))
+               (phi-min (if (f64> ts 0.0)
+                          (f64/ (f64+ (f64+ (f64* d11 (sq ts)) (f64* h2 ts)) d22) (f64+ ts k))
+                          (f64/ d22 k)))
+               (m0 (if (f64> ts 0.0)
+                     (let ((mf (f64+ 0.5 (f64* (f64/ a (pi)) (f64sqrt (f64* y1 ts))))))
+                       (cond
+                         ((not (f64> mf 1.0)) 1)
+                         ((not (f64< mf (f64 mi))) mi)
+                         (t (let ((r (f64->int mf))) (if (fixnump r) (fx+ r 0) 1)))))
+                     1))
+               (mlo (if (fx> m0 1) (fx- m0 1) 1))
+               (mhi (if (fx< m0 mi) (fx+ m0 1) mi))
+               (v0 (buck-val mlo a d11 d22 h2 k y1))
+               (best0 v0) (bm0 mlo)
+               (v1 (if (fx> m0 mlo) (buck-val m0 a d11 d22 h2 k y1) v0))
+               (best1 (if (and (fx> m0 mlo) (f64< v1 best0)) v1 best0))
+               (bm1 (if (and (fx> m0 mlo) (f64< v1 best0)) m0 bm0))
+               (v2 (if (fx> mhi m0) (buck-val mhi a d11 d22 h2 k y1) best1))
+               (best (if (and (fx> mhi m0) (f64< v2 best1)) v2 best1))
+               (bm (if (and (fx> mhi m0) (f64< v2 best1)) mhi bm1))
+               (thr (f64* best 1.000000000001)))
+          (if (and (pos best)
+                   (or (fx<= ni 1) (f64= k 0.0) (f64> (f64* (wave2 2 b) phi-min) thr))
+                   (or (fx<= mlo 1) (f64> (buck-val (fx- mlo 1) a d11 d22 h2 k y1) thr))
+                   (or (fx>= mhi mi) (f64> (buck-val (fx+ mhi 1) a d11 d22 h2 k y1) thr)))
+            (r/Ok (cons best (cons bm 1)))
+            nil)))))
+
   ;; Precomputes y wave-number squares for n = 1..nn once before the 2D buckling sweep.
   (def- fill-wave2 ((out !f64-vec) (i i64) (nn i64) (span f64)) -> f64-vec
     (if (fx>= i nn) out
       (fill-wave2 (f64-vec-set out i (wave2 (fx+ i 1) span)) (fx+ i 1) nn span)))
 
-  ;; Inner buckling sweep over y modes in registers with zero Result allocations (standard D12 >= 0).
-  (def- buck-row-std ((ys f64-vec) (j i64) (nn i64) (k f64) (d11xx2 f64) (h2xx f64) (d22 f64) (x2 f64)
+  ;; Inner buckling sweep for auxetic or extreme-scale fallback plates in registers.
+  (def- buck-row ((p CompPlate) (ys f64-vec) (j i64) (nn i64) (k f64) (x2 f64)
       (m i64) (best f64) (bm i64) (bn i64)) -> (values f64 i64 i64 bool)
     (if (fx>= j nn) (values best bm bn t)
       (let* ((y2 (f64-vec-ref ys j))
-             (v (f64/ (f64+ (f64+ d11xx2 (f64* h2xx (f64* x2 y2))) (f64* d22 (sq y2))) (f64+ x2 (f64* k y2)))))
+             (v (f64/ (stiffness p x2 y2) (f64+ x2 (f64* k y2)))))
         (cond
           ((not (pos v)) (values 0.0 0 0 nil))
-          ((or (f64= best 0.0) (f64< v best)) (buck-row-std ys (fx+ j 1) nn k d11xx2 h2xx d22 x2 m v m (fx+ j 1)))
-          (t (buck-row-std ys (fx+ j 1) nn k d11xx2 h2xx d22 x2 m best bm bn))))))
-
-  ;; Inner buckling sweep for auxetic plates (D12 < 0) in registers.
-  (def- buck-row-aux ((p CompPlate) (ys f64-vec) (j i64) (nn i64) (k f64) (x2 f64)
-      (m i64) (best f64) (bm i64) (bn i64)) -> (values f64 i64 i64 bool)
-    (if (fx>= j nn) (values best bm bn t)
-      (let* ((y2 (f64-vec-ref ys j))
-             (v (f64/ (auxetic-stiffness p x2 y2) (f64+ x2 (f64* k y2)))))
-        (cond
-          ((not (pos v)) (values 0.0 0 0 nil))
-          ((or (f64= best 0.0) (f64< v best)) (buck-row-aux p ys (fx+ j 1) nn k x2 m v m (fx+ j 1)))
-          (t (buck-row-aux p ys (fx+ j 1) nn k x2 m best bm bn))))))
+          ((or (f64= best 0.0) (f64< v best)) (buck-row p ys (fx+ j 1) nn k x2 m v m (fx+ j 1)))
+          (t (buck-row p ys (fx+ j 1) nn k x2 m best bm bn))))))
 
   ;; Row-major finite modal search with deterministic lowest-index tie breaking.
-  (def- navier-min ((p CompPlate) (ys f64-vec) (aux bool) (d11 f64) (d22 f64) (h2 f64) (k f64)
+  (def- navier-min ((p CompPlate) (ys f64-vec) (k f64)
       (m i64) (mm i64) (nn i64) (best f64) (bm i64) (bn i64)) -> (r/Result (pair f64 (pair int int)) str)
     (if (fx> m mm) (r/Ok (cons best (cons bm bn)))
       (let ((x2 (wave2 m (compplate-a p))))
         (bind ((b1 f64) (bm1 i64) (bn1 i64) (ok bool))
-              (if aux
-                (buck-row-aux p ys 0 nn k x2 m best bm bn)
-                (buck-row-std ys 0 nn k (f64* d11 (sq x2)) h2 d22 x2 m best bm bn))
+              (buck-row p ys 0 nn k x2 m best bm bn)
           (if (not ok) (r/Err "comp plate: modal buckling load outside binary64 range")
-            (navier-min p ys aux d11 d22 h2 k (fx+ m 1) mm nn b1 bm1 bn1))))))
+            (navier-min p ys k (fx+ m 1) mm nn b1 bm1 bn1))))))
 
   ;; Returns (Ncr . (m . n)) for compressive resultants (Nx,Ny) = (N,kN) in the searched rectangle.
   (def (comp-plate-buckling a b) ((raw a) (k f64) (m int) (n int) (lim b)) -> (r/Result (pair f64 (pair int int)) str)
     (if (and (plate? raw) (fin k) (not (f64< k 0.0)) (comp/comp-mode-budget? lim m n) (fixnump m) (fixnump n))
       (let* (((p CompPlate) (narrow raw)) (mi (fx+ m 0)) (ni (fx+ n 0))
-             (ys (fill-wave2 (f64-vec-make ni 0.0) 0 ni (compplate-b p))))
-        (navier-min p ys (f64< (compplate-d12 p) 0.0) (compplate-d11 p) (compplate-d22 p) (f64* 2.0 (h p)) k 1 mi ni 0.0 0 0))
+             (fast (if (f64< (compplate-d12 p) 0.0) nil (buckling-fast p k mi ni))))
+        (if (not (null fast)) fast
+          (let ((ys (fill-wave2 (f64-vec-make ni 0.0) 0 ni (compplate-b p))))
+            (navier-min p ys k 1 mi ni 0.0 0 0))))
       (r/Err "comp plate: invalid buckling input")))
 
   ;; Angular frequency for positive mass per unit area (rho*h), not volumetric density.
