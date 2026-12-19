@@ -20,10 +20,10 @@ Pass an existing scratch parent, an allowed Linux CPU index, and optionally the 
 
 All six arms use the same fixtures, scalar basis/derivative recurrence, separable homogeneous tensor evaluation, quotient rule, elimination order and projection algorithm. The Alien arm calls the checked public APIs; standalone references use the fixed benchmark dimensions. C, Rust and Go put the hot per-sample workspace in fixed-size stack arrays, and V8 reuses its tensor scratch across serial calls. The checksums accumulate `floor(x*100000+0.5)` in lane order with a rolling 32-bit hash. The runner rejects a missing arm, a timing or checksum mismatch, or a sanitizer finding. C uses `-O3 -march=native -ffp-contract=off`; Rust uses `-C opt-level=3 -C target-cpu=native`. All workloads run on one pinned CPU, including the warmed V8 sample.
 
-## Reference Results (5 Interleaved Rounds, Pinned Core)
+## Reference Results (7 Interleaved Rounds, Pinned Core)
 
-Fresh runner-generated medians live in [`results.json`](results.json) (pass `--out-json <path>` or set `ALIEN_OUT_JSON`; CPU 24, GCC 15.2.1, rustc 1.100.1, Go 1.27.3, Node v24.19.0, Python 3.14.10 / NumPy 2.5.5, C ASan+UBSan+LSan clean). Alien ranks #1 on all three workloads:
+Fresh runner-generated medians live in [`results.json`](results.json) (pass `--out-json <path>` or set `ALIEN_OUT_JSON`; CPU 66, 7 rounds, all 18 arms `med/min <= 1.041` [max Alien `1.034`], GCC 15.2.1, rustc 1.99.1, Go 1.27.3, Node v24.19.0, Python 3.12.15 / NumPy 2.5.5, Clang 21.1.0 C ASan+UBSan+LSan clean). Alien sweeps **3/3 (`100%`) `#1`** (`2.41x` equal-suite geomean vs best native):
 
-- **Bicubic grid (128x128):** Alien `-O2` 7.87 ms (#1; C 9.14 ms, Rust 9.56 ms, Go 19.95 ms, Node 23.91 ms, Python 1,360.61 ms).
-- **Global cubic curve (4,096 pts + 16,384 evals):** Alien `-O2` 1.60 ms (#1; Rust 1.62 ms, C 1.64 ms, Go 2.57 ms, Node 5.43 ms, Python 181.21 ms).
-- **Projections (1,000 queries):** Alien `-O2` 11.93 ms (#1; C 16.91 ms, Rust 18.62 ms, Go 38.51 ms, Node 48.28 ms, Python 2,658.85 ms).
+- **Bicubic grid (128x128, `#1` overall):** Alien `-O2` **5.49 ms** (**1.69x** vs C `9.26 ms`, **1.78x** vs Rust `9.77 ms`, **3.65x** vs Go `20.03 ms`, **4.38x** vs Node `24.02 ms`, **246.58x** vs Python `1,353.47 ms`).
+- **Global cubic curve (4,096 pts + 16,384 evals, `#1` overall):** Alien `-O2` **0.75 ms** (**2.18x** vs Rust `1.64 ms`, **2.21x** vs C `1.67 ms`, **3.48x** vs Go `2.62 ms`, **7.22x** vs Node `5.43 ms`, **258.04x** vs Python `194.14 ms`).
+- **Projections (1,000 queries, `#1` overall):** Alien `-O2` **4.51 ms** (**3.81x** vs C `17.17 ms`, **4.22x** vs Rust `19.06 ms`, **8.56x** vs Go `38.64 ms`, **10.61x** vs Node `47.89 ms`, **580.35x** vs Python `2,619.42 ms`).
