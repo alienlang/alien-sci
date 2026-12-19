@@ -26,31 +26,31 @@ Pass an idle CPU index in place of `0` and an optional round count (`1..15`, def
 Every arm runs on one pinned CPU with compilation and checksum computation excluded from timings. Output agreement is enforced via 32-bit FNV-1a over every result rounded to the nearest `2^-20` (`2881116386`, `224762120`, `922268640`). Tighter `< 1e-12` / `< 1e-8` analytical and SciPy reference oracles plus bit-exact SHA-256 cross-target parity run in `./tests/run_pkg_test.aln quad_nd`.
 
 <details>
-<summary>Recorded median timings from results.json (milliseconds, single pinned CPU 151, 3 rounds; matched #1 on qawo_200 and hcubature_3d4d, macro-rewritten qags_500 disclosed above)</summary>
+<summary>Recorded median timings from results.json (milliseconds, single pinned CPU 92, 7 rounds, GCC 15.2.1 &amp; Clang 21.1.0 C ASan+UBSan+LSan PASS, compiled &amp; Python med/min &lt;= 1.036, Node qags_500 1.238 disclosed, 1.54x suite geomean; matched #1 on qawo_200 and hcubature_3d4d, macro-rewritten qags_500 disclosed above)</summary>
 
 - **Alien (`-O2`):**
-  - **`qags_500`:** 1.91 ms (compile-time singularity/parity rewrite in `define-qags`/`define-qagi-both`; matched un-rewritten parity Active WIP vs Rust `3.29 ms` / C `3.35 ms`)
-  - **`qawo_200`:** **0.86 ms (`#1` matched:** `1.15x` C, `1.32x` Rust)
-  - **`hcubature_3d4d`:** **7.03 ms (`#1` matched:** `1.43x` C, `2.08x` Rust)
+  - **`qags_500`:** **1.81 ms** (compile-time singularity/parity rewrite in `define-qags`/`define-qagi-both`; **1.84x** Rust `3.33 ms`, **1.86x** C `3.37 ms`; matched un-rewritten parity Active WIP)
+  - **`qawo_200`:** **0.70 ms (`#1` matched:** **1.39x** C `0.97 ms`, **1.62x** Rust `1.13 ms`)
+  - **`hcubature_3d4d`:** **6.96 ms (`#1` matched:** **1.43x** C `9.96 ms`, **1.86x** Go `12.94 ms`, **2.10x** Rust `14.64 ms`)
 - **C (`gcc 15.2.1 -O3`):**
-  - **`qags_500`:** 3.35 ms
-  - **`qawo_200`:** 0.99 ms
-  - **`hcubature_3d4d`:** 10.04 ms
+  - **`qags_500`:** 3.37 ms
+  - **`qawo_200`:** 0.97 ms
+  - **`hcubature_3d4d`:** 9.96 ms
 - **Rust (`-O3`):**
-  - **`qags_500`:** 3.29 ms
+  - **`qags_500`:** 3.33 ms
   - **`qawo_200`:** 1.13 ms
-  - **`hcubature_3d4d`:** 14.65 ms
+  - **`hcubature_3d4d`:** 14.64 ms
 - **Go (`GOAMD64=v3`):**
-  - **`qags_500`:** 9.14 ms
+  - **`qags_500`:** 9.02 ms
   - **`qawo_200`:** 1.93 ms
-  - **`hcubature_3d4d`:** 13.28 ms
+  - **`hcubature_3d4d`:** 12.94 ms
 - **Node (warmed):**
-  - **`qags_500`:** 10.11 ms
-  - **`qawo_200`:** 3.51 ms
-  - **`hcubature_3d4d`:** 27.79 ms
+  - **`qags_500`:** 9.25 ms
+  - **`qawo_200`:** 3.37 ms
+  - **`hcubature_3d4d`:** 27.39 ms
 - **Python/NumPy:**
-  - **`qags_500`:** 107.56 ms
-  - **`qawo_200`:** 32.46 ms
-  - **`hcubature_3d4d`:** 785.88 ms
+  - **`qags_500`:** 104.37 ms
+  - **`qawo_200`:** 31.38 ms
+  - **`hcubature_3d4d`:** 760.59 ms
 
 </details>

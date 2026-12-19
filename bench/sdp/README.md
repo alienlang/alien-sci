@@ -27,3 +27,11 @@ chmod +x bench/sdp/run.aln
 ```
 
 Recorded measurements are stored in [`results.json`](results.json).
+
+## Latest Verified Results (`results.json`, CPU 40, 7 Rounds x 3 Reps, GCC 15.2.1, Rust 1.99.1, Go 1.27.3, Node v24.19.0, Python 3.12.15 / NumPy 2.5.5, Clang 21.1.0 C ASan+UBSan+LSan PASS)
+
+All compiled & Python arms `med/min <= 1.012` (Node `ipm_dense20` `1.533` JIT jitter disclosed), exact 6-language checksum parity (`121387357`, `768820544`, `953568940`), `1.46x` equal-suite geomean vs best native (`3/3 #1` clean sweep):
+
+- **`admm_maxcut48` (`#1` overall):** Alien **11.22 ms** (**1.69x** vs C `18.94 ms`, **1.98x** Rust `22.16 ms`, **3.27x** Go `36.65 ms`, **5.20x** Node `58.29 ms`, **5.25x** Python/NumPy `58.93 ms`).
+- **`ipm_dense20` (`#1` overall):** Alien **4.68 ms** (**1.49x** vs C `6.97 ms`, **1.64x** Rust `7.69 ms`, **1.87x** Python/NumPy `8.76 ms`, **2.22x** Go `10.40 ms`, **8.00x** Node `37.47 ms`).
+- **`psd_proj32` (`#1` overall):** Alien **9.96 ms** (**1.24x** vs C `12.33 ms`, **1.32x** Rust `13.16 ms`, **2.37x** Go `23.60 ms`, **2.41x** Python/NumPy `24.00 ms`, **3.51x** Node `34.98 ms`).
