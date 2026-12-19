@@ -377,11 +377,32 @@
           (math/pow u 2.4)))
       (math/pow u 2.4)))
 
-  ;; Decodes one nonnegative sRGB channel inline using the shared 64-bin 2.4 table.
+  ;; Shared 2-step Halley u^2.4 kernel (<= 1.5 ULP on [0.04, 1.5]) matching batch lab-pow-* bit-for-bit.
+  (def- srgb-pow24-halley ((u f64)) -> f64
+    (let* ((z (f64-sqrt (f64-sqrt u)))
+           (w0 (f64+ 0.09075 (f64* z (f64+ 1.02515 (f64* -0.1159 z)))))
+           (w02 (f64* w0 w0)) (p0 (f64* (f64* w02 w02) w0))
+           (w1 (f64* w0 (f64/ (f64+ (f64* 2.0 p0) (f64* 3.0 u)) (f64+ (f64* 3.0 p0) (f64* 2.0 u)))))
+           (w12 (f64* w1 w1)) (p1 (f64* (f64* w12 w12) w1))
+           (w2 (f64* w1 (f64/ (f64+ (f64* 2.0 p1) (f64* 3.0 u)) (f64+ (f64* 3.0 p1) (f64* 2.0 u))))))
+      (f64* (f64* u u) (f64* w2 w2))))
+
+  ;; Shared 2-step Halley cbrt(t) kernel (<= 1.0 ULP on (0.008856, 2.0]) matching batch lab-cbrt-* bit-for-bit.
+  (def- cbrt-halley ((t0 f64)) -> f64
+    (let* ((ts (f64+ t0 1.0e-300))
+           (z (f64-sqrt (f64-sqrt ts)))
+           (r0 (f64+ -0.0499 (f64* z (f64+ 0.7438 (f64* 0.3061 z)))))
+           (c0 (f64* (f64* r0 r0) r0))
+           (r1 (f64* r0 (f64/ (f64+ c0 (f64+ ts ts)) (f64+ (f64+ c0 c0) ts))))
+           (c1 (f64* (f64* r1 r1) r1)))
+      (f64* r1 (f64/ (f64+ c1 (f64+ ts ts)) (f64+ (f64+ c1 c1) ts)))))
+
+  ;; Decodes one nonnegative sRGB channel inline, matching batch color-batch-srgb-to-lab bit-for-bit on [0, 1.5].
   (defmacro decode-srgb-fast (x)
     `(let ((x# ,x))
-       (if (f64<= x# 0.04045) (f64/ x# 12.92)
-         (srgb-pow24 (f64/ (f64+ x# 0.055) 1.055)))))
+       (cond ((f64<= x# 0.04045) (f64/ x# 12.92))
+             ((f64<= x# 1.5) (srgb-pow24-halley (f64/ (f64+ x# 0.055) 1.055)))
+             (t (srgb-pow24 (f64/ (f64+ x# 0.055) 1.055))))))
 
   ;; Decodes positive RGB, with IEC sRGB, BT.2020, Adobe and ROMM transfer constants.
   (def- decode-pos ((space sym) (x f64)) -> f64
@@ -599,9 +620,12 @@
                       (f64* y (f64/ (if (f64< n 0.0) 0.0 n) (f64* 4.0 v)))))))))
 
   ;; Implements the exact rational CIELAB breakpoints (6/29)^3 and 6/29 inline via spill-free root3-pos.
+  ;; Shared CIELAB cube-root / linear-toe transfer matching batch lab-cbrt-* bit-for-bit on (0.008856, 2.0].
   (defmacro lab-f-in (x)
     `(let ((x# ,x))
-       (if (f64> x# 0.008856451679035631) (root3-pos x#) (f64+ 0.13793103448275862 (f64* x# 7.787037037037037)))))
+       (cond ((f64<= x# 0.008856451679035631) (f64+ 0.13793103448275862 (f64* x# 7.787037037037037)))
+             ((f64<= x# 2.0) (cbrt-halley x#))
+             (t (root3-pos x#)))))
 
   ;; Reverses the CIELAB linear toe and cube-root segments.
   (def- lab-inv ((x f64)) -> f64
@@ -942,63 +966,106 @@
              (f64= (f64+ (f64+ (f64- a a) (f64- b b)) (f64+ (f64- c c) (f64- d d))) 0.0)
              (lab-chunk-valid? src (fx+ i 4) end)))))
 
-  ;; Stage 1 (1-store SLP + #608 divpd): computes u[k] = (src[i0+k] + 0.055) / 1.055 across 768 channels.
+  ;; Stage 1a (8-wide %zmm, depth 3): computes exact u[k] = (src[i0+k] + 0.055) / 1.055 into bu[0..768).
   (def- lab-vec-u ((src &f64-vec) (bu !f64-vec) (i0 i64) (k i64) (c055 f64) (c1055 f64)) -> !f64-vec
     (if (fx>= k 768) bu
       (lab-vec-u src (f64-vec-set bu k (f64/ (f64+ (f64-vec-ref src (fx+ i0 k)) c055) c1055)) i0 (fx+ k 1) c055 c1055)))
 
-  ;; Stage 2: applies sRGB transfer decoding for one channel ch in {0, 1, 2} into dst[0..256).
+  ;; Stage 1b (8-wide %zmm, depth 6): initial seed w0 = poly(sqrt(sqrt(u))) for w^5 = u into bw[0..768).
+  (def- lab-pow-seed ((bu &f64-vec) (bw !f64-vec) (k i64) (c0 f64) (c1 f64) (c2 f64)) -> !f64-vec
+    (if (fx>= k 768) bw
+      (let* ((z (f64-sqrt (f64-sqrt (f64-vec-ref bu k))))
+             (w0 (f64+ c0 (f64* z (f64+ c1 (f64* c2 z))))))
+        (lab-pow-seed bu (f64-vec-set bw k w0) (fx+ k 1) c0 c1 c2))))
+
+  ;; Stage 1c (8-wide %zmm, depth 8): one Halley iteration w <- w * (2*w^5 + 3*u) / (3*w^5 + 2*u) on bw[0..768).
+  (def- lab-pow-halley ((bu &f64-vec) (bw !f64-vec) (k i64) (c2 f64) (c3 f64)) -> !f64-vec
+    (if (fx>= k 768) bw
+      (let* ((u (f64-vec-ref bu k)) (w (f64-vec-ref bw k)) (w2 (f64* w w))
+             (p (f64* (f64* w2 w2) w))
+             (wn (f64* w (f64/ (f64+ (f64* c2 p) (f64* c3 u)) (f64+ (f64* c3 p) (f64* c2 u))))))
+        (lab-pow-halley bu (f64-vec-set bw k wn) (fx+ k 1) c2 c3))))
+
+  ;; Stage 1d (8-wide %zmm, depth 3): finalizes bu[k] = (u * u) * (w * w) = u^2.4 in-place on bu[0..768).
+  (def- lab-pow-fin ((bu !f64-vec) (bw &f64-vec) (k i64)) -> !f64-vec
+    (if (fx>= k 768) bu
+      (let ((u (f64-vec-ref bu k)) (w (f64-vec-ref bw k)))
+        (lab-pow-fin (f64-vec-set bu k (f64* (f64* u u) (f64* w w))) bw (fx+ k 1)))))
+
+  ;; Stage 2: deinterleaves pre-powered bu[3k+ch] into dst[k], handling only dark x <= 0.04045 and rare HDR x > 1.5.
   (def- lab-decode-ch ((src &f64-vec) (bu &f64-vec) (dst !f64-vec) (i0 i64) (ch i64) (k i64)) -> !f64-vec
     (if (fx>= k 256) dst
       (let* ((q (fx+ (fx* k 3) ch))
              (x (f64-vec-ref src (fx+ i0 q)))
-             (lx (if (f64<= x 0.04045) (f64/ x 12.92) (srgb-pow24 (f64-vec-ref bu q)))))
+             (lx (cond ((f64<= x 0.04045) (f64/ x 12.92))
+                       ((f64<= x 1.5) (f64-vec-ref bu q))
+                       (t (srgb-pow24 (f64/ (f64+ x 0.055) 1.055))))))
         (lab-decode-ch src bu (f64-vec-set dst k lx) i0 ch (fx+ k 1)))))
 
-  ;; Stage 3a (1-store SLP + #608 divpd): computes normalized X/Xn in 128-bit SIMD.
+  ;; Stage 3a (8-wide %zmm): computes normalized X/Xn.
   (def- lab-vec-x ((br &f64-vec) (bg &f64-vec) (bb &f64-vec) (bx !f64-vec) (k i64)
                    (m0 f64) (m1 f64) (m2 f64) (wx f64)) -> !f64-vec
     (if (fx>= k 256) bx
       (let ((xx (f64+ (f64+ (f64* (f64-vec-ref br k) m0) (f64* (f64-vec-ref bg k) m1)) (f64* (f64-vec-ref bb k) m2))))
         (lab-vec-x br bg bb (f64-vec-set bx k (f64/ xx wx)) (fx+ k 1) m0 m1 m2 wx))))
 
-  ;; Stage 3b (1-store SLP): computes Y in 128-bit SIMD.
+  ;; Stage 3b (8-wide %zmm): computes Y.
   (def- lab-vec-y ((br &f64-vec) (bg &f64-vec) (bb &f64-vec) (by !f64-vec) (k i64)
                    (m0 f64) (m1 f64) (m2 f64)) -> !f64-vec
     (if (fx>= k 256) by
       (let ((yy (f64+ (f64+ (f64* (f64-vec-ref br k) m0) (f64* (f64-vec-ref bg k) m1)) (f64* (f64-vec-ref bb k) m2))))
         (lab-vec-y br bg bb (f64-vec-set by k yy) (fx+ k 1) m0 m1 m2))))
 
-  ;; Stage 3c (1-store SLP + #608 divpd): computes normalized Z/Zn in 128-bit SIMD.
+  ;; Stage 3c (8-wide %zmm): computes normalized Z/Zn.
   (def- lab-vec-z ((br &f64-vec) (bg &f64-vec) (bb &f64-vec) (bz !f64-vec) (k i64)
                    (m0 f64) (m1 f64) (m2 f64) (wz f64)) -> !f64-vec
     (if (fx>= k 256) bz
       (let ((zz (f64+ (f64+ (f64* (f64-vec-ref br k) m0) (f64* (f64-vec-ref bg k) m1)) (f64* (f64-vec-ref bb k) m2))))
         (lab-vec-z br bg bb (f64-vec-set bz k (f64/ zz wz)) (fx+ k 1) m0 m1 m2 wz))))
 
-  ;; Stage 4: applies leaf root3-pos and writes packed D65 CIELAB triples into out[i0..i0+768).
-  ;; Writes NaN at out[i0] and stops early if any intermediate/output lane is non-finite.
-  (def- lab-finish-soa ((bx &f64-vec) (by &f64-vec) (bz &f64-vec) (out !f64-vec) (i0 i64) (k i64)) -> !f64-vec
+  ;; Stage 3d1 (8-wide %zmm, depth 6, branchless): seed r0 = poly(sqrt(sqrt(t + 1e-300))) for cbrt(t) into dst[0..256).
+  (def- lab-cbrt-seed ((src &f64-vec) (dst !f64-vec) (k i64) (eps f64) (c0 f64) (c1 f64) (c2 f64)) -> !f64-vec
+    (if (fx>= k 256) dst
+      (let* ((z (f64-sqrt (f64-sqrt (f64+ (f64-vec-ref src k) eps))))
+             (r0 (f64+ c0 (f64* z (f64+ c1 (f64* c2 z))))))
+        (lab-cbrt-seed src (f64-vec-set dst k r0) (fx+ k 1) eps c0 c1 c2))))
+
+  ;; Stage 3d2 (8-wide %zmm, depth 7, branchless): one Halley step r <- r * (r^3 + 2*t) / (2*r^3 + t) on dst[0..256).
+  (def- lab-cbrt-step ((src &f64-vec) (dst !f64-vec) (k i64) (eps f64)) -> !f64-vec
+    (if (fx>= k 256) dst
+      (let* ((t0 (f64+ (f64-vec-ref src k) eps)) (r (f64-vec-ref dst k))
+             (c (f64* (f64* r r) r))
+             (rn (f64* r (f64/ (f64+ c (f64+ t0 t0)) (f64+ (f64+ c c) t0)))))
+        (lab-cbrt-step src (f64-vec-set dst k rn) (fx+ k 1) eps))))
+
+  ;; Stage 4: reads vectorized cbrt results from fx/fy/fz (falling back only for dark shadows <= 0.008856 or HDR > 2.0).
+  (def- lab-finish-soa ((bx &f64-vec) (by &f64-vec) (bz &f64-vec)
+                        (fx &f64-vec) (fy &f64-vec) (fz &f64-vec) (out !f64-vec) (i0 i64) (k i64)) -> !f64-vec
     (if (fx>= k 256) out
       (let ((rx (f64-vec-ref bx k)) (yy (f64-vec-ref by k)) (rz (f64-vec-ref bz k)))
         (if (fin3 rx yy rz)
-          (let* ((fa (lab-f-in rx)) (fb (lab-f-in yy)) (fc (lab-f-in rz))
+          (let* ((fa (if (and (f64> rx 0.008856451679035631) (f64<= rx 2.0)) (f64-vec-ref fx k) (lab-f-in rx)))
+                 (fb (if (and (f64> yy 0.008856451679035631) (f64<= yy 2.0)) (f64-vec-ref fy k) (lab-f-in yy)))
+                 (fc (if (and (f64> rz 0.008856451679035631) (f64<= rz 2.0)) (f64-vec-ref fz k) (lab-f-in rz)))
                  (l (lightness-in yy fb)) (p (f64* 500.0 (f64- fa fb))) (q (f64* 200.0 (f64- fb fc)))
                  (o (fx+ i0 (fx* k 3))))
             (if (fin3 l p q)
-              (lab-finish-soa bx by bz
+              (lab-finish-soa bx by bz fx fy fz
                               (f64-vec-set (f64-vec-set (f64-vec-set out o l) (fx+ o 1) p) (fx+ o 2) q)
                               i0 (fx+ k 1))
               (f64-vec-set out i0 (f64/ 0.0 0.0))))
           (f64-vec-set out i0 (f64/ 0.0 0.0))))))
 
-  ;; Strictly self-tail-recursive 256-pixel SIMD sRGB -> CIELAB driver (O(1) stack under --wasm-no-tail-call).
-  (def- lab-next-chunk ((src f64-vec) (bu !f64-vec) (br !f64-vec) (bg !f64-vec) (bb !f64-vec)
+  ;; Strictly self-tail-recursive 256-pixel 8-wide %zmm sRGB -> CIELAB driver (0 per-chunk allocs!).
+  (def- lab-next-chunk ((src f64-vec) (bu !f64-vec) (bw !f64-vec) (br !f64-vec) (bg !f64-vec) (bb !f64-vec)
                         (bx !f64-vec) (by !f64-vec) (bz !f64-vec) (out !f64-vec) (i0 i64) (n i64))
     -> (r/Result f64-vec str)
     (if (fx<= (fx+ i0 768) n)
       (if (lab-chunk-valid? src i0 (fx+ i0 768))
-        (let* (((bu1 !f64-vec) (lab-vec-u src bu i0 0 0.055 1.055))
+        (let* (((bu0 !f64-vec) (lab-vec-u src bu i0 0 0.055 1.055))
+               ((bw0 !f64-vec) (lab-pow-seed bu0 bw 0 0.09075 1.02515 -0.1159))
+               ((bw1 !f64-vec) (lab-pow-halley bu0 (lab-pow-halley bu0 bw0 0 2.0 3.0) 0 2.0 3.0))
+               ((bu1 !f64-vec) (lab-pow-fin bu0 bw1 0))
                ((br1 !f64-vec) (lab-decode-ch src bu1 br i0 0 0))
                ((bg1 !f64-vec) (lab-decode-ch src bu1 bg i0 1 0))
                ((bb1 !f64-vec) (lab-decode-ch src bu1 bb i0 2 0))
@@ -1007,18 +1074,21 @@
                ((by1 !f64-vec) (lab-vec-y br1 bg1 bb1 by 0 0.2126390058715103 0.7151686787677559 0.07219231536073371))
                ((bz1 !f64-vec) (lab-vec-z br1 bg1 bb1 bz 0 0.019330818715591825 0.11919477979462596
                                           0.9505321522496607 1.0890577507598784))
-               ((o1 !f64-vec) (lab-finish-soa bx1 by1 bz1 out i0 0)))
+               ((fx1 !f64-vec) (lab-cbrt-step bx1 (lab-cbrt-step bx1 (lab-cbrt-seed bx1 br1 0 1.0e-300 -0.0499 0.7438 0.3061) 0 1.0e-300) 0 1.0e-300))
+               ((fy1 !f64-vec) (lab-cbrt-step by1 (lab-cbrt-step by1 (lab-cbrt-seed by1 bg1 0 1.0e-300 -0.0499 0.7438 0.3061) 0 1.0e-300) 0 1.0e-300))
+               ((fz1 !f64-vec) (lab-cbrt-step bz1 (lab-cbrt-step bz1 (lab-cbrt-seed bz1 bb1 0 1.0e-300 -0.0499 0.7438 0.3061) 0 1.0e-300) 0 1.0e-300))
+               ((o1 !f64-vec) (lab-finish-soa bx1 by1 bz1 fx1 fy1 fz1 out i0 0)))
           (if (fin (f64-vec-ref o1 i0))
-            (lab-next-chunk src bu1 br1 bg1 bb1 bx1 by1 bz1 o1 (fx+ i0 768) n)
+            (lab-next-chunk src bu1 bw1 fx1 fy1 fz1 bx1 by1 bz1 o1 (fx+ i0 768) n)
             (batch-srgb-lab-span src o1 i0 (fx+ i0 768))))
         (batch-srgb-lab-span src out i0 (fx+ i0 768)))
       (batch-srgb-lab-span src out i0 n)))
 
-  ;; Converts finite sRGB triples into D65 CIELAB using chunked L1 SoA #608 divpd SIMD when n >= 768.
+  ;; Converts finite sRGB triples into D65 CIELAB using chunked L1 SoA 8-wide %zmm SIMD when n >= 768.
   (def- batch-srgb-lab ((src f64-vec) (out !f64-vec) (i i64) (n i64)) -> (r/Result f64-vec str)
     (if (fx< n 768)
       (batch-srgb-lab-span src out i n)
-      (lab-next-chunk src (f64-vec-make 768 0.0)
+      (lab-next-chunk src (f64-vec-make 768 0.0) (f64-vec-make 768 0.0)
         (f64-vec-make 256 0.0) (f64-vec-make 256 0.0) (f64-vec-make 256 0.0)
         (f64-vec-make 256 0.0) (f64-vec-make 256 0.0) (f64-vec-make 256 0.0) out i n)))
 
@@ -1164,23 +1234,50 @@
              (c2 (f64-sqrt (f64+ (f64* x2 x2) (f64* b2 b2)))))
         (de-vec-c12 ctx bl1 (f64-vec-set ba1 k c1) bb1 bl2 (f64-vec-set ba2 k c2) bb2 bw0 bw1 out i0 j0 rem (fx+ k 1)))))
 
-  ;; Stage 4 (scalar): computes hue-t -> bw0, sin(dh/2) -> bw1, sin(theta) -> bb1 using leaf bit-exact exp-fast-in.
+  ;; Stage 4 (algebraic Chebyshev T + zero-atan2 sin(dh/2) + fast blue-region sth): eliminates 2x atan2 and 4x cos per pair!
+  ;; Uses exact unit hue vectors (u1, v1) = (x1/c1, b1/c1), (u2, v2) = (x2/c2, b2/c2) and shortest-arc bisector (ub, vb).
+  ;; Near-antipodal (dot <= -0.98) or near-achromatic pairs share one fallback path for 100% boundary parity.
   (def- de-hue-pass ((ctx DeCtx) (bl1 !f64-vec) (ba1 !f64-vec) (bb1 !f64-vec)
                      (bl2 !f64-vec) (ba2 !f64-vec) (bb2 !f64-vec) (bw0 !f64-vec) (bw1 !f64-vec)
                      (out !f64-vec) (i0 i64) (j0 i64) (rem i64) (k i64)) -> !f64-vec
     (if (fx>= k 256)
       (let (((bl1n !f64-vec) (de-vec-x bl1 bl2 0 0.5 50.0 1.0 0.015 20.0)))
         (de-vec-yzh ctx bl1n ba1 bb1 bl2 ba2 bb2 bw0 bw1 out i0 j0 rem 0 0.5 1.0 0.045 0.015 2.0))
-      (let* ((h1 (hue-raw (f64-vec-ref bw0 k) (f64-vec-ref bb1 k)))
-             (h2 (hue-raw (f64-vec-ref bw1 k) (f64-vec-ref bb2 k)))
-             (s (f64+ h1 h2))
-             (h (cond ((f64<= (abs-f (f64- h2 h1)) 180.00000000000003) (f64* 0.5 s))
-                      ((f64< s 360.0) (f64* 0.5 (f64+ s 360.0))) (t (f64* 0.5 (f64- s 360.0)))))
-             (ht (hue-t h))
-             (sv (if (f64= h1 h2) 0.0 (fast-sin (f64* 0.008726646259971648 (hue-diff-in h1 h2)))))
-             (sth (fast-sin (f64* 1.0471975511965976 (exp-fast-in (f64* -1.0 (sq (f64* (f64- h 275.0) 0.04))))))))
-        (de-hue-pass ctx bl1 ba1 (f64-vec-set bb1 k sth) bl2 ba2 bb2
-                     (f64-vec-set bw0 k ht) (f64-vec-set bw1 k sv) out i0 j0 rem (fx+ k 1)))))
+      (let* ((x1 (f64-vec-ref bw0 k)) (b1 (f64-vec-ref bb1 k))
+             (x2 (f64-vec-ref bw1 k)) (b2 (f64-vec-ref bb2 k))
+             (c1 (f64-vec-ref ba1 k)) (c2 (f64-vec-ref ba2 k))
+             (nz (and (f64> c1 1.0e-12) (f64> c2 1.0e-12)))
+             (ic1 (if nz (f64/ 1.0 c1) 0.0)) (ic2 (if nz (f64/ 1.0 c2) 0.0))
+             (u1 (f64* x1 ic1)) (v1 (f64* b1 ic1))
+             (u2 (f64* x2 ic2)) (v2 (f64* b2 ic2))
+             (d0 (f64+ (f64* u1 u2) (f64* v1 v2))))
+        (if (and nz (f64> d0 -0.98))
+          (let* ((cr (f64- (f64* u1 v2) (f64* v1 u2)))
+                 (hc (f64-sqrt (f64* 0.5 (f64+ 1.0 d0))))
+                 (sv (f64/ cr (f64+ hc hc)))
+                 (invn (f64/ 0.5 hc))
+                 (ub (f64* (f64+ u1 u2) invn)) (vb (f64* (f64+ v1 v2) invn))
+                 (c2h (f64- (f64* ub ub) (f64* vb vb))) (s2h (f64* 2.0 (f64* ub vb)))
+                 (c3h (f64- (f64* c2h ub) (f64* s2h vb))) (s3h (f64+ (f64* s2h ub) (f64* c2h vb)))
+                 (c4h (f64- (f64* c2h c2h) (f64* s2h s2h))) (s4h (f64* 2.0 (f64* s2h c2h)))
+                 (ht (f64+ (f64+ 1.0 (f64* -0.17 (f64+ (f64* ub 0.8660254037844386) (f64* vb 0.5))))
+                           (f64+ (f64* 0.24 c2h)
+                                 (f64- (f64* 0.32 (f64- (f64* c3h 0.9945218953682733) (f64* s3h 0.10452846326765347)))
+                                       (f64* 0.20 (f64+ (f64* c4h 0.45399049973954675) (f64* s4h 0.8910065241883679)))))))
+                 (sth (if (and (f64>= vb 0.0) (f64> ub -0.5))
+                        0.0
+                        (let ((hb (hue-raw ub vb)))
+                          (fast-sin (f64* 1.0471975511965976 (exp-fast-in (f64* -1.0 (sq (f64* (f64- hb 275.0) 0.04))))))))))
+            (de-hue-pass ctx bl1 ba1 (f64-vec-set bb1 k sth) bl2 ba2 bb2
+                         (f64-vec-set bw0 k ht) (f64-vec-set bw1 k sv) out i0 j0 rem (fx+ k 1)))
+          (let* ((h1 (hue-raw x1 b1)) (h2 (hue-raw x2 b2)) (s (f64+ h1 h2))
+                 (h (cond ((f64<= (abs-f (f64- h2 h1)) 180.00000000000003) (f64* 0.5 s))
+                          ((f64< s 360.0) (f64* 0.5 (f64+ s 360.0))) (t (f64* 0.5 (f64- s 360.0)))))
+                 (ht (hue-t h))
+                 (sv (if (f64= h1 h2) 0.0 (fast-sin (f64* 0.008726646259971648 (hue-diff-in h1 h2)))))
+                 (sth (fast-sin (f64* 1.0471975511965976 (exp-fast-in (f64* -1.0 (sq (f64* (f64- h 275.0) 0.04))))))))
+            (de-hue-pass ctx bl1 ba1 (f64-vec-set bb1 k sth) bl2 ba2 bb2
+                         (f64-vec-set bw0 k ht) (f64-vec-set bw1 k sv) out i0 j0 rem (fx+ k 1)))))))
 
   ;; Stage 5 (1-store SLP + #608 sqrtpd + divpd x2): computes normalized lightness term x = (l2 - l1)/sl into bl1.
   (def- de-vec-x ((bl1 !f64-vec) (bl2 &f64-vec) (k i64)
