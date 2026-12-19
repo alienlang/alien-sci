@@ -300,30 +300,42 @@
   ;; A dense solver for moderate models, with bounded root cut rounds and frontier storage.
   (def default-milp-limits () -> MilpLimits (sx/default-milp-limits))
 
-  ;; A node holds its parent snapshot and one pending bound inequality, not a copied child tableau.
-  (struct Work (a f64-vec) (b f64-vec) (caps f64-vec) (hint (? tab/Hint)) (row f64-vec) (rhs f64)
+  ;; Parent BVS dictionary snapshot for zero-copy O(1)-overhead dual warm starts.
+  (struct BvsHint (dv f64-vec) (basic i32-vec) (free i32-vec) (at-ub i32-vec)
+    (rmap i32-vec) (emate i32-vec) (mc i64) (bound f64))
+
+  ;; A node holds its parent snapshot and one pending bound inequality (or tight box lb/ub + branch in BVS mode).
+  (struct Work (a f64-vec) (b f64-vec) (caps f64-vec) (hint (? tab/Hint)) (bh (? BvsHint)) (bcol i64) (row f64-vec) (rhs f64)
     (id i64) (lower (? f64)) (cells i64))
 
   ;; Leftist best-bound heap. Null bounds sort first because the branch still has an unresolved ray.
   (data Frontier (Vacant) (Queued (rank i64) (cells i64) (job Work) (left Frontier) (right Frontier)))
 
+  ;; Exact binary64 integer predicate for |x| <= 2^24 (false on NaN/Inf).
+  (def- int24-f? ((x f64)) -> bool
+    (let ((ax (abs-f x)))
+      (and (f64< ax 16777216.5) (f64= (f64- (f64+ ax 4503599627370496.0) 4503599627370496.0) ax))))
+
+  ;; Exact binary64 integer predicate for |x| <= 4096 (false on NaN/Inf).
+  (def- int12-f? ((x f64)) -> bool
+    (let ((ax (abs-f x)))
+      (and (f64< ax 4096.5) (f64= (f64- (f64+ ax 4503599627370496.0) 4503599627370496.0) ax))))
+
   ;; Verifies every entry of c is an exact binary64 integer <= 2^24 (internal to begin-search on validated model cost).
   (def- c-all-int24? ((c &f64-vec) (j i64) (w i64)) -> bool
-    (or (fx>= j w)
-      (let ((ax (abs-f (f64-vec-ref c j))))
-        (and (f64< ax 16777216.5) (f64= (f64- (f64+ ax 4503599627370496.0) 4503599627370496.0) ax)
-             (c-all-int24? c (fx+ j 1) w)))))
+    (or (fx>= j w) (and (int24-f? (f64-vec-ref c j)) (c-all-int24? c (fx+ j 1) w))))
 
-  ;; Constants and coordinate metadata shared by every node of the search (caches cost scaling, int24 flag, and flat box).
+  ;; Constants and coordinate metadata shared by every node of the search (unified general + implicit-box BVS).
   (struct Search (model MilpModel) (limits MilpLimits) (c f64-vec) (dc f64) (c-int24 bool) (neg-c f64-vec) (flags u8-vec)
     (offset f64-vec) (sign f64-vec) (mirror i32-vec) (lo-f64 f64-vec) (hi-f64 f64-vec) (id-tr bool) (shift f64)
+    (bvs bool) (c-mx1 f64) (amax f64) (b0-sc f64) (all-int bool) (int-end i64)
     (max-nodes i64) (max-pivots i64) (max-cuts i64) (max-cells i64))
 
   ;; Includes closed subtrees when calculating the final global dual bound.
   (struct Progress (best (res/Option Incumbent)) (closed (? f64)) (nodes i64) (cuts i64) (ticket i64))
 
-  ;; Holds the LP after the root cut loop; an infeasible cut relaxation is still a useful result.
-  (struct Relaxed (a f64-vec) (b f64-vec) (caps f64-vec) (result sx/LpResult) (cuts i64))
+  ;; Holds the LP after the root cut loop (in BVS mode: a=lb, b=ub, bh=solved BvsHint).
+  (struct Relaxed (a f64-vec) (b f64-vec) (caps f64-vec) (result sx/LpResult) (cuts i64) (bh (? BvsHint)))
 
   ;; Bounds including equality are compared stably by insertion ticket.
   (def- work-before? ((a Work) (b Work)) -> bool
@@ -394,28 +406,60 @@
                   (let ((lo (f64-floor v))) (if (f64< (f64- v lo) 0.5) lo (f64+ lo 1.0))))))
         (snap-fast x f (fx+ j 1) (f64-vec-set out j q)))))
 
-  ;; Local 5-arg zero-TLS unboxed exact dot(c, x) for integer incumbents with pre-validated exact-int24 c (zero cross-module boxing!).
-  (def- inc-dot-int ((c &f64-vec) (x &f64-vec) (j i64) (acc f64) (sabs f64)) -> f64
-    (if (fx>= j (len c)) (if (f64< sabs 4503599627370496.0) acc (f64/ 0.0 0.0))
-      (let ((xj (f64-vec-ref x j)))
-        (if (f64= xj 0.0) (inc-dot-int c x (fx+ j 1) acc sabs)
-          (let ((ax (abs-f xj)))
-            (if (and (f64< ax 16777216.5) (f64= (f64- (f64+ ax 4503599627370496.0) 4503599627370496.0) ax))
-              (let* ((pr (f64* (f64-vec-ref c j) xj)) (ns (f64+ sabs (abs-f pr))))
-                (if (f64< ns 4503599627370496.0) (inc-dot-int c x (fx+ j 1) (f64+ acc pr) ns) (f64/ 0.0 0.0)))
-              (f64/ 0.0 0.0)))))))
+  ;; Local unboxed 6-arg #505-BCE contiguous row dot sum_{j<w} a[off+j]*x[j] (zero cross-module boxing).
+  (def- dot-row ((a &f64-vec) (x &f64-vec) (off i64) (j i64) (w i64) (sum f64)) -> f64
+    (if (fx>= j w) sum
+      (dot-row a x off (fx+ j 1) w (f64+ sum (f64* (f64-vec-ref a (fx+ off j)) (f64-vec-ref x j))))))
 
-  ;; All heuristic points check objective improvement first via local unboxed exact binary64 dot, then certify feasibility with flat box.
+  ;; Scales positive x by power-of-two factor in [sc, 65536] to an exact int24, or returns 0.0.
+  (def- bvs-scale-one ((x f64) (sc f64)) -> f64
+    (cond ((int24-f? (f64* x sc)) sc) ((not (f64< sc 65536.0)) 0.0) (t (bvs-scale-one x (f64* sc 2.0)))))
+
+  ;; Single-pass 6-arg zero-TLS unboxed exact dyadic dot(c, x) for pre-validated int24 c (handles integers + 0.5/0.75 in 1 pass!).
+  (def- inc-dot-dyadic ((c &f64-vec) (x &f64-vec) (j i64) (sc f64) (acc f64) (sabs f64)) -> f64
+    (if (fx>= j (len c)) (if (f64< sabs 4503599627370496.0) (if (f64= sc 1.0) acc (f64/ acc sc)) (bits->f64 9221120237041090560))
+      (let ((xj (f64-vec-ref x j)))
+        (if (f64= xj 0.0) (inc-dot-dyadic c x (fx+ j 1) sc acc sabs)
+          (let ((ns (if (int24-f? (f64* xj sc)) sc (bvs-scale-one xj (f64* sc 2.0)))))
+            (if (f64= ns 0.0) (bits->f64 9221120237041090560)
+              (let* ((k (if (f64= ns sc) 1.0 (f64/ ns sc)))
+                     (pr (f64* (f64-vec-ref c j) (f64* xj ns)))
+                     (nsabs (f64+ (f64* sabs k) (abs-f pr))))
+                (if (f64< nsabs 4503599627370496.0)
+                  (inc-dot-dyadic c x (fx+ j 1) ns (f64+ (f64* acc k) pr) nsabs)
+                  (bits->f64 9221120237041090560)))))))))
+
+  ;; 5-arg #505-BCE check that every entry of v is exact int12 in [lo[j], hi[j]] (fast-skips 0.0/1.0).
+  (def- bvs-int12-box? ((v &f64-vec) (lo &f64-vec) (hi &f64-vec) (j i64) (w i64)) -> bool
+    (or (fx>= j w)
+      (let ((xj (f64-vec-ref v j)))
+        (and (or (f64= xj 0.0) (f64= xj 1.0) (int12-f? xj))
+             (not (f64< xj (f64-vec-ref lo j))) (not (f64> xj (f64-vec-ref hi j)))
+             (bvs-int12-box? v lo hi (fx+ j 1) w)))))
+
+  ;; Exact zero-rounding Ax <= b check for int12 a, int24 b, int12 v, w <= 32768 (bit-exact via local dot-row!).
+  (def- bvs-rows-ok? ((a &f64-vec) (b &f64-vec) (v &f64-vec) (i i64) (m i64) (w i64)) -> bool
+    (or (fx>= i m)
+      (and (not (f64> (dot-row a v (fx* i w) 0 w (f64- 0.0 (f64-vec-ref b i))) 0.0))
+           (bvs-rows-ok? a b v (fx+ i 1) m w))))
+
+  ;; All heuristic points check objective improvement first via local unboxed exact binary64 dot, then certify feasibility.
   (def- accept-point ((s Search) (v f64-vec) (p Progress)) -> Progress
-    (let* ((m (search-model s)) (mc (at m 3))
-           (obj0 (if (search-c-int24 s) (inc-dot-int mc v 0 0.0 0.0) (f64/ 0.0 0.0)))
+    (let* ((m (search-model s)) (mc (at m 3)) (w (len mc))
+           (in-i12 (and (search-bvs s) (search-all-int s) (fx<= w 32768)
+                        (bvs-int12-box? v (search-lo-f64 s) (search-hi-f64 s) 0 w)))
+           (obj0 (cond (in-i12 (dot-row mc v 0 0 w 0.0))
+                   ((search-c-int24 s) (inc-dot-dyadic mc v 0 1.0 0.0 0.0))
+                   (t (bits->f64 9221120237041090560))))
            (obj (if (finite-f? obj0) obj0 (sx/fast-dot-upper mc v))))
       (if (and (finite-f? obj)
                (match (progress-best p) ((res/None) t) ((res/Some best) (f64< obj (incumbent-objective best)))))
-        (if (sx/primal-feasible-flat? m (search-lo-f64 s) (search-hi-f64 s) v t)
-          (make-progress (res/Some (make-incumbent obj v)) (progress-closed p) (progress-nodes p)
-            (progress-cuts p) (progress-ticket p))
-          (accept-point-clamped m v p))
+        (let ((ok (if in-i12 (bvs-rows-ok? (at m 1) (at m 2) v 0 (len (at m 2)) w)
+                    (sx/primal-feasible-flat? m (search-lo-f64 s) (search-hi-f64 s) v t))))
+          (if ok
+            (make-progress (res/Some (make-incumbent obj v)) (progress-closed p) (progress-nodes p)
+              (progress-cuts p) (progress-ticket p))
+            (accept-point-clamped m v p)))
         p)))
 
   ;; Tries simple rounding everywhere (zero-copy when integral, inline hardware-floor snap when fractional) + root dive.
@@ -429,21 +473,19 @@
           ((res/Ok d) (match d ((res/None) rounded) ((res/Some v) (accept-point s v rounded)))))
         rounded)))
 
-  ;; Fused single-latch #505-BCE branch-grid range check + largest integer-distance branch selector (-2 out-of-grid, -1 integral).
-  (def- fractional-checked ((x &f64-vec) (f &u8-vec) (j i64) (best i64) (score f64)) -> i64
-    (if (fx>= j (len x)) best
-      (let* ((v (f64-vec-ref x j)) (is-i (not (fx= (u8-vec-ref f j) 0))))
-        (if (and is-i (f64> (abs-f v) 4503599627370496.0)) -2
-          (let* ((d (if is-i (min-f (f64- v (f64-floor v)) (f64- (f64-ceil v) v)) 0.0))
-                 (win (f64> d score)))
-            (fractional-checked x f (fx+ j 1) (if win j best) (if win d score)))))))
-
-  ;; Branch on the largest distance to an integer, with deterministic lowest-index ties (hardware roundsd floor/ceil!).
-  (def- fractional ((x f64-vec) (f u8-vec) (j i64) (best i64) (score f64)) -> i64
-    (if (fx>= j (len x)) best
-      (let* ((v (f64-vec-ref x j))
-             (d (if (fx= (at f j) 0) 0.0 (min-f (f64- v (f64-floor v)) (f64- (f64-ceil v) v)))))
-        (fractional x f (fx+ j 1) (if (f64> d score) j best) (max-f score d)))))
+  ;; Single-roundsd #505-BCE branch-grid check + largest integer-distance selector over [0..end) (-2 out-of-grid, -1 integral).
+  (def- fractional-checked ((x &f64-vec) (f &u8-vec) (j i64) (end i64) (best i64) (score f64)) -> i64
+    (cond
+      ((fx>= j end) best)
+      ((fx= (u8-vec-ref f j) 0)
+       (fractional-checked x f (fx+ j 1) end best score))
+      (t
+       (let ((v (f64-vec-ref x j)))
+         (cond
+           ((or (f64= v 0.0) (f64= v 1.0)) (fractional-checked x f (fx+ j 1) end best score))
+           ((f64> (abs-f v) 4503599627370496.0) -2)
+           (t (let* ((fr (f64- v (f64-floor v))) (d (if (f64> fr 0.5) (f64- 1.0 fr) fr)) (win (f64> d score)))
+                (fractional-checked x f (fx+ j 1) end (if win j best) (if win d score)))))))))
 
   ;; Guard the branch grid before converting any integer coordinate or rounding it.
   (def- point-range? ((x f64-vec) (f u8-vec) (j i64)) -> bool
@@ -457,18 +499,20 @@
     (let* ((dir (if upper 1.0 -1.0)) (k (at (search-mirror s) j))
            ((row !f64-vec) (put (f64-vec-make (len (search-c s)) 0.0) j (f64* dir (f64-vec-ref (search-sign s) j))))
            (rhs (f64* dir (f64- v (f64-vec-ref (search-offset s) j)))))
-      (make-work a b caps hint (if (fx< k 0) row (put row k (f64- 0.0 dir))) rhs ticket bound cells)))
+      (make-work a b caps hint nil -1 (if (fx< k 0) row (put row k (f64- 0.0 dir))) rhs ticket bound cells)))
 
   ;; Step outcome for branch-and-bound so run-search stays strictly self-tail-recursive (O(1) Wasm32 stack).
   (data BbStep
     (BbNext (q Frontier) (p Progress))
     (BbDone (res (res/Result SearchResult str))))
 
-  ;; The nearest-child tie break provides a shallow dive without losing best-bound order.
+  ;; The nearest-child tie break provides a shallow dive without losing best-bound order (handles both general and BVS nodes).
   (def- split-node ((s Search) (q Frontier) (p Progress) (a f64-vec) (b f64-vec) (caps f64-vec) (hint (? tab/Hint))
-                    (x f64-vec) (j i64) (bound (? f64))) -> BbStep
-    (let* ((w (len (search-c s))) (h (len b)) (size (fx* (fx+ h 3) (fx+ w 2)))
-           (charge (fx+ (fx+ size (len a)) (fx+ (len b) w))) (v (f64-vec-ref x j)) (f (f64-floor v)) (c (f64+ (f64-ceil v) 0.0))
+                    (bh (? BvsHint)) (x f64-vec) (j i64) (bound (? f64))) -> BbStep
+    (let* ((w (len (search-c s))) (h (if (search-bvs s) (len (at (search-model s) 2)) (len b)))
+           (size (fx* (fx+ h 3) (fx+ w 2)))
+           (charge (if (search-bvs s) (fx+ size (fxshl w 1)) (fx+ (fx+ size (len a)) (fx+ (len b) w))))
+           (v (f64-vec-ref x j)) (f (f64-floor v)) (c (f64+ (f64-ceil v) 0.0))
            (ticket (progress-ticket p)) (down (not (f64> (f64- v f) 0.5))))
       (if (or (> size (search-max-cells s)) (> size 16000000)
               (> (+ (frontier-cells q) (* 2 charge)) (search-max-cells s)))
@@ -477,8 +521,15 @@
           ((Queued _ _ work _ _)
            (let ((other (work-lower work)))
              (BbDone (res/Ok (stopped p (if (or (null bound) (null other)) nil (min-f bound other))))))))
-        (let* ((l (child s a b caps hint j f t bound (if down ticket (fx+ ticket 1)) charge))
-               (r (child s a b caps hint j c nil bound (if down (fx+ ticket 1) ticket) charge))
+        (let* ((l (if (search-bvs s)
+                    (let ((ou (f64-vec-ref b j)))
+                      (make-work a (f64-vec-set (bvs-copy-f64 b (f64-vec-make w 0.0) 0 0 0 w) j f) caps nil bh j caps
+                        (if (finite-f? ou) (f64- ou f) 0.0) (if down ticket (fx+ ticket 1)) bound charge))
+                    (child s a b caps hint j f t bound (if down ticket (fx+ ticket 1)) charge)))
+               (r (if (search-bvs s)
+                    (make-work (f64-vec-set (bvs-copy-f64 a (f64-vec-make w 0.0) 0 0 0 w) j c) b caps nil bh (fx- -2 j) caps
+                      (f64- c (f64-vec-ref a j)) (if down (fx+ ticket 1) ticket) bound charge)
+                    (child s a b caps hint j c nil bound (if down (fx+ ticket 1) ticket) charge)))
                (next (combine q (combine (queue-work l (Vacant) (Vacant)) (queue-work r (Vacant) (Vacant))))))
           (BbNext next (make-progress (progress-best p) (progress-closed p) (progress-nodes p) (progress-cuts p)
             (fx+ ticket 2)))))))
@@ -539,8 +590,8 @@
   ;; supplies the anchor.
   (def- handle-ray ((s Search) (q Frontier) (p Progress) (a f64-vec) (b f64-vec) (caps f64-vec)
                     (x f64-vec) (ray f64-vec)) -> BbStep
-    (let* ((m (search-model s)) (f (at m 7)) (j (fractional x f 0 -1 0.0)))
-      (match (sx/to-original ray (search-offset s) (search-sign s) (search-mirror s) t)
+    (let* ((m (search-model s)) (f (at m 7)) (j (fractional-checked x f 0 (len x) -1 0.0)))
+      (match (if (search-bvs s) (res/Ok ray) (sx/to-original ray (search-offset s) (search-sign s) (search-mirror s) t))
         ((res/Err e) (BbDone (res/Err e)))
         ((res/Ok d)
          (match (cut/round-point x f)
@@ -556,35 +607,35 @@
                           (match (progress-best p) ((res/None) nil) ((res/Some inc) (anchored? m (incumbent-point inc) proved)))))
                  (BbDone (res/Ok (Unbounded (progress-nodes p)))))
                 ((fx< j 0) (BbDone (res/Err "milp: unbounded relaxation lacks a certified integer anchor")))
-                (t (split-node s q p a b caps nil x j nil))))))))))
+                (t (split-node s q p a b caps nil nil x j nil))))))))))
 
   ;; Solves root cutting planes by dual reoptimization, stopping when no certified GMI row qualifies.
   (def- strengthen ((s Search) (a f64-vec) (b f64-vec) (caps f64-vec) (v sx/LpResult) (cuts i64)) -> (res/Result Relaxed str)
-    (if (fx>= cuts (search-max-cuts s)) (res/Ok (make-relaxed a b caps v cuts))
+    (if (fx>= cuts (search-max-cuts s)) (res/Ok (make-relaxed a b caps v cuts nil))
       (match v
         ((sx/LpOptimal x _ _ _ _ hint)
          (match (cut/milp-gmi-cut a b (search-flags s) x hint (search-limits s))
-           ((res/Err _) (res/Ok (make-relaxed a b caps v cuts)))
+           ((res/Err _) (res/Ok (make-relaxed a b caps v cuts nil)))
            ((res/Ok opt)
             (match opt
-              ((res/None) (res/Ok (make-relaxed a b caps v cuts)))
+              ((res/None) (res/Ok (make-relaxed a b caps v cuts nil)))
               ((res/Some cut0)
                (match cut0
                  ((cut/Gmi row rhs)
                   (match (sx/append-inequality-checked a b row rhs (search-max-cells s))
-                    ((res/Err _) (res/Ok (make-relaxed a b caps v cuts)))
+                    ((res/Err _) (res/Ok (make-relaxed a b caps v cuts nil)))
                     ((res/Ok data)
                      (match (sx/lp-solve-standard-lazy (car data) (cdr data) (search-c s) (search-dc s) (search-neg-c s)
                               caps (search-max-pivots s) (search-max-cells s) hint (fx+ (len (search-c s)) 2))
-                       ((res/Err _) (res/Ok (make-relaxed a b caps v cuts)))
+                       ((res/Err _) (res/Ok (make-relaxed a b caps v cuts nil)))
                        ((res/Ok lz)
                         (match lz
                           ((sx/LazyRes a1 b1 c1 x1) (strengthen s a1 b1 c1 x1 (fx+ cuts 1)))))))))))))))
-        (_ (res/Ok (make-relaxed a b caps v cuts))))))
+        (_ (res/Ok (make-relaxed a b caps v cuts nil))))))
 
   ;; Process one LP optimum: update the incumbent, fathom by its gap, or enqueue both disjuncts.
   (def- handle-optimal ((s Search) (q Frontier) (p Progress) (a f64-vec) (b f64-vec) (caps f64-vec) (x f64-vec)
-                       (d f64) (hint (? tab/Hint)) (inherited (? f64)) (j i64)) -> BbStep
+                       (d f64) (hint (? tab/Hint)) (bh (? BvsHint)) (inherited (? f64)) (j i64)) -> BbStep
     (let* ((d0 (if (f64= (search-shift s) 0.0) d (ex/add-lower d (search-shift s))))
            (lb (if (null inherited) d0 (max-f inherited d0)))
            (best (try-incumbent s x (fx< j 0) p)))
@@ -596,45 +647,46 @@
            (if (gap-ok? lb (progress-best rep))
              (BbNext q (retire rep lb))
              (BbDone (res/Err "milp: integral relaxation did not certify its objective or feasibility")))))
-        (t (split-node s q best a b caps hint x j lb)))))
+        (t (split-node s q best a b caps hint bh x j lb)))))
 
   ;; Projection always uses the root transform, even after cuts and repeated bound tightenings.
   (def- handle-relaxed ((s Search) (q Frontier) (p Progress) (r Relaxed) (inherited (? f64))) -> BbStep
-    (let ((a (relaxed-a r)) (b (relaxed-b r)) (caps (relaxed-caps r)))
+    (let ((a (relaxed-a r)) (b (relaxed-b r)) (caps (relaxed-caps r)) (bh (relaxed-bh r)))
       (match (relaxed-result r)
         ((sx/LpInfeasible) (BbNext q p))
         ((sx/LpOptimal z _ _ _ d hint)
-         (match (sx/to-original-checked z (search-offset s) (search-sign s) (search-mirror s) nil (search-id-tr s))
+         (match (if (search-bvs s) (res/Ok z) (sx/to-original-checked z (search-offset s) (search-sign s) (search-mirror s) nil (search-id-tr s)))
            ((res/Err e) (BbDone (res/Err e)))
            ((res/Ok x)
-            (let ((j (fractional-checked x (at (search-model s) 7) 0 -1 0.0)))
+            (let ((j (fractional-checked x (at (search-model s) 7) 0 (search-int-end s) -1 0.0)))
               (if (fx= j -2)
                 (BbDone (res/Err "milp: integer point exceeds the branch grid"))
-                (handle-optimal s q p a b caps x d hint inherited j))))))
+                (handle-optimal s q p a b caps x d hint bh inherited j))))))
         ((sx/LpUnbounded z ray)
-         (match (sx/to-original-checked z (search-offset s) (search-sign s) (search-mirror s) nil (search-id-tr s))
+         (match (if (search-bvs s) (res/Ok z) (sx/to-original-checked z (search-offset s) (search-sign s) (search-mirror s) nil (search-id-tr s)))
            ((res/Err e) (BbDone (res/Err e)))
            ((res/Ok x)
             (if (point-range? x (at (search-model s) 7) 0) (handle-ray s q p a b caps x ray)
               (BbDone (res/Err "milp: recession base exceeds the branch grid")))))))))
 
-  ;; Probes the root cold or appends a bound to the parent's solved dual-feasible dictionary with lazy upper-cap activation.
+  ;; Probes the root cold or appends a bound to the parent's solved dual-feasible dictionary (dispatches BVS when enabled).
   (def- probe-node ((s Search) (j Work)) -> (res/Result Relaxed str)
-    (let ((ab (if (fx= (work-id j) 0) (res/Ok (cons (work-a j) (work-b j)))
-                (sx/append-inequality-checked (work-a j) (work-b j) (work-row j) (work-rhs j) (search-max-cells s)))))
-      (match ab
-        ((res/Err e) (res/Err e))
-        ((res/Ok v)
-         (let ((a (car v)) (b (cdr v)))
-           (match (sx/lp-solve-standard-lazy a b (search-c s) (search-dc s) (search-neg-c s) (work-caps j)
-                    (search-max-pivots s) (search-max-cells s) (work-hint j) (fx+ (len (search-c s)) 2))
-             ((res/Err e) (res/Err (cat e " at search node " (str (work-id j)))))
-             ((res/Ok lz)
-              (match lz
-                ((sx/LazyRes a1 b1 c1 x)
-                 (if (and (fx= (work-id j) 0) (fx> (search-max-cuts s) 0))
-                   (strengthen s a1 b1 c1 x 0)
-                   (res/Ok (make-relaxed a1 b1 c1 x 0))))))))))))
+    (if (search-bvs s) (bvs-probe s j)
+      (let ((ab (if (fx= (work-id j) 0) (res/Ok (cons (work-a j) (work-b j)))
+                  (sx/append-inequality-checked (work-a j) (work-b j) (work-row j) (work-rhs j) (search-max-cells s)))))
+        (match ab
+          ((res/Err e) (res/Err e))
+          ((res/Ok v)
+           (let ((a (car v)) (b (cdr v)))
+             (match (sx/lp-solve-standard-lazy a b (search-c s) (search-dc s) (search-neg-c s) (work-caps j)
+                      (search-max-pivots s) (search-max-cells s) (work-hint j) (fx+ (len (search-c s)) 2))
+               ((res/Err e) (res/Err (cat e " at search node " (str (work-id j)))))
+               ((res/Ok lz)
+                (match lz
+                  ((sx/LazyRes a1 b1 c1 x)
+                   (if (and (fx= (work-id j) 0) (fx> (search-max-cuts s) 0))
+                     (strengthen s a1 b1 c1 x 0)
+                     (res/Ok (make-relaxed a1 b1 c1 x 0 nil)))))))))))))
 
   ;; Retires certified inherited bounds before spending another LP node from the budget.
   (def- run-search ((s Search) (q Frontier) (p Progress)) -> (res/Result SearchResult str)
@@ -671,9 +723,9 @@
            (bind ((dc f64) (neg-c f64-vec)) (sx/prepare-cost c)
              (bind ((lo-f64 f64-vec) (hi-f64 f64-vec)) (sx/pack-box-bounds m)
                (let* ((mc (at m 3))
-                      (s (make-search m limits c dc (c-all-int24? mc 0 (len mc)) neg-c flags o signs mirror lo-f64 hi-f64 id-tr shift (fx+ (at caps 1) 0)
-                           (fx+ (at caps 2) 0) (fx+ (at caps 3) 0) (fx+ (at caps 0) 0)))
-                      (j (make-work a b lazy-caps nil (f64-vec-make 0 0.0) 0.0 0 nil (len a))))
+                      (s (make-search m limits c dc (c-all-int24? mc 0 (len mc)) neg-c flags o signs mirror lo-f64 hi-f64 id-tr shift
+                           nil -1.0 0.0 1.0 nil (len mc) (fx+ (at caps 1) 0) (fx+ (at caps 2) 0) (fx+ (at caps 3) 0) (fx+ (at caps 0) 0)))
+                      (j (make-work a b lazy-caps nil nil -1 (f64-vec-make 0 0.0) 0.0 0 nil (len a))))
                  (run-search s (queue-work j (Vacant) (Vacant)) (make-progress (res/None) nil 0 0 1))))))))))
 
   ;; Only called after the generic model or limits handle has passed its runtime validation.
@@ -688,26 +740,328 @@
          ((res/None) (res/Ok (Infeasible 0)))
          ((res/Some pair0) (begin-search orig limits caps (car pair0) (cdr pair0)))))))
 
-  ;; Solves a validated MILP using presolve, exact GMI root cuts, and best-bound dual-simplex search.
+  ;; Unified #505-BCE f64-vec slice copy: copies n lanes from src[soff..soff+n) to out[doff..doff+n).
+  (def- bvs-copy-f64 ((src &f64-vec) (out !f64-vec) (soff i64) (doff i64) (j i64) (n i64)) -> !f64-vec
+    (if (fx>= j n) out (bvs-copy-f64 src (f64-vec-set out (fx+ doff j) (f64-vec-ref src (fx+ soff j))) soff doff (fx+ j 1) n)))
+
+  ;; Copies i32-vec src[0..n) into out[0..n) (#505 BCE).
+  (def- bvs-copy-i32 ((src &i32-vec) (out !i32-vec) (j i64) (n i64)) -> !i32-vec
+    (if (fx>= j n) out (bvs-copy-i32 src (i32-vec-set out j (i32-vec-ref src j)) (fx+ j 1) n)))
+
+  ;; Fills out[0..n) with base + j (#505 BCE).
+  (def- bvs-iota-i32 ((out !i32-vec) (j i64) (n i64) (base i64)) -> !i32-vec
+    (if (fx>= j n) out (bvs-iota-i32 (i32-vec-set out j (fx+ base j)) (fx+ j 1) n base)))
+
+  ;; Linear index search for target in ids[j..end), returning -1 if absent.
+  (def- bvs-find-i32 ((ids &i32-vec) (target i64) (j i64) (end i64)) -> i64
+    (cond ((fx>= j end) -1) ((fx= (i32-vec-ref ids j) target) j) (t (bvs-find-i32 ids target (fx+ j 1) end))))
+
+  ;; Single-loop check that all rows are <=, unit-scaled, a-int12, b-int24; returns max|a| or -1.0 (FastBox only).
+  (def- bvs-rows-amax ((a &f64-vec) (b &f64-vec) (s &i32-vec) (w i64) (i i64) (j i64) (rn f64) (amx f64)) -> f64
+    (cond
+      ((fx>= i (len b)) amx)
+      ((fx>= j w)
+       (let* ((bi (f64-vec-ref b i)) (m0 (max-f rn (abs-f bi))))
+         (if (or (not (fx= (i32-vec-ref s i) -1)) (not (int24-f? bi)) (and (f64> m0 0.0) (or (f64< m0 1e-4) (f64> m0 1e4))))
+           -1.0 (bvs-rows-amax a b s w (fx+ i 1) 0 0.0 (max-f amx rn)))))
+      (t
+       (let ((v (f64-vec-ref a (fx+ (fx* i w) j))))
+         (cond
+           ((f64= v 0.0) (bvs-rows-amax a b s w i (fx+ j 1) rn amx))
+           ((int12-f? v)
+            (bvs-rows-amax a b s w i (fx+ j 1) (max-f rn (abs-f v)) amx))
+           (t -1.0))))))
+
+  ;; Single-pass cost and integrality metadata scan: (c-mx1 or -1.0, all-int, int-end).
+  (def- bvs-scan-cf ((c &f64-vec) (f &u8-vec) (j i64) (w i64) (cmx f64) (ai bool) (ie i64)) -> (values f64 bool i64)
+    (if (fx>= j w) (values (if (and (f64> cmx 0.0) (or (f64< cmx 1e-4) (f64> cmx 1e4))) -1.0 cmx) ai ie)
+      (let ((cj (f64-vec-ref c j)) (fi (fx= (u8-vec-ref f j) 1)))
+        (if (not (int24-f? cj)) (values -1.0 nil 0)
+          (bvs-scan-cf c f (fx+ j 1) w (max-f cmx (abs-f cj)) (and ai fi) (if fi (fx+ j 1) ie))))))
+
+  ;; Validates finite nonnegative box in box[0..2*w).
+  (def- bvs-box-nonneg? ((box &f64-vec) (j i64) (w i64)) -> bool
+    (or (fx>= j w)
+      (let ((l (f64-vec-ref box j)) (u (f64-vec-ref box (fx+ w j))))
+        (and (not (f64< l 0.0)) (not (f64> l u)) (not (f64> u 1e150)) (bvs-box-nonneg? box (fx+ j 1) w)))))
+
+  ;; True iff any lane of v is > 0.0.
+  (def- bvs-any-pos? ((v &f64-vec) (j i64) (n i64)) -> bool
+    (and (fx< j n) (or (f64> (f64-vec-ref v j) 0.0) (bvs-any-pos? v (fx+ j 1) n))))
+
+  ;; Packs span[j]=ub[j]-lb[j] (-1.0 if unbounded) into dv[dsz+j] (#505 BCE).
+  (def- bvs-pack-spans ((lb &f64-vec) (ub &f64-vec) (dv !f64-vec) (dsz i64) (j i64) (p i64)) -> !f64-vec
+    (if (fx>= j p) dv
+      (let* ((lj (f64-vec-ref lb j)) (uj (f64-vec-ref ub j)) (sp (if (finite-f? uj) (f64- uj lj) -1.0)))
+        (bvs-pack-spans lb ub (f64-vec-set dv (fx+ dsz j) sp) dsz (fx+ j 1) p))))
+
+  ;; Locks zero-span fixed variables in free[0..p) (#505 BCE).
+  (def- bvs-lock-fixed ((dv &f64-vec) (free !i32-vec) (dsz i64) (j i64) (p i64)) -> !i32-vec
+    (if (fx>= j p) free
+      (bvs-lock-fixed dv (if (f64= (f64-vec-ref dv (fx+ dsz j)) 0.0) (i32-vec-set free j (fx- -1048576 j)) free) dsz (fx+ j 1) p)))
+
+  ;; Shifts dv[k*w + p + 1] -= sum_j dv[k*w + j] * lb[j] across rows k=0..mc-1 when any lb[j] > 0.0.
+  (def- bvs-shift-lb-rows ((dv !f64-vec) (lb &f64-vec) (k i64) (mc i64) (p i64) (w i64)) -> !f64-vec
+    (if (fx>= k mc) dv
+      (let* ((off (fx* k w)) (ri (fx+ off (fx+ p 1))) (dot (dot-row dv lb off 0 p 0.0)))
+        (bvs-shift-lb-rows (f64-vec-set dv ri (f64- (f64-vec-ref dv ri) dot)) lb (fx+ k 1) mc p w))))
+
+  ;; Scans compact rows 0..mc-1 for minimum RHS row and maximum |RHS|.
+  (def- bvs-rhs-stats ((dv &f64-vec) (k i64) (mc i64) (rhs-idx i64) (w i64) (best-r i64) (min-v f64) (max-v f64))
+                      -> (values i64 f64 f64)
+    (if (fx>= k mc) (values best-r min-v max-v)
+      (let ((v (f64-vec-ref dv rhs-idx)))
+        (bvs-rhs-stats dv (fx+ k 1) mc (fx+ rhs-idx w) w (if (f64< v min-v) k best-r) (min-f min-v v) (max-f max-v (abs-f v))))))
+
+  ;; Shifts RHS of rows 0..mc when nonbasic column fj shifts by delta (single tail call).
+  (def- bvs-shift-col ((dv !f64-vec) (col-idx i64) (end-idx i64) (w i64) (rhs-d i64) (delta f64)) -> !f64-vec
+    (if (fx>= col-idx end-idx) dv
+      (let* ((q (f64-vec-ref dv col-idx)) (ri (fx+ col-idx rhs-d)))
+        (bvs-shift-col (if (f64= q 0.0) dv (f64-vec-set dv ri (f64+ (f64-vec-ref dv ri) (f64* q delta))))
+          (fx+ col-idx w) end-idx w rhs-d delta))))
+
+  ;; Builds compact BVS root tableau (with opposing equality-pair folding when lb==0) and solves via bvs-primal.
+  (def- bvs-cold-solve ((s Search) (lb f64-vec) (ub f64-vec)) -> (values tab/BvsRes i32-vec i32-vec i64)
+    (let* (((a f64-vec) (at (search-model s) 1)) ((b f64-vec) (at (search-model s) 2)) (c (search-c s))
+           (m (len b)) (p (len c)) (w (fx+ p 2)) (has-lb (bvs-any-pos? lb 0 p))
+           (rmap0 (bvs-iota-i32 (i32-vec-make m 0) 0 m 0)))
+      (bind ((rmap-f i32-vec) (emate-f i32-vec) (mc-f i64) (neq i64) (nn bool))
+        (if (and (not has-lb) (tab/ub-has-opp-rhs? b rmap0 m 0 0))
+          (tab/ub-fold-eqs a b rmap0 m p 0 0 0 t (i32-vec-make m 0) (i32-vec-make m -1))
+          (values rmap0 (i32-vec-make 0 0) m 0 nil))
+        (let* ((use-eq (and (fx>= neq 2) nn)) (mc (if use-eq mc-f m)) (rmap (if use-eq rmap-f rmap0))
+               (emate (if use-eq emate-f (i32-vec-make 0 0))) (dsz (fx* (fx+ mc 2) w))
+               ((d0 !f64-vec) (tab/ub-fill-rows a b rmap (f64-vec-make (fx+ dsz p) 0.0) mc p 0))
+               ((d1 !f64-vec) (bvs-copy-f64 c d0 0 (fx* mc w) 0 p))
+               ((d2 !f64-vec) (if has-lb (bvs-shift-lb-rows d1 lb 0 mc p w) d1))
+               ((d3 !f64-vec) (if use-eq (tab/ub-seed-eq-p1 d2 emate mc p 0) (f64-vec-set d2 (fx+ (fx* (fx+ mc 1) w) p) 1.0)))
+               ((fr0 !i32-vec) (i32-vec-set (bvs-iota-i32 (i32-vec-make (fx+ p 1) 0) 0 p 0) p -1))
+               ((d4 !f64-vec) (bvs-pack-spans lb ub d3 dsz 0 p))
+               ((fr1 !i32-vec) (bvs-lock-fixed d4 fr0 dsz 0 p))
+               ((basic !i32-vec) (bvs-iota-i32 (i32-vec-make mc 0) 0 mc p))
+               ((at-ub !i32-vec) (i32-vec-make p 0)))
+          (if use-eq
+            (values (tab/bvs-primal d4 basic fr1 at-ub emate mc p -2 (search-max-pivots s)
+                      (max-f (search-b0-sc s) (f64* (search-amax s) (f64 (fx+ neq 1)))) t) rmap emate mc)
+            (bind ((r i64) (mn f64) (mx f64)) (bvs-rhs-stats d4 0 mc (fx+ p 1) w -1 0.0 0.0)
+              (values (tab/bvs-primal d4 basic fr1 at-ub emate mc p (if (and (fx>= r 0) (f64< mn 0.0)) r -1)
+                        (search-max-pivots s) (max-f (search-b0-sc s) mx) t) rmap emate mc)))))))
+
+  ;; Warm-starts a B&B child directly from its parent BvsHint (zero AVX-512 scale on small tableaux, zero row growth).
+  (def- bvs-warm-solve ((s Search) (j Work) (h BvsHint)) -> tab/BvsRes
+    (let* ((mc (bvshint-mc h)) (p (len (search-c s))) (w (fx+ p 2)) (dsz (fx* (fx+ mc 2) w))
+           (bc (work-bcol j)) (is-up (fx>= bc 0)) (col (if is-up bc (fx- -2 bc))) (del (work-rhs j))
+           (lb (work-a j)) (ub (work-b j)) (hd (bvshint-dv h)) (n (len hd))
+           (uj (f64-vec-ref ub col)) (new-sp (if (finite-f? uj) (f64- uj (f64-vec-ref lb col)) -1.0))
+           ((dcp !f64-vec) (if (fx< n 512) (bvs-copy-f64 hd (f64-vec-make n 0.0) 0 0 0 n) (f64-vec-scale hd 1.0)))
+           ((dv0 !f64-vec) (f64-vec-set dcp (fx+ dsz col) new-sp))
+           ((basic !i32-vec) (bvs-copy-i32 (bvshint-basic h) (i32-vec-make mc 0) 0 mc))
+           ((free !i32-vec) (bvs-copy-i32 (bvshint-free h) (i32-vec-make (fx+ p 1) 0) 0 (fx+ p 1)))
+           ((at-ub !i32-vec) (bvs-copy-i32 (bvshint-at-ub h) (i32-vec-make p 0) 0 p))
+           (need-sh (if is-up (fx= (i32-vec-ref at-ub col) 1) (fx= (i32-vec-ref at-ub col) 0)))
+           (bi (bvs-find-i32 basic col 0 mc)) (pb (bvshint-bound h))
+           (b0 (let ((t0 (max-f (f64+ pb (f64* pb (if need-sh (abs-f del) 0.0))) (max-f (abs-f new-sp) 1.0))))
+                 (if (and (finite-f? t0) (f64< t0 1e6)) t0 1e9))))
+      (if (fx>= bi 0)
+        (let (((dv1 !f64-vec) (if need-sh (let ((ri (fx+ (fx* bi w) (fx+ p 1))))
+                                            (f64-vec-set dv0 ri (f64- (f64-vec-ref dv0 ri) del))) dv0)))
+          (tab/bvs-dual dv1 basic free at-ub mc p (search-max-pivots s) b0 t))
+        (let ((fj (bvs-find-i32 free col 0 (fx+ p 1))))
+          (if (fx< fj 0) (tab/BvsFail "milp: BVS locked col")
+            (let (((dv1 !f64-vec) (if need-sh (bvs-shift-col dv0 fj (fx+ (fx* (fx+ mc 1) w) fj) w
+                                                (fx- (fx+ p 1) fj) (f64- 0.0 del)) dv0))
+                  ((fr1 !i32-vec) (if (f64= new-sp 0.0) (i32-vec-set free fj (fx- -1048576 col)) free)))
+              (tab/bvs-dual dv1 basic fr1 at-ub mc p (search-max-pivots s) b0 t)))))))
+
+  ;; Extracts nonbasic upper-bound primal coordinates into x (pre-seeded with lb).
+  (def- bvs-x-nonbasic ((free &i32-vec) (at-ub &i32-vec) (ub &f64-vec) (p i64) (j i64) (out !f64-vec)) -> !f64-vec
+    (if (fx> j p) out
+      (let ((id (i32-vec-ref free j)))
+        (bvs-x-nonbasic free at-ub ub p (fx+ j 1)
+          (if (and (fx>= id 0) (fx< id p) (fx= (i32-vec-ref at-ub id) 1)) (f64-vec-set out id (f64-vec-ref ub id)) out)))))
+
+  ;; Extracts basic primal coordinates clamped inside [lb, ub] from BVS tableau dv (single tail call).
+  (def- bvs-x-basic ((dv &f64-vec) (basic &i32-vec) (at-ub &i32-vec) (lb &f64-vec) (ub &f64-vec)
+                     (mc i64) (p i64) (i i64) (out !f64-vec)) -> f64-vec
+    (if (fx>= i mc) out
+      (let ((id (i32-vec-ref basic i)))
+        (bvs-x-basic dv basic at-ub lb ub mc p (fx+ i 1)
+          (if (and (fx>= id 0) (fx< id p))
+            (let* ((rhs (f64-vec-ref dv (fx+ (fx* i (fx+ p 2)) (fx+ p 1))))
+                   (lj (f64-vec-ref lb id)) (uj (f64-vec-ref ub id)))
+              (f64-vec-set out id (max-f lj (min-f uj (if (fx= (i32-vec-ref at-ub id) 1) (f64- uj rhs) (f64+ lj rhs))))))
+            out)))))
+
+  ;; Computes L1 norm sum_j |x[j]| and returns -1.0 if any lane is non-finite (#505 BCE).
+  (def- bvs-x-l1 ((x &f64-vec) (j i64) (p i64) (acc f64)) -> f64
+    (if (fx>= j p) (if (finite-f? acc) acc -1.0)
+      (let ((v (f64-vec-ref x j))) (if (finite-f? v) (bvs-x-l1 x (fx+ j 1) p (f64+ acc (abs-f v))) -1.0))))
+
+  ;; Verifies Ax <= b (+ folded opposing equalities |Ax - b| <= 1e-9) across mc compact rows via Higham bound (cold fallback on cancellation).
+  (def- bvs-primal-rows? ((a &f64-vec) (b &f64-vec) (x &f64-vec) (rmap &i32-vec) (emate &i32-vec)
+                          (k i64) (mc i64) (w i64) (err-k f64) (ax-cap f64)) -> bool
+    (or (fx>= k mc)
+      (let* ((i (if (fx= (len emate) 0) k (i32-vec-ref rmap k))) (bi (f64-vec-ref b i))
+             (is-eq (and (fx> (len emate) 0) (fx>= (i32-vec-ref emate k) 0)))
+             (r0 (dot-row a x (fx* i w) 0 w (f64- 0.0 bi))) (eb (f64* err-k (f64+ (abs-f bi) ax-cap))))
+        (and (finite-f? r0) (finite-f? eb) (not (f64> (f64+ (if is-eq (abs-f r0) r0) eb) 1e-9))
+             (bvs-primal-rows? a b x rmap emate (fx+ k 1) mc w err-k ax-cap)))))
+
+  ;; Unified nonnegative row price extraction for BVS tableaux (fast identity index when emate is empty, else rmap/emate).
+  (def- bvs-row-u ((dv &f64-vec) (free &i32-vec) (rmap &i32-vec) (emate &i32-vec) (row-off i64) (p i64) (j i64) (out !f64-vec)) -> !f64-vec
+    (if (fx> j p) out
+      (let* ((v (f64-vec-ref dv (fx+ row-off j))) (id (if (f64= v 0.0) -1 (i32-vec-ref free j))) (no-eq (fx= (len emate) 0))
+             (dst (cond
+                    ((and (f64> v 0.0) (fx>= id p)) (if no-eq (fx- id p) (i32-vec-ref rmap (fx- id p))))
+                    ((and (not no-eq) (fx<= id -2) (fx> id -1048576))
+                     (if (f64> v 0.0) (i32-vec-ref rmap (fx- -2 id)) (i32-vec-ref emate (fx- -2 id))))
+                    (t -1))))
+        (bvs-row-u dv free rmap emate row-off p (fx+ j 1) (if (fx>= dst 0) (f64-vec-set out dst (abs-f v)) out)))))
+
+  ;; 6-total-arg #505-BCE branchless row update rc[j] += ui * a[off+j] (zero FMA!).
+  (def- bvs-add-row ((a &f64-vec) (rc !f64-vec) (off i64) (j i64) (p i64) (ui f64)) -> !f64-vec
+    (if (fx>= j p) rc
+      (bvs-add-row a (f64-vec-set rc j (f64+ (f64-vec-ref rc j) (f64* ui (f64-vec-ref a (fx+ off j))))) off (fx+ j 1) p ui)))
+
+  ;; Accumulates rc = rc0 + sum_{u[i]>0} u[i] * A_i across m compact rows (single tail call).
+  (def- bvs-rc-rows ((a &f64-vec) (u &f64-vec) (rc !f64-vec) (i i64) (p i64)) -> !f64-vec
+    (if (fx>= i (len u)) rc
+      (let ((ui (f64-vec-ref u i)))
+        (bvs-rc-rows a u (if (f64= ui 0.0) rc (bvs-add-row a rc (fx* i p) 0 p ui)) (fx+ i 1) p))))
+
+  ;; Computes Neumaier-Shcherbina safe dual stats (dby, dby-abs, usum) over u[0..m); returns usum < 0 on invalid u.
+  (def- bvs-u-stats ((b &f64-vec) (u &f64-vec) (i i64) (dby f64) (dabs f64) (usum f64)) -> (values f64 f64 f64)
+    (if (fx>= i (len u)) (if (and (finite-f? dby) (finite-f? dabs) (finite-f? usum)) (values dby dabs usum) (values 0.0 0.0 -1.0))
+      (let ((ui (f64-vec-ref u i)))
+        (cond
+          ((f64= ui 0.0) (bvs-u-stats b u (fx+ i 1) dby dabs usum))
+          ((and (finite-f? ui) (f64> ui 0.0))
+           (let ((bi (f64-vec-ref b i)))
+             (bvs-u-stats b u (fx+ i 1) (f64- dby (f64* ui bi)) (f64+ dabs (f64* ui (abs-f bi))) (f64+ usum ui))))
+          (t (values 0.0 0.0 -1.0))))))
+
+  ;; 5-GPR + 4-XMM #505-BCE Neumaier-Shcherbina (2004) safe lower bound (returns NaN on invalid box/overflow); empty c means Farkas.
+  (def- bvs-safe-sum ((rc &f64-vec) (c &f64-vec) (lb &f64-vec) (ub &f64-vec) (j i64)
+                      (am-u f64) (k-err f64) (tot f64) (emag f64)) -> f64
+    (if (fx>= j (len rc))
+      (let ((d (f64- tot (f64+ (f64* k-err emag) 1e-290)))) (if (and (finite-f? tot) (finite-f? emag) (finite-f? d)) d (bits->f64 9221120237041090560)))
+      (let ((rj (f64-vec-ref rc j)) (lj (f64-vec-ref lb j)) (uj (f64-vec-ref ub j)))
+        (if (not (and (finite-f? rj) (finite-f? lj) (finite-f? uj) (not (f64< lj 0.0)) (not (f64> lj uj))))
+          (bits->f64 9221120237041090560)
+          (let* ((bj (if (f64> rj 0.0) lj uj)) (pr (f64* rj bj))
+                 (cj (if (fx= (len c) 0) 0.0 (abs-f (f64-vec-ref c j)))))
+            (bvs-safe-sum rc c lb ub (fx+ j 1) am-u k-err (f64+ tot pr)
+              (f64+ (f64+ emag (abs-f pr)) (f64* (f64+ cj am-u) uj))))))))
+
+  ;; Unified Neumaier-Shcherbina directed-rounding weak-duality (is-fk=nil) and Farkas (is-fk=t) evaluator (all duals, incl. odd denominators).
+  (def- bvs-cert-eval ((s Search) (lb f64-vec) (ub f64-vec) (u f64-vec) (is-fk bool)) -> (? f64)
+    (let* ((c (search-c s)) (p (len c)) (m (len u))
+           ((a f64-vec) (at (search-model s) 1)) ((b f64-vec) (at (search-model s) 2)))
+      (bind ((dby f64) (dabs f64) (usum f64)) (bvs-u-stats b u 0 0.0 0.0 0.0)
+        (if (f64< usum 0.0) nil
+          (let* (((rc0 !f64-vec) (if is-fk (f64-vec-make p 0.0) (bvs-copy-f64 c (f64-vec-make p 0.0) 0 0 0 p)))
+                 (rc (bvs-rc-rows a u rc0 0 p))
+                 (d (bvs-safe-sum rc (if is-fk (f64-vec-make 0 0.0) c) lb ub 0 (f64* (search-amax s) usum)
+                      (f64* (f64 (fx+ (fx+ m p) 8)) 8.881784197001252e-16) dby dabs)))
+            (if (finite-f? d) d nil))))))
+
+  ;; Unpacks a flat f64-vec box side into boxed (vec (? f64)), turning non-finite +Inf into nil (cold fallback only).
+  (def- bvs-unpack-side ((v &f64-vec) (out (!vec (? f64))) (j i64) (w i64)) -> (!vec (? f64))
+    (if (fx>= j w) out
+      (let ((x (f64-vec-ref v j))) (bvs-unpack-side v (put out j (if (finite-f? x) x nil)) (fx+ j 1) w))))
+
+  ;; Compact cold exact fallback for any single BVS node delegating directly to original-space sx/lp-solve.
+  (def- bvs-cold-fallback ((s Search) (j Work)) -> (res/Result Relaxed str)
+    (let ((m (search-model s)) (w (len (search-c s))) (lb (work-a j)) (ub (work-b j)) (ec (work-caps j)))
+      (match (sx/milp-model (at m 1) (at m 2) (at m 3) (at m 4)
+               (bvs-unpack-side lb (vec-make w nil) 0 w) (bvs-unpack-side ub (vec-make w nil) 0 w) (at m 7))
+        ((res/Err e) (res/Err e))
+        ((res/Ok sub)
+         (match (sx/lp-solve sub (search-limits s))
+           ((res/Err e) (res/Err (cat e " at search node " (str (work-id j)))))
+           ((res/Ok lpr) (res/Ok (make-relaxed lb ub ec lpr 0 nil))))))))
+
+  ;; Probes and certifies one implicit-box BVS node, returning Relaxed for unified handle-relaxed.
+  (def- bvs-probe ((s Search) (j Work)) -> (res/Result Relaxed str)
+    (let* ((lb (work-a j)) (ub (work-b j)) (ph (work-bh j)) (ec (work-caps j))
+           ((a f64-vec) (at (search-model s) 1)) ((b f64-vec) (at (search-model s) 2)) (c (search-c s))
+           (m (len b)) (w (len c)))
+      (bind ((res tab/BvsRes) (rmap i32-vec) (emate i32-vec) (mc i64))
+        (if (null ph) (bvs-cold-solve s lb ub)
+          (values (bvs-warm-solve s j ph) (bvshint-rmap ph) (bvshint-emate ph) (bvshint-mc ph)))
+        (match res
+          ((tab/BvsOk dv basic free at-ub bnd)
+           (let* (((x0 !f64-vec) (if (bvs-any-pos? lb 0 w) (bvs-copy-f64 lb (f64-vec-make w 0.0) 0 0 0 w) (f64-vec-make w 0.0)))
+                  (x (bvs-x-basic dv basic at-ub lb ub mc w 0 (bvs-x-nonbasic free at-ub ub w 0 x0)))
+                  (xl1 (bvs-x-l1 x 0 w 0.0)) (err-k (f64* (f64 (fx+ w 2)) 2.220446049250313e-16)))
+             (if (or (f64< xl1 0.0) (not (bvs-primal-rows? a b x rmap emate 0 mc w err-k (f64* (search-amax s) xl1))))
+               (bvs-cold-fallback s j)
+               (let* ((u (bvs-row-u dv free rmap emate (fx* mc (fx+ w 2)) w 0 (f64-vec-make m 0.0)))
+                      (v0 (inc-dot-dyadic c x 0 1.0 0.0 0.0))
+                      (v (if (finite-f? v0) v0 (sx/fast-dot-upper c x)))
+                      (d (if (finite-f? v) (bvs-cert-eval s lb ub u nil) nil)))
+                 (if (or (null d) (f64> (abs-f (f64- v d)) (f64* 1e-9 (max-f 1.0 (abs-f v)))))
+                   (bvs-cold-fallback s j)
+                   (res/Ok (make-relaxed lb ub ec (sx/LpOptimal x v u ec (min-f v d) (vec 'bvs ec (search-mirror s) (search-mirror s)))
+                             0 (make-bvshint dv basic free at-ub rmap emate mc bnd))))))))
+          ((tab/BvsInf row dv basic free _at-ub)
+           (let* ((b-id (i32-vec-ref basic row))
+                  ((u0 !f64-vec) (bvs-row-u dv free rmap emate (fx* row (fx+ w 2)) w 0 (f64-vec-make m 0.0)))
+                  (u (if (fx>= b-id w) (f64-vec-set u0 (if (fx= (len emate) 0) (fx- b-id w) (i32-vec-ref rmap (fx- b-id w))) 1.0) u0))
+                  (fv (bvs-cert-eval s lb ub u t)))
+             (if (and (not (null fv)) (f64> fv 0.0)) (res/Ok (make-relaxed lb ub ec (sx/LpInfeasible) 0 nil))
+               (bvs-cold-fallback s j))))
+          ((tab/BvsFail _) (bvs-cold-fallback s j))))))
+
+  ;; Attempts unified zero-copy BVS B&B on a finite nonnegative box; returns nil when general standard-form search is needed.
+  (def- bvs-try-begin ((orig MilpModel) (lim MilpLimits) (caps (vec i64)) (is-01 bool) (bvs-am f64) (box (? f64-vec)))
+                      -> (? (res/Result SearchResult str))
+    (let* ((max-cells (fx+ (at caps 0) 0)) ((aa f64-vec) (at orig 1)) ((bb f64-vec) (at orig 2))
+           ((cc f64-vec) (at orig 3)) ((ss i32-vec) (at orig 4)) ((ff u8-vec) (at orig 7)) (w (len cc)) (h (len bb)))
+      (if (not (and (fx= (fx+ (at caps 3) 0) 0) (fx> w 0) (fx> h 0) (fx< w 1048576) (fx< h 1048575)
+                    (or is-01 (and (not (null box)) (bvs-box-nonneg? box 0 w))))) nil
+        (let ((amx (if is-01 bvs-am (bvs-rows-amax aa bb ss w 0 0 0.0 0.0))) (need (* (+ (+ h w) 2) (+ w 2))))
+          (cond
+            ((f64< amx 0.0) nil)
+            ((or (> need max-cells) (> need 16000000)) (res/Err "milp: dense workspace exceeds cell limit"))
+            (t (bind ((c-mx1 f64) (all-int bool) (ie i64)) (bvs-scan-cf cc ff 0 w 0.0 t 0)
+                 (let ((b0 (max-f 1.0 (max-f amx (max-f c-mx1 16.0)))))
+                   (if (or (f64< c-mx1 0.0) (f64> b0 1e8)) nil
+                     (let* ((lb (if (or is-01 (null box)) (f64-vec-make w 0.0) (bvs-copy-f64 box (f64-vec-make w 0.0) 0 0 0 w)))
+                            (ub (if (or is-01 (null box)) (f64-vec-make w 1.0) (bvs-copy-f64 box (f64-vec-make w 0.0) w 0 0 w)))
+                            (empty (f64-vec-make 0 0.0)) (ei32 (i32-vec-make 0 0))
+                            (s (make-search orig lim cc 1.0 t empty ff empty empty ei32 lb ub t 0.0
+                                 t c-mx1 amx b0 all-int ie (fx+ (at caps 1) 0) (fx+ (at caps 2) 0) 0 max-cells))
+                            (j (make-work lb ub empty nil nil -1 empty 0.0 0 nil (len aa))))
+                       (run-search s (queue-work j (Vacant) (Vacant)) (make-progress (res/None) nil 0 0 1))))))))))))
+
+  ;; Retries un-presolved model once when presolve tightening triggers an uncertified integral relaxation.
+  (def- retry-cert-err ((orig MilpModel) (lim MilpLimits) (caps (vec i64)) (res (res/Result SearchResult str)))
+                       -> (res/Result SearchResult str)
+    (match res
+      ((res/Err e)
+       (if (equal e "milp: integral relaxation did not certify its objective or feasibility")
+         (solve-model-form orig orig lim caps) res))
+      (_ res)))
+
+  ;; Solves a validated MILP using fast flat presolve, unified zero-copy BVS B&B, and exact general fallback.
   (def (milp-solve-model a l) ((m a) (limits l)) -> (res/Result SearchResult str)
-    (match (sx/limits-values limits)
+    (match (cut/milp-presolve-fast m limits)
       ((res/Err e) (res/Err e))
-      ((res/Ok caps)
-       (match (cut/milp-presolve m limits)
-         ((res/Err e) (res/Err e))
-         ((res/Ok presolved)
-          (match presolved
-            ((cut/Inconsistent) (res/Ok (Infeasible 0)))
-            ((cut/Presolved model)
-             (let* (((orig MilpModel) (checked-cast m))
-                    ((lim MilpLimits) (checked-cast limits))
-                    (res (solve-model-form orig model lim caps)))
-               (match res
-                 ((res/Err e)
-                  (if (equal e "milp: integral relaxation did not certify its objective or feasibility")
-                    (solve-model-form orig orig lim caps)
-                    res))
-                 (_ res))))))))))
+      ((res/Ok pr)
+       (let (((lim MilpLimits) (checked-cast limits)) ((orig MilpModel) (checked-cast m)))
+         (match pr
+           ((cut/FastInf) (res/Ok (Infeasible 0)))
+           ((cut/FastBox01 o caps bvs-am)
+            (let ((fast (bvs-try-begin o lim caps t bvs-am nil)))
+              (if (and (not (null fast)) (res/ok-p fast)) fast (solve-model-form o o lim caps))))
+           ((cut/FastBox o box ever caps)
+            (let ((fast (bvs-try-begin o lim caps nil -1.0 box)))
+              (if (and (not (null fast)) (res/ok-p fast)) fast
+                (match (cut/presolve-box-model o box ever)
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok work) (retry-cert-err o lim caps (solve-model-form o work lim caps)))))))
+           ((cut/FastGeneral work caps) (retry-cert-err orig lim caps (solve-model-form orig work lim caps))))))))
 
   ;; Allocates a dense matrix only after the builder has checked the full expanded workspace.
   (def- dense ((out !f64-vec) (w i64) (k i64) (entry (fn (i64 i64) f64))) -> !f64-vec
