@@ -18,7 +18,7 @@ Optional overrides: `ALIEN_CC`, `ALIEN_SANITIZER_CC`, `ALIEN_RUSTC`, `ALIEN_GO`,
 
 ## Verified Results (`results.json`, 3/3 `#1` Clean Sweep)
 
-- **Pinned CPU 118 medians (7 rounds on `0ea307e1e6`, GCC 15.2.1, Rust 1.99.1, Go 1.27.3, Node v24.19.0, Python 3.12.15 / NumPy 2.5.5, C ASan+UBSan+LSan clean [`c_sanitizers: true`], all arms `med/min <= 1.140`):** Alien sweeps **`#1` overall on 3/3 workloads** with exact quantized parity across all 6 arms:
-  - **`real` (`#1` overall):** Alien **`5.31 ms`** beats Rust `5.69 ms` (**1.07x**), C `5.70 ms` (**1.07x**), Go `6.08 ms` (**1.14x**), Node `61.06 ms`, and NumPy `113.29 ms` via AVX2 Clenshaw evaluation.
-  - **`complex` (`#1` overall):** Alien **`6.73 ms`** beats Rust `8.16 ms` (**1.21x**), C `11.35 ms` (**1.69x**), Go `11.59 ms` (**1.72x**), Node `72.37 ms`, and NumPy `114.24 ms` via optimized Aberth `poly_roots` iteration.
-  - **`bvp` (`#1` overall):** Alien **`5.51 ms`** beats Rust `9.80 ms` (**1.78x**), C `10.12 ms` (**1.84x**), Go `15.13 ms` (**2.75x**), NumPy `92.91 ms`, and Node `114.00 ms`.
+- **Pinned CPU 66 medians (7 rounds, GCC 15.2.1, Rust 1.99.1, Go 1.27.3, Node v24.19.0, Python 3.12.15 / NumPy 2.5.5, Clang 21.1.0 C ASan+UBSan+LSan clean [`c_sanitizers: true`], all compiled & Python arms `med/min <= 1.135`, Node `complex` `1.159` disclosed, `1.40x` equal-suite geomean vs best native):** Alien sweeps **`#1` overall on 3/3 workloads** with exact quantized parity across all 6 arms:
+  - **`real` (`#1` overall):** Alien **`5.97 ms`** beats C `6.18 ms` (**1.03x**), Go `6.40 ms` (**1.07x**), Rust `6.54 ms` (**1.09x**), Node `50.63 ms` (**8.48x**), and NumPy `90.48 ms` (**15.15x**).
+  - **`complex` (`#1` overall):** Alien **`6.19 ms`** beats Rust `9.45 ms` (**1.53x**), C `12.68 ms` (**2.05x**), Go `12.77 ms` (**2.06x**), Node `76.03 ms` (**12.28x**), and NumPy `118.66 ms` (**19.17x**).
+  - **`bvp` (`#1` overall):** Alien **`6.66 ms`** beats C `11.54 ms` (**1.73x**), Rust `11.57 ms` (**1.74x**), Go `16.74 ms` (**2.51x**), NumPy `97.67 ms` (**14.65x**), and Node `116.22 ms` (**17.44x**).
