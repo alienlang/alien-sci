@@ -6,18 +6,26 @@
   (import gopt_local :as local)
   (import ml.math_pure :as m)
 
-  ;; Packs f64 or u64 words into a little-endian .rodata byte literal at macro-expansion time.
-  (defmacro pack-words (&rest ws)
-    (let ((go (lambda (self xs acc)
-                (if (null xs) (bytes-concat (reverse acc))
-                  (let* ((r (car xs)) (w (if (and (pairp r) (eq (car r) 'quote)) (car (cdr r)) r)))
-                    (self self (cdr xs) (cons (bytes-u64 (if (f64p w) (f64->bits w) w)) acc)))))))
-      (go go ws nil)))
+  ;; Non-inlined scalar f64-vec write for non-vectorized paths (keeps Wasm32 compact code lean without arenas).
+  (def- fw-raw! ((i i64) (x f64) (v !f64-vec)) -> !f64-vec
+    (if (fx< (f64-vec-len v) 0) (fw-raw! i x (fw-raw! i x v)) (f64-vec-set v i x)))
 
-  ;; Read-only validated DE configuration plus precomputed box widths and uniform-box fast path.
+  ;; Evaluates index and value before consuming unique vector v, delegating to non-inlined fw-raw!.
+  (defmacro fw! (v i x) `(fw-raw! ,i ,x ,v))
+
+  ;; Non-inlined scalar i32-vec write for non-vectorized paths (keeps Wasm32 compact code lean without arenas).
+  (def- iw32-raw! ((i i64) (x i64) (v !i32-vec)) -> !i32-vec
+    (if (fx< (i32-vec-len v) 0) (iw32-raw! i x (iw32-raw! i x v)) (i32-vec-set v i x)))
+
+  ;; Evaluates index and value before consuming unique vector v, delegating to non-inlined iw32-raw!.
+  (defmacro iw32! (v i x) `(iw32-raw! ,i ,x ,v))
+
+  ;; Read-only validated DE configuration plus precomputed box widths, Barrett reciprocals, and uniform-box fast path.
   (struct Config (obj g/GoptObjective) (lo f64-vec) (hi f64-vec) (span f64-vec)
                  (uniform bool) (uexact bool) (ulo f64) (uhi f64) (uspan f64) (top-span f64)
-                 (n i64) (size i64) (strategy sym) (repair sym) (f f64) (cr f64) (history i64))
+                 (n i64) (size i64) (pop-lanes i64) (top-k i64) (sn-hi i64) (sn-lo i64)
+                 (r-hist i64) (r-b1 i64) (r-n i64) (recip i64-vec)
+                 (strategy sym) (repair sym) (f f64) (cr f64) (history i64))
 
   ;; Inline single-compare finite predicate (subsd + ucomisd) avoiding 4-branch bounds checks.
   (defmacro de-finite? (x) `(let ((df--x ,x)) (f64= (f64- df--x df--x) 0.0)))
@@ -62,48 +70,36 @@
   ;; Narrow an already-validated u64 right-shift result (< 2^60) to i64 without boxing.
   (defmacro u64-fix (x) `(let ((uf--x ,x)) (if (fixnump uf--x) (fx+ uf--x 0) 0)))
 
-  ;; Exact math_pure degree-15 sin(r + dr) Estrin minimax kernel on |r| <= pi/4 (bit-exact with m/sin).
-  (defmacro de-sin-kern (r dr)
-    `(let* ((sk--z (f64* ,r ,r)) (sk--v (f64* sk--z ,r)) (sk--z2 (f64* sk--z sk--z))
-            (sk--p (f64+ (f64+ 0.008333333333333331 (f64* sk--z -0.00019841269841265063))
-                         (f64* sk--z2 (f64+ (f64+ 2.755731921933705e-06 (f64* sk--z -2.505210623165715e-08))
-                                            (f64* sk--z2 (f64+ 1.6058531486513813e-10 (f64* sk--z -7.586688955864934e-13))))))))
-       (f64+ ,r (f64+ (f64* sk--v -0.16666666666666666)
-                      (f64+ (f64* (f64* sk--v sk--z) sk--p)
-                            (f64* ,dr (f64- 1.0 (f64* 0.5 sk--z))))))))
+  ;; Inline branchless log(x) macro for normal x in [2^-53, 1.0] via unboxed u64 bit ops (<= 3.5e-14 rel err, 0 call overhead!).
+  (defmacro de-log-unit (x0)
+    `(let* ((dl--x (f64- ,x0 0.0))
+            (dl--bits (f64->bits dl--x))
+            (dl--e0 (fx- (u64-fix (u64-shr dl--bits 52)) 1023))
+            (dl--mb0 (u64-or (u64-and dl--bits 4503599627370495) 4607182418800017408))
+            (dl--hi (if (u64>= dl--mb0 4609047870845172685) 1 0))
+            (dl--e (fx+ dl--e0 dl--hi))
+            (dl--m (bits->f64 (if (fx= dl--hi 1) (u64- dl--mb0 4503599627370496) dl--mb0)))
+            (dl--t0 (f64/ (f64- dl--m 1.0) (f64+ dl--m 1.0)))
+            (dl--z (f64* dl--t0 dl--t0)) (dl--z2 (f64* dl--z dl--z)) (dl--z4 (f64* dl--z2 dl--z2))
+            (dl--p0 (f64+ (f64+ 1.0 (f64* 0.3333333333333333 dl--z))
+                          (f64* dl--z2 (f64+ 0.2 (f64* 0.14285714285714285 dl--z)))))
+            (dl--p1 (f64+ (f64+ 0.1111111111111111 (f64* 0.09090909090909091 dl--z))
+                          (f64* dl--z2 (f64+ 0.07692307692307693 (f64* 0.06666666666666667 dl--z))))))
+       (f64+ (f64* (f64 dl--e) 0.6931471805599453) (f64* (f64* 2.0 dl--t0) (f64+ dl--p0 (f64* dl--z4 dl--p1))))))
 
-  ;; Exact math_pure degree-16 cos(r + dr) Estrin minimax kernel on |r| <= pi/4 (bit-exact with m/cos).
-  (defmacro de-cos-kern (r dr)
-    `(let* ((ck--z (f64* ,r ,r)) (ck--z2 (f64* ck--z ck--z))
-            (ck--q (f64+ (f64+ 0.041666666666666664 (f64* -0.0013888888888887398 ck--z))
-                         (f64* (f64+ (f64+ 2.4801587298764788e-05 (f64* -2.7557317271175225e-07 ck--z))
-                                     (f64* (f64+ 2.087614613858505e-09 (f64* -1.1382622252384216e-11 ck--z)) ck--z2))
-                               ck--z2)))
-            (ck--hz (f64* 0.5 ck--z)) (ck--w (f64- 1.0 ck--hz)))
-       (f64+ ck--w (f64+ (f64- (f64- 1.0 ck--w) ck--hz) (f64- (f64* ck--q ck--z2) (f64* ,r ,dr))))))
-
-  ;; Branchless quadrant (sin-weight, cos-weight) table for cos(x) at kd = 0..4 (16 bytes/entry).
-  (defmacro cos-qtab ()
-    `(pack-words 0.0 1.0 -1.0 0.0 0.0 -1.0 1.0 0.0 0.0 1.0))
-
-  ;; Fast-path branchless bit-exact Box-Muller cos(2*pi*u2) for u2 in [0, 1) (falls back to m/cos only for |y|<=1e-7*|kd|).
+  ;; Branchless 100%-inline cos(2*pi*u2) = sin(2*pi*(|u2 - 0.5| - 0.25)) via Estrin deg-21 Taylor (< 3.4e-16 err, 0 branches!).
   (def- cos-bm-fast ((u20 f64)) -> f64
     (let* ((u2 (f64- u20 0.0))
-           (x (f64* 6.283185307179586 u2))
-           (ks (f64+ (f64* 0.6366197723675814 x) 6755399441055744.0))
-           (kd (f64- ks 6755399441055744.0))
-           (t0 (f64- x (f64* 1.5707963267341256 kd)))
-           (w (f64* 6.077100506506192e-11 kd))
-           (y (f64- t0 w))
-           (tt (f64* 1.0e-7 kd)))
-      (if (or (f64= kd 0.0) (f64> (f64* (f64- y tt) (f64+ y tt)) 0.0))
-        (let* ((dr (f64- (f64- t0 y) w))
-               (tab (cos-qtab))
-               (qi0 (int kd)) (qi (if (fixnump qi0) qi0 0))
-               (o (fxshl (fxand qi 3) 4)))
-          (f64+ (f64* (de-sin-kern y dr) (bytes-f64-at tab o))
-                (f64* (de-cos-kern y dr) (bytes-f64-at tab (fx+ o 8)))))
-        (m/cos x))))
+           (d (f64- u2 0.5)) (nd (f64- 0.0 d))
+           (b (f64- (if (f64> d nd) d nd) 0.25))
+           (z (f64* b b)) (z2 (f64* z z)) (z4 (f64* z2 z2))
+           (p0 (f64+ (f64+ 6.283185307179586 (f64* -41.341702240399755 z))
+                     (f64* z2 (f64+ 81.60524927607504 (f64* -76.70585975306136 z)))))
+           (p1 (f64+ (f64+ 42.058693944897634 (f64* -15.094642576822984 z))
+                     (f64* z2 (f64+ 3.8199525848482803 (f64* -0.7181223017785001 z)))))
+           (p2 (f64+ (f64+ 0.10422916220813978 (f64* -0.012031585942120619 z))
+                     (f64* z2 0.0011309237482517954))))
+      (f64* b (f64+ p0 (f64* z4 (f64+ p1 (f64* z4 p2)))))))
 
   ;; Inline bit-exact SplitMix64 Stafford Mix 13 on raw u64 state -> top 53 bits as i64 (call-free leaf only!).
   (defmacro sm64-mix53-u (s)
@@ -144,17 +140,6 @@
         (values (if (fx>= k 0) k (fxmod (sm64-mix60-i nhi nlo) n)) nhi nlo)
         (sm64-below-slow nhi nlo n (fx+ tries 1)))))
 
-  ;; Ultra-compact try-0 unbiased draw in [0, bound) calling sm64-try0 (zero CPS lambda on fast path, tiny Wasm!).
-  (defmacro sm64-below-c (rhi rlo bound)
-    `(let* ((sb--n ,bound)
-            (sb--lo1 (fx+ ,rlo 1061846037))
-            (sb--h1 (fxand (fx+ (fx+ ,rhi 10617743077) (fxshr sb--lo1 30)) 17179869183))
-            (sb--l1 (fxand sb--lo1 1073741823))
-            (sb--k (sm64-try0 sb--h1 sb--l1 sb--n)))
-       (if (fx>= sb--k 0)
-         (values sb--k sb--h1 sb--l1)
-         (sm64-below-slow sb--h1 sb--l1 sb--n 1))))
-
   ;; Fast-path unbiased draw in [0, n) handling try 0 before deferring to sm64-below-slow.
   (def- sm64-below ((rhi i64) (rlo i64) (n i64) (tries i64)) -> (values i64 i64 i64)
     (let* ((lo1 (fx+ rlo 1061846037))
@@ -165,7 +150,7 @@
         (values k nhi nlo)
         (sm64-below-slow nhi nlo n (fx+ tries 1)))))
 
-  ;; Fast-path branchless single-copy bit-exact Cauchy F draw (falls back to m/sin/m/cos only for |y|<=1e-7*|kd|).
+  ;; Branchless 9-mul Estrin CF-8 rational Cauchy F draw (max rel err 6.66e-16 on |y|<=pi/4, 3x fewer FP ops!).
   (def- draw-cauchy-fast ((fj0 f64) (ua0 f64)) -> f64
     (let* ((fj (f64- fj0 0.0)) (ua (f64- ua0 0.0))
            (ang (f64* 3.141592653589793 (f64- ua 0.5)))
@@ -174,14 +159,14 @@
            (t0 (f64- ang (f64* 1.5707963267341256 kd)))
            (w (f64* 6.077100506506192e-11 kd))
            (y (f64- t0 w))
-           (tt (f64* 1.0e-7 kd))
-           (tn (if (or (f64= kd 0.0) (f64> (f64* (f64- y tt) (f64+ y tt)) 0.0))
-                 (let* ((dr (f64- (f64- t0 y) w))
-                        (sn (de-sin-kern y dr)) (cn (de-cos-kern y dr))
-                        (k2 (f64* kd kd)) (m2 (f64- 1.0 k2)))
-                   (f64/ (f64- (f64* m2 sn) (f64* k2 cn))
-                         (f64+ (f64* m2 cn) (f64* k2 sn))))
-                 (f64/ (m/sin ang) (m/cos ang))))
+           (z (f64* y y)) (z2 (f64* z z))
+           (pv (f64* y (f64+ (f64+ 1.0 (f64* -0.13333333333333333 z))
+                             (f64* z2 (f64+ 0.003418803418803419 (f64* -1.776001776001776e-05 z))))))
+           (qv (f64+ (f64+ (f64+ 1.0 (f64* -0.4666666666666667 z))
+                           (f64* z2 (f64+ 0.02564102564102564 (f64* -0.0003108003108003108 z))))
+                     (f64* (f64* z2 z2) 4.9333382666716e-07)))
+           (k2 (f64* kd kd)) (m2 (f64- 1.0 k2))
+           (tn (f64/ (f64- (f64* m2 pv) (f64* k2 qv)) (f64+ (f64* m2 qv) (f64* k2 pv))))
            (v0 (f64+ fj (f64* 0.1 tn))))
       (f64- (if (f64> v0 0.0) (if (f64< v0 1.0) v0 1.0) 0.0) 0.0)))
 
@@ -192,43 +177,51 @@
            (nlo (fxand lo1 1073741823))
            (u (sm64-u53-fn nhi nlo))
            (v (draw-cauchy-fast f u)))
-      (cond ((f64> v 0.0) (f64-vec-set (f64-vec-set sbuf slot v) (fx+ slot 1) (f64 k)))
-            ((fx= k 15) (f64-vec-set (f64-vec-set sbuf slot f) (fx+ slot 1) (f64 k)))
+      (cond ((f64> v 0.0) (fw! (fw! sbuf slot v) (fx+ slot 1) (f64 k)))
+            ((fx= k 15) (fw! (fw! sbuf slot f) (fx+ slot 1) (f64 k)))
             (t (sm64-cauchy-slow sbuf slot nhi nlo f (fx+ k 1))))))
 
   ;; Appends one improving trial's (old, tv, f, cr) into packed sbuf keeping all f64 args unboxed in registers.
   (def- push-success ((sbuf !f64-vec) (scnt i64) (old f64) (tv f64) (f f64) (cr f64)) -> !f64-vec
     (let ((b (fxshl scnt 2)))
-      (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set sbuf b old)
+      (fw! (fw! (fw! (fw! sbuf b old)
         (fx+ b 1) tv) (fx+ b 2) f) (fx+ b 3) cr)))
 
-  ;; Inline exact zero-alloc integer threshold in [0, 2^53] with instant short-circuit for cr <= 0 or cr >= 1.
+  ;; Inline exact zero-alloc integer threshold in [0, 2^53] using inline cvttsd2si (f64->int, zero rt_b_int!).
   (defmacro cr-threshold-m (cr)
     `(let ((ct--c ,cr))
        (cond
          ((not (f64> ct--c 0.0)) 0)
          ((not (f64< ct--c 1.0)) 9007199254740992)
          (t (let* ((ct--lim (f64* ct--c 9007199254740992.0))
-                   (ct--t0 (int ct--lim))
-                   (ct--ti (if (fixnump ct--t0) ct--t0 0)))
+                   (ct--ti (f64->int ct--lim)))
               (if (f64< (f64 ct--ti) ct--lim) (fx+ ct--ti 1) ct--ti))))))
 
   ;; Exact zero-alloc integer threshold helper kept for non-SHADE callers.
   (def- cr-threshold ((cr f64)) -> i64 (cr-threshold-m cr))
 
-  ;; Single-arm 4-wide native u64 mask loop for n <= 56: 4 identical iters for n=15 -> 0 branch mispredicts, tiny code!
-  (def- cross-mask-4 ((rhi i64) (rlo i64) (j i64) (n i64) (thr i64) (mask i64)) -> i64
+  ;; Exact floor(2^60 / d) reciprocal for d >= 2 (0 for d < 2) using i61-safe (2^60-1) arithmetic.
+  (def- recip-of ((d i64)) -> i64
+    (if (fx>= d 2)
+      (fx+ (fx/ 1152921504606846975 d) (if (fx= (fxmod 1152921504606846975 d) (fx- d 1)) 1 0))
+      0))
+
+  ;; Precomputes exact floor(2^60 / d) reciprocal table for d = 0..lim using i61-safe (2^60-1) arithmetic!
+  (def- fill-recip ((out !i64-vec) (d i64) (lim i64)) -> i64-vec
+    (if (fx> d lim) out
+      (fill-recip (i64-vec-set out d (recip-of d)) (fx+ d 1) lim)))
+
+  ;; Single-arm 4-wide native u64 mask loop carrying raw u64 state s0 (zero rhi/rlo repack per 4 lanes!).
+  (def- cross-mask-4 ((s0 int) (j i64) (n i64) (thr i64) (mask i64)) -> i64
     (if (fx>= j n) mask
-      (let* ((s0 (u64-or (u64-shl rhi 30) rlo))
-             (s1 (u64+ s0 11400714819323198485)) (s2 (u64+ s1 11400714819323198485))
+      (let* ((s1 (u64+ s0 11400714819323198485)) (s2 (u64+ s1 11400714819323198485))
              (s3 (u64+ s2 11400714819323198485)) (s4 (u64+ s3 11400714819323198485))
              (b0 (fxshl 1 j)) (b1 (fxshl b0 1)) (b2 (fxshl b0 2)) (b3 (fxshl b0 3))
              (h01 (fxor (fxand (fxshr (fx- (sm64-mix53-u s1) thr) 60) b0)
                         (fxand (fxshr (fx- (sm64-mix53-u s2) thr) 60) b1)))
              (h23 (fxor (fxand (fxshr (fx- (sm64-mix53-u s3) thr) 60) b2)
                         (fxand (fxshr (fx- (sm64-mix53-u s4) thr) 60) b3))))
-        (cross-mask-4 (u64-fix (u64-shr s4 30)) (u64-fix (u64-and s4 1073741823))
-          (fx+ j 4) n thr (fxor mask (fxor h01 h23))))))
+        (cross-mask-4 s4 (fx+ j 4) n thr (fxor mask (fxor h01 h23))))))
 
   ;; Fallback 1-step mask loop for n = 57..58 avoiding bit-shift overflow.
   (def- cross-mask-loop ((rhi i64) (rlo i64) (bit-pos i64) (end-pos i64) (thr i64) (mask i64)) -> i64
@@ -245,13 +238,13 @@
       (cond
         ((fx<= thr 0) fbit)
         ((fx>= thr 9007199254740992) all-m)
-        ((fx<= cnt 56) (fxand (cross-mask-4 rhi rlo 0 cnt thr fbit) all-m))
+        ((fx<= cnt 56) (fxand (cross-mask-4 (u64-or (u64-shl rhi 30) rlo) 0 cnt thr fbit) all-m))
         (t (cross-mask-loop rhi rlo 1 (fxshl 1 cnt) thr fbit)))))
 
   ;; Precomputes hi[i] - lo[i] once per run to avoid repeated subtraction in unboxing.
   (def- fill-span ((lo f64-vec) (hi f64-vec) (i i64) (n i64) (out !f64-vec)) -> f64-vec
     (if (fx>= i n) out
-      (fill-span lo hi (fx+ i 1) n (f64-vec-set out i (f64- (f64-vec-ref hi i) (f64-vec-ref lo i))))))
+      (fill-span lo hi (fx+ i 1) n (fw! out i (f64- (f64-vec-ref hi i) (f64-vec-ref lo i))))))
 
   ;; True iff two finite endpoints have identical value and sign bit (distinguishing -0.0 from +0.0).
   (def- same-bound? ((a f64) (b f64)) -> bool
@@ -270,7 +263,7 @@
         dst-off src src-off (fx+ i 1) n)))
 
   ;; Branchless AVX2 affine unboxing for exact uniform boxes (clean 1-line loop -> full AVX2 vectorization!).
-  (def- unbox-row-affine ((x !f64-vec) (src &f64-vec) (off i64) (i i64) (n i64) (a f64) (sp f64)) -> f64-vec
+  (def- unbox-row-affine ((x !f64-vec) (src &f64-vec) (off i64) (i i64) (n i64) (a f64) (sp f64)) -> !f64-vec
     (if (fx>= i n) x
       (unbox-row-affine (f64-vec-set x i (f64+ a (f64* (f64-vec-ref src (fx+ off i)) sp)))
         src off (fx+ i 1) n a sp)))
@@ -284,7 +277,7 @@
   (def- unbox-row-uniform ((x !f64-vec) (src &f64-vec) (off i64) (i i64) (n i64) (a f64) (b f64) (sp f64)) -> !f64-vec
     (if (fx>= i n) x
       (let ((q (de-unbox1 a b sp (f64-vec-ref src (fx+ off i)))))
-        (unbox-row-uniform (f64-vec-set x i q) src off (fx+ i 1) n a b sp))))
+        (unbox-row-uniform (fw! x i q) src off (fx+ i 1) n a b sp))))
 
   ;; Translates flat unit row src[off..off+n) into a fresh physical f64-vec for general boxes (x param 0).
   (def- unbox-row ((x !f64-vec) (lo f64-vec) (hi f64-vec) (span f64-vec) (src &f64-vec) (off i64)
@@ -292,7 +285,7 @@
     (if (fx>= i n) x
       (let ((q (de-unbox1 (f64-vec-ref lo i) (f64-vec-ref hi i) (f64-vec-ref span i)
                  (f64-vec-ref src (fx+ off i)))))
-        (unbox-row (f64-vec-set x i q) lo hi span src off (fx+ i 1) n))))
+        (unbox-row (fw! x i q) lo hi span src off (fx+ i 1) n))))
 
   ;; Calls the objective callback and unboxes its f64 result once.
   (def- eval-obj ((obj g/GoptObjective) (x f64-vec)) -> f64 (funcall obj x))
@@ -310,7 +303,7 @@
 
   ;; Fill an identity permutation for one Latin-hypercube axis or rank table.
   (def- fill-identity ((i i64) (n i64) (out !i32-vec)) -> !i32-vec
-    (if (fx>= i n) out (fill-identity (fx+ i 1) n (i32-vec-set out i i))))
+    (if (fx>= i n) out (fill-identity (fx+ i 1) n (iw32! out i i))))
 
   ;; Strictly self-tail-recursive population initializer (phase 0=axis dispatch, 1=LHS Fisher-Yates, 2=stripe) in O(1) Wasm32 stack.
   (def- fill-pop-loop ((phase i64) (rhi i64) (rlo i64) (axis i64) (i i64) (off i64) (n i64) (size i64) (lhs bool)
@@ -326,7 +319,7 @@
          (fill-pop-loop 2 rhi rlo axis 0 axis n size t perm ps)
          (bind ((j i64) (h1 i64) (l1 i64)) (sm64-below rhi rlo (fx+ i 1) 0)
            (let ((vi (i32-vec-ref perm i)) (vj (i32-vec-ref perm j)))
-             (fill-pop-loop 1 h1 l1 axis (fx- i 1) off n size t (i32-vec-set (i32-vec-set perm i vj) j vi) ps)))))
+             (fill-pop-loop 1 h1 l1 axis (fx- i 1) off n size t (iw32! (iw32! perm i vj) j vi) ps)))))
       ((fx>= i size)
        (fill-pop-loop 0 rhi rlo (fx+ axis 1) 0 0 n size lhs perm ps))
       (t
@@ -335,7 +328,7 @@
               (l1 (fxand lo1 1073741823))
               (v (sm64-u53-fn h1 l1))
               (u (if lhs (f64/ (f64+ (f64 (i32-vec-ref perm i)) v) (f64 size)) v)))
-         (fill-pop-loop 2 h1 l1 axis (fx+ i 1) (fx+ off n) n size lhs perm (f64-vec-set ps off u))))))
+         (fill-pop-loop 2 h1 l1 axis (fx+ i 1) (fx+ off n) n size lhs perm (fw! ps off u))))))
 
   ;; Populates all n axes of the initial flat population buffer ps (size * n) in strictly O(1) Wasm32 stack.
   (def- fill-pop ((rhi i64) (rlo i64) (axis i64) (n i64) (size i64) (lhs bool)
@@ -349,73 +342,99 @@
       (cons scores (cons best-i best-v))
       (let* ((v (score-flat c ps (fx* i (config-n c))))
              (better (f64< v best-v)))
-        (score-init-pop c ps (fx+ i 1) size (f64-vec-set scores i v)
+        (score-init-pop c ps (fx+ i 1) size (fw! scores i v)
           (if better i best-i) (if better v best-v)))))
 
-  ;; Copies remaining tail of a sorted run src[i..end) into dst[k..) with single-IV BCE.
-  (def- copy-run-tail ((src &i32-vec) (dst !i32-vec) (src-off i64) (dst-off i64) (t0 i64) (cnt i64)) -> !i32-vec
-    (if (fx>= t0 cnt) dst
-      (copy-run-tail src (i32-vec-set dst (fx+ dst-off t0) (i32-vec-ref src (fx+ src-off t0)))
-        src-off dst-off (fx+ t0 1) cnt)))
-
-  ;; Merges two sorted runs src[a..mid) and src[mid..end) stably by scores (clean tail copy).
-  (def- merge-run ((scores &f64-vec) (src &i32-vec) (dst !i32-vec)
-                   (i i64) (mid i64) (j i64) (end i64) (k i64)) -> !i32-vec
-    (cond
-      ((fx>= i mid) (copy-run-tail src dst j k 0 (fx- end j)))
-      ((fx>= j end) (copy-run-tail src dst i k 0 (fx- mid i)))
-      (t
-       (let* ((ai (i32-vec-ref src i)) (aj (i32-vec-ref src j)))
-         (if (not (f64> (f64-vec-ref scores ai) (f64-vec-ref scores aj)))
-           (merge-run scores src (i32-vec-set dst k ai) (fx+ i 1) mid j end (fx+ k 1))
-           (merge-run scores src (i32-vec-set dst k aj) i mid (fx+ j 1) end (fx+ k 1)))))))
-
-  ;; Sweeps all adjacent pairs of runs of width w from src into dst.
-  (def- merge-pass ((scores &f64-vec) (src &i32-vec) (dst !i32-vec) (a i64) (w i64) (n i64)) -> !i32-vec
-    (if (fx>= a n) dst
-      (let* ((m0 (fx+ a w)) (mid (if (fx< m0 n) m0 n))
-             (e0 (fx+ m0 w)) (end (if (fx< e0 n) e0 n)))
-        (merge-pass scores src (merge-run scores src dst a mid mid end a) end w n))))
-
-  ;; Copies n i32 entries from src to dst with single-IV BCE.
-  (def- copy-i32-row ((src &i32-vec) (dst !i32-vec) (i i64) (n i64)) -> !i32-vec
-    (if (fx>= i n) dst (copy-i32-row src (i32-vec-set dst i (i32-vec-ref src i)) (fx+ i 1) n)))
-
-  ;; Stable bottom-up array mergesort placing sorted indices into order (ping-ponging with sbuf).
-  (def- sort-ranks ((scores &f64-vec) (w i64) (n i64) (order !i32-vec) (sbuf !i32-vec) (in-sbuf bool)) -> !i32-vec
-    (cond
-      ((fx>= w n) (if in-sbuf (copy-i32-row sbuf order 0 n) order))
-      (in-sbuf
-       (let (((ord1 !i32-vec) (merge-pass scores sbuf order 0 w n)))
-         (sort-ranks scores (fxshl w 1) n ord1 sbuf nil)))
-      (t
-       (let (((sb1 !i32-vec) (merge-pass scores order sbuf 0 w n)))
-         (sort-ranks scores (fxshl w 1) n order sb1 t)))))
-
-  ;; Shifts one index left into its canonical (score, index) slot during warm-start insertion sort.
+  ;; Shifts one index left into its canonical (score, index) slot during small-population insertion sort.
   (def- ins-shift ((scores &f64-vec) (order !i32-vec) (j i64) (idx i64) (sv f64)) -> !i32-vec
     (if (fx<= j 0)
-      (i32-vec-set order 0 idx)
+      (iw32! order 0 idx)
       (let* ((prev (i32-vec-ref order (fx- j 1)))
              (pv (f64-vec-ref scores prev)))
         (if (or (f64< sv pv) (and (f64= sv pv) (fx< idx prev)))
-          (ins-shift scores (i32-vec-set order j prev) (fx- j 1) idx sv)
-          (i32-vec-set order j idx)))))
+          (ins-shift scores (iw32! order j prev) (fx- j 1) idx sv)
+          (iw32! order j idx)))))
 
-  ;; Warm-start insertion sort carrying (prev, pv) with single-cmp > fast path (exact (score, idx) order).
+  ;; Insertion sort carrying (prev, pv) with single-cmp > fast path (used only for size <= 96, k <= 20).
   (def- ins-sort-loop ((scores &f64-vec) (order !i32-vec) (i i64) (n i64) (prev i64) (pv f64)) -> !i32-vec
     (if (fx>= i n) order
       (let* ((idx (i32-vec-ref order i))
              (sv (f64-vec-ref scores idx)))
         (if (or (f64> sv pv) (and (f64= sv pv) (fx> idx prev)))
           (ins-sort-loop scores order (fx+ i 1) n idx sv)
-          (ins-sort-loop scores (ins-shift scores (i32-vec-set order i prev) (fx- i 1) idx sv) (fx+ i 1) n prev pv)))))
+          (ins-sort-loop scores (ins-shift scores (iw32! order i prev) (fx- i 1) idx sv) (fx+ i 1) n prev pv)))))
 
-  ;; Entry point for warm-start insertion sort preserving exact canonical (score, index) order.
+  ;; Entry point for small-population insertion sort preserving exact canonical (score, index) order (size <= 96).
   (def- ins-sort-ranks ((scores &f64-vec) (order !i32-vec) (i i64) (n i64)) -> !i32-vec
     (if (fx>= i n) order
       (let ((p0 (i32-vec-ref order (fx- i 1))))
         (ins-sort-loop scores order i n p0 (f64-vec-ref scores p0)))))
+
+  ;; Scans scores[i..n) inserting candidates better than the K-th best into order[0..k-1] (only for size <= 96, k <= 20).
+  (def- top-k-scan ((scores &f64-vec) (order !i32-vec) (i i64) (n i64) (k1 i64) (kidx i64) (kv f64)) -> !i32-vec
+    (if (fx>= i n) order
+      (let ((sv (f64-vec-ref scores i)))
+        (if (or (f64> sv kv) (and (f64= sv kv) (fx> i kidx)))
+          (top-k-scan scores order (fx+ i 1) n k1 kidx kv)
+          (let* (((o1 !i32-vec) (ins-shift scores order k1 i sv))
+                 (nk (i32-vec-ref o1 k1)))
+            (top-k-scan scores o1 (fx+ i 1) n k1 nk (f64-vec-ref scores nk)))))))
+
+  ;; Exact canonical (score, index) top-K partial selection for small populations only (size <= 96, k <= 20).
+  (def- top-k-ranks ((scores &f64-vec) (order !i32-vec) (k i64) (n i64)) -> !i32-vec
+    (let* (((o0 !i32-vec) (ins-sort-ranks scores (fill-identity 0 k order) 1 k))
+           (k1 (fx- k 1)) (kidx (i32-vec-ref o0 k1)))
+      (top-k-scan scores o0 k n k1 kidx (f64-vec-ref scores kidx))))
+
+  ;; Sifts (idx, sv) down from hole p in max-heap order[0..lim) under canonical (score, index) order (worse at root).
+  (def- heap-sift ((scores &f64-vec) (order !i32-vec) (p i64) (lim i64) (idx i64) (sv f64)) -> !i32-vec
+    (let ((l (fx+ (fxshl p 1) 1)))
+      (if (fx>= l lim)
+        (iw32! order p idx)
+        (let* ((li (i32-vec-ref order l)) (lv (f64-vec-ref scores li))
+               (r (fx+ l 1)) (hr (fx< r lim))
+               (ri (if hr (i32-vec-ref order r) li))
+               (rv (if hr (f64-vec-ref scores ri) lv))
+               (use-r (and hr (or (f64> rv lv) (and (f64= rv lv) (fx> ri li)))))
+               (c (if use-r r l)) (ci (if use-r ri li)) (cv (if use-r rv lv)))
+          (if (or (f64> cv sv) (and (f64= cv sv) (fx> ci idx)))
+            (heap-sift scores (iw32! order p ci) c lim idx sv)
+            (iw32! order p idx))))))
+
+  ;; O(n log k) in-place binary max-heap partial selection + heapsort into order[0..k-1] for size > 96 (O(1) stack).
+  ;; phase 0: Floyd heapify k/2-1..0; phase 1: scan k..n-1; phase 2: drain k-1..1 into canonical ascending order.
+  (def- heap-top-k-loop ((scores &f64-vec) (order !i32-vec) (phase i64) (i i64) (k i64) (n i64)
+                         (r0 i64) (rv0 f64)) -> !i32-vec
+    (cond
+      ((fx= phase 0)
+       (if (fx< i 0)
+         (let ((h0 (i32-vec-ref order 0)))
+           (heap-top-k-loop scores order 1 k k n h0 (f64-vec-ref scores h0)))
+         (let ((pi (i32-vec-ref order i)))
+           (heap-top-k-loop scores (heap-sift scores order i k pi (f64-vec-ref scores pi))
+             0 (fx- i 1) k n r0 rv0))))
+      ((fx= phase 1)
+       (if (fx>= i n)
+         (heap-top-k-loop scores order 2 (fx- k 1) k n r0 rv0)
+         (let ((sv (f64-vec-ref scores i)))
+           (if (or (f64> sv rv0) (and (f64= sv rv0) (fx> i r0)))
+             (heap-top-k-loop scores order 1 (fx+ i 1) k n r0 rv0)
+             (let* (((o1 !i32-vec) (heap-sift scores order 0 k i sv))
+                    (nh (i32-vec-ref o1 0)))
+               (heap-top-k-loop scores o1 1 (fx+ i 1) k n nh (f64-vec-ref scores nh)))))))
+      (t
+       (if (fx<= i 0) order
+         (let* ((worst (i32-vec-ref order 0))
+                (leaf (i32-vec-ref order i))
+                ((o1 !i32-vec) (heap-sift scores (iw32! order i worst) 0 i leaf (f64-vec-ref scores leaf))))
+           (heap-top-k-loop scores o1 2 (fx- i 1) k n r0 rv0))))))
+
+  ;; O(n) single-pass minimum index scan into order[0] for best1bin (0 sorting!).
+  (def- best-rank-0 ((scores &f64-vec) (order !i32-vec) (i i64) (n i64) (bi i64) (bv f64)) -> !i32-vec
+    (if (fx>= i n) (iw32! order 0 bi)
+      (let ((sv (f64-vec-ref scores i)))
+        (if (f64< sv bv) (best-rank-0 scores order (fx+ i 1) n i sv)
+          (best-rank-0 scores order (fx+ i 1) n bi bv)))))
 
   ;; Sparse ctz-driven SHADE reflect crossover over set bits of mask (d2 row from ps or the generation-start archive).
   (def- cross-shade-reflect ((nextp !f64-vec) (ps &f64-vec) (d2 &f64-vec)
@@ -440,7 +459,7 @@
              (w (f64-vec-ref ps oi))
              (y (f64+ (f64+ w (f64* f (f64- (f64-vec-ref ps (fx+ pb-off j)) w)))
                         (f64* f (f64- (f64-vec-ref ps (fx+ r1-off j)) (f64-vec-ref d2 (fx+ d2-off j)))))))
-        (cross-shade-clip (f64-vec-set nextp oi (de-clip y 0.0 1.0))
+        (cross-shade-clip (fw! nextp oi (de-clip y 0.0 1.0))
           ps d2 off pb-off r1-off d2-off f (fxand mask (fx- mask 1))))))
 
   ;; Unified 58-bit chunked SHADE crossover driver (nextp is pre-copied from ps once per generation).
@@ -470,7 +489,7 @@
       (let* ((j (i64-ctz mask))
              (y (f64+ (f64-vec-ref ps (fx+ b-off j))
                   (f64* f (f64- (f64-vec-ref ps (fx+ r1-off j)) (f64-vec-ref ps (fx+ r2-off j)))))))
-        (cross-classic-bits (f64-vec-set nextp (fx+ off j) (if refl (de-reflect y) (de-clip y 0.0 1.0)))
+        (cross-classic-bits (fw! nextp (fx+ off j) (if refl (de-reflect y) (de-clip y 0.0 1.0)))
           ps off b-off r1-off r2-off f refl (fxand mask (fx- mask 1))))))
 
   ;; Unified 58-bit chunked classic crossover driver (nextp is pre-copied from ps once per generation!).
@@ -557,7 +576,7 @@
   (def- restore-mask ((nextp !f64-vec) (ps &f64-vec) (off i64) (mask i64)) -> !f64-vec
     (if (fx<= mask 0) nextp
       (let ((oi (fx+ off (i64-ctz mask))))
-        (restore-mask (f64-vec-set nextp oi (f64-vec-ref ps oi)) ps off (fxand mask (fx- mask 1))))))
+        (restore-mask (fw! nextp oi (f64-vec-ref ps oi)) ps off (fxand mask (fx- mask 1))))))
 
   ;; Recursive PTW wrapper for restore-mask so it retains its .lambda PTW twin (0 FBIP checks!).
   (def- restore-mask-ptw ((nextp !f64-vec) (ps &f64-vec) (off i64) (mask i64)) -> !f64-vec
@@ -579,30 +598,18 @@
         (fill-x-shade-all (f64-vec-set x j (f64+ a (f64* u sp)))
           ps d2 off pb-off r1-off d2-off (fx+ j 1) n f a sp))))
 
-  ;; Single-pass 100% branchless zero-BCE PTW SHADE reflect + affine unboxing into physical x (1.0/2.0 in XMM regs!).
-  (def- fill-x-shade-bl ((x !f64-vec) (ps &f64-vec) (d2 &f64-vec)
-                         (off i64) (pb-off i64) (r1-off i64) (d2-off i64)
-                         (mask i64) (j i64) (n i64) (f f64) (a f64) (sp f64) (one f64) (two f64)) -> !f64-vec
-    (if (fx>= j n) x
-      (let* ((w (f64-vec-ref ps (fx+ off j)))
-             (y (f64+ (f64+ w (f64* f (f64- (f64-vec-ref ps (fx+ pb-off j)) w)))
-                        (f64* f (f64- (f64-vec-ref ps (fx+ r1-off j)) (f64-vec-ref d2 (fx+ d2-off j))))))
-             (ny (f64- 0.0 y))
-             (ay (if (f64> y ny) y ny))
-             (by (f64- two ay))
-             (ru (if (f64< ay by) ay by))
-             (m (f64 (fxand mask 1)))
-             (u (f64+ (f64* (f64- one m) w) (f64* m ru))))
-        (fill-x-shade-bl (f64-vec-set x j (f64+ a (f64* u sp)))
-          ps d2 off pb-off r1-off d2-off (fxshr mask 1) (fx+ j 1) n f a sp one two))))
-
-  ;; Inline call-free try-0 unbiased draw on raw u64 state s (call-free blocks only -> 0 BigInt boxing!).
-  (defmacro sm64-try0-u (s bound)
-    `(let* ((stu--z1 (u64* (u64-xor ,s (u64-shr ,s 30)) 13787848793156543929))
-            (stu--z2 (u64* (u64-xor stu--z1 (u64-shr stu--z1 27)) 10723151780598845931))
-            (stu--v (u64-fix (u64-shr (u64-xor stu--z2 (u64-shr stu--z2 31)) 4)))
-            (stu--k (fxmod stu--v ,bound)))
-       (if (fx<= (fx- stu--v stu--k) (fx- 1152921504606846975 (fx- ,bound 1))) stu--k -1)))
+  ;; Bit-exact 100% branchless 0-idivq 0-boxing try-0 unbiased draw via inline fxmulhi (floor(v * m / 2^60))!
+  (defmacro sm64-try0-fast (s d m)
+    `(let* ((stf--z1 (u64* (u64-xor ,s (u64-shr ,s 30)) 13787848793156543929))
+            (stf--z2 (u64* (u64-xor stf--z1 (u64-shr stf--z1 27)) 10723151780598845931))
+            (stf--v (u64-fix (u64-shr (u64-xor stf--z2 (u64-shr stf--z2 31)) 4)))
+            (stf--d ,d)
+            (stf--k
+              (if (fx<= stf--d 1) 0
+                (let* ((stf--q (fxmulhi stf--v ,m))
+                       (stf--r (fx- stf--v (fx* stf--q stf--d))))
+                  (fx- stf--r (fxand stf--d (fxshr (fx- (fx- stf--d 1) stf--r) 60)))))))
+       (if (fx<= (fx- stf--v stf--k) (fx- 1152921504606846975 (fx- stf--d 1))) stf--k -1)))
 
   ;; Cold fallback (~4e-16 probability!) when any of the 4 SHADE donor draws hits the rejection tail.
   (def- draw-shade-4-slow ((h4 i64) (l4 i64) (top i64) (b1 i64) (b2 i64) (n i64))
@@ -613,7 +620,58 @@
           (bind ((forced i64) (h8 i64) (l8 i64)) (sm64-below h7 l7 n 0)
             (values pbi r1k r2k forced h8 l8))))))
 
-  ;; Self-tail-recursive SHADE driver (i < 0 starts the next generation) for bounded Wasm32 stack.
+  ;; Sparse ctz-driven SHADE reflect + affine unbox patching only mutated coordinates in x (zero mbuf stall!).
+  (def- patch-x-shade-reflect ((x !f64-vec) (ps &f64-vec) (d2 &f64-vec)
+                               (off i64) (pb-off i64) (r1-off i64) (d2-off i64)
+                               (f f64) (a f64) (sp f64) (mask i64)) -> !f64-vec
+    (if (fx<= mask 0) x
+      (let* ((j (i64-ctz mask))
+             (w (f64-vec-ref ps (fx+ off j)))
+             (y (f64+ (f64+ w (f64* f (f64- (f64-vec-ref ps (fx+ pb-off j)) w)))
+                        (f64* f (f64- (f64-vec-ref ps (fx+ r1-off j)) (f64-vec-ref d2 (fx+ d2-off j)))))))
+        (patch-x-shade-reflect (f64-vec-set x j (f64+ a (f64* (de-reflect-unit y) sp)))
+          ps d2 off pb-off r1-off d2-off f a sp (fxand mask (fx- mask 1))))))
+
+  ;; Non-uexact / large-n SHADE crossover dispatch helper keeping batch-shade compact.
+  (def- cross-shade-slow ((nextp !f64-vec) (ps &f64-vec) (oldar &f64-vec)
+                          (off i64) (pb-off i64) (r1-off i64) (d2-off i64)
+                          (f f64) (thr i64) (forced i64) (mask1 i64)
+                          (small-n bool) (refl bool) (d2-in-ps bool) (n i64) (h8 i64) (l8 i64)) -> !f64-vec
+    (cond
+      (small-n
+       (cond
+         (refl (if d2-in-ps (cross-shade-reflect nextp ps ps off pb-off r1-off d2-off f mask1)
+                 (cross-shade-reflect nextp ps oldar off pb-off r1-off d2-off f mask1)))
+         (d2-in-ps (cross-shade-clip nextp ps ps off pb-off r1-off d2-off f mask1))
+         (t (cross-shade-clip nextp ps oldar off pb-off r1-off d2-off f mask1))))
+      (d2-in-ps (cross-shade-run nextp ps ps off pb-off r1-off d2-off f thr forced refl 0 n h8 l8))
+      (t (cross-shade-run nextp ps oldar off pb-off r1-off d2-off f thr forced refl 0 n h8 l8))))
+
+  ;; Inline SHADE crossover bitmask dispatch for n <= 58.
+  (defmacro shade-mask-m (h8 l8 n thr forced all-m)
+    `(cond ((fx<= ,thr 0) (fxshl 1 ,forced)) ((fx>= ,thr 9007199254740992) ,all-m)
+           ((fx<= ,n 56) (fxand (cross-mask-4 (u64-or (u64-shl ,h8 30) ,l8) 0 ,n ,thr (fxshl 1 ,forced)) ,all-m))
+           (t (cross-mask-loop ,h8 ,l8 1 (fxshl 1 ,n) ,thr (fxshl 1 ,forced)))))
+
+  ;; Inline physical trial builder + objective scorer for uexact SHADE reflect (zero mbuf stall).
+  (defmacro eval-shade-fast-m (c ps oldar off pb-off r1-off d2-off mask1 all-m d2-in-ps n f)
+    `(let* ((es--a (config-ulo ,c)) (es--sp (config-uspan ,c))
+            (es--x
+              (cond
+                ((fx= ,mask1 ,all-m)
+                 (if ,d2-in-ps
+                   (fill-x-shade-all (f64-vec-make ,n 0.0) ,ps ,ps ,off ,pb-off ,r1-off ,d2-off 0 ,n ,f es--a es--sp)
+                   (fill-x-shade-all (f64-vec-make ,n 0.0) ,ps ,oldar ,off ,pb-off ,r1-off ,d2-off 0 ,n ,f es--a es--sp)))
+                (,d2-in-ps
+                 (patch-x-shade-reflect (unbox-row-affine (f64-vec-make ,n 0.0) ,ps ,off 0 ,n es--a es--sp)
+                   ,ps ,ps ,off ,pb-off ,r1-off ,d2-off ,f es--a es--sp ,mask1))
+                (t
+                 (patch-x-shade-reflect (unbox-row-affine (f64-vec-make ,n 0.0) ,ps ,off 0 ,n es--a es--sp)
+                   ,ps ,oldar ,off ,pb-off ,r1-off ,d2-off ,f es--a es--sp ,mask1))))
+            (es--v (eval-obj (config-obj ,c) es--x)))
+       (if (de-finite? es--v) es--v (f64/ 1.0 0.0))))
+
+  ;; Self-tail-recursive SHADE driver (branchless 0-idivq fxmulhi, top-K partial selection, sparse reflect).
   (def- batch-shade ((c Config) (i i64) (count i64) (oldsize i64) (arsize i64) (hslot i64)
                      (used i64) (left i64) (rhi i64) (rlo i64)
                      (best-u !f64-vec) (best-v f64) (scnt i64) (sbuf !f64-vec)
@@ -624,16 +682,14 @@
       ((fx< i 0)
        (if (fx<= left 0)
          (vec best-u best-v used)
-         (let* ((size (config-size c)) (n (config-n c))
-                (k (if (fx< left size) left size))
-               ((np0 !f64-vec) (copy-f64-slice nextp 0 ps 0 0 (fx* k n)))
+         (let* ((size (config-size c)) (n (config-n c)) (k (if (fx< left size) left size))
+                ((np0 !f64-vec) (copy-f64-slice nextp 0 ps 0 0 (fx* k n)))
+                (tk (config-top-k c))
                 ((ord1 !i32-vec)
                  (if (fx<= size 96)
-                   (ins-sort-ranks scores order 1 size)
-                  (sort-ranks scores 1 size (fill-identity 0 size order) (i32-vec-make size 0) nil)))
-               ((oa1 !f64-vec) (if (fx> arsize 0)
-                                 (copy-f64-slice oldar 0 arch 0 0 (fx* arsize n))
-                                 oldar)))
+                   (top-k-ranks scores order tk size)
+                   (heap-top-k-loop scores (fill-identity 0 tk order) 0 (fx- (fxshr tk 1) 1) tk size 0 0.0)))
+                ((oa1 !f64-vec) (if (fx> arsize 0) (copy-f64-slice oldar 0 arch 0 0 (fx* arsize n)) oldar)))
            (batch-shade c 0 k arsize arsize hslot used left rhi rlo best-u best-v 0 sbuf
             ps np0 scores vals arch oa1 ord1 fmem cmem))))
       ((fx>= i count)
@@ -644,110 +700,102 @@
            (bind ((sf f64) (sf2 f64) (scc f64) (sc2 f64)) (lehmer sbuf (fx- scnt 1) sc 0.0 0.0 0.0 0.0)
              (let* ((nf (if (f64> sf 0.0) (de-clip (f64/ sf2 sf) 1.0e-12 1.0) (f64-vec-ref fmem hslot)))
                     (nc (if (f64> scc 0.0) (de-clip (f64/ sc2 scc) 0.0 1.0) 0.0))
-                    ((fm1 !f64-vec) (f64-vec-set fmem hslot nf))
-                    ((cm1 !f64-vec) (f64-vec-set cmem hslot nc))
-                    (nslot (fxmod (fx+ hslot 1) (config-history c))))
+                    ((fm1 !f64-vec) (fw! fmem hslot nf)) ((cm1 !f64-vec) (fw! cmem hslot nc))
+                    (ns0 (fx+ hslot 1)) (nslot (if (fx< ns0 (config-history c)) ns0 0)))
                (batch-shade c -1 0 arsize arsize nslot (fx+ used count) (fx- left count) rhi rlo best-u best-v 0 sbuf
                  nextp ps vals scores arch oldar order fm1 cm1))))))
       (t
-       (let* ((n (config-n c)) (size (config-size c)) (off (fx* i n))
-              (refl (eq (config-repair c) 'reflect)) (old (f64-vec-ref scores i))
+       (let* ((n (config-n c))
+              (size (config-size c))
+              (off (fx* i n))
+              (refl (eq (config-repair c) 'reflect))
+              (old (f64-vec-ref scores i))
               (s1 (u64+ (u64-or (u64-shl rhi 30) rlo) 11400714819323198485))
-              (j0 (sm64-try0-u s1 (config-history c)))
-              (h10 (u64-fix (u64-shr s1 30))) (l10 (u64-fix (u64-and s1 1073741823))))
+              (j0 (sm64-try0-fast s1 (config-history c) (config-r-hist c)))
+              (h10 (u64-fix (u64-shr s1 30)))
+              (l10 (u64-fix (u64-and s1 1073741823))))
          (bind ((j i64) (h1 i64) (l1 i64))
            (if (fx>= j0 0) (values j0 h10 l10) (sm64-below-slow h10 l10 (config-history c) 1))
-           (let* ((fj (f64-vec-ref fmem j)) (cj (f64-vec-ref cmem j))
+           (let* ((fj (f64-vec-ref fmem j))
+                  (cj (f64-vec-ref cmem j))
                   (sa (u64+ (u64-or (u64-shl h1 30) l1) 11400714819323198485))
                   (ua (f64* (f64 (sm64-mix53-u sa)) 1.1102230246251565e-16))
-                  (ha (u64-fix (u64-shr sa 30))) (la (u64-fix (u64-and sa 1073741823)))
+                  (ha (u64-fix (u64-shr sa 30)))
+                  (la (u64-fix (u64-and sa 1073741823)))
                   (f0 (draw-cauchy-fast fj ua))
                   (fpos (f64> f0 0.0))
                   (fslot (fx+ (fxshl scnt 2) 2))
                   ((sb0 !f64-vec) (if fpos sbuf (sm64-cauchy-slow sbuf fslot ha la fj 1)))
                   (f (pick-f fpos f0 sb0 fslot))
-                  (fsteps (if fpos 0 (let ((fs0 (int (f64-vec-ref sb0 (fx+ fslot 1))))) (if (fixnump fs0) fs0 0))))
-                  (s2 (u64+ (u64-or (u64-shl ha 30) la) (u64* (u64+ fsteps 0) 11400714819323198485)))
-                  (sb (u64+ s2 11400714819323198485))
+                  (fsteps (if fpos 0 (f64->int (f64-vec-ref sb0 (fx+ fslot 1)))))
+                  (flo (fx+ la (fx* fsteps 1061846037)))
+                  (h2 (fxand (fx+ (fx+ ha (fx* fsteps 10617743077)) (fxshr flo 30)) 17179869183))
+                  (l2 (fxand flo 1073741823))
+                  (sb (u64+ (u64-or (u64-shl h2 30) l2) 11400714819323198485))
                   (sc (u64+ sb 11400714819323198485))
                   (s4 (u64+ sc 11400714819323198485))
                   (u1 (f64* (f64 (sm64-mix53-u sb)) 1.1102230246251565e-16))
                   (u2 (f64* (f64 (sm64-mix53-u sc)) 1.1102230246251565e-16))
                   (u3 (f64* (f64 (sm64-mix53-u s4)) 1.1102230246251565e-16))
-                  (h4 (u64-fix (u64-shr s4 30))) (l4 (u64-fix (u64-and s4 1073741823)))
-                  (top0 (int (f64+ 2.0 (f64* (config-top-span c) u3))))
-                  (top (if (fixnump top0) top0 2))
-                  (rad (f64sqrt (f64* -2.0 (m/log (f64- 1.0 u1)))))
+                  (h4 (u64-fix (u64-shr s4 30)))
+                  (l4 (u64-fix (u64-and s4 1073741823)))
+                  (top (f64->int (f64+ 2.0 (f64* (config-top-span c) u3))))
+                  (rad (f64sqrt (f64* -2.0 (de-log-unit (f64- 1.0 u1)))))
                   (cr (de-clip (f64+ cj (f64* 0.1 (f64* rad (cos-bm-fast u2)))) 0.0 1.0))
-                  (b1 (fx- size 1)) (b2 (fx- (fx+ size oldsize) 2))
+                  (b1 (fx- size 1))
+                  (b2 (fx- (fx+ size oldsize) 2))
+                  (rc (config-recip c))
                   (s4b (u64-or (u64-shl h4 30) l4))
-                  (s5 (u64+ s4b 11400714819323198485)) (pbi0 (sm64-try0-u s5 top))
-                  (s6 (u64+ s5 11400714819323198485)) (r1k0 (sm64-try0-u s6 b1))
-                  (s7 (u64+ s6 11400714819323198485)) (r2k0 (sm64-try0-u s7 b2))
-                  (s8 (u64+ s7 11400714819323198485)) (forced0 (sm64-try0-u s8 n))
-                  (h80 (u64-fix (u64-shr s8 30))) (l80 (u64-fix (u64-and s8 1073741823))))
+                  (s5 (u64+ s4b 11400714819323198485))
+                  (pbi0 (sm64-try0-fast s5 top (i64-vec-ref rc top)))
+                  (s6 (u64+ s5 11400714819323198485))
+                  (r1k0 (sm64-try0-fast s6 b1 (config-r-b1 c)))
+                  (s7 (u64+ s6 11400714819323198485))
+                  (r2k0 (sm64-try0-fast s7 b2 (i64-vec-ref rc b2)))
+                  (s8 (u64+ s7 11400714819323198485))
+                  (forced0 (sm64-try0-fast s8 n (config-r-n c)))
+                  (h80 (u64-fix (u64-shr s8 30)))
+                  (l80 (u64-fix (u64-and s8 1073741823))))
              (bind ((pbi i64) (r1k i64) (r2k i64) (forced i64) (h8 i64) (l8 i64))
-                   (if (fx>= (fxor (fxor pbi0 r1k0) (fxor r2k0 forced0)) 0)
-                     (values pbi0 r1k0 r2k0 forced0 h80 l80)
-                     (draw-shade-4-slow h4 l4 top b1 b2 n))
+               (if (fx>= (fxor (fxor pbi0 r1k0) (fxor r2k0 forced0)) 0)
+                 (values pbi0 r1k0 r2k0 forced0 h80 l80)
+                 (draw-shade-4-slow h4 l4 top b1 b2 n))
                (let* ((pb (i32-vec-ref order pbi))
                       (r1 (fx+ r1k (fxand (fxshr (fx- (fx- i 1) r1k) 60) 1)))
                       (r2 (unskip2 r2k i r1))
-                      (pb-off (fx* pb n)) (r1-off (fx* r1 n))
-                      (d2-in-ps (fx< r2 size)) (d2-off (fx* (if d2-in-ps r2 (fx- r2 size)) n))
+                      (pb-off (fx* pb n))
+                      (r1-off (fx* r1 n))
+                      (d2-in-ps (fx< r2 size))
+                      (d2-off (fx* (if d2-in-ps r2 (fx- r2 size)) n))
                       (thr (cr-threshold-m cr))
                       (small-n (fx<= n 58))
                       (all-m (if small-n (fx- (fxshl 1 n) 1) 0))
-                      (mask1 (if small-n
-                               (cond
-                                 ((fx<= thr 0) (fxshl 1 forced))
-                                 ((fx>= thr 9007199254740992) all-m)
-                                 ((fx<= n 56) (fxand (cross-mask-4 h8 l8 0 n thr (fxshl 1 forced)) all-m))
-                                 (t (cross-mask-loop h8 l8 1 (fxshl 1 n) thr (fxshl 1 forced))))
-                               0))
+                      (mask1 (if small-n (shade-mask-m h8 l8 n thr forced all-m) 0))
                       (fast-bl (and small-n refl (config-uexact c)))
-                      (s9 (u64+ (u64-or (u64-shl h8 30) l8) (u64* (u64+ n 0) 11400714819323198485)))
-                      (h9 (u64-fix (u64-shr s9 30))) (l9 (u64-fix (u64-and s9 1073741823)))
+                      (lo9 (fx+ l8 (config-sn-lo c)))
+                      (h9 (fxand (fx+ (fx+ h8 (config-sn-hi c)) (fxshr lo9 30)) 17179869183))
+                      (l9 (fxand lo9 1073741823))
                       ((np1 !f64-vec)
-                        (cond
-                          (fast-bl nextp)
-                          (small-n
-                           (cond
-                             (refl (if d2-in-ps
-                                     (cross-shade-reflect nextp ps ps off pb-off r1-off d2-off f mask1)
-                                     (cross-shade-reflect nextp ps oldar off pb-off r1-off d2-off f mask1)))
-                             (d2-in-ps (cross-shade-clip nextp ps ps off pb-off r1-off d2-off f mask1))
-                             (t (cross-shade-clip nextp ps oldar off pb-off r1-off d2-off f mask1))))
-                          (d2-in-ps (cross-shade-run nextp ps ps off pb-off r1-off d2-off f thr forced refl 0 n h8 l8))
-                          (t (cross-shade-run nextp ps oldar off pb-off r1-off d2-off f thr forced refl 0 n h8 l8))))
+                        (if fast-bl nextp
+                          (cross-shade-slow nextp ps oldar off pb-off r1-off d2-off f thr forced mask1 small-n refl d2-in-ps n h8 l8)))
                       (tv (if fast-bl
-                            (let ((v0 (eval-obj (config-obj c)
-                                        (cond
-                                          ((fx= mask1 all-m)
-                                           (if d2-in-ps
-                                             (fill-x-shade-all (f64-vec-make n 0.0) ps ps off pb-off r1-off d2-off
-                                               0 n f (config-ulo c) (config-uspan c))
-                                             (fill-x-shade-all (f64-vec-make n 0.0) ps oldar off pb-off r1-off d2-off
-                                               0 n f (config-ulo c) (config-uspan c))))
-                                          (d2-in-ps
-                                           (fill-x-shade-bl (f64-vec-make n 0.0) ps ps off pb-off r1-off d2-off
-                                             mask1 0 n f (config-ulo c) (config-uspan c) 1.0 2.0))
-                                          (t (fill-x-shade-bl (f64-vec-make n 0.0) ps oldar off pb-off r1-off d2-off
-                                               mask1 0 n f (config-ulo c) (config-uspan c) 1.0 2.0))))))
-                              (if (de-finite? v0) v0 (f64/ 1.0 0.0)))
+                            (eval-shade-fast-m c ps oldar off pb-off r1-off d2-off mask1 all-m d2-in-ps n f)
                             (score-flat c np1 off)))
-                      (ok (f64< tv old)) (keep (or ok (f64= tv old)))
+                      (ok (f64< tv old))
+                      (keep (or ok (f64= tv old)))
                       ((np2 !f64-vec)
                         (cond
                           (fast-bl
                            (cond
                              ((not keep) np1)
-                             (d2-in-ps (cross-shade-reflect np1 ps ps off pb-off r1-off d2-off f mask1))
-                             (t (cross-shade-reflect np1 ps oldar off pb-off r1-off d2-off f mask1))))
+                             (d2-in-ps
+                              (cross-shade-reflect np1 ps ps off pb-off r1-off d2-off f mask1))
+                             (t
+                              (cross-shade-reflect np1 ps oldar off pb-off r1-off d2-off f mask1))))
                           (keep np1)
                           (small-n (restore-mask-ptw np1 ps off mask1))
                           (t (copy-f64-slice np1 off ps off 0 n))))
-                      ((v1 !f64-vec) (f64-vec-set vals i (f64- (if keep tv old) 0.0)))
+                      ((v1 !f64-vec) (fw! vals i (f64- (if keep tv old) 0.0)))
                       (new-best (f64< tv best-v))
                       ((bu1 !f64-vec) (if new-best (copy-f64-slice best-u 0 np2 off 0 n) best-u))
                       (bv1 (f64- (if new-best tv best-v) 0.0))
@@ -758,10 +806,14 @@
                      (let (((ar1 !f64-vec) (copy-f64-slice arch (fx* arsize n) ps off 0 n)))
                        (batch-shade c (fx+ i 1) count oldsize (fx+ arsize 1) hslot used left h9 l9 bu1 bv1 sc1 sb1
                         ps np2 scores v1 ar1 oldar order fmem cmem))
-                     (bind ((slot i64) (h10 i64) (l10 i64)) (sm64-below-c h9 l9 arsize)
-                       (let (((ar1 !f64-vec) (copy-f64-slice arch (fx* slot n) ps off 0 n)))
-                         (batch-shade c (fx+ i 1) count oldsize arsize hslot used left h10 l10 bu1 bv1 sc1 sb1
-                          ps np2 scores v1 ar1 oldar order fmem cmem))))
+                     (let* ((sa1 (u64+ (u64-or (u64-shl h9 30) l9) 11400714819323198485))
+                            (sl0 (sm64-try0-fast sa1 arsize (i64-vec-ref rc arsize)))
+                            (ha1 (u64-fix (u64-shr sa1 30))) (la1 (u64-fix (u64-and sa1 1073741823))))
+                       (bind ((slot i64) (h10 i64) (l10 i64))
+                         (if (fx>= sl0 0) (values sl0 ha1 la1) (sm64-below-slow ha1 la1 arsize 1))
+                         (let (((ar1 !f64-vec) (copy-f64-slice arch (fx* slot n) ps off 0 n)))
+                           (batch-shade c (fx+ i 1) count oldsize arsize hslot used left h10 l10 bu1 bv1 sc1 sb1
+                            ps np2 scores v1 ar1 oldar order fmem cmem)))))
                    (batch-shade c (fx+ i 1) count oldsize arsize hslot used left h9 l9 bu1 bv1 sc1 sb1
                     ps np2 scores v1 arch oldar order fmem cmem))))))))))
 
@@ -779,9 +831,9 @@
                 (k (if (fx< left size) left size))
                 ((np0 !f64-vec) (copy-f64-slice nextp 0 ps 0 0 (fx* k n)))
                 ((ord1 !i32-vec)
-                 (if (fx<= size 96)
-                   (ins-sort-ranks scores order 1 size)
-                   (sort-ranks scores 1 size (fill-identity 0 size order) (i32-vec-make size 0) nil))))
+                 (if (eq (config-strategy c) 'best1bin)
+                   (best-rank-0 scores order 1 size 0 (f64-vec-ref scores 0))
+                   order)))
            (batch-classic c 0 k hslot used left rhi rlo best-u best-v
              ps np0 scores vals arch oldar ord1 fmem cmem))))
       ((fx>= i count)
@@ -801,7 +853,7 @@
                   (tv (score-flat c np1 off))
                   (keep (or (f64< tv old) (f64= tv old)))
                   ((np2 !f64-vec) (if keep np1 (copy-f64-slice np1 off ps off 0 n)))
-                  ((v1 !f64-vec) (f64-vec-set vals i (if keep tv old)))
+                  ((v1 !f64-vec) (fw! vals i (if keep tv old)))
                   (new-best (f64< tv best-v))
                   ((bu1 !f64-vec) (if new-best (copy-f64-slice best-u 0 np2 off 0 n) best-u))
                   (bv1 (if new-best tv best-v)))
@@ -868,11 +920,22 @@
                                (not (and (f64= hi0 0.0) (f64< (f64/ 1.0 hi0) 0.0)))))
                   (u0 (f64* 0.2 (f64 pop)))
                   (top-span (f64- (if (f64> u0 2.0) u0 2.0) 2.0))
-                  (c (make-config obj lo hi span unif uexact lo0 hi0 uspan top-span n pop strategy repair f cr history))
+                  (pop-lanes (fx* n pop))
+                  (tk0 (fx/ (fx+ pop 4) 5)) (top-k (if (fx> tk0 2) tk0 2))
+                  (sn-lo0 (fx* n 1061846037))
+                  (sn-hi (fxand (fx+ (fx* n 10617743077) (fxshr sn-lo0 30)) 17179869183))
+                  (sn-lo (fxand sn-lo0 1073741823))
+                  (r-hist (recip-of history))
+                  (b1 (fx- pop 1))
+                  (r-b1 (recip-of b1))
+                  (r-n (recip-of n))
+                  (rlim (fxshl pop 1))
+                  (recip (if (eq strategy 'shade) (fill-recip (i64-vec-make (fx+ rlim 1) 0) 0 rlim) (i64-vec-make 1 0)))
+                  (c (make-config obj lo hi span unif uexact lo0 hi0 uspan top-span n pop pop-lanes top-k
+                       sn-hi sn-lo r-hist r-b1 r-n recip strategy repair f cr history))
                   (s64 (fx+ seed 0))
                   (r0hi (fxand (fxshr s64 30) 17179869183))
                   (r0lo (fxand s64 1073741823))
-                  (pop-lanes (fx* n pop))
                   (filled (fill-pop r0hi r0lo 0 n pop (eq init 'lhs)
                             (i32-vec-make pop 0) (f64-vec-make pop-lanes 0.0)))
                   (ps-init (car filled))
@@ -882,9 +945,9 @@
                   (bi (car (cdr scored)))
                   (bv (cdr (cdr scored)))
                   ((bu !f64-vec) (copy-f64-slice (f64-vec-make n 0.0) 0 ps-init (fx* bi n) 0 n))
-                 (ar-lanes (if (eq strategy 'shade) pop-lanes 1))
-                 (sb-lanes (if (eq strategy 'shade) (fxshl pop 2) 1))
-                 ((ps !f64-vec) (copy-f64-slice (f64-vec-make pop-lanes 0.0) 0 ps-init 0 0 pop-lanes))
+                  (ar-lanes (if (eq strategy 'shade) pop-lanes 1))
+                  (sb-lanes (if (eq strategy 'shade) (fxshl pop 2) 1))
+                  ((ps !f64-vec) (copy-f64-slice (f64-vec-make pop-lanes 0.0) 0 ps-init 0 0 pop-lanes))
                   ((scores !f64-vec) (copy-f64-slice (f64-vec-make pop 0.0) 0 sc-init 0 0 pop))
                   (w (evolve-gen c 0 0 pop (fx- (fx- max-evals polish-evals) pop) (car r1) (cdr r1) bu bv
                       ps (f64-vec-make pop-lanes 0.0) scores (f64-vec-make pop 0.0)
