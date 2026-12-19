@@ -22,3 +22,11 @@ Each output lane is rounded to the nearest 0.001 (ties away from zero) and rolle
 ## Independent accuracy references
 
 [`oracle.py`](oracle.py) prints the checked-in bulk fixtures in [`tests/interp_rbf_test.aln`](../../tests/interp_rbf_test.aln). It uses SciPy's cubic, PCHIP, Akima/Makima, FITPACK bicubic, and named RBF interpolators. SciPy has no Wendland C2 or general polyharmonic-order API; those fixtures use separate NumPy saddle-point solves. The tests also check exact polynomial reproduction, shape preservation, periodic integration, large coordinate shifts, and derivative identities. SciPy and NumPy are not required to run the pure Alien tests.
+
+## Latest Verified Results (`results.json`, CPU 54, 7 Rounds, GCC 15.2.1, Rust 1.99.1, Go 1.27.3, Node v24.19.0, Python 3.12.15 / NumPy 2.5.5, Clang 21.1.0 C ASan+UBSan+LSan PASS)
+
+All 18 arms `med/min <= 1.092`, exact 6-language 31-bit checksum parity (`1018483269`, `1866154245`, `821984318`), `1.53x` equal-suite geomean vs best native (`3/3 #1` clean sweep):
+
+- **1D Cubic & PCHIP Splines (`spline`, `#1` overall):** Alien **2.12 ms** (**1.06x** vs C `2.24 ms`, **1.14x** Rust `2.41 ms`, **2.03x** Go `4.29 ms`, **2.31x** Node `4.90 ms`, **70.66x** Python/NumPy `149.83 ms`).
+- **2D Not-a-Knot Bicubic (`bicubic`, `#1` overall):** Alien **7.03 ms** (**2.04x** vs C `14.36 ms`, **2.21x** Rust `15.55 ms`, **3.25x** Go `22.89 ms`, **3.77x** Node `26.49 ms`, **11.55x** Python/NumPy `81.20 ms`).
+- **3D Scattered RBF (`rbf`, `#1` overall):** Alien **49.75 ms** (**1.65x** vs C `82.20 ms`, **1.93x** Rust `95.82 ms`, **4.33x** Go `215.19 ms`, **4.95x** Node `246.51 ms`, **6.03x** Python/NumPy `300.03 ms`).
