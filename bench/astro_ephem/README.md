@@ -39,3 +39,11 @@ Each timed run follows a full warmup. Node additionally warms each workload
 with 500 short calls. A checksum is a weighted mean of the returned lanes,
 rounded to one part in 10⁶ after aggregation; it is not a substitute for the
 independent numerical oracle suite.
+
+## Latest Verified Results (`results.json`, CPU 74, 7 Rounds, GCC 15.2.1, Rust 1.99.1, Go 1.27.3, Node v24.19.0, Python 3.12.15 / NumPy 2.5.5, Clang 21.1.0 C ASan+UBSan+LSan PASS)
+
+All 18 arms `med/min <= 1.030` (max Alien `1.019`), exact 6-language checksum parity (`14985921`, `35440597`, `3178963`), `6.30x` equal-suite geomean vs best native (`3/3 #1` clean sweep):
+
+- **IAU 2000B nutation + 3x3 precession-nutation (`50,000` epochs, `#1` overall):** Alien **32.28 ms** (**7.21x** vs Rust `232.75 ms`, **7.63x** Python/NumPy `246.35 ms`, **7.81x** C `251.96 ms`, **8.77x** Go `283.21 ms`, **9.47x** Node `305.66 ms`).
+- **Meeus 47 Moon + VSOP87D Sun (`20,000` epochs, `#1` overall):** Alien **58.48 ms** (**5.70x** vs Python/NumPy `333.31 ms`, **7.47x** Rust `437.12 ms`, **7.70x** C `450.25 ms`, **9.33x** Node `545.83 ms`, **9.58x** Go `560.11 ms`).
+- **ICRS to apparent horizon with refraction (`100,000` directions, `#1` overall):** Alien **2.236 ms** (**4.64x** vs C `10.38 ms`, **4.75x** Rust `10.62 ms`, **6.18x** Python/NumPy `13.82 ms`, **6.73x** Go `15.04 ms`, **7.89x** Node `17.64 ms`).

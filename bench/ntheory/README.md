@@ -42,3 +42,11 @@ C11 `-O3 -march=native`; Rust uses `-C opt-level=3 -C target-cpu=native`; Go use
 Optional executable overrides: `NTHEORY_CC`, `NTHEORY_SAN_CC`, `NTHEORY_RUSTC`,
 `NTHEORY_GO`, `NTHEORY_NODE`, and `NTHEORY_PYTHON`. The Python version in the
 report omits local build suffixes.
+
+## Latest Verified Results (`results.json`, CPU 74, 7 Rounds, GCC 15.2.1, Rust 1.99.1, Go 1.27.3, Node v24.19.0, Python 3.12.15, Clang 21.1.0 C ASan+UBSan+LSan Clean)
+
+All 18 arms `med/min <= 1.125` (max Alien `1.055`), exact 6-language checksum parity (`664579:3203324994356`, `50847534`, `30757403698598`), `1.84x` equal-suite geomean vs best native (`3/3 #1` clean sweep):
+
+- **`wheel(10,000,000)` (`#1` overall):** Alien **7.008 ms** (**1.86x** vs C `13.012 ms`, **1.95x** Rust `13.654 ms`, **2.36x** Go `16.570 ms`, **3.27x** Node `22.930 ms`, **101.91x** Python `714.20 ms`).
+- **`pi(1,000,000,000)` (`#1` overall):** Alien **1.470 ms** (**2.54x** vs C `3.739 ms`, **2.71x** Go `3.982 ms`, **2.85x** Rust `4.183 ms`, **3.67x** Node `5.397 ms`, **72.03x** Python `105.88 ms`).
+- **`Brent(200)` (`#1` overall):** Alien **3.567 ms** (**1.31x** vs Go `4.670 ms`, **1.33x** Rust `4.748 ms`, **1.34x** C `4.767 ms`, **14.66x** Node `52.30 ms`, **25.78x** Python `91.94 ms`).
