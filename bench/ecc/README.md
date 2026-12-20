@@ -10,10 +10,10 @@ The five reference languages use the same scalar algorithm from [`kernels.py`](k
 
 The driver refuses to write [results.json](results.json) unless all six checksums match and the C arm completes all three corpora under ASan, UBSan and leak detection. JSON includes toolchain versions, fixture SHA-256 values, individual samples and their medians, and uptime before and after measurement.
 
-## Latest Results & Open Compiler Optimization Opportunities
+## Latest Results (`results.json`, CPU 134, 7 Repeats, GCC 15.2.1, Rust 1.99.1, Go 1.27.3, Node v24.19.0, Python 3.12.15 / NumPy 2.5.5, Clang 21.1.0 C ASan+UBSan+LSan Clean)
 
-- **Pinned CPU 64 medians ([`results.json`](results.json), 5 repeats, GCC 15.2.1, Rust 1.99.1, Go 1.27.3, Node v24.19.0, Python 3.12 / NumPy 2.5.5, Clang 21.1.0 C ASan+UBSan+LSan clean):**
-  - **`rs` (#1 overall):** Alien **35.52 ms** (**2.48x** faster than Go `88.16 ms`, **2.51x** Rust `89.13 ms`, **2.71x** C `96.12 ms`, **4.45x** Node `157.90 ms`, **110x** Python `3,904.41 ms`).
-  - **`viterbi` (#1 overall):** Alien **15.82 ms** (**1.22x** faster than Rust `19.27 ms`, **1.30x** C `20.52 ms`, **5.60x** Go `88.63 ms`, **8.66x** Node `137.05 ms`, **233x** Python `3,689.57 ms`).
-  - **`ldpc` (Active WIP vs Rust):** Alien **7.11 ms** (**2.31x** faster than C `16.44 ms`, **3.99x** Go `28.37 ms`, **4.84x** Node `34.43 ms`, **153x** Python `1,088.33 ms`; `1.04x` / `4.2%` behind Rust `6.83 ms`).
-- **Remaining `ldpc` opportunity (Active WIP):** SIMD QC-LDPC cut `ldpc` by more than 2x vs C; closing the remaining `4.2%` (`0.29 ms`) vs Rust's stack-allocated fixture targets per-frame CSR validation and indirect scatter bounds-check hoisting.
+All 18 arms `med/min <= 1.062` (max Alien `1.051`), exact 6-language checksum parity (`8551140`, `16469567`, `10507207`), `1.50x` equal-suite geomean vs best native (`3/3 #1` clean sweep):
+
+- **`rs` (`#1` overall):** Alien **36.202 ms** (**2.42x** faster than Go `87.691 ms`, **2.46x** Rust `88.987 ms`, **2.65x** C `96.108 ms`, **4.44x** Node `160.762 ms`, **107.34x** Python `3,885.941 ms`).
+- **`viterbi` (`#1` overall):** Alien **16.039 ms** (**1.20x** faster than Rust `19.238 ms`, **1.26x** C `20.221 ms`, **5.55x** Go `88.961 ms`, **8.26x** Node `132.483 ms`, **228.41x** Python `3,663.366 ms`).
+- **`ldpc` (`#1` overall):** Alien **5.919 ms** (**1.16x** faster than Rust `6.840 ms`, **2.84x** C `16.803 ms`, **4.78x** Go `28.285 ms`, **5.79x** Node `34.261 ms`, **184.24x** Python `1,090.545 ms`).
