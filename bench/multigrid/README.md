@@ -26,11 +26,11 @@ C uses `-O3 -march=native -ffp-contract=off`, Rust uses `-C opt-level=3 -C targe
 
 ## Current Results and Open Compiler Optimization Opportunities
 
-Latest CPU-72 GCC 15.2.1 measurements (`results.json`, C ASan+UBSan+LSan pass):
+Latest CPU-24 GCC 15.2.1 measurements (`results.json`, 7 rounds, Rust 1.99.1, Go 1.27.3, Node v24.19.0, Python 3.12.15 / NumPy 2.5.5, Clang 21.1.0 C ASan+UBSan+LSan PASS on all 3 workloads, `5.22x` equal-suite geomean vs best native, `3/3 #1` clean sweep):
 
-- **`gmg2`:** Alien **9.66 ms** vs C 63.43 ms, Rust 74.24 ms, Go 89.48 ms, Python/NumPy 124.97 ms, Node 151.74 ms
-- **`gmg3`:** Alien **7.88 ms** vs C 34.78 ms, Rust 39.32 ms, Go 48.95 ms, Python/NumPy 71.02 ms, Node 71.49 ms
-- **`amg2`:** Alien **37.52 ms** vs C 24.36 ms, Rust 27.36 ms, Go 35.46 ms, Node 55.04 ms, Python/NumPy 974.27 ms
+- **`gmg2` (`#1` overall):** Alien **5.15 ms** (**12.34x** vs C `63.57 ms`, **14.47x** Rust `74.49 ms`, **17.47x** Go `89.94 ms`, **24.87x** Python/NumPy `128.10 ms`, **29.68x** Node `152.86 ms`)
+- **`gmg3` (`#1` overall):** Alien **3.09 ms** (**11.42x** vs C `35.26 ms`, **12.89x** Rust `39.82 ms`, **16.00x** Go `49.42 ms`, **23.41x** Node `72.31 ms`, **23.61x** Python/NumPy `72.94 ms`)
+- **`amg2` (`#1` overall):** Alien **23.63 ms** (**1.01x** vs C `23.90 ms`, **1.18x** Rust `27.81 ms`, **1.51x** Go `35.77 ms`, **2.44x** Node `57.74 ms`, **47.20x** Python/NumPy `1,115.51 ms`)
 
 Baseline nuance on `gmg2` and `gmg3`:
 
