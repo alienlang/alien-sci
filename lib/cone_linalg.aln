@@ -34,10 +34,6 @@
       (let ((x (f64-vec-ref v i)))
         (max-abs-mm v (fx+ i 1) n (if (f64< x lo) x lo) (if (f64> x hi) x hi)))))
 
-  ;; Largest magnitude of v[i..n) seeded with best, using 8-wide %zmm min/max reduction.
-  (def- max-abs-k ((v f64-vec) (i i64) (n i64) (best f64)) -> f64
-    (maxf best (max-abs-mm v i n 0.0 0.0)))
-
   ;; Packed allocation ceiling shared by the problem validator and standalone kernels.
   (def cone-max-lanes () -> int 33554432)
 
@@ -69,9 +65,48 @@
   ;; Reads the symmetric Schur complement without storing its upper triangle.
   (defmacro sget (a n i j) `(if (fx>= ,i ,j) (aget ,a ,n ,i ,j) (aget ,a ,n ,j ,i)))
 
-  ;; Returns the infinity norm of a finite, validated packed vector (the bound result keeps max-abs-k raw).
+  ;; NaN-propagating scalar infinity-norm fallback when f64-vec-sum is non-finite.
+  (def- max-abs-safe ((v &f64-vec) (i i64) (n i64) (best f64)) -> f64
+    (if (fx>= i n) best
+      (let ((x (f64-vec-ref v i)))
+        (if (not (f64= x x)) x
+          (let ((ax (if (f64< x 0.0) (f64- 0.0 x) (f64+ x 0.0))))
+            (max-abs-safe v (fx+ i 1) n (if (f64> ax best) ax best)))))))
+
+  ;; True when any lane of v[i..end) is NaN.
+  (def- span-has-nan? ((v &f64-vec) (i i64) (end i64)) -> bool
+    (and (fx< i end) (let ((x (f64-vec-ref v i))) (or (not (f64= x x)) (span-has-nan? v (fx+ i 1) end)))))
+
+  ;; SIMD min reduction over v[i..end) (8-wide %zmm vminpd; caller proves finiteness first so NaN cannot hide).
+  (def- min-span-mm ((v &f64-vec) (i i64) (end i64) (mn f64)) -> f64
+    (if (fx>= i end) mn
+      (let ((x (f64-vec-ref v i)))
+        (min-span-mm v (fx+ i 1) end (if (f64< x mn) x mn)))))
+
+  ;; True when every lane of v[i..end) is strictly positive and finite.
+  (def- pos-finite-span? ((v &f64-vec) (i i64) (end i64)) -> bool
+    (or (fx>= i end)
+      (let ((x (f64-vec-ref v i)))
+        (and (finite-m x) (f64> x 0.0) (pos-finite-span? v (fx+ i 1) end)))))
+
+  ;; True when every lane of v is finite and every lane of v[i..end) is strictly positive (SIMD fast path).
+  (def- vec-finite-and-pos-span? ((v &f64-vec) (i i64) (end i64)) -> bool
+    (if (finite-m (f64-vec-sum v))
+      (or (fx>= i end) (f64> (min-span-mm v i end (f64-vec-ref v i)) 0.0))
+      (and (span-finite? v 0 (f64-vec-len v)) (pos-finite-span? v i end))))
+
+  ;; Fast SIMD finiteness check for a full packed vector using f64-vec-sum with scalar fallback.
+  (def- vec-all-finite-fast? ((v &f64-vec)) -> bool
+    (or (finite-m (f64-vec-sum v)) (span-finite? v 0 (f64-vec-len v))))
+
+  ;; Inline 8-wide %zmm min/max infinity norm for already finite-validated vectors (zero call overhead).
+  (defmacro norm-inf-raw-m (v) `(let ((_nv ,v)) (max-abs-mm _nv 0 (f64-vec-len _nv) 0.0 0.0)))
+
+  ;; Returns the infinity norm of a packed vector, propagating any NaN lane.
   (def cone-norm-inf ((v f64-vec)) -> f64
-    (let ((y (max-abs-k v 0 (f64-vec-len v) 0.0))) y))
+    (if (finite-m (f64-vec-sum v))
+      (norm-inf-raw-m v)
+      (max-abs-safe v 0 (f64-vec-len v) 0.0)))
 
   ;; Computes a stable norm of the Lorentz tail even when its squared norm would overflow.
   (def- tail-squares ((v &f64-vec) (i i64) (end i64) (scale f64) (acc f64)) -> f64
@@ -89,14 +124,15 @@
       ((fx< i end) (let ((a (f64-vec-ref v i))) (f64+ (f64+ s0 (f64* a a)) s1)))
       (t (f64+ s0 s1))))
 
-  ;; Returns Euclidean norm of v[off+1..off+n) without slicing (overflow-safe checked span; 0.0 on empty/invalid tail).
+  ;; Returns Euclidean norm of v[off+1..off+n) without slicing (overflow-safe checked span; propagates NaN and +Inf).
   (def cone-tail-norm-span ((v &f64-vec) (off i64) (n i64)) -> f64
     (let ((vn (f64-vec-len v)))
       (if (or (fx< off 0) (fx<= n 1) (fx> off vn) (fx> n (fx- vn off))) 0.0
         (let* ((start (fx+ off 1)) (end (fx+ off n)) (h (max-abs-mm v start end 0.0 0.0)))
           (cond
-            ((not (f64> h 0.0)) 0.0)
             ((and (f64> h 1.0e-120) (f64< h 1.0e120)) (f64sqrt (tail-sq-direct v start end 0.0 0.0)))
+            ((not (f64> h 0.0)) (if (span-has-nan? v start end) (bits->f64 9221120237041090560) 0.0))
+            ((not (finite-m h)) (if (span-has-nan? v start end) (bits->f64 9221120237041090560) h))
             (t (f64* h (f64sqrt (tail-squares v start end h 0.0)))))))))
 
   ;; Returns the Euclidean norm excluding the first coordinate.
@@ -262,6 +298,26 @@
          (f64+ (f64+ s0 (f64* e0 e0)) s1)))
       (t (f64+ s0 s1))))
 
+  ;; Largest magnitude of 0.25 * (v[i] + a * d[i]) over [i, end) (exact power-of-two scaling, never overflows for 0 <= a <= 1).
+  (def- step-max-abs-s ((v f64-vec) (d f64-vec) (a f64) (i i64) (end i64) (hi f64)) -> f64
+    (if (fx>= i end) hi
+      (let ((av (abs-m (f64+ (f64* 0.25 (f64-vec-ref v i)) (f64* a (f64* 0.25 (f64-vec-ref d i)))))))
+        (step-max-abs-s v d a (fx+ i 1) end (if (f64> av hi) av hi)))))
+
+  ;; Scaled sum of squares of 0.25 * (v[i] + a * d[i]) / hm over [i, end).
+  (def- step-scaled-sq-s ((v f64-vec) (d f64-vec) (a f64) (hm f64) (i i64) (end i64) (acc f64)) -> f64
+    (if (fx>= i end) acc
+      (let ((x (f64/ (f64+ (f64* 0.25 (f64-vec-ref v i)) (f64* a (f64* 0.25 (f64-vec-ref d i)))) hm)))
+        (step-scaled-sq-s v d a hm (fx+ i 1) end (f64+ acc (f64* x x))))))
+
+  ;; Exact 0.25x scaled interiority check when v + a * d overflows +Inf at extreme ~1e308 coordinates.
+  (def- trial-inside-scaled? ((v f64-vec) (d f64-vec) (off i64) (n i64) (a f64)) -> bool
+    (let ((h (f64+ (f64* 0.25 (f64-vec-ref v off)) (f64* a (f64* 0.25 (f64-vec-ref d off))))))
+      (if (not (f64> h 0.0)) nil
+        (let* ((start (fx+ off 1)) (end (fx+ off n)) (hm (step-max-abs-s v d a start end 0.0)))
+          (if (not (f64> hm 0.0)) t
+            (f64> h (f64* hm (f64sqrt (step-scaled-sq-s v d a hm start end 0.0)))))))))
+
   ;; Overflow- and underflow-safe single-sqrt Euclidean norm of v[start..end) + a * d[start..end).
   (def- step-norm-span ((v f64-vec) (d f64-vec) (a f64) (start i64) (end i64)) -> f64
     (let ((h (step-max-abs v d a start end 0.0)))
@@ -274,12 +330,13 @@
   (def- trial-inside-span? ((v f64-vec) (d f64-vec) (off i64) (n i64) (a f64)) -> bool
     (let ((h (f64+ (f64-vec-ref v off) (f64* a (f64-vec-ref d off)))))
       (cond
-        ((not (f64> h 0.0)) nil)
         ((and (f64> h 1.0e-120) (f64< h 1.0e120))
          (let ((s (tail-sq-span v d a (fx+ off 1) (fx+ off n) 0.0 0.0)))
            (if (and (f64> s 1.0e-240) (f64< s 1.0e240))
              (f64> h (f64sqrt s))
              (f64> h (step-norm-span v d a (fx+ off 1) (fx+ off n))))))
+        ((not (f64> h 0.0)) nil)
+        ((not (finite-m h)) (trial-inside-scaled? v d off n a))
         (t (f64> h (step-norm-span v d a (fx+ off 1) (fx+ off n)))))))
 
   ;; Brackets the first boundary root on [lo, hi] via single-sqrt bisection (zero hypot chain).
@@ -512,17 +569,22 @@
              (soc-pack-ok? starts ws (fx+ j 1) ns (fx+ off vn) m)))))
 
   ;; Applies the full block-diagonal inverse NT map W^-1 * v in one allocation (zero per-block slices).
+  ;; Any NaN/Inf in v or inv-eta propagates into non-finite o2 under IEEE-754, so finiteness is checked once on o2.
   (def cone-apply-w-inv ((z0 i64) (lin i64) (inv-eta f64-vec) (starts i32-vec) (ws (vec ConeNT)) (v f64-vec)) -> (r/Result f64-vec str)
-    (let ((m (f64-vec-len v)) (ns (len ws)))
-      (if (not (and (fx>= z0 0) (fx>= lin z0) (fx<= lin m) (fx>= (f64-vec-len inv-eta) (fx- lin z0))
-                    (fx= (i32-vec-len starts) ns) (l/f64-vec-all-finite-p v) (soc-pack-ok? starts ws 0 ns lin m)))
+    (let ((m (f64-vec-len v))
+          (ns (len ws)))
+      (if (not (and (fx>= z0 0) (fx>= lin z0) (fx<= lin m) (fx= (f64-vec-len inv-eta) (fx- lin z0))
+                    (or (fx= z0 lin) (f64> (min-span-mm inv-eta 0 (fx- lin z0) (f64-vec-ref inv-eta 0)) 0.0))
+                    (fx= (i32-vec-len starts) ns) (soc-pack-ok? starts ws 0 ns lin m)))
         (r/Err "cone: invalid NT scaling pack")
         (let* (((o0 !f64-vec) (copy-span! v (f64-vec-make m 0.0) 0 z0))
                ((o1 !f64-vec) (scale-lin-into! inv-eta v o0 z0 z0 lin))
                (o2 (apply-w-inv-soc! starts ws v o1 0 ns)))
-          (if (or (finite-m (f64-vec-sum o2)) (l/f64-vec-all-finite-p o2))
-            (r/Ok o2)
-            (r/Err "cone: nonfinite Jordan result"))))))
+          (cond
+            ((vec-all-finite-fast? o2) (r/Ok o2))
+            ((and (vec-all-finite-fast? v) (vec-all-finite-fast? inv-eta))
+             (r/Err "cone: nonfinite Jordan result"))
+            (t (r/Err "cone: invalid NT scaling pack")))))))
 
   ;; Finds the maximum SOC block width across ws[j..ns).
   (def- max-soc-w ((ws (vec ConeNT)) (j i64) (ns i64) (hi i64)) -> i64
@@ -573,7 +635,11 @@
                          (s f64-vec) (z f64-vec) (ds f64-vec) (dz f64-vec) (target f64) (r2 f64)) -> (r/Result f64-vec str)
     (let ((m (f64-vec-len s)) (ns (len ws)))
       (if (not (and (fx>= z0 0) (fx>= lin z0) (fx<= lin m) (fx= (f64-vec-len z) m) (fx= (f64-vec-len ds) m)
-                    (fx= (f64-vec-len dz) m) (fx= (i32-vec-len starts) ns) (soc-pack-ok? starts ws 0 ns lin m)))
+                    (fx= (f64-vec-len dz) m) (fx= (i32-vec-len starts) ns)
+                    (finite-m target) (finite-m r2)
+                    (vec-finite-and-pos-span? s z0 lin) (vec-finite-and-pos-span? z z0 lin)
+                    (vec-all-finite-fast? ds) (vec-all-finite-fast? dz)
+                    (soc-pack-ok? starts ws 0 ns lin m)))
         (r/Err "cone: invalid corrector pack")
         (let* (((o0 !f64-vec) (correct-lin-into! s z ds dz target r2 z0 lin (f64-vec-make m 0.0)))
                (mw (max-soc-w ws 0 ns 0))
@@ -581,7 +647,7 @@
                       (f64-vec-make mw 0.0) (f64-vec-make mw 0.0) (f64-vec-make mw 0.0) (f64-vec-make mw 0.0))))
           (match res
             ((r/Err e) (r/Err e))
-            ((r/Ok u) (if (or (finite-m (f64-vec-sum u)) (l/f64-vec-all-finite-p u)) (r/Ok u)
+            ((r/Ok u) (if (vec-all-finite-fast? u) (r/Ok u)
                         (r/Err "cone: nonfinite Jordan result"))))))))
 
   ;; Packed symmetric-indefinite Bunch-Kaufman factor. D off-diagonals live in a separate vector.
@@ -1387,13 +1453,13 @@
     (csr-tabs-loop (csrmat-rp csr) (csrmat-ci csr) (csrmat-val csr) d off
       (f64-vec-make (csrmat-cols csr) 0.0) 0 (csrmat-rows csr)))
 
-  ;; Lazily computes max |K[i,j]| across the unreduced KKT blocks (using CSR views when present).
+  ;; Lazily computes max |K[i,j]| across the unreduced KKT blocks (using CSR views when present; validated finite).
   (def- kkt-lazy-max ((k ConeKKT)) -> f64
     (let ((pc (conekkt-pcsr k)) (ac (conekkt-acsr k)))
       (maxf (cond ((conekkt-p-zero? k) 0.0)
-                  ((not (null pc)) (cone-norm-inf (csrmat-val pc)))
-                  (t (cone-norm-inf (conekkt-p k))))
-        (maxf (if (not (null ac)) (cone-norm-inf (csrmat-val ac)) (cone-norm-inf (conekkt-a k)))
+                  ((not (null pc)) (norm-inf-raw-m (csrmat-val pc)))
+                  (t (norm-inf-raw-m (conekkt-p k))))
+        (maxf (norm-inf-raw-m (if (not (null ac)) (csrmat-val ac) (conekkt-a k)))
           (if (fx< (conekkt-eq k) (conekkt-m k)) 1.0 0.0)))))
 
   ;; Checks one KKT residual row against |b_i| + (|K|*|d|)_i using O(nnz) cached |A|^T|d| and col maxima.
@@ -1467,7 +1533,7 @@
 
   ;; Computes RHS infinity norm once per check and scans all KKT residual rows.
   (def- kkt-small? ((k ConeKKT) (r f64-vec) (b f64-vec) (d f64-vec) (split i64) (i i64) (size i64) (allow-reg bool)) -> bool
-    (kkt-small-loop k r b d split i size allow-reg (cone-norm-inf b) -1.0 nil nil))
+    (kkt-small-loop k r b d split i size allow-reg (norm-inf-raw-m b) -1.0 nil nil))
 
   ;; Verifies every packed cone column in cols[i..n) has exact length want.
   (def- kkt-cols-ok? ((cols (vec f64-vec)) (i i64) (n i64) (want i64)) -> bool
