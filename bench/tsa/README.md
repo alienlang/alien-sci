@@ -15,3 +15,11 @@ The driver needs Python 3.10+ with NumPy, GCC (the default timing compiler), a s
 All six arms read the same contiguous binary64 fixtures before timing. The native arm calls the library Alien package APIs. The Python/NumPy reference uses contiguous arrays without delegating arithmetic to BLAS; [`emit.py`](emit.py) ports the same loops in [`baseline.py`](baseline.py) to standalone C, Rust, Go and Node programs. C is built with `-O3 -march=native -ffp-contract=fast`, Rust with `-C opt-level=3 -C target-cpu=native`, Go with `GOAMD64=v3`, and Alien with `-O2`. A separate C build runs each workload under ASan, UBSan and LSan.
 
 Measurements exclude compilation, fixture generation, file loading and warmup (five complete workloads for Node, one for each other arm). Every round and sanitizer run must agree exactly after quantizing to `1e-4` and folding the initial and fitted likelihoods plus parameters, or all VAR output buffers. Each round rotates arm order on the same pinned CPU.
+
+## Latest Verified Results (`results.json`, CPU 96, 7 Rounds, GCC 15.2.1, Rust 1.99.1, Go 1.27.3, Node v24.19.0, Python 3.12.15 / NumPy 2.5.5, Clang 21.1.0 C ASan+UBSan+LSan PASS)
+
+All compiled and Python/NumPy arms `med/min <= 1.027` (max Alien `1.027`; Node `var` `1.476` disclosed), exact 6-language checksum parity (`2144064672`, `1389145882`, `1994623567`), `3.70x` equal-suite geomean vs best native (`3/3 #1` clean sweep):
+
+- **`arma` (`#1` overall):** Alien **1.595 ms** (**6.89x** vs C `10.985 ms`, **7.03x** Rust `11.212 ms`, **8.99x** Node `14.348 ms`, **9.93x** Go `15.842 ms`, **587.41x** Python/NumPy `937.10 ms`).
+- **`gjr` (`#1` overall):** Alien **23.99 ms** (**2.28x** vs C `54.70 ms`, **2.32x** Rust `55.74 ms`, **3.10x** Node `74.30 ms`, **3.27x** Go `78.54 ms`, **132.93x** Python/NumPy `3,188.76 ms`).
+- **`var` (`#1` overall):** Alien **0.827 ms** (**3.22x** vs C `2.661 ms`, **3.25x** Rust `2.689 ms`, **4.59x** Go `3.792 ms`, **9.66x** Node `7.990 ms`, **1,068.43x** Python/NumPy `883.52 ms`).
