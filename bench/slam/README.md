@@ -14,10 +14,10 @@ The executable driver preflights each tool, compiles standalone Alien, C, Rust, 
 
 Checks compare the entire sequence of decimal integers obtained by rounding each sampled lane to a grid of `1e-5` (half ties away from zero). The table prints the SHA-256 of the common transcript. Any transcript disagreement fails the runner before it reports parity. This is distinct from the unrounded IEEE-bit parity in the library package test suite.
 
-## Verified Sweep (`results.json`, 9 Interleaved Rounds, CPU 140, Pinned Core)
+## Verified Sweep (`results.json`, 9 Interleaved Rounds, CPU 60, Pinned Core)
 
-Fresh runner-generated end-to-end process wall medians live in [`results.json`](results.json) (pass `--out-json <path>` or set `ALIEN_OUT_JSON`; CPU 140, compiled & NumPy arms `med/min <= 1.128`, Node `pf` `1.151` disclosed, GCC 15.2.1, `rustc 1.99.1`, Go 1.27.3, Node v24.19.0, Python 3.12.15 / NumPy 2.5.5, Clang 21.1.0 C ASan+UBSan+LSan clean, exact SHA-256 transcript parity across all 6 arms, **`1.22x` (`1.218x`)** suite geomean vs best native, **`3/3 #1`** sweep):
+Fresh runner-generated end-to-end process wall medians live in [`results.json`](results.json) (pass `--out-json <path>` or set `ALIEN_OUT_JSON`; CPU 60, all Alien/C/Node/NumPy arms `med/min <= 1.150`, `ukf` Go `1.183` and Rust `1.187` disclosed, GCC 15.2.1, `rustc 1.99.1`, Go 1.27.3, Node v24.19.0, Python 3.12.15 / NumPy 2.5.5, Clang 23.1.3 C ASan+UBSan+LSan clean, exact SHA-256 transcript parity across all 6 arms, **`1.29x` (`1.290x`)** suite geomean vs best native, **`3/3 #1`** sweep):
 
-- **`graph` (`#1` overall):** Alien `-O2` **`29.40 ms`** beats C `-O3` `47.93 ms` (**1.63x**), Rust `-O` `50.07 ms` (**1.70x**), Go `139.88 ms` (**4.76x**), Node V8 `263.41 ms` (**8.96x**), and Python/NumPy `323.37 ms` (**11.00x**).
-- **`pf` (`#1` overall):** Alien `-O2` **`20.19 ms`** beats Rust `-O` `21.43 ms` (**1.06x**), C `-O3` `21.62 ms` (**1.07x**), Go `27.49 ms` (**1.36x**), Node V8 `106.64 ms` (**5.28x**), and Python/NumPy `226.86 ms` (**11.24x**).
-- **`ukf` (`#1` overall):** Alien `-O2` **`5.64 ms`** beats C `-O3` `5.89 ms` (**1.04x**), Rust `-O` `5.95 ms` (**1.06x**), Go `6.71 ms` (**1.19x**), Node V8 `87.33 ms` (**15.49x**), and Python/NumPy `135.28 ms` (**23.99x**).
+- **`graph` (`#1` overall):** Alien `-O2` **`21.62 ms`** beats C `-O3` `41.58 ms` (**1.92x**), Rust `-O` `43.36 ms` (**2.01x**), Go `98.71 ms` (**4.57x**), Python/NumPy `270.71 ms` (**12.52x**), and Node V8 `529.31 ms` (**24.48x**).
+- **`pf` (`#1` overall):** Alien `-O2` **`18.06 ms`** beats Rust `-O` `19.32 ms` (**1.07x**), C `-O3` `20.00 ms` (**1.11x**), Go `24.97 ms` (**1.38x**), Python/NumPy `201.89 ms` (**11.18x**), and Node V8 `376.32 ms` (**20.83x**).
+- **`ukf` (`#1` overall):** Alien `-O2` **`5.62 ms`** beats Rust `-O` `5.86 ms` (**1.04x**), C `-O3` `5.93 ms` (**1.06x**), Go `6.71 ms` (**1.19x**), Python/NumPy `126.75 ms` (**22.56x**), and Node V8 `386.13 ms` (**68.74x**).
