@@ -1,4 +1,4 @@
-;;; Dinic blocking flows with flat CSR adjacency and optional integral capacity scaling.
+;;; Dinic blocking flows: 2-pass forward-only i32 CSR with Ford-Fulkerson exact cut certification and warm-started full-CSR fallback.
 (module flow
   (import result :as res)
   (import combopt_limits :as lim)
@@ -33,131 +33,293 @@
   ;; Returns the right mate for every left vertex, with -1 for unmatched vertices.
   (def bipartitematch-left ((x BipartiteMatch)) -> i32-vec (hk/bipartitematch-left x))
 
-  ;; Aux i32-vec layout: [0..n) level, [n..2n) queue/dfs-v, [2n..3n) cursor, [3n..4n) path-arc, [4n] tail.
-  ;; Resets levels and CSR current-arc cursors before constructing the next level graph.
-  (def- reset-aux ((head i32-vec) (aux !i32-vec) (v i64) (n i64) (n2 i64)) -> !i32-vec
-    (if (fx= v n) aux
-      (reset-aux head (put (put aux v -1) (fx+ n2 v) (at head v)) (fx+ v 1) n n2)))
+  ;; Out-of-line cold-path i32-vec setter keeping Wasm32 compact code size minimal (inlined on x86-64 -O2).
+  (def- iv-put ((v !i32-vec) (i i64) (x i64)) -> !i32-vec (i32-vec-set v i x))
+  ;; Out-of-line cold-path i32-vec getter keeping Wasm32 compact code size minimal.
+  (def- iv-get ((v &i32-vec) (i i64)) -> i64 (i32-vec-ref v i))
+  ;; Out-of-line cold-path i64-vec getter for Wasm32 compactness in i64 fallback.
+  (def- sv-get ((v &i64-vec) (i i64)) -> int (i64-vec-ref v i))
 
   ;; Copies the terminal reachability bits once after the last scaling phase.
   (def- source-side ((aux i32-vec) (out !i32-vec) (v i64) (n i64)) -> !i32-vec
-    (if (fx= v n) out
-      (source-side aux (put out v (if (fx< (at aux v) 0) 0 1)) (fx+ v 1) n)))
+    (if (fx>= v n) out (source-side aux (iv-put out v (if (fx< (iv-get aux v) 0) 0 1)) (fx+ v 1) n)))
 
-  ;; Records the internal terminal state only after no augmenting path remains.
+  ;; Resets levels aux[0..n) = -1 and CSR current-arc cursors aux[2n..3n) = head[0..n) in place.
+  (def- reset-aux ((head i32-vec) (aux !i32-vec) (v i64) (n i64) (n2 i64)) -> !i32-vec
+    (if (fx>= v n) aux (reset-aux head (iv-put (iv-put aux v -1) (fx+ n2 v) (iv-get head v)) (fx+ v 1) n n2)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Tier-1 Forward-Only i32 Dinic (half memory, zero reverse scatter; certified by exact cut == total)
+  ;; Aux (!i32-vec, len 4*n + 3): [0..n) level, [n..2n) q/dfs-v, [2n..3n) cur, [3n..4n) path-arc, [4n] tail, [4n+1] sink, [4n+2] sn
+  ;; ---------------------------------------------------------------------------
+
+  ;; Computes largest power of two <= mx for integral capacity scaling without an extra pass over cap.
+  (def- pow2-le ((mx i64) (p i64)) -> i64
+    (let ((nxt (fxshl p 1))) (if (fx<= nxt mx) (pow2-le mx nxt) p)))
+
+  ;; 8-param #505-BCE BFS arc scanner over interleaved tc[2e]=(to,cap); stops immediately when sink is discovered!
+  (def- bfs-arcs-f ((tc &i32-vec) (aux !i32-vec) (e i64) (end i64) (lvl i64) (tail i64) (n i64) (sn i64)) -> !i32-vec
+    (if (fx>= e end) (iv-put aux (fxshl n 2) tail)
+      (let* ((e2 (fxshl e 1)) (v (i32-vec-ref tc e2)))
+        (if (and (fx< (i32-vec-ref aux v) 0) (fx>= (i32-vec-ref tc (fx+ e2 1)) sn))
+          (if (fx= v (iv-get aux (fx+ (fxshl n 2) 1)))
+            (iv-put (iv-put aux v lvl) (fxshl n 2) -1)
+            (bfs-arcs-f tc (i32-vec-set (i32-vec-set aux v lvl) (fx+ n tail) v) (fx+ e 1) end lvl (fx+ tail 1) n sn))
+          (bfs-arcs-f tc aux (fx+ e 1) end lvl tail n sn)))))
+
+  ;; Forward-only level-graph BFS; terminates immediately on first discovery of sink (all level <= d-1 nodes already settled!).
+  (def- bfs-f ((head i32-vec) (tc &i32-vec) (aux !i32-vec) (qh i64) (qt i64) (n i64) (sn i64)) -> !i32-vec
+    (if (fx>= qh qt) aux
+      (let* ((u (iv-get aux (fx+ n qh))) (lu (iv-get aux u))
+             ((a1 !i32-vec) (bfs-arcs-f tc aux (iv-get head u) (iv-get head (fx+ u 1)) (fx+ lu 1) qt n sn))
+             (qt1 (iv-get a1 (fxshl n 2))))
+        (if (fx< qt1 0) a1 (bfs-f head tc a1 (fx+ qh 1) qt1 n sn)))))
+
+  ;; 6-param #505-BCE DFS admissible arc scanner over interleaved tc[2e]=(to,cap) (all 6 args in x86-64 registers!).
+  (def- find-dfs-f ((tc &i32-vec) (aux &i32-vec) (e i64) (end i64) (lvl i64) (sn i64)) -> i64
+    (if (fx>= e end) end
+      (let* ((e2 (fxshl e 1)) (v (i32-vec-ref tc e2)))
+        (if (and (fx= (i32-vec-ref aux v) lvl) (fx>= (i32-vec-ref tc (fx+ e2 1)) sn))
+          e
+          (find-dfs-f tc aux (fx+ e 1) end lvl sn)))))
+
+  ;; Computes exact i32 bottleneck along path_arc[0..k] stored at aux[3n + j].
+  (def- bneck-f ((tc &i32-vec) (aux &i32-vec) (k i64) (n3 i64) (best i64)) -> i64
+    (if (fx< k 0) best
+      (let ((c (iv-get tc (fx+ (fxshl (iv-get aux (fx+ n3 k)) 1) 1))))
+        (bneck-f tc aux (fx- k 1) n3 (if (fx< c best) c best)))))
+
+  ;; Subtracts dn along forward path arcs path_arc[0..k] in place (zero reverse pointer chases!).
+  (def- push-f ((tc !i32-vec) (aux &i32-vec) (k i64) (n3 i64) (dn i64)) -> !i32-vec
+    (if (fx< k 0) tc
+      (let* ((ci (fx+ (fxshl (iv-get aux (fx+ n3 k)) 1) 1)) (fc (fx- (iv-get tc ci) dn)))
+        (push-f (iv-put tc ci fc) aux (fx- k 1) n3 dn))))
+
+  ;; Returns smallest depth k in [0..stop] whose pushed arc now has zero residual capacity.
+  (def- sat-f ((tc &i32-vec) (aux &i32-vec) (k i64) (stop i64) (n3 i64)) -> i64
+    (if (or (fx>= k stop) (fx= (iv-get tc (fx+ (fxshl (iv-get aux (fx+ n3 k)) 1) 1)) 0)) k
+      (sat-f tc aux (fx+ k 1) stop n3)))
+
+  ;; Terminal bundle from Tier-1 forward-only Dinic.
+  (struct TermFwd (flow int) (tc i32-vec) (aux i32-vec))
+
+  ;; Compact 10-param forward-only Dinic state machine over interleaved tc with sat-backtracking (O(1) stack on Wasm32).
+  (def- dinic-fwd ((head i32-vec) (tc !i32-vec) (aux !i32-vec) (src i64) (sink i64)
+                   (depth i64) (n i64) (sn i64) (total int) (in-dfs bool)) -> (res/Result TermFwd str)
+    (let ((n2 (fxshl n 1)) (n3 (fx* 3 n)) (n4 (fxshl n 2)))
+      (if (not in-dfs)
+        (let* (((a1 !i32-vec) (iv-put (reset-aux head aux 0 n n2) (fx+ n4 1) sink))
+               ((a2 !i32-vec) (bfs-f head tc (iv-put (iv-put a1 src 0) n src) 0 1 n sn)))
+          (if (fx< (iv-get a2 sink) 0)
+            (if (fx= sn 1)
+              (res/Ok (make-termfwd total tc a2))
+              (dinic-fwd head tc a2 src sink 0 n (fxshr sn 1) total nil))
+            (dinic-fwd head tc (iv-put a2 n src) src sink 0 n sn total t)))
+        (let ((u (iv-get aux (fx+ n depth))))
+          (if (fx= u sink)
+            (let* ((dm1 (fx- depth 1)) (dn (bneck-f tc aux dm1 n3 1073741823)) (next (+ total dn)))
+              (if (> next 9223372036854775807) (res/Err "flow: maximum exceeds signed 64-bit range")
+                (let* (((tc1 !i32-vec) (push-f tc aux dm1 n3 dn))
+                       (sat (sat-f tc1 aux 0 dm1 n3))
+                       (su (iv-get aux (fx+ n sat))) (se (iv-get aux (fx+ n3 sat))))
+                  (dinic-fwd head tc1 (iv-put aux (fx+ n2 su) (fx+ se 1)) src sink sat n sn next t))))
+            (let* ((ci (fx+ n2 u)) (end (iv-get head (fx+ u 1))) (lvl (fx+ (iv-get aux u) 1))
+                   (e (find-dfs-f tc aux (iv-get aux ci) end lvl sn)))
+              (cond
+                ((and (fx= e end) (fx= depth 0))
+                 (dinic-fwd head tc aux src sink 0 n sn total nil))
+                ((fx= e end)
+                 (let* ((pd (fx- depth 1)) (par (iv-get aux (fx+ n pd))) (pe (iv-get aux (fx+ n3 pd)))
+                        ((a1 !i32-vec) (iv-put (iv-put (iv-put aux ci end) u -1) (fx+ n2 par) (fx+ pe 1))))
+                   (dinic-fwd head tc a1 src sink pd n sn total t)))
+                (t (let* ((v (iv-get tc (fxshl e 1))) (k (fx+ depth 1))
+                          ((a1 !i32-vec) (iv-put (iv-put (iv-put aux ci e) (fx+ n3 depth) e) (fx+ n k) v)))
+                     (dinic-fwd head tc a1 src sink k n sn total t))))))))))
+
+  ;; Single-pass fused endpoint validator + capacity validator + forward out-degree counter (zero in-deg writes!).
+  (def- val-fdeg32 ((n i64) (u i32-vec) (v i32-vec) (cap i64-vec) (deg !i32-vec) (i i64) (m i64) (mx i64)) -> !i32-vec
+    (if (fx>= i m)
+      (iv-put deg n mx)
+      (let ((a (i32-vec-ref u i))
+            (b (i32-vec-ref v i)))
+        (if (and (fx>= a 0) (fx< a n) (fx>= b 0) (fx< b n))
+          (let ((raw (i64-vec-ref cap i)))
+            (cond
+              ((fixnump raw)
+               (let ((ci (fx+ raw 0)))
+                 (cond
+                   ((fx< ci 0) (iv-put deg n -1))
+                   ((and (fx>= mx 0) (fx<= ci 1073741823))
+                    (let ((da (fx+ (i32-vec-ref deg a) 1)))
+                      (val-fdeg32 n u v cap (i32-vec-set deg a da) (fx+ i 1) m (if (fx> ci mx) ci mx))))
+                   (t (val-fdeg32 n u v cap deg (fx+ i 1) m -2)))))
+              ((< raw 0) (iv-put deg n -1))
+              (t (val-fdeg32 n u v cap deg (fx+ i 1) m -2))))
+          (iv-put deg n -1)))))
+
+  ;; Converts forward out-degrees into head[0..n+1) and write cursors deg[0..n) in place.
+  (def- fprefix32 ((n i64) (head !i32-vec) (deg !i32-vec) (i i64) (off i64)
+                   (u i32-vec) (v i32-vec) (ocap i64-vec) (src i64) (sink i64) (sn i64)) -> (res/Result FlowResult str)
+    (if (fx>= i n)
+      (let* (((h1 !i32-vec) (iv-put head n off)) (m (len u)))
+        (fill-fwd-run n m sn src sink h1 u v ocap deg (i32-vec-make (fxshl m 1) 0) (i32-vec-make m 0) 0))
+      (let ((d (iv-get deg i)))
+        (fprefix32 n (iv-put head i off) (iv-put deg i off) (fx+ i 1) (fx+ off d) u v ocap src sink sn))))
+
+  ;; Verifies cut == total in one pass while unpacking edge flows; falls back to warm-started full CSR iff cut > total!
+  (def- certify-fwd32 ((n i64) (src i64) (sink i64) (u i32-vec) (v i32-vec) (ocap i64-vec)
+                       (tc i32-vec) (farc i32-vec) (side i32-vec) (out !i64-vec)
+                       (i i64) (m i64) (cut i64) (value i64)) -> (res/Result FlowResult str)
+    (if (fx>= i m)
+      (if (fx= cut value)
+        (res/Ok (make-flowresult value cut side out))
+        (flow-wide-warm n u v ocap out src sink value))
+      (let* ((oc (at ocap i))
+             (fl (fx- oc (i32-vec-ref tc (fx+ (fxshl (i32-vec-ref farc i) 1) 1))))
+             (ncut (if (and (fx= (i32-vec-ref side (i32-vec-ref u i)) 1)
+                            (fx= (i32-vec-ref side (i32-vec-ref v i)) 0))
+                     (fx+ cut oc)
+                     cut)))
+        (certify-fwd32 n src sink u v ocap tc farc side (i64-vec-set out i fl) (fx+ i 1) m ncut value))))
+
+  ;; Scatters ONLY forward arcs into 1-cache-line interleaved tc[2*pa]=(v,cap) and runs Tier-1 forward-only Dinic.
+  (def- fill-fwd-run ((n i64) (m i64) (sn i64) (src i64) (sink i64) (head i32-vec) (u i32-vec) (v i32-vec)
+                      (ocap i64-vec) (cur !i32-vec) (tc !i32-vec) (farc !i32-vec)
+                      (i i64)) -> (res/Result FlowResult str)
+    (if (fx>= i m)
+      (match (dinic-fwd head tc (i32-vec-make (fx+ (fxshl n 2) 3) -1) src sink 0 n sn 0 nil)
+        ((res/Err e) (res/Err e))
+        ((res/Ok term)
+         (let ((side (source-side (termfwd-aux term) (i32-vec-make n 0) 0 n)) (val (termfwd-flow term)))
+           (if (and (fx<= m 536870911) (fixnump val))
+             (certify-fwd32 n src sink u v ocap (termfwd-tc term) farc side (i64-vec-make m 0) 0 m 0 val)
+             (flow-wide n u v ocap src sink (fx> sn 1))))))
+      (let* ((a (i32-vec-ref u i)) (b (i32-vec-ref v i)) (ci (at ocap i))
+             (pa (i32-vec-ref cur a)) (pa2 (fxshl pa 1)))
+        (fill-fwd-run n m sn src sink head u v ocap (i32-vec-set cur a (fx+ pa 1))
+          (i32-vec-set (i32-vec-set tc pa2 b) (fx+ pa2 1) ci) (i32-vec-set farc i pa) (fx+ i 1)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Full Forward+Reverse Exact i64 Dinic Fallback (wide capacities > 2^30-1 or backward-edge rerouting)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Records the internal terminal state for full-CSR fallback only after no augmenting path remains.
   (struct Terminal (flow int) (cap i64-vec) (aux i32-vec))
 
-  ;; Scans CSR arcs [e..end) for the level graph (checks cheap i32 aux[v] before i64 cap[e]).
-  (def- bfs-arcs ((to i32-vec) (cap &i64-vec) (aux !i32-vec) (e i64) (end i64) (lvl i64) (tail i64)
-                  (n i64) (sn i64) (sw int) (narrow bool)) -> !i32-vec
-    (if (fx>= e end) (put aux (fxshl n 2) tail)
-      (let ((v (at to e)))
-        (if (and (fx< (at aux v) 0) (if narrow (fx>= (at cap e) sn) (>= (i64-vec-ref cap e) sw)))
-          (bfs-arcs to cap (put (put aux v lvl) (fx+ n tail) v) (fx+ e 1) end lvl (fx+ tail 1) n sn sw narrow)
-          (bfs-arcs to cap aux (fx+ e 1) end lvl tail n sn sw narrow)))))
+  ;; Scans CSR arcs [e..end) for the full-CSR level graph.
+  (def- bfs-arcs-w ((to i32-vec) (cap &i64-vec) (aux !i32-vec) (e i64) (end i64) (lvl i64) (tail i64)
+                    (n i64) (sw int)) -> !i32-vec
+    (if (fx>= e end) (iv-put aux (fxshl n 2) tail)
+      (let ((v (iv-get to e)))
+        (if (and (fx< (iv-get aux v) 0) (>= (sv-get cap e) sw))
+          (bfs-arcs-w to cap (iv-put (iv-put aux v lvl) (fx+ n tail) v) (fx+ e 1) end lvl (fx+ tail 1) n sw)
+          (bfs-arcs-w to cap aux (fx+ e 1) end lvl tail n sw)))))
 
-  ;; Completes BFS rather than stopping at the sink so the last level graph gives the cut.
-  (def- bfs ((head i32-vec) (to i32-vec) (cap &i64-vec) (aux !i32-vec) (qh i64) (qt i64)
-             (n i64) (sn i64) (sw int) (narrow bool)) -> !i32-vec
+  ;; Completes BFS for the full-CSR fallback so the last level graph gives the cut.
+  (def- bfs-w ((head i32-vec) (to i32-vec) (cap &i64-vec) (aux !i32-vec) (qh i64) (qt i64) (n i64) (sw int)) -> !i32-vec
     (if (fx= qh qt) aux
-      (let* ((u (at aux (fx+ n qh))) (lvl (fx+ (at aux u) 1))
-             ((aux1 !i32-vec) (bfs-arcs to cap aux (at head u) (at head (fx+ u 1)) lvl qt n sn sw narrow))
-             (qt1 (at aux1 (fxshl n 2))))
-        (bfs head to cap aux1 (fx+ qh 1) qt1 n sn sw narrow))))
+      (let* ((u (iv-get aux (fx+ n qh))) (lvl (fx+ (iv-get aux u) 1))
+             ((aux1 !i32-vec) (bfs-arcs-w to cap aux (iv-get head u) (iv-get head (fx+ u 1)) lvl qt n sw))
+             (qt1 (iv-get aux1 (fxshl n 2))))
+        (bfs-w head to cap aux1 (fx+ qh 1) qt1 n sw))))
 
-  ;; Pushes flow delta backward along the explicit path stack (narrow fixnum fast path or wide exact).
-  (def- push-path ((rev i32-vec) (cap !i64-vec) (aux &i32-vec) (k i64) (n3 i64) (dn i64) (dw int) (narrow bool)) -> !i64-vec
+  ;; Pushes exact flow delta backward along the explicit path stack.
+  (def- push-path-w ((rev i32-vec) (cap !i64-vec) (aux &i32-vec) (k i64) (n3 i64) (dw int)) -> !i64-vec
     (if (fx< k 0) cap
-      (let ((e (at aux (fx+ n3 k))))
-        (push-path rev (if narrow (g/push-csr-narrow cap rev e dn) (g/push-csr-edge cap rev e dw))
-          aux (fx- k 1) n3 dn dw narrow))))
+      (push-path-w rev (g/push-csr-edge cap rev (iv-get aux (fx+ n3 k)) dw) aux (fx- k 1) n3 dw)))
 
-  ;; Scans CSR arcs [e..end) for the first admissible level-graph edge (checks cheap i32 aux[v] before i64 cap[e]).
-  (def- find-dfs-arc ((to i32-vec) (cap &i64-vec) (aux &i32-vec) (e i64) (end i64) (lvl i64)
-                      (sn i64) (sw int) (narrow bool)) -> i64
+  ;; Scans CSR arcs [e..end) for the first admissible full-CSR level-graph edge.
+  (def- find-dfs-w ((to i32-vec) (cap &i64-vec) (aux &i32-vec) (e i64) (end i64) (lvl i64) (sw int)) -> i64
     (if (fx>= e end) end
-      (let ((v (at to e)))
-        (if (and (fx= (at aux v) lvl) (if narrow (fx>= (at cap e) sn) (>= (i64-vec-ref cap e) sw)))
+      (let ((v (iv-get to e)))
+        (if (and (fx= (iv-get aux v) lvl) (>= (sv-get cap e) sw))
           e
-          (find-dfs-arc to cap aux (fx+ e 1) end lvl sn sw narrow)))))
+          (find-dfs-w to cap aux (fx+ e 1) end lvl sw)))))
 
-  ;; Single self-tail-recursive Dinic state machine (O(1) stack on Wasm32 --wasm-no-tail-call):
-  ;; in-dfs = nil starts a BFS level phase; in-dfs = t advances explicit-stack DFS over CSR arcs.
-  (def- dinic-loop ((head i32-vec) (to i32-vec) (rev i32-vec) (cap !i64-vec) (aux !i32-vec) (bneck !i64-vec)
-                    (src i64) (sink i64) (depth i64) (n i64) (sn i64) (sw int) (total int) (narrow bool)
-                    (in-dfs bool)) -> (res/Result Terminal str)
+  ;; Self-tail-recursive full-CSR exact i64 Dinic fallback.
+  (def- dinic-w ((head i32-vec) (to i32-vec) (rev i32-vec) (cap !i64-vec) (aux !i32-vec) (bneck !i64-vec)
+                 (src i64) (sink i64) (depth i64) (n i64) (sw int) (total int) (in-dfs bool)) -> (res/Result Terminal str)
     (if (not in-dfs)
       (let* (((a1 !i32-vec) (reset-aux head aux 0 n (fx* 2 n)))
-             ((a2 !i32-vec) (bfs head to cap (put (put a1 src 0) n src) 0 1 n sn sw narrow)))
-        (if (fx< (at a2 sink) 0)
-          (if (if narrow (fx= sn 1) (= sw 1))
-            (res/Ok (make-terminal total cap a2))
-            (dinic-loop head to rev cap a2 bneck src sink 0 n (if narrow (fxshr sn 1) 1) (if narrow 1 (/ sw 2)) total narrow nil))
-          (dinic-loop head to rev cap (put a2 n src)
-            (if narrow (put bneck 0 576460752303423487) (g/put-wide bneck 0 9223372036854775807))
-            src sink 0 n sn sw total narrow t)))
-      (let ((u (at aux (fx+ n depth))))
+             ((a2 !i32-vec) (bfs-w head to cap (iv-put (iv-put a1 src 0) n src) 0 1 n sw)))
+        (if (fx< (iv-get a2 sink) 0)
+          (if (= sw 1) (res/Ok (make-terminal total cap a2))
+            (dinic-w head to rev cap a2 bneck src sink 0 n (/ sw 2) total nil))
+          (dinic-w head to rev cap (iv-put a2 n src) (g/put-wide bneck 0 9223372036854775807) src sink 0 n sw total t)))
+      (let ((u (iv-get aux (fx+ n depth))))
         (if (fx= u sink)
-          (let* ((dw (if narrow (at bneck depth) (i64-vec-ref bneck depth)))
-                 (dn (if narrow (at bneck depth) 0))
-                 (next (+ total dw)))
+          (let* ((dw (sv-get bneck depth)) (next (+ total dw)))
             (if (> next 9223372036854775807) (res/Err "flow: maximum exceeds signed 64-bit range")
-              (dinic-loop head to rev (push-path rev cap aux (fx- depth 1) (fx* 3 n) dn dw narrow)
-                aux bneck src sink 0 n sn sw next narrow t)))
-          (let* ((ci (fx+ (fx* 2 n) u)) (end (at head (fx+ u 1))) (lvl (fx+ (at aux u) 1))
-                 (e (find-dfs-arc to cap aux (at aux ci) end lvl sn sw narrow)))
+              (dinic-w head to rev (push-path-w rev cap aux (fx- depth 1) (fx* 3 n) dw) aux bneck src sink 0 n sw next t)))
+          (let* ((ci (fx+ (fx* 2 n) u)) (end (iv-get head (fx+ u 1))) (lvl (fx+ (iv-get aux u) 1))
+                 (e (find-dfs-w to cap aux (iv-get aux ci) end lvl sw)))
             (cond
               ((and (fx= e end) (fx= depth 0))
-               (dinic-loop head to rev cap aux bneck src sink 0 n sn sw total narrow nil))
+               (dinic-w head to rev cap aux bneck src sink 0 n sw total nil))
               ((fx= e end)
-               (dinic-loop head to rev cap (put (put aux ci end) u -1) bneck src sink (fx- depth 1) n sn sw total narrow t))
-              (t (let* ((v (at to e)) (k (fx+ depth 1))
-                        ((aux1 !i32-vec) (put (put (put aux ci e) (fx+ (fx* 3 n) depth) e) (fx+ n k) v))
-                        ((bn1 !i64-vec) (if narrow
-                                          (let ((c (at cap e)) (prev (at bneck depth)))
-                                            (put bneck k (if (fx< c prev) c prev)))
-                                          (let ((c (i64-vec-ref cap e)) (prev (i64-vec-ref bneck depth)))
-                                            (g/put-wide bneck k (if (< c prev) c prev))))))
-                   (dinic-loop head to rev cap aux1 bn1 src sink k n sn sw total narrow t)))))))))
+               (dinic-w head to rev cap (iv-put (iv-put aux ci end) u -1) bneck src sink (fx- depth 1) n sw total t))
+              (t (let* ((v (iv-get to e)) (k (fx+ depth 1))
+                        ((aux1 !i32-vec) (iv-put (iv-put (iv-put aux ci e) (fx+ (fx* 3 n) depth) e) (fx+ n k) v))
+                        (c (sv-get cap e)) (prev (sv-get bneck depth))
+                        ((bn1 !i64-vec) (g/put-wide bneck k (if (< c prev) c prev))))
+                   (dinic-w head to rev cap aux1 bn1 src sink k n sw total t)))))))))
 
-  ;; Starts Dinic blocking-flow phases at the initial capacity threshold.
-  (def- phase ((head i32-vec) (to i32-vec) (rev i32-vec) (cap !i64-vec) (aux !i32-vec) (bneck !i64-vec)
-               (src i64) (sink i64) (n i64) (sn i64) (sw int) (total int) (narrow bool)) -> (res/Result Terminal str)
-    (dinic-loop head to rev cap aux bneck src sink 0 n sn sw total narrow nil))
-
-  ;; Finds the largest initial scaling power of two without a signed shift or overflow.
+  ;; Finds the largest initial scaling power of two for wide i64 capacities.
   (def- threshold ((cap i64-vec) (i i64) (best int)) -> int
     (cond
       ((fx= i (len cap)) best)
-      ((<= (* 2 best) (i64-vec-ref cap i)) (threshold cap i (* 2 best)))
+      ((<= (* 2 best) (sv-get cap i)) (threshold cap i (* 2 best)))
       (t (threshold cap (fx+ i 1) best))))
+
+  ;; Seeds full CSR residual capacities from a warm-start feasible primal flow f (rcap[fa] = cap-f, rcap[ra] = f).
+  (def- seed-warm ((rev i32-vec) (rarc i32-vec) (cap i64-vec) (fl i64-vec) (out !i64-vec) (i i64) (m i64)) -> !i64-vec
+    (if (fx>= i m) out
+      (let* ((ra (iv-get rarc i)) (fa (iv-get rev ra))
+             (fi (sv-get fl i)) (rem (- (sv-get cap i) fi)))
+        (seed-warm rev rarc cap fl (g/put-wide (g/put-wide out fa rem) ra fi) (fx+ i 1) m))))
+
+  ;; Finishes full-CSR Dinic from a warm-started residual network when reverse-edge rerouting is needed.
+  (def- finish-wide ((n i64) (u i32-vec) (v i32-vec) (cap i64-vec) (head i32-vec) (to i32-vec) (rev i32-vec)
+                     (rarc i32-vec) (rcap !i64-vec) (src i64) (sink i64) (sc int) (init-val int)) -> (res/Result FlowResult str)
+    (match (dinic-w head to rev rcap (i32-vec-make (fx+ (fx* 4 n) 1) -1) (i64-vec-make n 0) src sink 0 n sc init-val nil)
+      ((res/Err e) (res/Err e))
+      ((res/Ok term)
+       (let* ((side (source-side (terminal-aux term) (i32-vec-make n 0) 0 n))
+              (value (terminal-flow term)) (cut (g/cut-capacity u v cap side 0 0)))
+         (if (= cut value)
+           (res/Ok (make-flowresult value cut side (g/csr-edge-flows (terminal-cap term) rarc (i64-vec-make (len cap) 0) 0)))
+           (res/Err "flow: inconsistent cut certificate"))))))
+
+  ;; Warm-starts full-CSR Dinic from Tier-1 forward-only feasible flow when backward-edge rerouting is needed.
+  (def- flow-wide-warm ((n i64) (u i32-vec) (v i32-vec) (cap i64-vec) (fl i64-vec)
+                        (src i64) (sink i64) (init-val int)) -> (res/Result FlowResult str)
+    (let* ((m (len cap)) (csr (g/build-csr n u v)) (rev (g/csr-rev csr)) (rarc (g/csr-rev-arc csr))
+           ((rcap !i64-vec) (seed-warm rev rarc cap fl (i64-vec-make (fxshl m 1) 0) 0 m)))
+      (finish-wide n u v cap (g/csr-head csr) (g/csr-to csr) rev rarc rcap src sink 1 init-val)))
+
+  ;; Full-CSR max-flow fallback for wide capacities > 2^30 - 1.
+  (def- flow-wide ((n i64) (u i32-vec) (v i32-vec) (cap i64-vec) (src i64) (sink i64) (scaled bool)) -> (res/Result FlowResult str)
+    (let* ((csr (g/build-csr n u v)) (rev (g/csr-rev csr)) (rarc (g/csr-rev-arc csr))
+           (sc (if scaled (threshold cap 0 1) 1))
+           ((rcap !i64-vec) (g/csr-seed-cap rev rarc cap (i64-vec-make (fx* 2 (len cap)) 0) 0)))
+      (finish-wide n u v cap (g/csr-head csr) (g/csr-to csr) rev rarc rcap src sink sc 0)))
 
   ;; Computes an exact maximum flow and independently cross-checks the minimum cut capacity.
   (def flow-max-flow ((n int) (u i32-vec) (v i32-vec) (cap i64-vec) (src int) (sink int)
                      (scaled bool) (limits lim/OptLimits)) -> (res/Result FlowResult str)
-    (let ((needed (+ (* 2 (len cap)) (* 5 n) 1)))
-      (if (not (and (fixnump n) (fixnump src) (fixnump sink) (fixnump needed)
-                 (<= needed (lim/optlimits-max-cells limits))))
+    (let ((m (len u)) (bound (lim/optlimits-max-cells limits)) (needed (+ (* 2 (len cap)) (* 5 n) 1)))
+      (if (not (and (lim/opt-limits-valid? limits) (fixnump n) (fixnump src) (fixnump sink) (fixnump needed)
+                 (<= 2 n) (<= n bound) (<= 0 src) (< src n) (<= 0 sink) (< sink n) (not (= src sink))
+                 (fx= m (len v)) (fx= m (len cap)) (<= needed bound) (<= (+ n (* 4 m)) bound)))
         (res/Err "flow: invalid shape, endpoints, capacity or workspace limit")
-        (let ((cls (g/flow-input-class n u v cap src sink limits)))
-          (if (fx< cls 0)
-            (res/Err "flow: invalid shape, endpoints, capacity or workspace limit")
-            (let* ((narrow (fx= cls 1)) (csr (g/build-csr n u v))
-                   (head (g/csr-head csr)) (to (g/csr-to csr)) (rev (g/csr-rev csr)) (rarc (g/csr-rev-arc csr))
-                   (sc (if scaled (threshold cap 0 1) 1)) (sn (if (and narrow (fixnump sc)) sc 1))
-                   ((rcap !i64-vec) (if narrow
-                                      (g/csr-seed-cap-n rev rarc cap (i64-vec-make (fx* 2 (len cap)) 0) 0)
-                                      (g/csr-seed-cap rev rarc cap (i64-vec-make (fx* 2 (len cap)) 0) 0)))
-                   ((aux !i32-vec) (i32-vec-make (fx+ (fx* 4 n) 1) -1))
-                   ((bneck !i64-vec) (i64-vec-make n 0)))
-              (match (phase head to rev rcap aux bneck src sink n sn sc 0 narrow)
-                ((res/Err e) (res/Err e))
-                ((res/Ok term)
-                 (let* ((side (source-side (terminal-aux term) (i32-vec-make n 0) 0 n))
-                        (value (terminal-flow term)) (cut (g/cut-capacity u v cap side 0 0)))
-                   (if (= cut value)
-                     (res/Ok (make-flowresult value cut side (g/csr-edge-flows (terminal-cap term) rarc (i64-vec-make (len cap) 0) 0)))
-                     (res/Err "flow: inconsistent cut certificate")))))))))))
+        (let* (((deg !i32-vec) (val-fdeg32 n u v cap (i32-vec-make (fx+ n 1) 0) 0 m 0))
+               (mx (iv-get deg n)))
+          (cond
+            ((fx= mx -1) (res/Err "flow: invalid shape, endpoints, capacity or workspace limit"))
+            ((fx>= mx 0)
+             (let ((sn (if (and scaled (fx> mx 1)) (pow2-le mx 1) 1)))
+               (fprefix32 n (i32-vec-make (fx+ n 1) 0) deg 0 0 u v cap src sink sn)))
+            (t (flow-wide n u v cap src sink scaled)))))))
 
   ;; Returns the same paired primal and dual certificates as the maximum-flow entry point.
   (def flow-min-cut ((n int) (u i32-vec) (v i32-vec) (cap i64-vec) (src int) (sink int)
