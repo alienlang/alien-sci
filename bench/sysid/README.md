@@ -18,8 +18,8 @@ The digest folds every reconstructed/output lane or coefficient after five-decim
 
 ## Latest Results (#1 Overall Across All Three Workloads)
 
-- **Pinned CPU 0 medians ([`results.json`](results.json), 7 rounds, GCC 15.2.1, Rust 1.100.1, Go 1.27.3, Node v24.19.0, Python 3.14.10 / NumPy 2.5.5, Clang 21.1.0 C ASan+UBSan+LSan pass):**
-  - **Exact DMD (#1 overall):** Alien `10.52 ms` (beats C `11.41 ms`, Rust `12.66 ms`, Go `20.79 ms`, Node `38.94 ms`, Python/NumPy `688.74 ms`).
-  - **SINDy (#1 overall):** Alien `6.19 ms` (beats Rust `40.26 ms` by 6.51x, C `40.55 ms` by 6.55x, Go `56.41 ms`, Node `116.53 ms`, Python/NumPy `793.96 ms`).
-  - **Subspace (#1 overall):** Alien `3.31 ms` (beats C `4.48 ms` by 1.35x, Rust `5.31 ms` by 1.60x, Go `7.97 ms`, Node `30.31 ms`, Python/NumPy `241.95 ms`).
+- **Pinned CPU 52 medians ([`results.json`](results.json), 7 rounds, GCC 15.2.1, Rust 1.99.1, Go 1.27.3, Node v24.19.0, Python 3.12.15 / NumPy 2.5.5, Clang 21.1.0 C ASan+UBSan+LSan PASS, all 18 arms `med/min <= 1.106`, max Alien `1.030`, `7.18x` equal-suite geomean vs best native):**
+  - **Exact DMD (#1 overall):** Alien **2.52 ms** (**4.32x** vs C `10.91 ms`, **4.82x** Rust `12.18 ms`, **7.64x** Go `19.30 ms`, **14.30x** Node `36.10 ms`, **255.21x** Python/NumPy `644.33 ms`).
+  - **SINDy (#1 overall):** Alien **1.38 ms** (**28.28x** vs Rust `39.00 ms`, **29.02x** C `40.02 ms`, **37.32x** Go `51.46 ms`, **75.47x** Node `104.08 ms`, **538.82x** Python/NumPy `743.06 ms`).
+  - **Subspace (#1 overall):** Alien **1.43 ms** (**3.03x** vs C `4.31 ms`, **3.52x** Rust `5.02 ms`, **5.09x** Go `7.25 ms`, **21.48x** Node `30.63 ms`, **157.03x** Python/NumPy `223.89 ms`).
 - **Optimizations landed (`lib/sysid_dmd.aln`):** Interleaved square W+V single-buffer Jacobi (`lean-sq-flat` + `jacobi-sq` + `rot-pair-wv!`, halving rotation loops, calls, and BCE preheaders), 8-way 4-accumulator `self-dot8` + 4-accumulator `ext-dot4`, sqrt-free squared-norm threshold testing, and 1-division small-angle shear (`|aqq - app| > 3e8 |apq|`, within `<= 1 ULP` of the standard rotation) flipped Exact DMD ahead of GCC 15.2.1 `-O3 -march=native` while keeping full 64-column Householder QR + one-sided Jacobi parity. Auto-vectorizing paired column Givens rotations with 256-bit AVX2+FMA3 would widen the lead further.

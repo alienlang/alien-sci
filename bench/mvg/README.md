@@ -47,8 +47,10 @@ with checksums computed from the planted geometry. Hashes cover all optimized
 poses and landmarks, every normalized homography lane and mask entry, and all
 500 camera transforms, quantized to `1e-6` with FNV-1a over 32-bit lane values.
 
-## Verified Results & Parity Disclosure (`results.json`, CPU 151, 3 Rounds, GCC 15.2.1, Clang 21.1.0 ASan+UBSan+LSan Clean)
+## Verified Results & Parity Disclosure (`results.json`, CPU 52, 7 Rounds, GCC 15.2.1, Rust 1.99.1, Go 1.27.3, Node v24.19.0, Python 3.12.15 / NumPy 2.5.5, Clang 21.1.0 C ASan+UBSan+LSan PASS, `3.40x` Suite Geomean)
 
-- **Schur BA (matched `#1`):** Alien **8.79 ms (`#1`)** vs Rust `9.88 ms` (`1.12x`), C `11.84 ms` (`1.35x`), Go `28.87 ms`, Node `41.55 ms`, Python `2530.43 ms`.
-- **LO-RANSAC H (matched `#1`):** Alien **6.35 ms (`#1`)** vs C `34.54 ms` (`5.44x`), Rust `34.85 ms` (`5.48x`), Go `35.23 ms`, Node `51.55 ms`, Python `2251.79 ms`.
-- **EPnP + LM (algorithmic difference disclosed; matched SVD parity is Active WIP):** Alien `17.22 ms` (`12x12` Gram + Cholesky inverse iteration in `lib/mvg_pnp.aln`) vs `80x12` SVD baselines C `24.19 ms` (`1.41x`), Rust `28.04 ms` (`1.63x`), Go `33.82 ms`, Node `74.06 ms`, Python `2615.39 ms`.
+All 18 arms `med/min <= 1.021` (max Alien `1.021`), exact 6-language FNV-1a checksum parity (`3508282337`, `3567800287`, `2048377605`):
+
+- **Schur BA (matched `#1`):** Alien **7.01 ms (`#1`)** vs Rust `9.49 ms` (**1.35x**), C `11.64 ms` (**1.66x**), Go `28.54 ms` (**4.07x**), Node `40.28 ms` (**5.75x**), Python/NumPy `2,421.51 ms` (**345.52x**).
+- **LO-RANSAC H (matched `#1`):** Alien **2.02 ms (`#1`)** vs C `34.37 ms` (**16.98x**), Rust `34.49 ms` (**17.04x**), Go `34.89 ms` (**17.24x**), Node `51.07 ms` (**25.24x**), Python/NumPy `2,201.13 ms` (**1,087.67x**).
+- **EPnP + LM (algorithmic difference disclosed; matched SVD parity is Active WIP):** Alien **14.09 ms** (`12x12` Gram + Cholesky inverse iteration in `lib/mvg_pnp.aln`) vs `80x12` SVD baselines C `24.04 ms` (**1.71x**), Rust `27.59 ms` (**1.96x**), Go `33.07 ms` (**2.35x**), Node `71.60 ms` (**5.08x**), Python/NumPy `2,553.79 ms` (**181.28x**).
