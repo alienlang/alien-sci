@@ -37,7 +37,6 @@
   (struct DdgMeshCache (top Topology) (edge-slots i32-vec) (diag-slots i32-vec) (runs i32-vec) (tris i32-vec) (n i64))
 
   ;; Opaque validated stiffness + precomputed degree-run plan shared across heat diffusion and Poisson solves.
-  ;; Holds only stiffness (not full DdgOperators) so mass and boundary die before the Poisson solve under GC64K.
   (struct DdgHeatPlan (stiffness sp/CsrMatrix) (runs i32-vec))
 
   ;; A symmetrically constrained linear system, its adjusted load, and precomputed Jacobi inverse diagonal.
@@ -45,7 +44,7 @@
 
   ;; Loop-invariant context shared across zero-alloc degree-run PCG iterations to keep register arguments minimal.
   (struct PcgCtx (runs i32-vec) (nruns i64) (ptr i32-vec) (ind i32-vec) (dat f64-vec)
-    (b f64-vec) (dinv f64-vec) (n i64) (bn f64) (thresh f64) (maxit i64))
+    (b f64-vec) (dinv f64-vec) (n i64) (bn f64) (thresh f64) (srz-cut f64) (maxit i64))
 
   ;; Loop-invariant centroid frame for one MCF step (keeps McfCtx compact).
   (struct McfFrame (ax f64) (ay f64) (az f64) (ox f64) (oy f64) (oz f64) (cx f64) (cy f64) (cz f64))
@@ -1453,18 +1452,17 @@
             (_p6 (f64* (f64-vec-ref ,dat (fx+ _k 6)) (f64-vec-ref ,x (i32-vec-ref ,ind (fx+ _k 6))))))
        (f64+ (f64+ (f64+ _p0 _p1) (f64+ _p2 _p3)) (f64+ (f64+ _p4 _p5) _p6))))
 
-  ;; 2-row unrolled 7-param degree-7 SpMV run (y first, kbase + 7*i, balanced 3-level sum tree -> 0 ULP diff).
-  (def- spmv-run-deg7-2 ((y !f64-vec) (ind i32-vec) (dat &f64-vec) (x &f64-vec) (i i64) (end i64) (kbase i64)) -> !f64-vec
+  ;; 2-row unrolled 7-param degree-7 SpMV run stepping k by +14 directly (zero imul 7, zero kbase stack reload).
+  (def- spmv-run-deg7-2 ((y !f64-vec) (ind i32-vec) (dat &f64-vec) (x &f64-vec) (i i64) (end i64) (k i64)) -> !f64-vec
     (if (fx>= i end) y
-      (let* ((k (fx+ kbase (fx* i 7)))
-             (s0 (spmv-row7-m ind dat x k))
+      (let* ((s0 (spmv-row7-m ind dat x k))
              (s1 (spmv-row7-m ind dat x (fx+ k 7))))
-        (spmv-run-deg7-2 (f64-vec-set (f64-vec-set y i s0) (fx+ i 1) s1) ind dat x (fx+ i 2) end kbase))))
+        (spmv-run-deg7-2 (f64-vec-set (f64-vec-set y i s0) (fx+ i 1) s1) ind dat x (fx+ i 2) end (fx+ k 14)))))
 
   ;; Dispatches 2-row unrolled degree-7 SpMV run plus optional single odd tail row in exact balanced-tree order.
   (def- spmv-run-deg7 ((y !f64-vec) (ind i32-vec) (dat &f64-vec) (x &f64-vec) (i0 i64) (cnt i64) (k0 i64)) -> !f64-vec
     (let* ((even (fxand cnt -2)) (end2 (fx+ i0 even))
-           ((y1 !f64-vec) (spmv-run-deg7-2 y ind dat x i0 end2 (fx- k0 (fx* i0 7)))))
+           ((y1 !f64-vec) (spmv-run-deg7-2 y ind dat x i0 end2 k0)))
       (if (fx= even cnt) y1 (f64-vec-set y1 end2 (spmv-row7-m ind dat x (fx+ k0 (fx* even 7)))))))
 
   ;; Standalone 7-param degree-6 SpMV run (y first, kbase + 6*i) for inner PCG iterations.
@@ -1504,8 +1502,12 @@
                 (t (spmv-fast ptr ind dat x i0 (fx+ i0 cnt) k0 y)))))
         (spmv-runs-pcg runs (fx+ ri 4) nruns ptr ind dat x y1))))
 
-  ;; Shared Jacobi-PCG inner update computing z = dinv*r ONCE in 8-wide %zmm (eliminates scalar pcg-rz-4 & duplicate dinv*r!).
-  (defmacro pcg-step-m (n dinv thresh x r p q rz done-body next-body)
+  ;; 8-wide %zmm maximum of positive dinv[0..n) for sound srz > max_dinv * thresh^2 early norm-skip certification.
+  (def- max-dinv-vec ((v &f64-vec) (i i64) (n i64) (mx f64)) -> f64
+    (if (fx>= i n) mx (let ((x (f64-vec-ref v i))) (max-dinv-vec v (fx+ i 1) n (if (f64> x mx) x mx)))))
+
+  ;; Shared Jacobi-PCG inner update computing z = dinv*r ONCE in 8-wide %zmm and skipping ||r||^2 when srz > max_dinv*thresh^2.
+  (defmacro pcg-step-m (n dinv thresh srz-cut x r p q rz done-body next-body)
     `(let ((_pq (f64-vec-dot ,p ,q)))
        (cond
          ((not (finite-m _pq)) (let (((sx !f64-vec) ,x) ((sr !f64-vec) ,r) ((sp !f64-vec) ,p) ((sq !f64-vec) ,q) (sst 3)) ,done-body))
@@ -1513,24 +1515,25 @@
          (t
           (let* ((_al (f64/ ,rz _pq))
                  ((sx !f64-vec) (f64-vec-axpy _al ,p ,x)) ((sr !f64-vec) (f64-vec-axpy (f64- 0.0 _al) ,q ,r))
-                 (_rn (norm-of-m sr)))
+                 ((_z !f64-vec) (mcf-mul! ,q ,dinv sr 0 ,n))
+                 (srz (f64-vec-dot sr _z))
+                 (_skip (and (f64> ,srz-cut 0.0) (finite-m srz) (f64> srz ,srz-cut)))
+                 (_rn (if _skip 1.0 (norm-of-m sr))))
             (cond
-              ((not (finite-m _rn)) (let (((sp !f64-vec) ,p) ((sq !f64-vec) ,q) (sst 3)) ,done-body))
-              ((not (f64> _rn ,thresh)) (let (((sp !f64-vec) ,p) ((sq !f64-vec) ,q) (sst 0)) ,done-body))
+              ((not (finite-m _rn)) (let (((sp !f64-vec) ,p) ((sq !f64-vec) _z) (sst 3)) ,done-body))
+              ((and (not _skip) (not (f64> _rn ,thresh))) (let (((sp !f64-vec) ,p) ((sq !f64-vec) _z) (sst 0)) ,done-body))
               (t
-               (let* (((_z !f64-vec) (mcf-mul! ,q ,dinv sr 0 ,n))
-                      (srz (f64-vec-dot sr _z)) (_be (f64/ srz ,rz)))
+               (let ((_be (f64/ srz ,rz)))
                  (if (not (and (finite-m _be) (finite-m srz)))
                    (let (((sp !f64-vec) ,p) ((sq !f64-vec) _z) (sst 3)) ,done-body)
-                   (let* (((sp !f64-vec) (f64-vec-axpy _be ,p _z)) ((sq !f64-vec) ,p))
-                     ,next-body))))))))))
+                   (let* (((sp !f64-vec) (f64-vec-axpy _be ,p _z)) ((sq !f64-vec) ,p)) ,next-body))))))))))
 
   ;; Zero-alloc Jacobi-PCG outer step dispatching degree-run SpMV over unique (x, r, p, q).
   (def- pcg-loop ((ctx PcgCtx) (x !f64-vec) (r !f64-vec) (p !f64-vec) (q !f64-vec) (rz f64) (it i64))
       -> (res/Result f64-vec str)
     (if (fx>= it (pcgctx-maxit ctx)) (pcg-finish ctx x q 1)
       (let (((q1 !f64-vec) (spmv-runs-pcg (pcgctx-runs ctx) 0 (pcgctx-nruns ctx) (pcgctx-ptr ctx) (pcgctx-ind ctx) (pcgctx-dat ctx) p q)))
-        (pcg-step-m (pcgctx-n ctx) (pcgctx-dinv ctx) (pcgctx-thresh ctx) x r p q1 rz
+        (pcg-step-m (pcgctx-n ctx) (pcgctx-dinv ctx) (pcgctx-thresh ctx) (pcgctx-srz-cut ctx) x r p q1 rz
                     (pcg-finish ctx sx sq sst) (pcg-loop ctx sx sr sp sq srz (fx+ it 1))))))
 
   ;; Executes the validated zero-alloc Jacobi-PCG inner loop assuming ||b|| is already in the normal squaring range.
@@ -1539,7 +1542,10 @@
     (let* ((n (sp/csrmatrix-nrows a)) (ng (f64-vec-len guess))
            (ptr (sp/csrmatrix-indptr a)) (ind (sp/csrmatrix-indices a)) (dat (sp/csrmatrix-data a))
            (nruns (i32-vec-len runs)) (thresh (f64* 1.0e-13 bn))
-           (ctx (make-pcgctx runs nruns ptr ind dat b dinv n bn thresh it))
+           (mdinv (if (fx> n 0) (max-dinv-vec dinv 0 n 0.0) 0.0))
+           (scut0 (f64* 1.000001 (f64* mdinv (f64* thresh thresh))))
+           (scut (if (and (finite-m scut0) (f64> scut0 1.0e-300)) scut0 0.0))
+           (ctx (make-pcgctx runs nruns ptr ind dat b dinv n bn thresh scut it))
            ((r !f64-vec)
             (if (fx= ng 0) (f64-vec-scale b 1.0)
               (let (((ax0 !f64-vec) (spmv-runs runs 0 nruns ptr ind dat guess (f64-vec-make n 0.0))))
@@ -1787,7 +1793,7 @@
                   ((res/Err err) (res/Err err))
                   ((res/Ok u) (res/Ok (cons u (make-ddgheatplan l runs)))))))))))))
 
-  ;; Solves the pinned heat Poisson problem on an opaque DdgHeatPlan, reusing precomputed degree runs and skipping re-scans.
+  ;; Solves the pinned heat Poisson problem on an opaque DdgHeatPlan, reusing precomputed degree runs and fast zero-pin elimination.
   (def ddg-heat-poisson ((plan DdgHeatPlan) (rhs f64-vec) (pins i32-vec) (zero f64-vec) (lim DdgLimits))
       -> (res/Result f64-vec str)
     (let* ((l (ddgheatplan-stiffness plan)) (runs (ddgheatplan-runs plan)) (nr (i32-vec-len runs))
@@ -1798,7 +1804,16 @@
         ((not (and (<= n (ddglimits-max-vertices lim)) (fx= n (f64-vec-len rhs)) (fx= n (i32-vec-len pins))
                    (fx= n (f64-vec-len zero)) (finite-vec? rhs) (finite-vec? zero)))
          (res/Err "ddg: invalid Dirichlet data"))
-        (t (solve-dirichlet-checked l rhs pins zero lim it runs)))))
+        (t
+         (let* ((ptr (sp/csrmatrix-indptr l)) (ind (sp/csrmatrix-indices l))
+                (fast-c (if (mcf-all-zero? zero 0 n) (cl/constrain-sym-zero! ptr ind (sp/csrmatrix-data l) rhs pins n) nil)))
+           (if (null fast-c) (solve-dirichlet-checked l rhs pins zero lim it runs)
+             (match (extract-dinv ptr ind (car fast-c) 0 n (f64-vec-make n 0.0))
+               ((res/Err _) (solve-dirichlet-checked l rhs pins zero lim it runs))
+               ((res/Ok dinv)
+                (match (solve-dinv-checked (sp/make-csrmatrix n n ptr ind (car fast-c)) dinv (cdr fast-c) (f64-vec-make 0 0.0) it runs)
+                  ((res/Err err) (res/Err err))
+                  ((res/Ok x) (res/Ok (restore-pins pins zero 0 n (f64-vec-scale x 1.0)))))))))))))
 
   ;; Zeroes f64-vec[i..n) in place (auto-vectorizes to AVX2 stores).
   (def- mcf-zero! ((v !f64-vec) (i i64) (n i64)) -> !f64-vec (if (fx>= i n) v (mcf-zero! (f64-vec-set v i 0.0) (fx+ i 1) n)))
@@ -1940,7 +1955,7 @@
         ((fx= phase 3)
          (if (fx>= idx (mcfctx-it mc)) (mcf-loop mc 4 1 0.0 pos npos dat mass dinv x rhs r p q)
            (let (((q1 !f64-vec) (spmv-runs-pcg runs 0 (i32-vec-len runs) (topology-indptr top) (topology-indices top) dat p q)))
-             (pcg-step-m n dinv (mcfctx-thresh mc) x r p q1 rz
+             (pcg-step-m n dinv (mcfctx-thresh mc) 0.0 x r p q1 rz
                          (mcf-loop mc 4 sst 0.0 pos npos dat mass dinv sx rhs sr sp sq)
                          (mcf-loop mc 3 (fx+ idx 1) srz pos npos dat mass dinv sx rhs sr sp sq)))))
         (t
