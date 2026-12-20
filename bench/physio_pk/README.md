@@ -17,3 +17,11 @@ The arguments are rounds, pinned logical CPU, measured repetitions, and warm-up 
 All arms use binary64 state and accumulate the integer `floor(10000*x + 0.5)` checksum in native word widths. Node uses `Number`, where every checksum intermediate here is an exact integer. NumPy batches independent cases, not the time recurrence. The Alien timings include public API validation and output materialization; the baselines stream the same checksum when possible. Thus these are end-to-end workload measurements, not comparisons of a single math primitive.
 
 Flags: Alien `-O2 --strict-types`, GCC `-O3 -march=native -ffp-contract=fast`, Rust `-C opt-level=3 -C target-cpu=native`, Go `GOAMD64=v3` with `CGO_ENABLED=0`, warmed Node and single-worker NumPy.
+
+## Latest Verified Results (`results.json`, CPU 74, 7 Rounds, GCC 15.2.1, Rust 1.99.1, Go 1.27.3, Node v24.19.0, Python 3.12.15 / NumPy 2.5.5, Clang 21.1.0 C ASan+UBSan+LSan PASS)
+
+All compiled and NumPy arms `med/min <= 1.030` (max Alien `1.017`; Node `wind` `1.309` disclosed), exact 6-language checksum parity (`2397708697`, `1667314090`, `71378991617`), `2.61x` equal-suite geomean vs best native (`3/3 #1` clean sweep):
+
+- **Population PK + PD (`pk`, `#1` overall):** Alien **0.881 ms** (**5.30x** vs C `4.672 ms`, **5.33x** Rust `4.695 ms`, **5.95x** NumPy `5.240 ms`, **8.29x** Node `7.306 ms`, **9.77x** Go `8.610 ms`).
+- **Windkessel (`wind`, `#1` overall):** Alien **1.161 ms** (**1.46x** vs Go `1.699 ms`, **1.56x** C `1.808 ms`, **1.62x** Rust `1.877 ms`, **2.15x** Node `2.498 ms`, **4.73x** NumPy `5.490 ms`).
+- **HH f-I (`hh`, `#1` overall):** Alien **12.70 ms** (**2.30x** vs Rust `29.21 ms`, **3.29x** C `41.75 ms`, **3.36x** Node `42.72 ms`, **3.73x** Go `47.35 ms`, **29.30x** NumPy `372.24 ms`).
