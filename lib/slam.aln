@@ -12,7 +12,9 @@
     ParticleBatchMove ParticleBatchLogLike Innovation innovation-residual innovation-cov
     innovation-mahalanobis2 innovation-log-likelihood EkfUpdate ekfupdate-state ekfupdate-innovation UkfUpdate ukfupdate-state
     ukfupdate-innovation RtsLink make-rtslink rts-smooth ekf-predict ekf-update ukf-predict ukf-update
-    ukf-predict-batch ukf-update-batch ukf-step-batch PfState make-pfstate
+    ukf-predict-batch ukf-update-batch ukf-step-batch
+    ukf-ws-init ukf-ws-ok? ukf-ws-sigma-offset ukf-ws-obs-offset ukf-ws-z-offset ukf-ws-rows
+    ukf-ws-predict-finish ukf-ws-update-finish ukf-ws-predict-finish-6x2 ukf-ws-update-finish-6x2 ukf-ws-state PfState make-pfstate
     pfstate-particles pfstate-dim pfstate-weights pfstate-seed PfStats pfstats-mean pfstats-cov pfstats-ess pf-step pf-step-batch pf-bootstrap-step-batch pf-ess
     pf-stats pf-resample-systematic Se2Pose make-se2pose se2pose-x se2pose-y se2pose-theta Se2Edge make-se2edge
     se2edge-from se2edge-to se2edge-measurement se2edge-information Se2Linearization se2linearization-error
@@ -462,4 +464,1042 @@
                 ((f64= mx 0.0) (r/Ok 0.0))
                 (t (let ((v (f64* mx (f64sqrt (f64/ (scaled-error-from xs ys mx 0 0.0) (f64 n))))))
                      (if (f/finite? v) (r/Ok v) (r/Err "slam: non-finite RMSE")))))))))))
-)
+
+  ;; Inline IEEE finiteness check for flat UKF workspace kernels.
+  (defmacro ws-fin-m (x) `(let ((_wfv ,x)) (f64= (f64- _wfv _wfv) 0.0)))
+
+  ;; Start at the largest whole binary multiple of 2pi no greater than the magnitude (unboxed module-local).
+  (def- ws-period-up ((v f64) (p f64)) -> f64
+    (if (f64> p (f64* 0.5 v)) p (ws-period-up v (f64+ p p))))
+
+  ;; Reduce even huge finite arguments in at most one subtraction per exponent bit (unboxed module-local).
+  (def- ws-period-down ((v f64) (p f64)) -> f64
+    (if (f64< p 6.283185307179586) v
+      (ws-period-down (if (f64< v p) v (f64- v p)) (f64* p 0.5))))
+
+  ;; Module-local unboxed angle reducer matching slam_filter/wrap-angle bit-for-bit without cross-module f64 boxing.
+  (def- ws-wrap-angle ((a f64)) -> f64
+    (cond
+      ((not (ws-fin-m a)) (f64/ 0.0 0.0))
+      ((and (f64> a -3.141592653589793) (not (f64> a 3.141592653589793))) a)
+      ((f64< (if (f64< a 0.0) (f64- 0.0 a) a) 18.84955592153876)
+       (ws-wrap-angle (if (f64> a 3.141592653589793) (f64- a 6.283185307179586) (f64+ a 6.283185307179586))))
+      (t
+       (let* ((v (if (f64< a 0.0) (f64- 0.0 a) a))
+              (rem (ws-period-down v (ws-period-up v 6.283185307179586)))
+              (x (if (f64< a 0.0) (f64- 0.0 rem) rem)))
+         (cond ((not (f64> x -3.141592653589793)) (f64+ x 6.283185307179586))
+               ((f64> x 3.141592653589793) (f64- x 6.283185307179586))
+               (t x))))))
+
+  ;; Fast inline (-pi, pi] check avoiding wrap-angle call overhead on already-wrapped lanes.
+  (defmacro ws-wrap-m (v)
+    `(let ((_wwa ,v))
+       (if (and (f64> _wwa -3.141592653589793) (not (f64> _wwa 3.141592653589793))) _wwa (ws-wrap-angle _wwa))))
+
+  ;; Computes total length of a flat UKF workspace for state dim n and observation dim d.
+  (def- ws-total-len ((n i64) (d i64)) -> i64
+    (let* ((rows (fx+ (fx* 2 n) 1)) (nn (fx* n n)) (dd (fx* d d)) (nd (fx* n d)))
+      (fx+ 16 (fx+ n (fx+ (fx* 3 nn) (fx+ (fx* 3 dd) (fx+ (fx* 3 d) (fx+ (fx* rows (fx+ n d)) (fx* 2 nd)))))))))
+
+  ;; Out-of-line f64-vec-set for cold workspace header/error paths (prevents PWF code bloat).
+  (def- ws-set-cold ((ws !f64-vec) (i i64) (v f64)) -> !f64-vec (f64-vec-set ws i v))
+
+  ;; Marks a nonempty UKF workspace with a sticky error code and clears obs_ready in place (zero allocation).
+  (def- ws-set-err ((ws !f64-vec) (code f64)) -> !f64-vec
+    (let ((n (f64-vec-len ws)))
+      (cond
+        ((fx> n 11) (ws-set-cold (ws-set-cold ws 11 0.0) 0 code))
+        ((fx> n 0) (ws-set-cold ws 0 code))
+        (t ws))))
+
+  ;; Marks a UKF workspace with a sticky fail-closed error code without allocating when nonempty.
+  (def- ws-fail ((ws !f64-vec) (code f64)) -> !f64-vec
+    (if (fx> (f64-vec-len ws) 0) (ws-set-err ws code) (f64-vec-make 1 code)))
+
+  ;; Maps a workspace fail-closed status code to its canonical error diagnostic string.
+  (def- ws-err-msg ((code f64)) -> str
+    (cond
+      ((f64= code 1.0) "slam: invalid UKF step inputs, noise or limits")
+      ((f64= code 2.0) "slam: invalid UKF state or spread")
+      ((f64= code 3.0) "slam: invalid UKF covariance")
+      ((f64= code 4.0) "slam: non-finite sigma point")
+      ((f64= code 5.0) "slam: invalid transformed sigma point")
+      ((f64= code 6.0) "slam: invalid UKF prediction")
+      ((f64= code 7.0) "slam: invalid UKF innovation covariance")
+      ((f64= code 8.0) "slam: non-finite innovation")
+      ((f64= code 9.0) "slam: invalid UKF posterior")
+      (t "slam: invalid UKF workspace")))
+
+  ;; Checks finiteness over ws[start .. end) without consuming ws.
+  (def- ws-span-fin? ((ws &f64-vec) (i i64) (end i64)) -> bool
+    (cond
+      ((fx>= i end) t)
+      ((ws-fin-m (f64-vec-ref ws i)) (ws-span-fin? ws (fx+ i 1) end))
+      (t nil)))
+
+  ;; Copies src[0..n) into ws[dst..dst+n) in place.
+  (def- ws-copy-in ((src f64-vec) (dst i64) (i i64) (n i64) (ws !f64-vec)) -> !f64-vec
+    (if (fx>= i n) ws
+      (ws-copy-in src dst (fx+ i 1) n (f64-vec-set ws (fx+ dst i) (f64-vec-ref src i)))))
+
+  ;; Copies ws[src..src+n) into fresh output buffer out[0..n).
+  (def- ws-copy-out ((ws &f64-vec) (src i64) (i i64) (n i64) (out !f64-vec)) -> f64-vec
+    (if (fx>= i n) out
+      (ws-copy-out ws src (fx+ i 1) n (f64-vec-set out i (f64-vec-ref ws (fx+ src i))))))
+
+  ;; Copies and mirrors lower-triangle ws[src..src+n*n) into a fresh symmetric n*n covariance buffer.
+  (def- ws-mirror-out ((ws &f64-vec) (src i64) (n i64) (i i64) (j i64) (out !f64-vec)) -> f64-vec
+    (cond
+      ((fx>= i n) out)
+      ((fx> j i) (ws-mirror-out ws src n (fx+ i 1) 0 out))
+      (t (let* ((k (fx+ (fx* i n) j)) (p (fx+ (fx* j n) i)) (v (f64-vec-ref ws (fx+ src k)))
+                ((o1 !f64-vec) (f64-vec-set out k v))
+                ((o2 !f64-vec) (if (fx= k p) o1 (f64-vec-set o1 p v))))
+           (ws-mirror-out ws src n i (fx+ j 1) o2)))))
+
+  ;; Validates workspace magic, dimensions, angles, offsets, Merwe parameters, 33,554,432 cap, and length.
+  (def- ws-valid-hdr? ((ws &f64-vec)) -> bool
+    (let ((wlen (f64-vec-len ws)))
+      (if (or (fx< wlen 16) (fx> wlen 33554432)
+              (not (f64= (f64-vec-ref ws 15) 1431004787.0)) (not (f64= (f64-vec-ref ws 0) 0.0)))
+        nil
+        (let ((nf (f64-vec-ref ws 1)) (df (f64-vec-ref ws 2)) (xaf (f64-vec-ref ws 3)) (zaf (f64-vec-ref ws 4))
+              (c0 (f64-vec-ref ws 5)) (s (f64-vec-ref ws 6)) (off (f64-vec-ref ws 7)) (wc (f64-vec-ref ws 8))
+              (wo (f64-vec-ref ws 9)) (ph (f64-vec-ref ws 11)))
+          (if (not (and (ws-fin-m nf) (ws-fin-m df) (ws-fin-m xaf) (ws-fin-m zaf)
+                        (not (f64< nf 1.0)) (not (f64> nf 5792.0)) (not (f64< df 1.0)) (not (f64> df 5792.0))
+                        (not (f64< xaf -1.0)) (f64< xaf nf) (not (f64< zaf -1.0)) (f64< zaf df)
+                        (ws-fin-m c0) (f64> c0 0.0) (ws-fin-m s) (f64> s 0.0) (f64= s (f64sqrt c0))
+                        (ws-fin-m off) (f64> off 0.0) (f64= off (f64/ 0.5 c0)) (ws-fin-m wc)
+                        (let ((wexp (f64* (f64+ c0 c0) wc)))
+                          (if (f64= wexp wexp) (f64= wo wexp) (not (f64= wo wo))))
+                        (or (f64= ph 1.0) (f64= ph 2.0))))
+            nil
+            (let* ((n (_cu/narrow (f64->int nf))) (d (_cu/narrow (f64->int df)))
+                   (xa (_cu/narrow (f64->int xaf))) (za (_cu/narrow (f64->int zaf)))
+                   (rows (fx+ (fx* 2 n) 1)) (nn (fx* n n)) (dd (fx* d d))
+                   (off-z (fx+ 16 (fx+ n (fx+ (fx* 3 nn) dd))))
+                   (off-s (fx+ off-z d)) (off-y (fx+ off-s (fx* rows n))))
+              (and (f64= (f64 n) nf) (f64= (f64 d) df) (f64= (f64 xa) xaf) (f64= (f64 za) zaf)
+                   (f64= (f64 rows) (f64-vec-ref ws 10)) (f64= (f64 off-s) (f64-vec-ref ws 12))
+                   (f64= (f64 off-y) (f64-vec-ref ws 13)) (f64= (f64 off-z) (f64-vec-ref ws 14))
+                   (fx= wlen (ws-total-len n d)))))))))
+
+  ;; Returns true iff ws is a valid UKF workspace with no sticky fail-closed error.
+  (def ukf-ws-ok? ((ws &f64-vec)) -> bool (ws-valid-hdr? ws))
+
+  ;; Returns the starting lane offset of the packed sigma-point slab inside ws, or 0 if invalid.
+  (def ukf-ws-sigma-offset ((ws &f64-vec)) -> i64
+    (if (ws-valid-hdr? ws) (_cu/narrow (f64->int (f64-vec-ref ws 12))) 0))
+
+  ;; Returns the starting lane offset of the packed observation-sigma slab inside ws, or 0 if invalid.
+  (def ukf-ws-obs-offset ((ws &f64-vec)) -> i64
+    (if (ws-valid-hdr? ws) (_cu/narrow (f64->int (f64-vec-ref ws 13))) 0))
+
+  ;; Returns the starting lane offset of the observation vector z inside ws, or 0 if invalid.
+  (def ukf-ws-z-offset ((ws &f64-vec)) -> i64
+    (if (ws-valid-hdr? ws) (_cu/narrow (f64->int (f64-vec-ref ws 14))) 0))
+
+  ;; Returns the number of packed sigma rows (2*n + 1) inside ws, or 0 if invalid.
+  (def ukf-ws-rows ((ws &f64-vec)) -> i64
+    (if (ws-valid-hdr? ws) (_cu/narrow (f64->int (f64-vec-ref ws 10))) 0))
+
+  ;; Inner Cholesky row dot product inside ws over k in [0..j).
+  (def- ws-chol-dot ((ws &f64-vec) (ri i64) (rj i64) (k i64) (j i64) (acc f64)) -> f64
+    (if (fx>= k j) acc
+      (ws-chol-dot ws ri rj (fx+ k 1) j (f64+ acc (f64* (f64-vec-ref ws (fx+ ri k)) (f64-vec-ref ws (fx+ rj k)))))))
+
+  ;; General-dimension in-place lower-triangular Cholesky from ws[a-off..] into ws[l-off..]; sets err on failure.
+  (def- ws-chol-gen ((ws !f64-vec) (a-off i64) (l-off i64) (n i64) (i i64) (j i64) (ri i64) (rj i64) (err f64)) -> !f64-vec
+    (cond
+      ((fx>= i n) ws)
+      ((fx> j i) (ws-chol-gen ws a-off l-off n (fx+ i 1) 0 (fx+ ri n) 0 err))
+      (t (let* ((off (fx+ ri j))
+                (sm (if (fx> j 0) (ws-chol-dot ws (fx+ l-off ri) (fx+ l-off rj) 0 j 0.0) 0.0))
+                (x (f64- (f64-vec-ref ws (fx+ a-off off)) sm))
+                (z (if (fx= i j) (f64sqrt x) (f64/ x (f64-vec-ref ws (fx+ l-off (fx+ rj j)))))))
+           (if (and (ws-fin-m z) (or (fx> i j) (f64> z 0.0)))
+             (ws-chol-gen (f64-vec-set ws (fx+ l-off off) z) a-off l-off n i (fx+ j 1) ri (fx+ rj n) err)
+             (ws-fail ws err))))))
+
+  ;; Fills general-dimension Euclidean sigma points (zero angle checks, zero allocation).
+  (def- ws-fill-sigmas-gen-euc ((ws !f64-vec) (off-l i64) (off-s i64) (n i64) (s f64) (ns f64)
+                                (col i64) (pbase i64) (i i64) (ri i64)) -> !f64-vec
+    (if (fx>= col n)
+      ws
+      (let* ((base (f64-vec-ref ws (fx+ 16 i)))
+             (vp (if (fx< i col) (f64+ base 0.0) (f64+ base (f64* s (f64-vec-ref ws (fx+ off-l (fx+ ri col)))))))
+             (vn (if (fx< i col) (f64+ base -0.0) (f64+ base (f64* ns (f64-vec-ref ws (fx+ off-l (fx+ ri col)))))))
+             ((w1 !f64-vec) (f64-vec-set (f64-vec-set ws (fx+ pbase i) vp) (fx+ (fx+ pbase n) i) vn))
+             (ni (fx+ i 1))
+             (wrap (fx>= ni n)))
+        (ws-fill-sigmas-gen-euc w1 off-l off-s n s ns (if wrap (fx+ col 1) col)
+                                (if wrap (fx+ pbase (fx+ n n)) pbase) (if wrap 0 ni) (if wrap 0 (fx+ ri n))))))
+
+  ;; Fixes up the single angular lane xa across all 2*n paired sigma rows after Euclidean fill.
+  (def- ws-fix-sigma-angle ((ws !f64-vec) (off-l i64) (n i64) (s f64) (ns f64)
+                            (xa i64) (base f64) (ri i64) (col i64) (pbase i64)) -> !f64-vec
+    (if (fx>= col n)
+      ws
+      (let* ((lval (if (fx< xa col) 0.0 (f64-vec-ref ws (fx+ off-l (fx+ ri col)))))
+             (vp (ws-wrap-angle (f64+ base (ws-wrap-angle (f64* s lval)))))
+             (vn (ws-wrap-angle (f64+ base (ws-wrap-angle (f64* ns lval)))))
+             ((w1 !f64-vec) (f64-vec-set (f64-vec-set ws (fx+ pbase xa) vp) (fx+ (fx+ pbase n) xa) vn)))
+        (ws-fix-sigma-angle w1 off-l n s ns xa base ri (fx+ col 1) (fx+ pbase (fx+ n n))))))
+
+  ;; Copies central row 0 and fills all 2*n paired sigma rows in ws[off-s..], verifying finiteness.
+  (def- ws-fill-sigmas-gen ((ws !f64-vec) (off-l i64) (off-s i64) (n i64) (s f64) (xa i64) (i i64)) -> !f64-vec
+    (if (fx< i n)
+      (let* ((v (f64-vec-ref ws (fx+ 16 i))) (v0 (if (fx= i xa) (ws-wrap-angle v) v)))
+        (ws-fill-sigmas-gen (f64-vec-set (f64-vec-set ws (fx+ 16 i) v0) (fx+ off-s i) v0) off-l off-s n s xa (fx+ i 1)))
+      (let* ((ns (f64- 0.0 s))
+             ((w1 !f64-vec) (ws-fill-sigmas-gen-euc ws off-l off-s n s ns 0 (fx+ off-s n) 0 0))
+             ((w2 !f64-vec) (if (fx< xa 0) w1
+                              (let ((base (f64-vec-ref w1 (fx+ 16 xa))))
+                                (ws-fix-sigma-angle w1 off-l n s ns xa base (fx* xa n) 0 (fx+ off-s n))))))
+        (if (ws-span-fin? w2 off-s (fx+ off-s (fx* (fx+ (fx* 2 n) 1) n))) w2 (ws-fail w2 4.0)))))
+
+  ;; Straight-line 6x6 Cholesky from ws[22..57] into ws[58..93] using per-column reciprocals; sets err on failure.
+  (defmacro ws-chol6-m (ws err-code)
+    (let* ((lsym (lambda (i j) (sym (cat "_wl_" (str i) "_" (str j)))))
+           (isym (lambda (c) (sym (cat "_wi_" (str c)))))
+           (dot-e (lambda (self i j k acc)
+                    (if (fx>= k j) acc
+                      (let ((t0 `(f64* ,(lsym i k) ,(lsym j k))))
+                        (self self i j (fx+ k 1) (if (null acc) t0 `(f64+ ,acc ,t0)))))))
+           (binds (lambda (self c i acc)
+                    (cond
+                      ((fx>= c 6) (reverse acc))
+                      ((fx>= i 6) (self self (fx+ c 1) (fx+ c 1) acc))
+                      (t (let* ((off (fx+ (fx* i 6) c))
+                                (ref `(f64-vec-ref _w ,(fx+ 22 off)))
+                                (sm (dot-e dot-e i c 0 nil))
+                                (v (if (null sm) ref `(f64- ,ref ,sm)))
+                                (rhs (cond
+                                       ((fx= i c) `(f64sqrt ,v))
+                                       ((fx< c 4) `(f64* ,v ,(isym c)))
+                                       (t `(f64/ ,v ,(lsym c c)))))
+                                (nm (lsym i c))
+                                (a1 (cons `(,nm ,rhs) acc))
+                                (a2 (cons `((_w !f64-vec) (f64-vec-set _w ,(fx+ 58 off) ,nm)) a1))
+                                (a3 (if (fx= i c)
+                                      (let ((a2b (append (list `(_cmn ,(if (fx= c 0) nm `(if (f64< ,nm _cmn) ,nm _cmn)))
+                                                               `(_cs ,(if (fx= c 0) nm `(f64+ _cs ,nm)))) a2)))
+                                        (if (fx< c 4) (cons `(,(isym c) (f64/ 1.0 ,nm)) a2b) a2b))
+                                      a2)))
+                           (self self c (fx+ i 1) a3)))))))
+      `(let* (((_w !f64-vec) ,ws) ,@(binds binds 0 0 nil))
+         (if (and (ws-fin-m _cs) (f64> _cmn 0.0)) _w (ws-set-err _w ,err-code)))))
+
+  ;; Frameless zero-spill straight-line 6x6 Cholesky leaf on ws[22..57] -> ws[58..93].
+  (def- ws-chol6 ((ws !f64-vec) (err f64)) -> !f64-vec
+    (if (fx= (f64-vec-len ws) 276) (ws-chol6-m ws err) (ws-set-err ws 10.0)))
+
+  ;; Straight-line 6D sigma point generator from ws[16..21] + lower-tri ws[58..93] -> ws[136..213] (21 muls, 0 loop).
+  (defmacro ws-fill-sigmas6-m (ws)
+    (let* ((xs (list '_x0 '_x1 '_x2 '_x3 '_x4 '_x5))
+           (xps (list '_xp0 '_xp1 '_xp2 '_xp3 '_xp4 '_xp5))
+           (col-e (lambda (c)
+                    (let* ((pbase (fx+ 136 (fx* (fx+ (fx* 2 c) 1) 6)))
+                           (nbase (fx+ pbase 6))
+                           (go (lambda (self i acc)
+                                 (if (fx>= i 6) (reverse acc)
+                                   (if (fx< i c)
+                                     (self self (fx+ i 1)
+                                       (append (list `((_w !f64-vec) (f64-vec-set _w ,(fx+ nbase i) ,(nth i xs)))
+                                                     `((_w !f64-vec) (f64-vec-set _w ,(fx+ pbase i) ,(nth i xps)))) acc))
+                                     (let ((di (sym (cat "_wd_" (str c) "_" (str i)))))
+                                       (self self (fx+ i 1)
+                                         (append (list `((_w !f64-vec) (f64-vec-set _w ,(fx+ nbase i) (f64- ,(nth i xs) ,di)))
+                                                       `((_w !f64-vec) (f64-vec-set _w ,(fx+ pbase i) (f64+ ,(nth i xs) ,di)))
+                                                       `(,di (f64* _s (f64-vec-ref _w ,(fx+ 58 (fx+ (fx* i 6) c)))))) acc))))))))
+                      (go go 0 nil))))
+           (all-cols (let ((go (lambda (self c acc) (if (fx>= c 6) acc (self self (fx+ c 1) (append acc (col-e c))))))) (go go 0 nil))))
+      `(let* (((_w !f64-vec) ,ws)
+              (_s (f64-vec-ref _w 6))
+              (_x0 (f64-vec-ref _w 16)) (_x1 (f64-vec-ref _w 17)) (_x2 (f64-vec-ref _w 18))
+              (_x3 (f64-vec-ref _w 19)) (_x4 (f64-vec-ref _w 20)) (_x5 (f64-vec-ref _w 21))
+              (_xp0 (f64+ _x0 0.0)) (_xp1 (f64+ _x1 0.0)) (_xp2 (f64+ _x2 0.0))
+              (_xp3 (f64+ _x3 0.0)) (_xp4 (f64+ _x4 0.0)) (_xp5 (f64+ _x5 0.0))
+              ((_w !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set _w
+                136 _x0) 137 _x1) 138 _x2) 139 _x3) 140 _x4) 141 _x5))
+              ,@all-cols)
+         _w)))
+
+  ;; Frameless PWF-cloned straight-line 6D sigma point generator leaf on ws.
+  (def- ws-fill-sigmas6 ((ws !f64-vec)) -> !f64-vec
+    (if (fx= (f64-vec-len ws) 276) (ws-fill-sigmas6-m ws) (ws-set-err ws 10.0)))
+
+  ;; Evaluates paired-difference mean for one lane inside ws[base..end) with optional angular wrapping.
+  (def- ws-mean-lane ((ws &f64-vec) (d i64) (pos i64) (end i64) (mid f64) (w f64) (ang bool) (acc f64)) -> f64
+    (if (fx>= pos end) acc
+      (let* ((v0 (f64-vec-ref ws pos)) (v1 (f64-vec-ref ws (fx+ pos d)))
+             (a (if ang (ws-wrap-m (f64- (ws-wrap-m v0) mid)) (f64- v0 mid)))
+             (b (if ang (ws-wrap-m (f64- (ws-wrap-m v1) mid)) (f64- v1 mid))))
+        (ws-mean-lane ws d (fx+ pos (fx+ d d)) end mid w ang (f64+ acc (f64* w (f64+ a b)))))))
+
+  ;; Reconstructs d-dimensional sigma mean from ws[src..] into ws[dst..] in exact paired-difference order.
+  (def- ws-mean-gen ((ws !f64-vec) (src i64) (dst i64) (d i64) (rows i64) (off f64) (ang i64) (i i64)) -> !f64-vec
+    (if (fx>= i d) ws
+      (let* ((mid (f64-vec-ref ws (fx+ src i))) (is-a (fx= i ang))
+             (wm (if is-a (ws-wrap-angle mid) mid))
+             (end (fx+ src (fx+ (fx* rows d) i)))
+             (delta (ws-mean-lane ws d (fx+ src (fx+ d i)) end wm off is-a 0.0))
+             (v (if is-a (ws-wrap-angle (f64+ wm (ws-wrap-angle delta))) (f64+ wm delta))))
+        (ws-mean-gen (f64-vec-set ws (fx+ dst i) v) src dst d rows off ang (fx+ i 1)))))
+
+  ;; Centers ws[src .. src + rows*d) in place by subtracting ws[mean-off .. mean-off + d).
+  (def- ws-center-gen ((ws !f64-vec) (src i64) (mean-off i64) (d i64) (end i64) (ang i64) (i i64) (pos i64) (mi f64)) -> !f64-vec
+    (cond
+      ((fx>= i d) ws)
+      ((fx>= pos end)
+       (let ((ni (fx+ i 1)))
+         (if (fx>= ni d) ws
+           (let* ((m0 (f64-vec-ref ws (fx+ mean-off ni))) (mn (if (fx= ni ang) (ws-wrap-angle m0) m0)))
+             (ws-center-gen ws src mean-off d end ang ni (fx+ src ni) mn)))))
+      (t (let* ((raw (f64-vec-ref ws pos))
+                (nv (if (fx= i ang) (ws-wrap-m (f64- (ws-wrap-m raw) mi)) (f64- raw mi))))
+           (ws-center-gen (f64-vec-set ws pos nv) src mean-off d end ang i (fx+ pos d) mi)))))
+
+  ;; Accumulates strided outer-product dot over cnt paired sigma rows inside ws.
+  (def- ws-moment-dot ((ws &f64-vec) (px i64) (py i64) (nx i64) (ny i64) (left i64) (off f64) (acc f64)) -> f64
+    (if (fx<= left 0) acc
+      (ws-moment-dot ws (fx+ px nx) (fx+ py ny) nx ny (fx- left 1) off
+                     (f64+ acc (f64* off (f64* (f64-vec-ref ws px) (f64-vec-ref ws py)))))))
+
+  ;; Accumulates symmetric self-moment + noise from centered ws[src..] into ws[dst..].
+  (def- ws-sym-moment-gen ((ws !f64-vec) (src i64) (noise-off i64) (dst i64) (d i64) (cnt i64)
+                           (wc f64) (off f64) (i i64) (ri i64) (j i64)) -> !f64-vec
+    (if (fx>= i d) ws
+      (let* ((a0 (f64* wc (f64* (f64-vec-ref ws (fx+ src i)) (f64-vec-ref ws (fx+ src j)))))
+             (acc (ws-moment-dot ws (fx+ src (fx+ i d)) (fx+ src (fx+ j d)) d d cnt off a0))
+             (idx (fx+ ri j)) (rev (fx+ (fx* j d) i))
+             (x (f64+ acc (f64-vec-ref ws (fx+ noise-off idx))))
+             (y (f64+ acc (f64-vec-ref ws (fx+ noise-off rev))))
+             (z (if (f64= x y) x (f64+ (f64* 0.5 x) (f64* 0.5 y))))
+             ((w1 !f64-vec) (f64-vec-set ws (fx+ dst idx) z))
+             ((w2 !f64-vec) (if (fx= idx rev) w1 (f64-vec-set w1 (fx+ dst rev) z)))
+             (done-row (fx>= j i)))
+        (ws-sym-moment-gen w2 src noise-off dst d cnt wc off (if done-row (fx+ i 1) i)
+                           (if done-row (fx+ ri d) ri) (if done-row 0 (fx+ j 1))))))
+
+  ;; Accumulates cross-moment C = sum w_k dx_k dy_k^T inside ws[dst..] from centered ws[xs..] and ws[ys..].
+  (def- ws-cross-moment-gen ((ws !f64-vec) (xs i64) (ys i64) (dst i64) (nx i64) (ny i64) (cnt i64)
+                             (wc f64) (off f64) (i i64) (ri i64) (j i64)) -> !f64-vec
+    (if (fx>= i nx) ws
+      (let* ((a0 (f64* wc (f64* (f64-vec-ref ws (fx+ xs i)) (f64-vec-ref ws (fx+ ys j)))))
+             (acc (ws-moment-dot ws (fx+ xs (fx+ i nx)) (fx+ ys (fx+ j ny)) nx ny cnt off a0))
+             (nj (fx+ j 1)) (wrap (fx>= nj ny)))
+        (ws-cross-moment-gen (f64-vec-set ws (fx+ dst (fx+ ri j)) acc) xs ys dst nx ny cnt wc off
+                             (if wrap (fx+ i 1) i) (if wrap (fx+ ri ny) ri) (if wrap 0 nj)))))
+
+  ;; In-place forward substitution L_S * y = b_row from ws[b-base..] into ws[out-base..].
+  (def- ws-fwd-sub ((ws !f64-vec) (ls-off i64) (b-base i64) (out-base i64) (d i64) (j i64) (rj i64) (k i64) (sm f64)) -> !f64-vec
+    (cond
+      ((fx>= j d) ws)
+      ((fx< k j)
+       (let ((ns (f64+ sm (f64* (f64-vec-ref ws (fx+ out-base k)) (f64-vec-ref ws (fx+ ls-off (fx+ rj k)))))))
+         (ws-fwd-sub ws ls-off b-base out-base d j rj (fx+ k 1) ns)))
+      (t (let ((x (f64/ (f64- (f64-vec-ref ws (fx+ b-base j)) sm) (f64-vec-ref ws (fx+ ls-off (fx+ rj j))))))
+           (ws-fwd-sub (f64-vec-set ws (fx+ out-base j) x) ls-off b-base out-base d (fx+ j 1) (fx+ rj d) 0 0.0)))))
+
+  ;; In-place backward substitution L_S^T * x = y_row inside ws[out-base..].
+  (def- ws-bwd-sub ((ws !f64-vec) (ls-off i64) (out-base i64) (d i64) (j i64) (k i64) (sm f64)) -> !f64-vec
+    (cond
+      ((fx< j 0) ws)
+      ((fx< k d)
+       (let ((ns (f64+ sm (f64* (f64-vec-ref ws (fx+ out-base k)) (f64-vec-ref ws (fx+ ls-off (fx+ (fx* k d) j)))))))
+         (ws-bwd-sub ws ls-off out-base d j (fx+ k 1) ns)))
+      (t (let ((x (f64/ (f64- (f64-vec-ref ws (fx+ out-base j)) sm) (f64-vec-ref ws (fx+ ls-off (fx+ (fx* j d) j))))))
+           (ws-bwd-sub (f64-vec-set ws (fx+ out-base j) x) ls-off out-base d (fx- j 1) j 0.0)))))
+
+  ;; Solves all n rows of K * (L_S * L_S^T) = C from ws[c-off..] into ws[k-off..] in place.
+  (def- ws-solve-rows ((ws !f64-vec) (ls-off i64) (c-off i64) (k-off i64) (d i64) (rem i64) (off i64)) -> !f64-vec
+    (if (fx<= rem 0) ws
+      (let* (((w1 !f64-vec) (ws-fwd-sub ws ls-off (fx+ c-off off) (fx+ k-off off) d 0 0 0 0.0))
+             ((w2 !f64-vec) (ws-bwd-sub w1 ls-off (fx+ k-off off) d (fx- d 1) d 0.0)))
+        (ws-solve-rows w2 ls-off c-off k-off d (fx- rem 1) (fx+ off d)))))
+
+  ;; Computes dot product of ws[a..a+d) and ws[b..b+d) without consuming ws.
+  (def- ws-dot ((ws &f64-vec) (a i64) (b i64) (k i64) (d i64) (acc f64)) -> f64
+    (if (fx>= k d) acc (ws-dot ws a b (fx+ k 1) d (f64+ acc (f64* (f64-vec-ref ws (fx+ a k)) (f64-vec-ref ws (fx+ b k)))))))
+
+  ;; Updates ws[16..16+n) <- x + K * v in place with optional angular wrapping.
+  (def- ws-apply-x-gen ((ws !f64-vec) (k-off i64) (v-off i64) (n i64) (d i64) (xa i64) (i i64)) -> !f64-vec
+    (if (fx>= i n) ws
+      (let* ((xi (f64-vec-ref ws (fx+ 16 i))) (dv (ws-dot ws (fx+ k-off (fx* i d)) v-off 0 d 0.0))
+             (nv (if (fx= i xa) (ws-wrap-angle (f64+ (ws-wrap-angle xi) (ws-wrap-angle dv))) (f64+ xi dv))))
+        (ws-apply-x-gen (f64-vec-set ws (fx+ 16 i) nv) k-off v-off n d xa (fx+ i 1)))))
+
+  ;; Symmetrically updates ws[p-off..] <- P - K * C^T reading strictly from the lower triangle (safe after 6x2 fast paths).
+  (def- ws-apply-p-gen ((ws !f64-vec) (p-off i64) (k-off i64) (c-off i64) (n i64) (d i64) (i i64) (ri i64) (j i64)) -> !f64-vec
+    (cond
+      ((fx>= i n) ws)
+      ((fx> j i) (ws-apply-p-gen ws p-off k-off c-off n d (fx+ i 1) (fx+ ri n) 0))
+      (t (let* ((ki (fx+ k-off (fx* i d))) (kj (fx+ k-off (fx* j d)))
+                (ci (fx+ c-off (fx* i d))) (cj (fx+ c-off (fx* j d)))
+                (mij (ws-dot ws ki cj 0 d 0.0))
+                (mji (if (fx= i j) mij (ws-dot ws kj ci 0 d 0.0)))
+                (idx (fx+ ri j)) (rev (fx+ (fx* j n) i))
+                (pij (f64-vec-ref ws (fx+ p-off idx)))
+                (x (f64+ pij (f64* -1.0 mij)))
+                (y (f64+ pij (f64* -1.0 mji)))
+                (z (if (f64= x y) x (f64+ (f64* 0.5 x) (f64* 0.5 y))))
+                ((w1 !f64-vec) (f64-vec-set ws (fx+ p-off idx) z))
+                ((w2 !f64-vec) (if (fx= idx rev) w1 (f64-vec-set w1 (fx+ p-off rev) z))))
+           (ws-apply-p-gen w2 p-off k-off c-off n d i ri (fx+ j 1))))))
+
+  ;; Finishes general prediction from already-centered ws[off-s..], computing P_pred, L1, and observation sigmas.
+  (def- ws-cov-from-centered-gen ((ws !f64-vec) (n i64) (d i64) (xa i64)) -> !f64-vec
+    (let* ((nn (fx* n n)) (dd (fx* d d)) (cnt (fx* 2 n))
+           (off-p (fx+ 16 n)) (off-l (fx+ off-p nn)) (off-q (fx+ off-l nn))
+           (off-s (fx+ (fx+ off-q nn) (fx+ dd d)))
+           (s (f64-vec-ref ws 6)) (off (f64-vec-ref ws 7)) (wc (f64-vec-ref ws 8))
+           ((w1 !f64-vec) (ws-sym-moment-gen ws off-s off-q off-p n cnt wc off 0 0 0)))
+      (if (not (ws-span-fin? w1 off-p (fx+ off-p nn))) (ws-fail w1 6.0)
+        (let (((w2 !f64-vec) (ws-chol-gen w1 off-p off-l n 0 0 0 0 6.0)))
+          (if (not (f64= (f64-vec-ref w2 0) 0.0)) w2
+            (let (((w3 !f64-vec) (ws-fill-sigmas-gen w2 off-l off-s n s xa 0)))
+              (if (f64= (f64-vec-ref w3 0) 0.0) (f64-vec-set w3 11 2.0) w3)))))))
+
+  ;; General-dimension in-place UKF prediction finish (recomputes off-s from n and d).
+  (def- ws-predict-gen ((ws !f64-vec)) -> !f64-vec
+    (let* ((n (_cu/narrow (f64->int (f64-vec-ref ws 1)))) (d (_cu/narrow (f64->int (f64-vec-ref ws 2))))
+           (xa (_cu/narrow (f64->int (f64-vec-ref ws 3)))) (rows (fx+ (fx* 2 n) 1))
+           (nn (fx* n n)) (dd (fx* d d))
+           (off-s (fx+ 16 (fx+ n (fx+ (fx* 3 nn) (fx+ dd d)))))
+           (send (fx+ off-s (fx* rows n)))
+           (off (f64-vec-ref ws 7)))
+      (if (not (ws-span-fin? ws off-s send)) (ws-fail ws 5.0)
+        (let (((w1 !f64-vec) (ws-mean-gen ws off-s 16 n rows off xa 0)))
+          (if (not (ws-span-fin? w1 16 (fx+ 16 n))) (ws-fail w1 6.0)
+            (let* ((m0 (f64-vec-ref w1 16)) (m0w (if (fx= xa 0) (ws-wrap-angle m0) m0))
+                   ((w2 !f64-vec) (ws-center-gen w1 off-s 16 n send xa 0 off-s m0w)))
+              (ws-cov-from-centered-gen w2 n d xa)))))))
+
+  ;; Computes innovation residual v = z - y_bar into ws[v-off..v-off+d) with optional angular wrapping.
+  (def- ws-residual-gen ((ws !f64-vec) (z-off i64) (y-off i64) (v-off i64) (d i64) (za i64) (i i64)) -> !f64-vec
+    (if (fx>= i d) ws
+      (let* ((zi (f64-vec-ref ws (fx+ z-off i))) (yi (f64-vec-ref ws (fx+ y-off i)))
+             (vi (if (fx= i za) (ws-wrap-angle (f64- (ws-wrap-angle zi) (ws-wrap-angle yi))) (f64- zi yi))))
+        (ws-residual-gen (f64-vec-set ws (fx+ v-off i) vi) z-off y-off v-off d za (fx+ i 1)))))
+
+  ;; General-dimension in-place UKF observation update finish (handles any n, d, angles, and extreme-scale fallback).
+  (def- ws-update-gen ((ws !f64-vec)) -> !f64-vec
+    (let* ((n (_cu/narrow (f64->int (f64-vec-ref ws 1)))) (d (_cu/narrow (f64->int (f64-vec-ref ws 2))))
+           (xa (_cu/narrow (f64->int (f64-vec-ref ws 3)))) (za (_cu/narrow (f64->int (f64-vec-ref ws 4))))
+           (rows (fx+ (fx* 2 n) 1)) (cnt (fx* 2 n)) (nn (fx* n n)) (dd (fx* d d)) (nd (fx* n d))
+           (off-p (fx+ 16 n)) (off-l (fx+ off-p nn)) (off-r (fx+ off-l (fx* 2 nn)))
+           (off-z (fx+ off-r dd)) (off-s (fx+ off-z d)) (off-y (fx+ off-s (fx* rows n)))
+           (off-sc (fx+ off-y (fx* rows d))) (off-ls (fx+ off-sc dd))
+           (off-cross (fx+ off-ls dd)) (off-km (fx+ off-cross nd)) (off-aux (fx+ off-km nd))
+           (s (f64-vec-ref ws 6)) (off (f64-vec-ref ws 7)) (wc (f64-vec-ref ws 8)))
+      (cond
+        ((not (ws-span-fin? ws off-z (fx+ off-z d))) (ws-fail ws 1.0))
+        ((not (ws-span-fin? ws off-y off-sc)) (ws-fail ws 5.0))
+        (t
+         (let (((w1 !f64-vec) (ws-mean-gen ws off-y off-aux d rows off za 0)))
+           (if (not (ws-span-fin? w1 off-aux (fx+ off-aux d))) (ws-fail w1 7.0)
+             (let* ((ym0 (f64-vec-ref w1 off-aux)) (ym0w (if (fx= za 0) (ws-wrap-angle ym0) ym0))
+                    ((w2 !f64-vec) (ws-center-gen w1 off-y off-aux d off-sc za 0 off-y ym0w))
+                    ((w3 !f64-vec) (ws-sym-moment-gen w2 off-y off-r off-sc d cnt wc off 0 0 0)))
+               (if (not (ws-span-fin? w3 off-sc off-ls)) (ws-fail w3 7.0)
+                 (let (((w4 !f64-vec) (ws-chol-gen w3 off-sc off-ls d 0 0 0 0 7.0)))
+                   (if (not (f64= (f64-vec-ref w4 0) 0.0)) w4
+                     (let* ((v-off (fx+ off-aux d))
+                            ((w5 !f64-vec) (ws-residual-gen w4 off-z off-aux v-off d za 0))
+                            ((w6 !f64-vec) (ws-fwd-sub w5 off-ls v-off off-aux d 0 0 0 0.0))
+                            (d2 (ws-dot w6 off-aux off-aux 0 d 0.0)))
+                       (if (not (ws-fin-m d2)) (ws-fail w6 8.0)
+                         (let* ((xm0 (f64-vec-ref w6 16)) (xm0w (if (fx= xa 0) (ws-wrap-angle xm0) xm0))
+                                ((w7 !f64-vec) (ws-center-gen w6 off-s 16 n off-y xa 0 off-s xm0w))
+                                ((w8 !f64-vec) (ws-cross-moment-gen w7 off-s off-y off-cross n d cnt wc off 0 0 0))
+                                ((w9 !f64-vec) (ws-solve-rows w8 off-ls off-cross off-km d n 0))
+                                ((w10 !f64-vec) (ws-apply-x-gen w9 off-km v-off n d xa 0))
+                                ((w11 !f64-vec) (ws-apply-p-gen w10 off-p off-km off-cross n d 0 0 0)))
+                           (if (not (and (ws-span-fin? w11 16 off-p) (ws-span-fin? w11 off-p off-l)))
+                             (ws-fail w11 9.0)
+                             (let (((w12 !f64-vec) (ws-chol-gen w11 off-p off-l n 0 0 0 0 9.0)))
+                               (if (not (f64= (f64-vec-ref w12 0) 0.0)) w12
+                                 (let (((w13 !f64-vec) (ws-fill-sigmas-gen w12 off-l off-s n s xa 0)))
+                                   (if (f64= (f64-vec-ref w13 0) 0.0) (f64-vec-set w13 11 1.0) w13))))))))))))))))))
+
+  ;; Compact 13-trip downward in-place 6D centering loop over ws[136..213] (0 divmod6, mean hoisted in regs).
+  (def- ws-center6-loop ((ws !f64-vec) (p i64)
+                         (y0 f64) (y1 f64) (y2 f64) (y3 f64) (y4 f64) (y5 f64)) -> !f64-vec
+    (if (and (fx= (f64-vec-len ws) 276) (fx>= p 136) (fx<= p 208))
+      (let ((v0 (f64- (f64-vec-ref ws p) y0)) (v1 (f64- (f64-vec-ref ws (fx+ p 1)) y1))
+            (v2 (f64- (f64-vec-ref ws (fx+ p 2)) y2)) (v3 (f64- (f64-vec-ref ws (fx+ p 3)) y3))
+            (v4 (f64- (f64-vec-ref ws (fx+ p 4)) y4)) (v5 (f64- (f64-vec-ref ws (fx+ p 5)) y5)))
+        (ws-center6-loop
+          (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set ws
+            p v0) (fx+ p 1) v1) (fx+ p 2) v2) (fx+ p 3) v3) (fx+ p 4) v4) (fx+ p 5) v5)
+          (fx- p 6) y0 y1 y2 y3 y4 y5))
+      ws))
+
+  ;; Computes 6D paired-difference mean first (exact f/ukf-predict order), validating finiteness before centering ws[136..213].
+  (defmacro ws-mean-center6-m (ws on-ok on-bad)
+    (let* ((ms (list '_m0 '_m1 '_m2 '_m3 '_m4 '_m5))
+           (ys (list '_y0 '_y1 '_y2 '_y3 '_y4 '_y5))
+           (pair-e (lambda (c k)
+                     (let ((mc (nth c ms)))
+                       `(f64* _off (f64+ (f64- (f64-vec-ref _w ,(fx+ 136 (fx+ k c))) ,mc)
+                                         (f64- (f64-vec-ref _w ,(fx+ 136 (fx+ (fx+ k 6) c))) ,mc))))))
+           (sum-c (lambda (self c k acc)
+                    (if (fx>= k 78) acc
+                      (let ((t0 (pair-e c k)))
+                        (self self c (fx+ k 12) (if (null acc) `(f64+ 0.0 ,t0) `(f64+ ,acc ,t0)))))))
+           (ybinds (let ((go (lambda (self c acc)
+                               (if (fx>= c 6) (reverse acc)
+                                 (self self (fx+ c 1)
+                                   (cons `(,(nth c ys) (f64+ ,(nth c ms) ,(sum-c sum-c c 6 nil))) acc))))))
+                     (go go 0 nil))))
+      `(let* (((_w !f64-vec) ,ws)
+              (_off (f64-vec-ref _w 7))
+              (_m0 (f64-vec-ref _w 136)) (_m1 (f64-vec-ref _w 137)) (_m2 (f64-vec-ref _w 138))
+              (_m3 (f64-vec-ref _w 139)) (_m4 (f64-vec-ref _w 140)) (_m5 (f64-vec-ref _w 141))
+              ,@ybinds
+              (_ay (f64+ (f64+ (f64+ (f64* _y0 _y0) (f64* _y1 _y1)) (f64+ (f64* _y2 _y2) (f64* _y3 _y3)))
+                         (f64+ (f64* _y4 _y4) (f64* _y5 _y5)))))
+         (if (and (ws-fin-m _ay) (f64< _ay 1.0e280))
+           (let* (((_w !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set _w
+                    16 _y0) 17 _y1) 18 _y2) 19 _y3) 20 _y4) 21 _y5))
+                  ((_w !f64-vec) (ws-center6-loop _w 208 _y0 _y1 _y2 _y3 _y4 _y5)))
+             ,on-ok)
+           ,on-bad))))
+
+  ;; Zero-mul-off 7-XMM forward 2x-unrolled 6-trip covariance pass 1: (0,0),(1,0),(1,1),(2,0),(2,1),(2,2),(3,0).
+  (def- ws-cov6-p1 ((ws !f64-vec) (k i64)
+                    (a0 f64) (a1 f64) (a2 f64) (a3 f64) (a4 f64) (a5 f64) (a6 f64)) -> !f64-vec
+    (if (fx= (f64-vec-len ws) 276)
+      (cond
+        ((fx> k 202)
+         (let* ((off (f64-vec-ref ws 7)) (wc (f64-vec-ref ws 8))
+                (d0 (f64-vec-ref ws 136)) (d1 (f64-vec-ref ws 137))
+                (d2 (f64-vec-ref ws 138)) (d3 (f64-vec-ref ws 139))
+                (v0 (f64+ (f64+ (f64* wc (f64* d0 d0)) (f64* off a0)) (f64-vec-ref ws 94)))
+                (v1 (f64+ (f64+ (f64* wc (f64* d1 d0)) (f64* off a1)) (f64-vec-ref ws 100)))
+                (v2 (f64+ (f64+ (f64* wc (f64* d1 d1)) (f64* off a2)) (f64-vec-ref ws 101)))
+                (v3 (f64+ (f64+ (f64* wc (f64* d2 d0)) (f64* off a3)) (f64-vec-ref ws 106)))
+                (v4 (f64+ (f64+ (f64* wc (f64* d2 d1)) (f64* off a4)) (f64-vec-ref ws 107)))
+                (v5 (f64+ (f64+ (f64* wc (f64* d2 d2)) (f64* off a5)) (f64-vec-ref ws 108)))
+                (v6 (f64+ (f64+ (f64* wc (f64* d3 d0)) (f64* off a6)) (f64-vec-ref ws 112))))
+           (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set ws
+             22 v0) 28 v1) 29 v2) 34 v3) 35 v4) 36 v5) 40 v6)))
+        ((fx< k 142) ws)
+        (t (let* ((d0 (f64-vec-ref ws k)) (d1 (f64-vec-ref ws (fx+ k 1)))
+                  (d2 (f64-vec-ref ws (fx+ k 2))) (d3 (f64-vec-ref ws (fx+ k 3)))
+                  (b0 (f64+ a0 (f64* d0 d0))) (b1 (f64+ a1 (f64* d1 d0))) (b2 (f64+ a2 (f64* d1 d1)))
+                  (b3 (f64+ a3 (f64* d2 d0))) (b4 (f64+ a4 (f64* d2 d1))) (b5 (f64+ a5 (f64* d2 d2)))
+                  (b6 (f64+ a6 (f64* d3 d0)))
+                  (e0 (f64-vec-ref ws (fx+ k 6))) (e1 (f64-vec-ref ws (fx+ k 7)))
+                  (e2 (f64-vec-ref ws (fx+ k 8))) (e3 (f64-vec-ref ws (fx+ k 9))))
+             (ws-cov6-p1 ws (fx+ k 12)
+               (f64+ b0 (f64* e0 e0)) (f64+ b1 (f64* e1 e0)) (f64+ b2 (f64* e1 e1))
+               (f64+ b3 (f64* e2 e0)) (f64+ b4 (f64* e2 e1)) (f64+ b5 (f64* e2 e2))
+               (f64+ b6 (f64* e3 e0))))))
+      ws))
+
+  ;; Zero-mul-off 7-XMM forward 2x-unrolled 6-trip covariance pass 2: (3,1),(3,2),(3,3),(4,0),(4,1),(4,2),(4,3).
+  (def- ws-cov6-p2 ((ws !f64-vec) (k i64)
+                    (a0 f64) (a1 f64) (a2 f64) (a3 f64) (a4 f64) (a5 f64) (a6 f64)) -> !f64-vec
+    (if (fx= (f64-vec-len ws) 276)
+      (cond
+        ((fx> k 202)
+         (let* ((off (f64-vec-ref ws 7)) (wc (f64-vec-ref ws 8))
+                (d0 (f64-vec-ref ws 136)) (d1 (f64-vec-ref ws 137)) (d2 (f64-vec-ref ws 138))
+                (d3 (f64-vec-ref ws 139)) (d4 (f64-vec-ref ws 140))
+                (v0 (f64+ (f64+ (f64* wc (f64* d3 d1)) (f64* off a0)) (f64-vec-ref ws 113)))
+                (v1 (f64+ (f64+ (f64* wc (f64* d3 d2)) (f64* off a1)) (f64-vec-ref ws 114)))
+                (v2 (f64+ (f64+ (f64* wc (f64* d3 d3)) (f64* off a2)) (f64-vec-ref ws 115)))
+                (v3 (f64+ (f64+ (f64* wc (f64* d4 d0)) (f64* off a3)) (f64-vec-ref ws 118)))
+                (v4 (f64+ (f64+ (f64* wc (f64* d4 d1)) (f64* off a4)) (f64-vec-ref ws 119)))
+                (v5 (f64+ (f64+ (f64* wc (f64* d4 d2)) (f64* off a5)) (f64-vec-ref ws 120)))
+                (v6 (f64+ (f64+ (f64* wc (f64* d4 d3)) (f64* off a6)) (f64-vec-ref ws 121))))
+           (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set ws
+             41 v0) 42 v1) 43 v2) 46 v3) 47 v4) 48 v5) 49 v6)))
+        ((fx< k 142) ws)
+        (t (let* ((d0 (f64-vec-ref ws k)) (d1 (f64-vec-ref ws (fx+ k 1)))
+                  (d2 (f64-vec-ref ws (fx+ k 2))) (d3 (f64-vec-ref ws (fx+ k 3)))
+                  (d4 (f64-vec-ref ws (fx+ k 4)))
+                  (b0 (f64+ a0 (f64* d3 d1))) (b1 (f64+ a1 (f64* d3 d2))) (b2 (f64+ a2 (f64* d3 d3)))
+                  (b3 (f64+ a3 (f64* d4 d0))) (b4 (f64+ a4 (f64* d4 d1))) (b5 (f64+ a5 (f64* d4 d2)))
+                  (b6 (f64+ a6 (f64* d4 d3)))
+                  (e0 (f64-vec-ref ws (fx+ k 6))) (e1 (f64-vec-ref ws (fx+ k 7)))
+                  (e2 (f64-vec-ref ws (fx+ k 8))) (e3 (f64-vec-ref ws (fx+ k 9)))
+                  (e4 (f64-vec-ref ws (fx+ k 10))))
+             (ws-cov6-p2 ws (fx+ k 12)
+               (f64+ b0 (f64* e3 e1)) (f64+ b1 (f64* e3 e2)) (f64+ b2 (f64* e3 e3))
+               (f64+ b3 (f64* e4 e0)) (f64+ b4 (f64* e4 e1)) (f64+ b5 (f64* e4 e2))
+               (f64+ b6 (f64* e4 e3))))))
+      ws))
+
+  ;; Zero-mul-off 7-XMM forward 2x-unrolled 6-trip covariance pass 3: (4,4),(5,0),(5,1),(5,2),(5,3),(5,4),(5,5).
+  (def- ws-cov6-p3 ((ws !f64-vec) (k i64)
+                    (a0 f64) (a1 f64) (a2 f64) (a3 f64) (a4 f64) (a5 f64) (a6 f64)) -> !f64-vec
+    (if (fx= (f64-vec-len ws) 276)
+      (cond
+        ((fx> k 202)
+         (let* ((off (f64-vec-ref ws 7)) (wc (f64-vec-ref ws 8))
+                (d0 (f64-vec-ref ws 136)) (d1 (f64-vec-ref ws 137)) (d2 (f64-vec-ref ws 138))
+                (d3 (f64-vec-ref ws 139)) (d4 (f64-vec-ref ws 140)) (d5 (f64-vec-ref ws 141))
+                (v0 (f64+ (f64+ (f64* wc (f64* d4 d4)) (f64* off a0)) (f64-vec-ref ws 122)))
+                (v1 (f64+ (f64+ (f64* wc (f64* d5 d0)) (f64* off a1)) (f64-vec-ref ws 124)))
+                (v2 (f64+ (f64+ (f64* wc (f64* d5 d1)) (f64* off a2)) (f64-vec-ref ws 125)))
+                (v3 (f64+ (f64+ (f64* wc (f64* d5 d2)) (f64* off a3)) (f64-vec-ref ws 126)))
+                (v4 (f64+ (f64+ (f64* wc (f64* d5 d3)) (f64* off a4)) (f64-vec-ref ws 127)))
+                (v5 (f64+ (f64+ (f64* wc (f64* d5 d4)) (f64* off a5)) (f64-vec-ref ws 128)))
+                (v6 (f64+ (f64+ (f64* wc (f64* d5 d5)) (f64* off a6)) (f64-vec-ref ws 129))))
+           (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set ws
+             50 v0) 52 v1) 53 v2) 54 v3) 55 v4) 56 v5) 57 v6)))
+        ((fx< k 142) ws)
+        (t (let* ((d0 (f64-vec-ref ws k)) (d1 (f64-vec-ref ws (fx+ k 1)))
+                  (d2 (f64-vec-ref ws (fx+ k 2))) (d3 (f64-vec-ref ws (fx+ k 3)))
+                  (d4 (f64-vec-ref ws (fx+ k 4))) (d5 (f64-vec-ref ws (fx+ k 5)))
+                  (b0 (f64+ a0 (f64* d4 d4))) (b1 (f64+ a1 (f64* d5 d0))) (b2 (f64+ a2 (f64* d5 d1)))
+                  (b3 (f64+ a3 (f64* d5 d2))) (b4 (f64+ a4 (f64* d5 d3))) (b5 (f64+ a5 (f64* d5 d4)))
+                  (b6 (f64+ a6 (f64* d5 d5)))
+                  (e0 (f64-vec-ref ws (fx+ k 6))) (e1 (f64-vec-ref ws (fx+ k 7)))
+                  (e2 (f64-vec-ref ws (fx+ k 8))) (e3 (f64-vec-ref ws (fx+ k 9)))
+                  (e4 (f64-vec-ref ws (fx+ k 10))) (e5 (f64-vec-ref ws (fx+ k 11))))
+             (ws-cov6-p3 ws (fx+ k 12)
+               (f64+ b0 (f64* e4 e4)) (f64+ b1 (f64* e5 e0)) (f64+ b2 (f64* e5 e1))
+               (f64+ b3 (f64* e5 e2)) (f64+ b4 (f64* e5 e3)) (f64+ b5 (f64* e5 e4))
+               (f64+ b6 (f64* e5 e5))))))
+      ws))
+
+  ;; Inline O(1) 6x6 covariance diagonal trace/min guard for the 6x2 fast paths.
+  (defmacro ws-diag6-in-range-m (ws c0)
+    `(let* ((_d0 (f64-vec-ref ,ws 22)) (_d1 (f64-vec-ref ,ws 29)) (_d2 (f64-vec-ref ,ws 36))
+            (_d3 (f64-vec-ref ,ws 43)) (_d4 (f64-vec-ref ,ws 50)) (_d5 (f64-vec-ref ,ws 57))
+            (_tr (f64+ (f64+ (f64+ _d0 _d1) (f64+ _d2 _d3)) (f64+ _d4 _d5)))
+            (_m01 (if (f64< _d0 _d1) _d0 _d1)) (_m23 (if (f64< _d2 _d3) _d2 _d3))
+            (_m45 (if (f64< _d4 _d5) _d4 _d5))
+            (_mn (let ((_m03 (if (f64< _m01 _m23) _m01 _m23))) (if (f64< _m03 _m45) _m03 _m45))))
+       (and (ws-fin-m _tr) (f64< _tr 1.0e100) (f64< (f64* ,c0 _tr) 1.0e100) (f64> _mn 1.0e-100))))
+
+  ;; Inline O(1) negative-wc diagonal cancellation guard for 6x2 prediction (zero cost when wc >= 0).
+  (defmacro ws-neg-wc-cancel6-m (ws wc d0 d1 d2 d3 d4 d5)
+    `(and (f64< ,wc 0.0)
+          (let ((_kw (f64* -2.0e-6 ,wc)))
+            (or (not (f64> (f64-vec-ref ,ws 22) (f64* _kw (f64* ,d0 ,d0))))
+                (not (f64> (f64-vec-ref ,ws 29) (f64* _kw (f64* ,d1 ,d1))))
+                (not (f64> (f64-vec-ref ,ws 36) (f64* _kw (f64* ,d2 ,d2))))
+                (not (f64> (f64-vec-ref ,ws 43) (f64* _kw (f64* ,d3 ,d3))))
+                (not (f64> (f64-vec-ref ,ws 50) (f64* _kw (f64* ,d4 ,d4))))
+                (not (f64> (f64-vec-ref ,ws 57) (f64* _kw (f64* ,d5 ,d5))))))))
+
+  ;; Inline O(1) Cholesky pivot cancellation guard for 6x2 prediction (all wc).
+  (defmacro ws-chol6-pivot-cancel6-m (ws)
+    (let ((chk (lambda (i)
+                 (let ((l (sym (cat "_pl" (str i)))))
+                   `(let ((,l (f64-vec-ref ,ws ,(fx+ 58 (fx* i 7)))))
+                      (not (f64> (f64* ,l ,l) (f64* 1.0e-6 (f64-vec-ref ,ws ,(fx+ 22 (fx* i 7)))))))))))
+      `(or ,(chk 0) ,(chk 1) ,(chk 2) ,(chk 3) ,(chk 4) ,(chk 5))))
+
+  ;; Zero-alloc 6x2 Euclidean prediction finish using exact f/ukf-predict formulas with cancellation-safe fast path.
+  (def- ws-predict-6 ((ws !f64-vec)) -> !f64-vec
+    (let ((c0 (f64-vec-ref ws 5)) (off (f64-vec-ref ws 7)) (wc (f64-vec-ref ws 8)))
+      (if (not (and (fx= (f64-vec-len ws) 276) (ws-fin-m wc) (f64< (absf wc) 100.0)
+                    (f64> off 1.0e-100) (f64< off 100.0) (f64> c0 1.0e-100) (f64< c0 1.0e100)))
+        (ws-predict-gen ws)
+        (ws-mean-center6-m ws
+          (let* ((d0 (f64-vec-ref _w 136)) (d1 (f64-vec-ref _w 137)) (d2 (f64-vec-ref _w 138))
+                 (d3 (f64-vec-ref _w 139)) (d4 (f64-vec-ref _w 140)) (d5 (f64-vec-ref _w 141))
+                 (dn (f64+ (f64+ (f64+ (f64* d0 d0) (f64* d1 d1)) (f64+ (f64* d2 d2) (f64* d3 d3)))
+                           (f64+ (f64* d4 d4) (f64* d5 d5)))))
+            (if (not (and (ws-fin-m dn) (f64< dn 1.0e280)))
+              (ws-cov-from-centered-gen _w 6 2 -1)
+              (let* (((w2 !f64-vec) (ws-cov6-p1 _w 142 0.0 0.0 0.0 0.0 0.0 0.0 0.0))
+                     ((w3 !f64-vec) (ws-cov6-p2 w2 142 0.0 0.0 0.0 0.0 0.0 0.0 0.0))
+                     ((w4 !f64-vec) (ws-cov6-p3 w3 142 0.0 0.0 0.0 0.0 0.0 0.0 0.0)))
+                (if (or (ws-neg-wc-cancel6-m w4 wc d0 d1 d2 d3 d4 d5)
+                        (not (ws-diag6-in-range-m w4 c0)))
+                  (ws-cov-from-centered-gen w4 6 2 -1)
+                  (let (((w5 !f64-vec) (ws-chol6 w4 6.0)))
+                    (if (or (not (f64= (f64-vec-ref w5 0) 0.0))
+                            (ws-chol6-pivot-cancel6-m w5))
+                      (ws-cov-from-centered-gen (ws-set-cold (ws-set-cold w5 0 0.0) 11 1.0) 6 2 -1)
+                      (f64-vec-set (ws-fill-sigmas6 w5) 11 2.0)))))))
+          (ws-predict-gen _w)))))
+
+  ;; Exact f/ukf-update 2D observation mean and innovation covariance S centered around the rounded mean (0 stores).
+  (defmacro with-ws-obs2 (ws body)
+    (let ((mean-acc
+            (let ((go (lambda (self k acc)
+                        (if (fx>= k 26) (reverse acc)
+                          (let ((first (fx= k 2)) (p0 (fx+ 214 k)) (p1 (fx+ 216 k)))
+                            (self self (fx+ k 4)
+                              (append
+                                (list `(_su1 ,(if first
+                                                `(f64+ 0.0 (f64* _off (f64+ (f64- (f64-vec-ref ,ws ,(fx+ p0 1)) _m1)
+                                                                            (f64- (f64-vec-ref ,ws ,(fx+ p1 1)) _m1))))
+                                                `(f64+ _su1 (f64* _off (f64+ (f64- (f64-vec-ref ,ws ,(fx+ p0 1)) _m1)
+                                                                             (f64- (f64-vec-ref ,ws ,(fx+ p1 1)) _m1))))))
+                                      `(_su0 ,(if first
+                                                `(f64+ 0.0 (f64* _off (f64+ (f64- (f64-vec-ref ,ws ,p0) _m0)
+                                                                            (f64- (f64-vec-ref ,ws ,p1) _m0))))
+                                                `(f64+ _su0 (f64* _off (f64+ (f64- (f64-vec-ref ,ws ,p0) _m0)
+                                                                             (f64- (f64-vec-ref ,ws ,p1) _m0)))))))
+                                acc)))))))
+              (go go 2 nil)))
+          (cov-acc
+            (let ((go (lambda (self k acc)
+                        (if (fx>= k 26) (reverse acc)
+                          (let ((idx (fx+ 214 k)))
+                            (self self (fx+ k 2)
+                              (append
+                                (list `(_a11 (f64+ _a11 (f64* _u1 _u1)))
+                                      `(_a10 (f64+ _a10 (f64* _u1 _u0)))
+                                      `(_a00 (f64+ _a00 (f64* _u0 _u0)))
+                                      `(_u1 (f64- (f64-vec-ref ,ws ,(fx+ idx 1)) _oy1))
+                                      `(_u0 (f64- (f64-vec-ref ,ws ,idx) _oy0)))
+                                acc)))))))
+              (go go 2 nil))))
+      `(let* ((_off (f64-vec-ref ,ws 7)) (_wc (f64-vec-ref ,ws 8))
+              (_m0 (f64-vec-ref ,ws 214)) (_m1 (f64-vec-ref ,ws 215))
+              ,@mean-acc
+              (_oy0 (f64+ _m0 _su0)) (_oy1 (f64+ _m1 _su1))
+              (_dy0 (f64- _m0 _oy0)) (_dy1 (f64- _m1 _oy1))
+              (_a00 0.0) (_a10 0.0) (_a11 0.0)
+              ,@cov-acc
+              (_s00 (f64+ (f64* _wc (f64* _dy0 _dy0)) (f64* _off _a00)))
+              (_s10 (f64+ (f64* _wc (f64* _dy1 _dy0)) (f64* _off _a10)))
+              (_s11 (f64+ (f64* _wc (f64* _dy1 _dy1)) (f64* _off _a11)))
+              (_c00 (f64+ _s00 (f64-vec-ref ,ws 130)))
+              (_c10 (f64+ _s10 (f64-vec-ref ,ws 132)))
+              (_c11 (f64+ _s11 (f64-vec-ref ,ws 133))))
+         ,body)))
+
+  ;; Zero-mul-off 8-XMM 2x-unrolled fused 2-column Pxy builder for state rows 0..2 from stored sigmas ws[136..213].
+  (def- ws-cross6x2-lo ((ws !f64-vec) (ps i64) (py i64) (oy0 f64) (oy1 f64)
+                        (c00 f64) (c01 f64) (c10 f64) (c11 f64) (c20 f64) (c21 f64)) -> !f64-vec
+    (if (fx= (f64-vec-len ws) 276)
+      (cond
+        ((fx> ps 202)
+         (let* ((off (f64-vec-ref ws 7)) (wc (f64-vec-ref ws 8))
+                (dy0 (f64- (f64-vec-ref ws 214) oy0)) (dy1 (f64- (f64-vec-ref ws 215) oy1))
+                (dx0 (f64- (f64-vec-ref ws 136) (f64-vec-ref ws 16)))
+                (dx1 (f64- (f64-vec-ref ws 137) (f64-vec-ref ws 17)))
+                (dx2 (f64- (f64-vec-ref ws 138) (f64-vec-ref ws 18)))
+                (r00 (f64+ (f64* wc (f64* dx0 dy0)) (f64* off c00)))
+                (r01 (f64+ (f64* wc (f64* dx0 dy1)) (f64* off c01)))
+                (r10 (f64+ (f64* wc (f64* dx1 dy0)) (f64* off c10)))
+                (r11 (f64+ (f64* wc (f64* dx1 dy1)) (f64* off c11)))
+                (r20 (f64+ (f64* wc (f64* dx2 dy0)) (f64* off c20)))
+                (r21 (f64+ (f64* wc (f64* dx2 dy1)) (f64* off c21))))
+           (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set ws
+             248 r00) 254 r01) 249 r10) 255 r11) 250 r20) 256 r21)))
+        ((or (fx< ps 142) (fx< py 216) (fx> py 236)) ws)
+        (t (let* ((y0 (f64- (f64-vec-ref ws py) oy0)) (y1 (f64- (f64-vec-ref ws (fx+ py 1)) oy1))
+                  (d0 (f64- (f64-vec-ref ws ps) (f64-vec-ref ws 16)))
+                  (b00 (f64+ c00 (f64* d0 y0))) (b01 (f64+ c01 (f64* d0 y1)))
+                  (d1 (f64- (f64-vec-ref ws (fx+ ps 1)) (f64-vec-ref ws 17)))
+                  (b10 (f64+ c10 (f64* d1 y0))) (b11 (f64+ c11 (f64* d1 y1)))
+                  (d2 (f64- (f64-vec-ref ws (fx+ ps 2)) (f64-vec-ref ws 18)))
+                  (b20 (f64+ c20 (f64* d2 y0))) (b21 (f64+ c21 (f64* d2 y1)))
+                  (z0 (f64- (f64-vec-ref ws (fx+ py 2)) oy0)) (z1 (f64- (f64-vec-ref ws (fx+ py 3)) oy1))
+                  (e0 (f64- (f64-vec-ref ws (fx+ ps 6)) (f64-vec-ref ws 16)))
+                  (n00 (f64+ b00 (f64* e0 z0))) (n01 (f64+ b01 (f64* e0 z1)))
+                  (e1 (f64- (f64-vec-ref ws (fx+ ps 7)) (f64-vec-ref ws 17)))
+                  (n10 (f64+ b10 (f64* e1 z0))) (n11 (f64+ b11 (f64* e1 z1)))
+                  (e2 (f64- (f64-vec-ref ws (fx+ ps 8)) (f64-vec-ref ws 18)))
+                  (n20 (f64+ b20 (f64* e2 z0))) (n21 (f64+ b21 (f64* e2 z1))))
+             (ws-cross6x2-lo ws (fx+ ps 12) (fx+ py 4) oy0 oy1 n00 n01 n10 n11 n20 n21))))
+      ws))
+
+  ;; Zero-mul-off 8-XMM 2x-unrolled fused 2-column Pxy builder for state rows 3..5 from stored sigmas ws[136..213].
+  (def- ws-cross6x2-hi ((ws !f64-vec) (ps i64) (py i64) (oy0 f64) (oy1 f64)
+                        (c30 f64) (c31 f64) (c40 f64) (c41 f64) (c50 f64) (c51 f64)) -> !f64-vec
+    (if (fx= (f64-vec-len ws) 276)
+      (cond
+        ((fx> ps 202)
+         (let* ((off (f64-vec-ref ws 7)) (wc (f64-vec-ref ws 8))
+                (dy0 (f64- (f64-vec-ref ws 214) oy0)) (dy1 (f64- (f64-vec-ref ws 215) oy1))
+                (dx3 (f64- (f64-vec-ref ws 139) (f64-vec-ref ws 19)))
+                (dx4 (f64- (f64-vec-ref ws 140) (f64-vec-ref ws 20)))
+                (dx5 (f64- (f64-vec-ref ws 141) (f64-vec-ref ws 21)))
+                (r30 (f64+ (f64* wc (f64* dx3 dy0)) (f64* off c30)))
+                (r31 (f64+ (f64* wc (f64* dx3 dy1)) (f64* off c31)))
+                (r40 (f64+ (f64* wc (f64* dx4 dy0)) (f64* off c40)))
+                (r41 (f64+ (f64* wc (f64* dx4 dy1)) (f64* off c41)))
+                (r50 (f64+ (f64* wc (f64* dx5 dy0)) (f64* off c50)))
+                (r51 (f64+ (f64* wc (f64* dx5 dy1)) (f64* off c51))))
+           (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set ws
+             251 r30) 257 r31) 252 r40) 258 r41) 253 r50) 259 r51)))
+        ((or (fx< ps 142) (fx< py 216) (fx> py 236)) ws)
+        (t (let* ((y0 (f64- (f64-vec-ref ws py) oy0)) (y1 (f64- (f64-vec-ref ws (fx+ py 1)) oy1))
+                  (d3 (f64- (f64-vec-ref ws (fx+ ps 3)) (f64-vec-ref ws 19)))
+                  (b30 (f64+ c30 (f64* d3 y0))) (b31 (f64+ c31 (f64* d3 y1)))
+                  (d4 (f64- (f64-vec-ref ws (fx+ ps 4)) (f64-vec-ref ws 20)))
+                  (b40 (f64+ c40 (f64* d4 y0))) (b41 (f64+ c41 (f64* d4 y1)))
+                  (d5 (f64- (f64-vec-ref ws (fx+ ps 5)) (f64-vec-ref ws 21)))
+                  (b50 (f64+ c50 (f64* d5 y0))) (b51 (f64+ c51 (f64* d5 y1)))
+                  (z0 (f64- (f64-vec-ref ws (fx+ py 2)) oy0)) (z1 (f64- (f64-vec-ref ws (fx+ py 3)) oy1))
+                  (e3 (f64- (f64-vec-ref ws (fx+ ps 9)) (f64-vec-ref ws 19)))
+                  (n30 (f64+ b30 (f64* e3 z0))) (n31 (f64+ b31 (f64* e3 z1)))
+                  (e4 (f64- (f64-vec-ref ws (fx+ ps 10)) (f64-vec-ref ws 20)))
+                  (n40 (f64+ b40 (f64* e4 z0))) (n41 (f64+ b41 (f64* e4 z1)))
+                  (e5 (f64- (f64-vec-ref ws (fx+ ps 11)) (f64-vec-ref ws 21)))
+                  (n50 (f64+ b50 (f64* e5 z0))) (n51 (f64+ b51 (f64* e5 z1))))
+             (ws-cross6x2-hi ws (fx+ ps 12) (fx+ py 4) oy0 oy1 n30 n31 n40 n41 n50 n51))))
+      ws))
+
+  ;; Whitens stored 6x2 Pxy in ws[248..259] in place into U = C * L_S^{-T} (12 flops, straight-line).
+  (defmacro ws-whiten6x2-m (ws inv0 inv1 l10)
+    (let ((steps (let ((go (lambda (self i acc)
+                             (if (fx>= i 6) (reverse acc)
+                               (let ((p0 (fx+ 248 i)) (p1 (fx+ 254 i)) (u0 (sym (cat "_wu_" (str i)))))
+                                 (self self (fx+ i 1)
+                                   (append
+                                     (list `((_w !f64-vec) (f64-vec-set _w ,p1 (f64* (f64- (f64-vec-ref _w ,p1) (f64* ,u0 ,l10)) ,inv1)))
+                                           `((_w !f64-vec) (f64-vec-set _w ,p0 ,u0))
+                                           `(,u0 (f64* (f64-vec-ref _w ,p0) ,inv0)))
+                                     acc)))))))
+                   (go go 0 nil))))
+      `(let* (((_w !f64-vec) ,ws) ,@steps) _w)))
+
+  ;; Pre-mutation 6x6 Cholesky of P_pred - U*U^T into ws[58..93]; falls back with ws[16..57] untouched on pivot cancellation.
+  (defmacro ws-chol6-downdate-m (ws on-ok on-bad)
+    (let* ((u0s (list '_da0 '_da1 '_da2 '_da3 '_da4 '_da5))
+           (u1s (list '_db0 '_db1 '_db2 '_db3 '_db4 '_db5))
+           (lsym (lambda (i j) (sym (cat "_dl_" (str i) "_" (str j)))))
+           (isym (lambda (c) (sym (cat "_di_" (str c)))))
+           (vsym (lambda (c) (sym (cat "_dv_" (str c)))))
+           (psym (lambda (c) (sym (cat "_dp_" (str c)))))
+           (lds (let ((go (lambda (self i acc)
+                            (if (fx>= i 6) (reverse acc)
+                              (self self (fx+ i 1)
+                                (append (list `(,(nth i u1s) (f64-vec-ref _w ,(fx+ 254 i)))
+                                              `(,(nth i u0s) (f64-vec-ref _w ,(fx+ 248 i)))) acc))))))
+                  (go go 0 nil)))
+           (dot-e (lambda (self i j k acc)
+                    (if (fx>= k j) acc
+                      (let ((t0 `(f64* ,(lsym i k) ,(lsym j k))))
+                        (self self i j (fx+ k 1) (if (null acc) t0 `(f64+ ,acc ,t0)))))))
+           (binds (lambda (self c i acc)
+                    (cond
+                      ((fx>= c 6) (reverse acc))
+                      ((fx>= i 6) (self self (fx+ c 1) (fx+ c 1) acc))
+                      (t (let* ((off (fx+ (fx* i 6) c))
+                                (pij `(f64-vec-ref _w ,(fx+ 22 off)))
+                                (sub `(f64+ (f64* ,(nth i u0s) ,(nth c u0s)) (f64* ,(nth i u1s) ,(nth c u1s))))
+                                (sm (dot-e dot-e i c 0 nil))
+                                (nm (lsym i c)))
+                           (if (fx= i c)
+                             (let* ((pc (psym c)) (vc (vsym c))
+                                    (dv `(f64- ,pc ,sub))
+                                    (v (if (null sm) dv `(f64- ,dv ,sm)))
+                                    (a1 (cons `(,pc ,pij) acc))
+                                    (a2 (cons `(,vc ,v) a1))
+                                    (a3 (cons `(,nm (f64sqrt ,vc)) a2))
+                                    (a4 (cons `((_w !f64-vec) (f64-vec-set _w ,(fx+ 58 off) ,nm)) a3))
+                                    (a5 (append (list `(_cmn ,(if (fx= c 0) nm `(if (f64< ,nm _cmn) ,nm _cmn)))
+                                                      `(_cs ,(if (fx= c 0) nm `(f64+ _cs ,nm)))) a4))
+                                    (a6 (if (fx< c 4) (cons `(,(isym c) (f64/ 1.0 ,nm)) a5) a5)))
+                               (self self c (fx+ i 1) a6))
+                             (let* ((dv `(f64- ,pij ,sub))
+                                    (v (if (null sm) dv `(f64- ,dv ,sm)))
+                                    (rhs (if (fx< c 4) `(f64* ,v ,(isym c)) `(f64/ ,v ,(lsym c c))))
+                                    (a1 (cons `(,nm ,rhs) acc))
+                                    (a2 (cons `((_w !f64-vec) (f64-vec-set _w ,(fx+ 58 off) ,nm)) a1)))
+                               (self self c (fx+ i 1) a2)))))))))
+      `(let* (((_w !f64-vec) ,ws) ,@lds ,@(binds binds 0 0 nil))
+         (if (and (ws-fin-m _cs) (f64> _cmn 0.0)
+                  (f64> _dv_0 (f64* 1.0e-6 _dp_0)) (f64> _dv_1 (f64* 1.0e-6 _dp_1))
+                  (f64> _dv_2 (f64* 1.0e-6 _dp_2)) (f64> _dv_3 (f64* 1.0e-6 _dp_3))
+                  (f64> _dv_4 (f64* 1.0e-6 _dp_4)) (f64> _dv_5 (f64* 1.0e-6 _dp_5)))
+           ,on-ok
+           ,on-bad))))
+
+  ;; Applies lower-triangle P <- P - U*U^T (21 entries) and x <- x + U*z straight-line inside ws (0 loop/BCE).
+  (defmacro ws-pc-apply-m (ws z0 z1)
+    (let* ((u0s (list '_a0 '_a1 '_a2 '_a3 '_a4 '_a5))
+           (u1s (list '_b0 '_b1 '_b2 '_b3 '_b4 '_b5))
+           (lds (let ((go (lambda (self i acc)
+                            (if (fx>= i 6) (reverse acc)
+                              (self self (fx+ i 1)
+                                (append (list `(,(nth i u1s) (f64-vec-ref _w ,(fx+ 254 i)))
+                                              `(,(nth i u0s) (f64-vec-ref _w ,(fx+ 248 i)))) acc))))))
+                  (go go 0 nil)))
+           (p-upd
+             (let ((go (lambda (self i j acc)
+                         (cond
+                           ((fx>= i 6) (reverse acc))
+                           ((fx> j i) (self self (fx+ i 1) 0 acc))
+                           (t (let ((idx (fx+ 22 (fx+ (fx* i 6) j))))
+                                (self self i (fx+ j 1)
+                                  (cons `((_w !f64-vec)
+                                          (f64-vec-set _w ,idx
+                                            (f64- (f64-vec-ref _w ,idx)
+                                                  (f64+ (f64* ,(nth i u0s) ,(nth j u0s))
+                                                        (f64* ,(nth i u1s) ,(nth j u1s)))))) acc))))))))
+               (go go 0 0 nil)))
+           (x-upd
+             (let ((go (lambda (self i acc)
+                         (if (fx>= i 6) (reverse acc)
+                           (let ((idx (fx+ 16 i)))
+                             (self self (fx+ i 1)
+                               (cons `((_w !f64-vec)
+                                       (f64-vec-set _w ,idx
+                                         (f64+ (f64-vec-ref _w ,idx)
+                                               (f64+ (f64* ,(nth i u0s) ,z0) (f64* ,(nth i u1s) ,z1))))) acc)))))))
+               (go go 0 nil))))
+      `(let* (((_w !f64-vec) ,ws) ,@lds ,@p-upd ,@x-upd) _w)))
+
+  ;; Tail leaf for 6x2 Euclidean update: validates Cholesky downdate before mutating ws[16..57], commits P/x, and fills sigmas.
+  (def- ws-update-6x2-tail ((ws !f64-vec) (z0 f64) (z1 f64)) -> !f64-vec
+    (if (not (fx= (f64-vec-len ws) 276))
+      (ws-set-err ws 10.0)
+      (ws-chol6-downdate-m ws
+        (let* (((w1 !f64-vec) (ws-pc-apply-m _w z0 z1))
+               (x0 (f64-vec-ref w1 16)) (x1 (f64-vec-ref w1 17)) (x2 (f64-vec-ref w1 18))
+               (x3 (f64-vec-ref w1 19)) (x4 (f64-vec-ref w1 20)) (x5 (f64-vec-ref w1 21))
+               (ax (f64+ (f64+ (f64+ (f64* x0 x0) (f64* x1 x1)) (f64+ (f64* x2 x2) (f64* x3 x3)))
+                         (f64+ (f64* x4 x4) (f64* x5 x5)))))
+          (if (not (or (ws-fin-m ax) (and (ws-fin-m x0) (ws-fin-m x1) (ws-fin-m x2) (ws-fin-m x3) (ws-fin-m x4) (ws-fin-m x5))))
+            (ws-set-err w1 9.0)
+            (let* ((ok (and (f64< ax 1.0e280) (ws-diag6-in-range-m w1 (f64-vec-ref w1 5))))
+                   ((w2 !f64-vec) (ws-fill-sigmas6 w1)))
+              (if (or ok (ws-span-fin? w2 136 214)) (f64-vec-set w2 11 1.0) (ws-set-err w2 4.0)))))
+        (ws-update-gen _w))))
+
+  ;; Zero-alloc 6x2 Euclidean update finish using exact f/ukf-update formulas and stored sigma displacements.
+  (def- ws-update-6x2 ((ws !f64-vec)) -> !f64-vec
+    (if (not (fx= (f64-vec-len ws) 276))
+      (ws-set-err ws 10.0)
+      (let ((rz0 (f64-vec-ref ws 134))
+            (rz1 (f64-vec-ref ws 135))
+            (c0 (f64-vec-ref ws 5)))
+        (cond
+          ((not (and (ws-fin-m rz0) (ws-fin-m rz1))) (ws-set-err ws 1.0))
+          ((not (and (f64< (absf rz0) 1.0e100) (f64< (absf rz1) 1.0e100)
+                     (ws-diag6-in-range-m ws c0)))
+           (ws-update-gen ws))
+          (t
+           (with-ws-obs2 ws
+             (let ((det (f64- (f64* _c00 _c11) (f64* _c10 _c10))))
+               (if (or (and (f64< _wc 0.0)
+                            (let ((_kw (f64* -2.0e-6 _wc)))
+                              (or (not (f64> _c00 (f64* _kw (f64* _dy0 _dy0))))
+                                  (not (f64> _c11 (f64* _kw (f64* _dy1 _dy1)))))))
+                       (not (and (ws-fin-m _oy0) (ws-fin-m _oy1)
+                                 (f64< (absf _oy0) 1.0e100) (f64< (absf _oy1) 1.0e100)
+                                 (f64> _off 1.0e-100) (f64< _off 1.0e100) (f64< (absf _wc) 100.0)
+                                 (f64> _c00 1.0e-100) (f64> _c11 1.0e-100) (f64< _c00 1.0e100) (f64< _c11 1.0e100)
+                                 (f64> det (f64* 1.0e-12 (f64* _c00 _c11))) (f64> det 1.0e-200) (f64< det 1.0e200))))
+                 (ws-update-gen ws)
+                 (let* ((l00 (f64sqrt _c00)) (inv0 (f64/ 1.0 l00)) (l10 (f64* _c10 inv0))
+                        (l11 (f64sqrt (f64- _c11 (f64* l10 l10)))) (inv1 (f64/ 1.0 l11)))
+                   (if (not (and (ws-fin-m l11) (f64> l11 0.0))) (ws-set-err ws 7.0)
+                     (let* ((v0 (f64- rz0 _oy0)) (v1 (f64- rz1 _oy1))
+                            (z0 (f64* v0 inv0)) (z1 (f64* (f64- v1 (f64* l10 z0)) inv1))
+                            (d2 (f64+ (f64* z0 z0) (f64* z1 z1))))
+                       (if (not (ws-fin-m d2)) (ws-set-err ws 8.0)
+                         (if (not (and (f64< (absf z0) 1.0e100) (f64< (absf z1) 1.0e100)))
+                           (ws-update-gen ws)
+                           (let* (((w2 !f64-vec) (ws-cross6x2-lo ws 142 216 _oy0 _oy1 0.0 0.0 0.0 0.0 0.0 0.0))
+                                  ((w3 !f64-vec) (ws-cross6x2-hi w2 142 216 _oy0 _oy1 0.0 0.0 0.0 0.0 0.0 0.0))
+                                  ((w4 !f64-vec) (ws-whiten6x2-m w3 inv0 inv1 l10)))
+                             (ws-update-6x2-tail w4 z0 z1)))))))))))))))
+
+  ;; Inline header check for the 6x2 Euclidean workspace layout (avoids per-step call overhead).
+  (defmacro ws-fast-6x2-m (ws)
+    `(and (fx= (f64-vec-len ,ws) 276) (f64= (f64-vec-ref ,ws 15) 1431004787.0)
+          (f64= (f64-vec-ref ,ws 0) 0.0) (f64= (f64-vec-ref ,ws 1) 6.0) (f64= (f64-vec-ref ,ws 2) 2.0)
+          (f64= (f64-vec-ref ,ws 3) -1.0) (f64= (f64-vec-ref ,ws 4) -1.0)
+          (f64= (f64-vec-ref ,ws 10) 13.0) (f64= (f64-vec-ref ,ws 12) 136.0)
+          (f64= (f64-vec-ref ,ws 13) 214.0) (f64= (f64-vec-ref ,ws 14) 134.0)
+          (let ((_fc0 (f64-vec-ref ,ws 5)) (_fs (f64-vec-ref ,ws 6)) (_foff (f64-vec-ref ,ws 7))
+                (_fwc (f64-vec-ref ,ws 8)) (_fwo (f64-vec-ref ,ws 9)) (_fph (f64-vec-ref ,ws 11)))
+            (and (ws-fin-m _fc0) (f64> _fc0 0.0) (ws-fin-m _fs) (f64> _fs 0.0) (f64= _fs (f64sqrt _fc0))
+                 (ws-fin-m _foff) (f64> _foff 0.0) (f64= _foff (f64/ 0.5 _fc0)) (ws-fin-m _fwc)
+                 (let ((_fwe (f64* (f64+ _fc0 _fc0) _fwc)))
+                   (if (f64= _fwe _fwe) (f64= _fwo _fwe) (not (f64= _fwo _fwo))))
+                 (or (f64= _fph 1.0) (f64= _fph 2.0))))))
+
+  ;; Allocates and validates a reusable flat UKF workspace for arbitrary (n, d) and optional angle lanes.
+  (def ukf-ws-init ((o SlamLimits) (u UkfState) (p MerweParams) (q f64-vec) (obs-dim int)
+                    (noise f64-vec) (state-angle int) (obs-angle int)) -> !f64-vec
+    (let* ((x (ukfstate-mean u)) (p0 (ukfstate-cov u)) (n (f64-vec-len x)) (d (_cu/narrow obs-dim))
+           (max-l (_cu/narrow (slamlimits-max-lanes o))) (max-d (_cu/narrow (slamlimits-max-dim o))))
+      (if (not (and (f/limits? o) (fixnump obs-dim) (fixnump state-angle) (fixnump obs-angle)
+                    (fx> n 0) (fx<= n max-d) (fx> d 0) (fx<= d max-d)
+                    (fx>= (_cu/narrow state-angle) -1) (fx< (_cu/narrow state-angle) n)
+                    (fx>= (_cu/narrow obs-angle) -1) (fx< (_cu/narrow obs-angle) d)
+                    (fx<= (ws-total-len n d) max-l) (f/spd-ok? q n) (f/spd-ok? noise d)))
+        (f64-vec-make 1 1.0)
+        (let* ((a (f/merweparams-alpha p)) (b (f/merweparams-beta p)) (k (f/merweparams-kappa p))
+               (nk (f64+ (f64 n) k)) (c0 (f64* (f64* a a) nk)) (off (f64/ 0.5 c0)) (s (f64sqrt c0))
+               (wc (f64+ (f64- 1.0 (f64/ (f64 n) c0)) (f64+ (f64- 1.0 (f64* a a)) b)))
+               (wo (f64* (f64+ c0 c0) wc)))
+          (if (not (and (ws-fin-m a) (f64> a 0.0) (ws-fin-m b) (ws-fin-m k) (f64> nk 0.0)
+                        (f64> c0 0.0) (ws-fin-m c0) (ws-fin-m s) (f64> s 0.0)
+                        (ws-fin-m off) (f64> off 0.0) (ws-fin-m wc) (f/lanes-finite? x)))
+            (f64-vec-make 1 2.0)
+            (let (((l0 !f64-vec) (f/chol-own p0 n)))
+              (if (fx= (f64-vec-len l0) 0)
+                (f64-vec-make 1 3.0)
+                (let* ((xa (_cu/narrow state-angle)) (za (_cu/narrow obs-angle))
+                       (rows (fx+ (fx* 2 n) 1)) (nn (fx* n n)) (dd (fx* d d))
+                       (off-p (fx+ 16 n)) (off-l (fx+ off-p nn)) (off-q (fx+ off-l nn))
+                       (off-r (fx+ off-q nn)) (off-z (fx+ off-r dd)) (off-s (fx+ off-z d))
+                       (off-y (fx+ off-s (fx* rows n))) (wlen (ws-total-len n d))
+                       ((w0 !f64-vec) (f64-vec-make wlen 0.0))
+                       ((w1 !f64-vec) (ws-set-cold (ws-set-cold (ws-set-cold (ws-set-cold (ws-set-cold
+                                        (ws-set-cold (ws-set-cold (ws-set-cold w0 1 (f64 n)) 2 (f64 d))
+                                        3 (f64 xa)) 4 (f64 za)) 5 c0) 6 s) 7 off) 8 wc))
+                       ((w2 !f64-vec) (ws-set-cold (ws-set-cold (ws-set-cold (ws-set-cold (ws-set-cold
+                                        (ws-set-cold (ws-set-cold w1 9 wo) 10 (f64 rows)) 11 1.0)
+                                        12 (f64 off-s)) 13 (f64 off-y)) 14 (f64 off-z)) 15 1431004787.0))
+                       ((w3 !f64-vec) (ws-copy-in x 16 0 n w2))
+                       ((w4 !f64-vec) (ws-copy-in p0 off-p 0 nn w3))
+                       ((w5 !f64-vec) (ws-copy-in l0 off-l 0 nn w4))
+                       ((w6 !f64-vec) (ws-copy-in q off-q 0 nn w5))
+                       ((w7 !f64-vec) (ws-copy-in noise off-r 0 dd w6)))
+                  (ws-fill-sigmas-gen w7 off-l off-s n s xa 0)))))))))
+
+  ;; Completes UKF prediction in place after caller transforms sigma rows at ws[off-s..] (generic all-dimension path).
+  (def ukf-ws-predict-finish ((ws !f64-vec)) -> !f64-vec
+    (cond
+      ((and (fx> (f64-vec-len ws) 0) (not (f64= (f64-vec-ref ws 0) 0.0))) ws)
+      ((ws-valid-hdr? ws) (ws-predict-gen ws))
+      (t (ws-fail ws 10.0))))
+
+  ;; Completes UKF observation update in place after caller writes z at ws[off-z..] and ypts at ws[off-y..] (generic path).
+  (def ukf-ws-update-finish ((ws !f64-vec)) -> !f64-vec
+    (cond
+      ((and (fx> (f64-vec-len ws) 0) (not (f64= (f64-vec-ref ws 0) 0.0))) ws)
+      ((ws-valid-hdr? ws) (ws-update-gen ws))
+      (t (ws-fail ws 10.0))))
+
+  ;; Opt-in 6x2 Euclidean fast-path prediction finish (falls back cleanly to generic path on any guard trigger).
+  (def ukf-ws-predict-finish-6x2 ((ws !f64-vec)) -> !f64-vec
+    (cond
+      ((ws-fast-6x2-m ws) (ws-predict-6 ws))
+      ((and (fx> (f64-vec-len ws) 0) (not (f64= (f64-vec-ref ws 0) 0.0))) ws)
+      ((ws-valid-hdr? ws) (ws-predict-gen ws))
+      (t (ws-fail ws 10.0))))
+
+  ;; Opt-in 6x2 Euclidean fast-path observation update finish (falls back cleanly to generic path on any guard trigger).
+  (def ukf-ws-update-finish-6x2 ((ws !f64-vec)) -> !f64-vec
+    (cond
+      ((ws-fast-6x2-m ws) (ws-update-6x2 ws))
+      ((and (fx> (f64-vec-len ws) 0) (not (f64= (f64-vec-ref ws 0) 0.0))) ws)
+      ((ws-valid-hdr? ws) (ws-update-gen ws))
+      (t (ws-fail ws 10.0))))
+
+  ;; Extracts the validated finite SPD UkfState from a UKF workspace, surfacing any fail-closed error.
+  (def ukf-ws-state ((ws &f64-vec)) -> (r/Result UkfState str)
+    (let ((wlen (f64-vec-len ws)))
+      (cond
+        ((fx= wlen 0) (r/Err "slam: invalid UKF workspace"))
+        ((not (f64= (f64-vec-ref ws 0) 0.0)) (r/Err (ws-err-msg (f64-vec-ref ws 0))))
+        ((not (ws-valid-hdr? ws)) (r/Err "slam: invalid UKF workspace"))
+        (t (let* ((n (_cu/narrow (f64->int (f64-vec-ref ws 1))))
+                  (x (ws-copy-out ws 16 0 n (f64-vec-make n 0.0)))
+                  (p (ws-mirror-out ws (fx+ 16 n) n 0 0 (f64-vec-make (fx* n n) 0.0))))
+             (if (and (f/lanes-finite? x) (f/spd-ok? p n))
+               (r/Ok (make-ukfstate x p))
+               (r/Err "slam: invalid UKF workspace"))))))))
