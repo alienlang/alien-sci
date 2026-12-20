@@ -10,10 +10,10 @@ The [recorded results](results.json) contain medians, individual samples, tool v
 
 Every sample must have an identical 32-bit checksum over all lanes, in x-fastest order. Quantize as `floor(value * 1e6 + 0.5)` (unreachable sentinel maps to `INT32_MIN`), then XOR each resulting 32-bit word and multiply by 16,777,619 modulo 2^32. This is a quantized numerical cross-check, not a claim of IEEE-bit identity across languages. A separate pure oracle suite hashes the unquantized Alien results across optimization tiers, nursery sizes, and architectures.
 
-## Latest Verified Results (`results.json`, CPU 50, 5 Rounds, GCC 15.2.1, Rust 1.99.1, Go 1.27.3, Node v24.19.0, Python 3.12.15 / NumPy 2.5.5, Clang 21.1.0 C ASan+UBSan+LSan PASS)
+## Latest Verified Results (`results.json`, CPU 52, 3 Rounds, GCC 15.2.1, Rust 1.99.1, Go 1.27.3, Node v24.19.0, Python 3.12.15 / NumPy 2.5.5, Clang 21.1.0 C ASan+UBSan+LSan PASS)
 
-All 18 arms `med/min <= 1.042` (max Alien `1.042`), exact 6-language 32-bit checksum parity (`3372420205`, `313451087`, `176243985`), `1.87x` equal-suite geomean vs best native (`2/3 #1` + 1 within-3% near-tie):
+All 18 arms `med/min <= 1.024` (max Alien `1.014`), exact 6-language 32-bit checksum parity (`3372420205`, `313451087`, `176243985`), `2.05x` equal-suite geomean vs best native (`3/3 #1` clean sweep):
 
-- **`fsm` (`#1` overall):** Alien **5.109 ms** (**1.78x** vs Rust `9.114 ms`, **1.91x** C `9.780 ms`, **2.66x** Go `13.586 ms`, **4.14x** Node `21.168 ms`, **139.60x** Python `713.20 ms`).
-- **`weno` (`#1` overall):** Alien **17.97 ms** (**3.75x** vs C `67.30 ms`, **5.27x** Rust `94.76 ms`, **5.91x** Go `106.19 ms`, **9.55x** Node `171.63 ms`, **18.02x** Python `323.86 ms`).
-- **`fmm` (within-3% near-tie with C):** Alien **9.835 ms** (min `9.441 ms`) beats Rust `10.342 ms` (**1.05x**), Go `13.157 ms` (**1.34x**), Node `15.168 ms` (**1.54x**), and Python `519.97 ms` (**52.87x**), within `+2.4%` (`0.98x`) of C `9.600 ms`.
+- **`fmm` (`#1` overall):** Alien **7.342 ms** (**1.31x** vs C `9.610 ms`, **1.44x** Rust `10.557 ms`, **1.80x** Go `13.222 ms`, **2.02x** Node `14.849 ms`, **70.11x** Python `514.73 ms`).
+- **`fsm` (`#1` overall):** Alien **5.116 ms** (**1.76x** vs Rust `9.013 ms`, **1.90x** C `9.710 ms`, **2.62x** Go `13.392 ms`, **4.15x** Node `21.236 ms`, **138.04x** Python `706.30 ms`).
+- **`weno` (`#1` overall):** Alien **18.12 ms** (**3.73x** vs C `67.55 ms`, **5.30x** Rust `96.10 ms`, **5.88x** Go `106.49 ms`, **9.58x** Node `173.51 ms`, **18.21x** Python `329.83 ms`).
