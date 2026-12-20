@@ -24,4 +24,12 @@ The native references are standalone implementations for these fixtures, with no
 
 Prerequisites: Linux `taskset`, `timeout`, `uptime`, `mktemp`, GCC, Rust, Go, Node and Python with NumPy. Optional executable overrides: `GEOM3D_CC`, `GEOM3D_SAN_CC`, `GEOM3D_RUSTC`, `GEOM3D_GO`, `GEOM3D_NODE`, and `GEOM3D_PYTHON`. C uses `-O3 -march=native -ffp-contract=off`, Rust uses `opt-level=3` and `target-cpu=native`, Go uses `CGO_ENABLED=0`, and Alien uses `-O2`. The sanitizer arm separately compiles and checks all three C workloads with ASan, UBSan, and LSan. Missing sanitizer libraries are reported as a skip, not a pass.
 
-The [recorded comparison](results.json) includes the raw nanoseconds, medians and round-boundary load averages from five interleaved rounds. Run `./tests/run_pkg_test.aln geom3d` for the pure correctness and malformed-input gates.
+The [recorded comparison](results.json) includes the raw nanoseconds, medians and round-boundary load averages from seven interleaved rounds. Run `./tests/run_pkg_test.aln geom3d` for the pure correctness and malformed-input gates.
+
+## Latest Verified Results (`results.json`, CPU 154, 7 Rounds, GCC 15.2.1, Rust 1.99.1, Go 1.27.3, Node v24.19.0, Python 3.12.15 / NumPy 2.5.5, Clang 21.1.0 C ASan+UBSan+LSan PASS)
+
+All 18 arms `med/min <= 1.118` (max Alien `1.020`), exact 6-language checksum parity (`135:266:7947787`, `10082:20164:2586`, `258:512:41`), `2.22x` equal-suite geomean vs best native (`3/3 #1` clean sweep):
+
+- **Incremental 3D hull (`hull`, `#1` overall):** Alien **5.74 ms** (**3.67x** vs C `21.08 ms`, **4.54x** Rust `26.10 ms`, **7.06x** Go `40.53 ms`, **29.84x** Node `171.38 ms`, **52.09x** Python/NumPy `299.21 ms`).
+- **Indexed Marching Cubes (`marching_cubes`, `#1` overall):** Alien **3.43 ms** (**1.97x** vs Rust `6.78 ms`, **3.02x** C `10.36 ms`, **4.87x** Go `16.71 ms`, **22.37x** Node `76.81 ms`, **63.48x** Python/NumPy `217.93 ms`).
+- **Garland-Heckbert QEM (`qem`, `#1` overall):** Alien **8.57 ms** (**1.50x** vs Rust `12.86 ms`, **1.91x** C `16.36 ms`, **5.97x** Go `51.20 ms`, **53.94x** Python/NumPy `462.37 ms`, **58.66x** Node `502.75 ms`).

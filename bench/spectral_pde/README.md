@@ -24,6 +24,10 @@ Reported times are median in-process wall milliseconds: initial sampling, FFT/ET
 
 Every sample must match the same field fingerprint and energy. Each physical sample is rounded to the nearest multiple of `1e-6` (ties away from zero), then accumulated modulo 2^32 by `h = h*16777619 + sample`, starting at `2166136261`. NLS interleaves real and imaginary samples. Energy is separately rounded on the same grid. These are cross-language numerical checks, not a claim of bit-identical fields across different FFT implementations. The [library oracles](../../tests/spectral_pde_test.aln) separately check analytical errors and Alien raw-field SHA-256 parity across optimization modes and ISAs.
 
-## Latest Results
+## Latest Verified Results (`results.json`, CPU 154, 7 Rounds, GCC 15.2.1, Rust 1.99.1, Go 1.27.3, Node v24.19.0, Python 3.12.15 / NumPy 2.5.5, Clang 21.1.0 C ASan+UBSan+LSan PASS)
 
-- **Pinned medians ([`results.json`](results.json)):** Alien ranks #1 on all three workloads: `ns` (`281.29 ms` vs NumPy `484.02 ms`, C `581.47 ms`, Rust `637.70 ms`), `ks` (`20.72 ms` vs C `36.53 ms`, Rust `42.14 ms`), and `nls` (`71.55 ms` vs Rust `88.43 ms`, C `91.84 ms`).
+All 18 arms `med/min <= 1.061` (max Alien `1.061`), exact 6-language field & energy parity (`2165224548:63464`, `1494381589:7204859`, `892929870:31333334`), `1.77x` equal-suite geomean vs best native (`3/3 #1` clean sweep):
+
+- **2D Navier-Stokes (`ns`, `#1` overall):** Alien **186.43 ms** (**2.16x** vs NumPy `402.60 ms`, **2.17x** Rust `403.92 ms`, **2.62x** C `488.02 ms`, **3.92x** Go `731.71 ms`, **12.69x** Node `2,365.80 ms`).
+- **1D Kuramoto-Sivashinsky (`ks`, `#1` overall):** Alien **15.97 ms** (**1.79x** vs Rust `28.53 ms`, **1.87x** C `29.85 ms`, **3.23x** Go `51.60 ms`, **4.58x** NumPy `73.07 ms`, **11.64x** Node `185.92 ms`).
+- **1D Nonlinear Schrodinger (`nls`, `#1` overall):** Alien **41.63 ms** (**1.43x** vs Rust `59.72 ms`, **1.88x** C `78.45 ms`, **2.90x** NumPy `120.54 ms`, **3.22x** Go `134.25 ms`, **7.08x** Node `294.64 ms`).

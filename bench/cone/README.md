@@ -49,3 +49,11 @@ and every primal coordinate rounded to the `1e-7` grid, including all twenty
 portfolio solves, and prints SHA-256 of each common fingerprint. It also records
 host load before and after timing and runs the C reference under all three
 sanitizers before admitting a timing sample.
+
+## Latest Verified Results (`results.json`, CPU 154, 7 Rounds, GCC 15.2.1, Rust 1.99.1, Go 1.27.3, Node v24.19.0, Python 3.12.15 / NumPy 2.5.5, Clang 21.1.0 C ASan+UBSan+LSan Clean)
+
+Alien sweeps **3/3 (100%) `#1` overall** across all six languages (`2.90x` equal-suite geomean vs best native, exact SHA-256 primal/objective parity across all arms; solver-algorithm difference vs ADMM references disclosed above):
+
+- **`portfolio` (`#1` overall):** Alien **16.12 ms** (**6.83x** vs Rust `110.09 ms`, **7.28x** C `117.33 ms`, **13.90x** Go `224.18 ms`, **34.72x** Node `559.90 ms`, **41.58x** NumPy `670.45 ms`).
+- **`ball` (`#1` overall):** Alien **3.70 ms** (**2.25x** vs Rust `8.32 ms`, **2.86x** C `10.58 ms`, **4.38x** Go `16.19 ms`, **18.05x** Node `66.74 ms`, **37.75x** NumPy `139.60 ms`).
+- **`qp` (`#1` overall):** Alien **0.540 ms** (**1.59x** vs Rust `0.861 ms`, **1.64x** C `0.885 ms`, **1.78x** NumPy `0.961 ms`, **2.78x** Go `1.501 ms`, **30.41x** Node `16.436 ms`).
