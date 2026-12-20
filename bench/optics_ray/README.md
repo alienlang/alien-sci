@@ -42,3 +42,11 @@ and `Math.imul` rather than `BigInt`. Quantization is
 reproducibility check for the fixtures, not evidence of bitwise cross-language
 floating-point equality. See the [optics API and oracle guide](../../lib/README.md#optics_ray-optics_gauss-and-optics_zernike)
 for physical tolerances and sign conventions.
+
+## Latest Verified Results (`results.json`, CPU 60, 7 Rounds, GCC 15.2.1, Rust 1.99.1, Go 1.27.3, Node v24.19.0, Python 3.12.15 / NumPy 2.5.5, Clang 21.1.0 C ASan+UBSan+LSan PASS)
+
+All 18 arms `med/min <= 1.050` (max Alien `1.050`), exact 6-language quantized checksum parity (`3860653390`, `782232013`, `2256939660`), `3.91x` equal-suite geomean vs best native (`3/3 #1` clean sweep):
+
+- **Ray bundle (`rays`, `#1` overall):** Alien **18.95 ms** (**1.68x** vs C `31.75 ms`, **1.68x** Rust `31.92 ms`, **1.84x** Go `34.90 ms`, **1.84x** Node `34.96 ms`, **3.14x** Python/NumPy `59.58 ms`).
+- **Wavefront (`synth`, `#1` overall):** Alien **0.381 ms** (**19.00x** vs C `7.245 ms`, **20.59x** Rust `7.852 ms`, **24.03x** Go `9.161 ms`, **29.67x** Python/NumPy `11.314 ms`, **31.88x** Node `12.155 ms`).
+- **Diffraction (`diffract`, `#1` overall):** Alien **23.85 ms** (**1.88x** vs C `44.81 ms`, **2.06x** Go `49.06 ms`, **2.27x** Rust `54.11 ms`, **4.89x** Node `116.59 ms`, **17.31x** Python/NumPy `412.86 ms`).

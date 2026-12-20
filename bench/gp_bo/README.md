@@ -22,26 +22,26 @@ The six arms use the same fixtures, kernels, noise, optimization budgets, and nu
 
 Timings are median in-process millisecond samples on the same pinned CPU, with one numerical thread, no compiler or interpreter startup in the measurement, and two additional in-process V8 warmups. The runner records `uptime` before and after timing. Each workload first runs under C ASan, UBSan, and LSan; every measured sample must match that run's checksum. C uses `-O3 -march=native -ffp-contract=off`; Rust uses `-C opt-level=3 -C target-cpu=native`.
 
-## Latest Results (`results.json`, 5 Interleaved Rounds, Median Compute ms)
+## Latest Results (`results.json`, CPU 60, 7 Interleaved Rounds, GCC 15.2.1, Rust 1.99.1, Go 1.27.3, Node v24.19.0, Python 3.12.15 / NumPy 2.5.5, Clang 21.1.0 C ASan+UBSan+LSan PASS, `2.95x` Suite Geomean, All 18 Arms `med/min <= 1.131`)
 
 - **`exact` (`-2618:533:15`):**
-  - **Alien `-O2` (ms):** **95.57** (#1, 6.45x faster than C)
-  - **C `-O3` (ms):** 616.73
-  - **Rust `-O3` (ms):** 643.21
-  - **Go (ms):** 765.76
-  - **Node V8 (ms):** 753.92
-  - **Python/NumPy (ms):** 1265.97
+  - **Alien `-O2` (ms):** **74.38** (`#1`, **8.25x** faster than C, **8.65x** Rust)
+  - **C `-O3` (ms):** 613.87
+  - **Rust `-O3` (ms):** 643.31
+  - **Go (ms):** 767.14
+  - **Node V8 (ms):** 757.45
+  - **Python/NumPy (ms):** 1,303.08
 - **`sparse` (`-5226694233:34406827:15634780`):**
-  - **Alien `-O2` (ms):** **8.87** (#1, 2.20x faster than C)
-  - **C `-O3` (ms):** 19.52
-  - **Rust `-O3` (ms):** 22.85
-  - **Go (ms):** 27.67
-  - **Node V8 (ms):** 37.15
-  - **Python/NumPy (ms):** 53.47
+  - **Alien `-O2` (ms):** **7.53** (`#1`, **2.65x** faster than C, **3.11x** Rust)
+  - **C `-O3` (ms):** 19.93
+  - **Rust `-O3` (ms):** 23.41
+  - **Go (ms):** 28.38
+  - **Node V8 (ms):** 39.17
+  - **Python/NumPy (ms):** 56.80
 - **`branin` (`39789:35`):**
-  - **Alien `-O2` (ms):** **5.52** (#1 across all 6 arms)
-  - **C `-O3` (ms):** 5.67
-  - **Rust `-O3` (ms):** 5.94
-  - **Go (ms):** 9.29
-  - **Node V8 (ms):** 13.76
-  - **Python/NumPy (ms):** 500.41
+  - **Alien `-O2` (ms):** **4.82** (`#1`, **1.18x** faster than C, **1.24x** Rust)
+  - **C `-O3` (ms):** 5.68
+  - **Rust `-O3` (ms):** 5.98
+  - **Go (ms):** 9.34
+  - **Node V8 (ms):** 13.71
+  - **Python/NumPy (ms):** 508.52

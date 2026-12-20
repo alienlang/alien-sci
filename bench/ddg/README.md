@@ -22,7 +22,7 @@ Every sample must match the quantized reference exactly. Geometry reports the to
 
 ## Latest Verified Results (3/3 #1 Clean Sweep)
 
-- **Pinned CPU 154 medians ([`results.json`](results.json), 7 rounds, GCC 15.2.1, Rust 1.99.1, Go 1.27.3, Node v24.19.0, Python 3.12.15 / NumPy 2.5.5, Clang 21.1.0 C ASan+UBSan+LSan clean, all 18 arms `med/min <= 1.100`, max Alien `1.028`, `1.39x` equal-suite geomean vs best native):**
-  - **Cotan + curvatures (`cotan_meyer_curvature_10242`, #1 overall):** Alien **2,981 us** (**1.19x** faster than C `3,532 us`, **1.23x** Rust `3,677 us`, **2.71x** Go `8,090 us`, **3.97x** Node `11,820 us`, **6.41x** Python/NumPy `19,102 us`).
-  - **Heat geodesics (`heat_2562`, #1 overall):** Alien **3,357 us** (**1.38x** faster than C `4,623 us`, **2.55x** Rust `8,573 us`, **2.66x** Go `8,941 us`, **4.58x** Python/NumPy `15,385 us`, **5.97x** Node `20,060 us`).
-  - **Mean curvature flow (`mean_curvature_flow_5x2562`, #1 overall):** Alien **5,159 us** (**1.66x** faster than C `8,541 us`, **2.61x** Rust `13,477 us`, **3.04x** Go `15,687 us`, **6.12x** Python/NumPy `31,594 us`, **8.18x** Node `42,204 us`).
+- **Pinned CPU 60 medians ([`results.json`](results.json), 7 rounds, GCC 15.2.1, Rust 1.99.1, Go 1.27.3, Node v24.19.0, Python 3.12.15 / NumPy 2.5.5, Clang 21.1.0 C ASan+UBSan+LSan PASS, all 18 arms `med/min <= 1.036`, max Alien `1.023`, `1.39x` equal-suite geomean vs best native):**
+  - **Cotan + curvatures (`cotan_meyer_curvature_10242`, #1 overall):** Alien **2,792 us** (**1.25x** faster than C `3,492 us`, **1.29x** Rust `3,602 us`, **2.86x** Go `7,995 us`, **4.06x** Node `11,334 us`, **6.57x** Python/NumPy `18,338 us`).
+  - **Heat geodesics (`heat_2562`, #1 overall):** Alien **3,346 us** (**1.37x** faster than C `4,593 us`, **2.58x** Rust `8,630 us`, **2.67x** Go `8,942 us`, **4.58x** Python/NumPy `15,325 us`, **5.95x** Node `19,922 us`).
+  - **Mean curvature flow (`mean_curvature_flow_5x2562`, #1 overall):** Alien **5,467 us** (**1.56x** faster than C `8,546 us`, **2.48x** Rust `13,579 us`, **2.81x** Go `15,373 us`, **5.64x** Python/NumPy `30,858 us`, **7.68x** Node `41,997 us`).
