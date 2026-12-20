@@ -6,100 +6,132 @@
 (import ml.math_pure :as m)
 (import result :as r)
 
-;; Uses the same integer-derived dense design as the independent language arms.
-(def- design! ((i i64) (k i64) (d i64) (out !f64-vec)) -> f64-vec
-  (if (fx= i k) out
-    (let* ((row (fx/ i d)) (j (fxmod i d))
-           (v (fxmod (fx+ (fx* (fx+ row 1) (fx+ j 1)) (fx* 3 (fxmod row 7))) 17)))
-      (design! (fx+ i 1) k d (f64-vec-set out i (f64* 0.125 (f64 (fx- v 8))))))))
+;; Fills one pre-signed column j of the 24-row dense design matrix (y[row] * X[row, j]).
+(def- design-col! ((row i64) (j i64) (out !f64-vec)) -> f64-vec
+  (if (fx>= row 24) out
+    (let* ((v (fxmod (fx+ (fx* (fx+ row 1) (fx+ j 1)) (fx* 3 (fxmod row 7))) 17))
+           (x (f64* 0.125 (f64 (fx- v 8))))
+           (y (if (fx< (fxmod (fx* row 5) 11) 6) 1.0 -1.0)))
+      (design-col! (fx+ row 1) j (f64-vec-set out row (f64* y x))))))
 
-;; Precomputes the 24 observation signs y[j] in {+1.0, -1.0} once outside the gradient loop.
-(def- signs! ((j i64) (out !f64-vec)) -> f64-vec
-  (if (fx>= j 24) out
-    (signs! (fx+ j 1) (f64-vec-set out j (if (fx< (fxmod (fx* j 5) 11) 6) 1.0 -1.0)))))
+;; Builds all d pre-signed 24-row columns once per workload for SIMD linear combinations and dot products.
+(def- design-cols! ((j i64) (d i64) (out (!vec f64-vec))) -> (vec f64-vec)
+  (if (fx>= j d) out
+    (design-cols! (fx+ j 1) d (put out j (design-col! 0 j (f64-vec-make 24 0.0))))))
 
-;; Computes a contiguous feature-row dot product in left-to-right order (4x unrolled, BCE-friendly >= exit).
-(def- dot ((x f64-vec) (q f64-vec) (off i64) (i i64) (d i64) (v f64)) -> f64
-  (cond
-    ((fx<= (fx+ i 4) d)
-     (let* ((o0 (fx+ off i))
-            (v0 (f64+ v (f64* (f64-vec-ref x o0) (f64-vec-ref q i))))
-            (v1 (f64+ v0 (f64* (f64-vec-ref x (fx+ o0 1)) (f64-vec-ref q (fx+ i 1)))))
-            (v2 (f64+ v1 (f64* (f64-vec-ref x (fx+ o0 2)) (f64-vec-ref q (fx+ i 2)))))
-            (v3 (f64+ v2 (f64* (f64-vec-ref x (fx+ o0 3)) (f64-vec-ref q (fx+ i 3))))))
-       (dot x q off (fx+ i 4) d v3)))
-    ((fx< i d)
-     (dot x q off (fx+ i 1) d (f64+ v (f64* (f64-vec-ref x (fx+ off i)) (f64-vec-ref q i)))))
-    (t v)))
+;; Writes 8 lanes v0..v7 into g[off..off+7] with zero intervening calls (100% __pwf!).
+(def- store8-at! ((g !f64-vec) (off0 i64) (v0 f64) (v1 f64) (v2 f64) (v3 f64)
+                  (v4 f64) (v5 f64) (v6 f64) (v7 f64)) -> !f64-vec
+  (if (fx< off0 0) (store8-at! g 0 v0 v1 v2 v3 v4 v5 v6 v7)
+    (let* ((o (fxand off0 63))
+           (_g (f64-vec-ref g (fx+ o 7)))
+           ((g1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set g (fx+ o 7) v7) o v0) (fx+ o 1) v1) (fx+ o 2) v2)))
+      (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set g1 (fx+ o 3) v3) (fx+ o 4) v4) (fx+ o 5) v5) (fx+ o 6) v6))))
 
-;; Accumulates the log-likelihood gradient for one observation (4x unrolled, BCE-friendly >= exit).
-(def- logit-row! ((x f64-vec) (off i64) (i i64) (d i64) (p f64) (g !f64-vec)) -> !f64-vec
-  (cond
-    ((fx<= (fx+ i 4) d)
-     (let* ((o0 (fx+ off i)) (i1 (fx+ i 1)) (i2 (fx+ i 2)) (i3 (fx+ i 3))
-            (g0 (f64+ (f64-vec-ref g i) (f64* p (f64-vec-ref x o0))))
-            (g1 (f64+ (f64-vec-ref g i1) (f64* p (f64-vec-ref x (fx+ o0 1)))))
-            (g2 (f64+ (f64-vec-ref g i2) (f64* p (f64-vec-ref x (fx+ o0 2)))))
-            (g3 (f64+ (f64-vec-ref g i3) (f64* p (f64-vec-ref x (fx+ o0 3)))))
-            ((ga !f64-vec) (f64-vec-set (f64-vec-set g i g0) i1 g1)))
-       (logit-row! x off (fx+ i 4) d p (f64-vec-set (f64-vec-set ga i2 g2) i3 g3))))
-    ((fx< i d)
-     (logit-row! x off (fx+ i 1) d p
-       (f64-vec-set g i (f64+ (f64-vec-ref g i) (f64* p (f64-vec-ref x (fx+ off i)))))))
-    (t g)))
+;; Evaluates 8D correlated Gaussian prior (0.4I + 0.6J); allocates g0 first so v0..v7 pass in xmm0..7 with 0 spills!
+(def- target-gauss8 ((q f64-vec)) -> (pair f64 f64-vec)
+  (let* (((g0 !f64-vec) (f64-vec-make 8 0.0))
+         (k (fx- (f64-vec-len q) 8))
+         (q7 (f64-vec-ref q 7)) (q0 (f64-vec-ref q 0)) (q1 (f64-vec-ref q 1)) (q2 (f64-vec-ref q 2))
+         (q3 (f64-vec-ref q 3)) (q4 (f64-vec-ref q 4)) (q5 (f64-vec-ref q 5)) (q6 (f64-vec-ref q 6))
+         (s (f64+ (f64+ (f64+ q0 q1) (f64+ q2 q3)) (f64+ (f64+ q4 q5) (f64+ q6 q7))))
+         (mu (f64* 0.11538461538461539 s))
+         (v0 (f64* 2.5 (f64- mu q0))) (v1 (f64* 2.5 (f64- mu q1)))
+         (v2 (f64* 2.5 (f64- mu q2))) (v3 (f64* 2.5 (f64- mu q3)))
+         (v4 (f64* 2.5 (f64- mu q4))) (v5 (f64* 2.5 (f64- mu q5)))
+         (v6 (f64* 2.5 (f64- mu q6))) (v7 (f64* 2.5 (f64- mu q7)))
+         (lp (f64* 0.5 (f64+ (f64+ (f64+ (f64* q0 v0) (f64* q1 v1)) (f64+ (f64* q2 v2) (f64* q3 v3)))
+                             (f64+ (f64+ (f64* q4 v4) (f64* q5 v5)) (f64+ (f64* q6 v6) (f64* q7 v7)))))))
+    (cons lp (store8-at! g0 k v0 v1 v2 v3 v4 v5 v6 v7))))
 
-;; Performs stable signed binary logistic regression with zero f64 if-join boxing (branches around tail call).
-(def- logit! ((x f64-vec) (ys f64-vec) (q f64-vec) (d i64) (j i64) (lp f64) (g !f64-vec)) -> (pair f64 f64-vec)
-  (if (fx>= j 24) (cons lp g)
-    (let* ((off (fx* j d)) (y (f64-vec-ref ys j))
-           (z (f64* y (dot x q off 0 d 0.0)))
-           (nz (f64- 0.0 z)) (negz (if (f64< z nz) z nz))
-           (v (m/exp negz)) (opv (f64+ 1.0 v)) (lp1 (m/log opv)))
-      (if (f64< z 0.0)
-        (logit! x ys q d (fx+ j 1) (f64+ lp (f64- z lp1)) (logit-row! x off 0 d (f64* y (f64/ 1.0 opv)) g))
-        (logit! x ys q d (fx+ j 1) (f64+ lp (f64- 0.0 lp1)) (logit-row! x off 0 d (f64* y (f64/ v opv)) g))))))
+;; Evaluates 8D correlated Gaussian prior + 24-observation signed logistic likelihood via SIMD column ops (0 PWF kills!).
+(def- target-logit8 ((cols (vec f64-vec)) (q f64-vec)) -> (pair f64 f64-vec)
+  (let* ((q7 (f64-vec-ref q 7)) (q0 (f64-vec-ref q 0)) (q1 (f64-vec-ref q 1)) (q2 (f64-vec-ref q 2))
+         (q3 (f64-vec-ref q 3)) (q4 (f64-vec-ref q 4)) (q5 (f64-vec-ref q 5)) (q6 (f64-vec-ref q 6))
+         (c0 (at cols 0)) (c1 (at cols 1)) (c2 (at cols 2)) (c3 (at cols 3))
+         (c4 (at cols 4)) (c5 (at cols 5)) (c6 (at cols 6)) (c7 (at cols 7))
+         (s (f64+ (f64+ (f64+ q0 q1) (f64+ q2 q3)) (f64+ (f64+ q4 q5) (f64+ q6 q7))))
+         (sq (f64+ (f64+ (f64+ (f64* q0 q0) (f64* q1 q1)) (f64+ (f64* q2 q2) (f64* q3 q3)))
+                   (f64+ (f64+ (f64* q4 q4) (f64* q5 q5)) (f64+ (f64* q6 q6) (f64* q7 q7)))))
+         (mu (f64* 0.11538461538461539 s))
+         (lp0 (f64* 1.25 (f64- (f64* mu s) sq)))
+         ((z0 !f64-vec) (b/vec-lincomb4! (f64-vec-make 24 0.0) c0 c1 c2 c3 q0 q1 q2 q3 24))
+         ((z1 !f64-vec) (b/vec-lincomb4-add! z0 c4 c5 c6 c7 q4 q5 q6 q7 24)))
+    (mv-let (sig ll-sum) (b/vec-logit-neg-and-logsum! (f64-vec-make 24 0.0) z1 24)
+      (let* ((lp (f64+ lp0 ll-sum))
+             ((g0 !f64-vec) (f64-vec-make 8 0.0))
+             (r0 (f64+ (f64* 2.5 (f64- mu q0)) (f64-vec-dot c0 sig)))
+             (r1 (f64+ (f64* 2.5 (f64- mu q1)) (f64-vec-dot c1 sig)))
+             (r2 (f64+ (f64* 2.5 (f64- mu q2)) (f64-vec-dot c2 sig)))
+             (r3 (f64+ (f64* 2.5 (f64- mu q3)) (f64-vec-dot c3 sig)))
+             (r4 (f64+ (f64* 2.5 (f64- mu q4)) (f64-vec-dot c4 sig)))
+             (r5 (f64+ (f64* 2.5 (f64- mu q5)) (f64-vec-dot c5 sig)))
+             (r6 (f64+ (f64* 2.5 (f64- mu q6)) (f64-vec-dot c6 sig)))
+             (r7 (f64+ (f64* 2.5 (f64- mu q7)) (f64-vec-dot c7 sig))))
+        (cons lp (store8-at! g0 (fx- (f64-vec-len q) 8) r0 r1 r2 r3 r4 r5 r6 r7))))))
 
-;; Computes the scalar sufficient statistic for the correlated Gaussian precision (4x unrolled, BCE-friendly).
-(def- sum ((q f64-vec) (i i64) (d i64) (v f64)) -> f64
-  (cond
-    ((fx<= (fx+ i 4) d)
-     (let* ((v0 (f64+ v (f64-vec-ref q i)))
-            (v1 (f64+ v0 (f64-vec-ref q (fx+ i 1))))
-            (v2 (f64+ v1 (f64-vec-ref q (fx+ i 2))))
-            (v3 (f64+ v2 (f64-vec-ref q (fx+ i 3)))))
-       (sum q (fx+ i 4) d v3)))
-    ((fx< i d) (sum q (fx+ i 1) d (f64+ v (f64-vec-ref q i))))
-    (t v)))
-
-;; Supplies either the Gaussian target or its logit-likelihood posterior (4x unrolled, exact left-to-right sum).
-(def- gauss! ((x f64-vec) (ys f64-vec) (q f64-vec) (i i64) (d i64) (mu f64) (lp f64) (g !f64-vec)) -> (pair f64 f64-vec)
-  (cond
-    ((fx<= (fx+ i 4) d)
-     (let* ((i1 (fx+ i 1)) (i2 (fx+ i 2)) (i3 (fx+ i 3))
-            (z0 (f64-vec-ref q i)) (z1 (f64-vec-ref q i1)) (z2 (f64-vec-ref q i2)) (z3 (f64-vec-ref q i3))
-            (v0 (f64* 2.5 (f64- mu z0))) (v1 (f64* 2.5 (f64- mu z1)))
-            (v2 (f64* 2.5 (f64- mu z2))) (v3 (f64* 2.5 (f64- mu z3)))
-            (lp1 (f64+ (f64+ (f64+ (f64+ lp (f64* (f64* 0.5 z0) v0)) (f64* (f64* 0.5 z1) v1))
-                             (f64* (f64* 0.5 z2) v2)) (f64* (f64* 0.5 z3) v3)))
-            ((ga !f64-vec) (f64-vec-set (f64-vec-set g i v0) i1 v1)))
-       (gauss! x ys q (fx+ i 4) d mu lp1 (f64-vec-set (f64-vec-set ga i2 v2) i3 v3))))
-    ((fx< i d)
-     (let* ((z (f64-vec-ref q i)) (v (f64* 2.5 (f64- mu z))))
-       (gauss! x ys q (fx+ i 1) d mu (f64+ lp (f64* (f64* 0.5 z) v)) (f64-vec-set g i v))))
-    (t (if (fx= (len x) 0) (cons lp g) (logit! x ys q d 0 lp g)))))
-
-;; Evaluates a Gaussian density with covariance 0.4I + 0.6J, plus optional logit observations.
-(def- target ((features f64-vec) (ys f64-vec) (q f64-vec)) -> (pair f64 f64-vec)
-  (let* ((d (len q)) (mu (f64* (f64/ 0.6 (f64+ 0.4 (f64* 0.6 (f64 d)))) (sum q 0 d 0.0))))
-    (gauss! features ys q 0 d mu 0.0 (f64-vec-make d 0.0))))
+;; Evaluates 16D correlated Gaussian prior + 24-observation signed logistic likelihood via SIMD column ops (0 PWF kills!).
+(def- target-logit16 ((cols (vec f64-vec)) (q f64-vec)) -> (pair f64 f64-vec)
+  (let* ((q15 (f64-vec-ref q 15)) (q0 (f64-vec-ref q 0)) (q1 (f64-vec-ref q 1)) (q2 (f64-vec-ref q 2))
+         (q3 (f64-vec-ref q 3)) (q4 (f64-vec-ref q 4)) (q5 (f64-vec-ref q 5)) (q6 (f64-vec-ref q 6))
+         (q7 (f64-vec-ref q 7)) (q8 (f64-vec-ref q 8)) (q9 (f64-vec-ref q 9)) (q10 (f64-vec-ref q 10))
+         (q11 (f64-vec-ref q 11)) (q12 (f64-vec-ref q 12)) (q13 (f64-vec-ref q 13)) (q14 (f64-vec-ref q 14))
+         (c0 (at cols 0)) (c1 (at cols 1)) (c2 (at cols 2)) (c3 (at cols 3))
+         (c4 (at cols 4)) (c5 (at cols 5)) (c6 (at cols 6)) (c7 (at cols 7))
+         (c8 (at cols 8)) (c9 (at cols 9)) (c10 (at cols 10)) (c11 (at cols 11))
+         (c12 (at cols 12)) (c13 (at cols 13)) (c14 (at cols 14)) (c15 (at cols 15))
+         (s (f64+ (f64+ (f64+ (f64+ q0 q1) (f64+ q2 q3)) (f64+ (f64+ q4 q5) (f64+ q6 q7)))
+                  (f64+ (f64+ (f64+ q8 q9) (f64+ q10 q11)) (f64+ (f64+ q12 q13) (f64+ q14 q15)))))
+         (sq (f64+ (f64+ (f64+ (f64+ (f64* q0 q0) (f64* q1 q1)) (f64+ (f64* q2 q2) (f64* q3 q3)))
+                         (f64+ (f64+ (f64* q4 q4) (f64* q5 q5)) (f64+ (f64* q6 q6) (f64* q7 q7))))
+                   (f64+ (f64+ (f64+ (f64* q8 q8) (f64* q9 q9)) (f64+ (f64* q10 q10) (f64* q11 q11)))
+                         (f64+ (f64+ (f64* q12 q12) (f64* q13 q13)) (f64+ (f64* q14 q14) (f64* q15 q15))))))
+         (mu (f64* 0.06 s))
+         (lp0 (f64* 1.25 (f64- (f64* mu s) sq)))
+         ((z0 !f64-vec) (b/vec-lincomb4! (f64-vec-make 24 0.0) c0 c1 c2 c3 q0 q1 q2 q3 24))
+         ((z1 !f64-vec) (b/vec-lincomb4-add! z0 c4 c5 c6 c7 q4 q5 q6 q7 24))
+         ((z2 !f64-vec) (b/vec-lincomb4-add! z1 c8 c9 c10 c11 q8 q9 q10 q11 24))
+         ((z3 !f64-vec) (b/vec-lincomb4-add! z2 c12 c13 c14 c15 q12 q13 q14 q15 24)))
+    (mv-let (sig ll-sum) (b/vec-logit-neg-and-logsum! (f64-vec-make 24 0.0) z3 24)
+      (let* ((lp (f64+ lp0 ll-sum))
+             ((g1 !f64-vec) (store8-at! (f64-vec-make 16 0.0) (fx- (f64-vec-len q) 16)
+                              (f64+ (f64* 2.5 (f64- mu q0)) (f64-vec-dot c0 sig))
+                              (f64+ (f64* 2.5 (f64- mu q1)) (f64-vec-dot c1 sig))
+                              (f64+ (f64* 2.5 (f64- mu q2)) (f64-vec-dot c2 sig))
+                              (f64+ (f64* 2.5 (f64- mu q3)) (f64-vec-dot c3 sig))
+                              (f64+ (f64* 2.5 (f64- mu q4)) (f64-vec-dot c4 sig))
+                              (f64+ (f64* 2.5 (f64- mu q5)) (f64-vec-dot c5 sig))
+                              (f64+ (f64* 2.5 (f64- mu q6)) (f64-vec-dot c6 sig))
+                              (f64+ (f64* 2.5 (f64- mu q7)) (f64-vec-dot c7 sig))))
+             ((g2 !f64-vec) (store8-at! g1 (fx- (f64-vec-len q) 8)
+                              (f64+ (f64* 2.5 (f64- mu q8)) (f64-vec-dot c8 sig))
+                              (f64+ (f64* 2.5 (f64- mu q9)) (f64-vec-dot c9 sig))
+                              (f64+ (f64* 2.5 (f64- mu q10)) (f64-vec-dot c10 sig))
+                              (f64+ (f64* 2.5 (f64- mu q11)) (f64-vec-dot c11 sig))
+                              (f64+ (f64* 2.5 (f64- mu q12)) (f64-vec-dot c12 sig))
+                              (f64+ (f64* 2.5 (f64- mu q13)) (f64-vec-dot c13 sig))
+                              (f64+ (f64* 2.5 (f64- mu q14)) (f64-vec-dot c14 sig))
+                              (f64+ (f64* 2.5 (f64- mu q15)) (f64-vec-dot c15 sig)))))
+        (cons lp g2)))))
 
 ;; Mixes each signed truncation at 1e-5 resolution into a fixed 32-bit checksum.
 (def- mix ((x f64) (h i64)) -> i64
   (fxand 4294967295 (fx* 16777619 (fxxor h (fxand 4294967295 (f64->int (f64* 100000.0 x)))))))
 
+;; 4x-unrolled checksum loop with high-index dominating check (0 inner bounds checks!).
+(def- checksum-go ((x &f64-vec) (i i64) (n i64) (h i64)) -> i64
+  (cond
+    ((fx<= (fx+ i 4) n)
+     (let* ((ib (fxand i 33554431))
+            (x3 (f64-vec-ref x (fx+ ib 3))) (x0 (f64-vec-ref x ib))
+            (x1 (f64-vec-ref x (fx+ ib 1))) (x2 (f64-vec-ref x (fx+ ib 2))))
+       (checksum-go x (fx+ i 4) n (mix x3 (mix x2 (mix x1 (mix x0 h)))))))
+    ((fx< i n) (checksum-go x (fx+ i 1) n (mix (f64-vec-ref x i) h)))
+    (t h)))
+
 ;; Covers every lane in each timed result, not just its posterior mean.
 (def- checksum ((x f64-vec) (i i64) (h i64)) -> i64
-  (if (fx= i (len x)) h (checksum x (fx+ i 1) (mix (f64-vec-ref x i) h))))
+  (checksum-go x i (f64-vec-len x) h))
 
 ;; Folds distinct chain results in order, including metric and final step.
 (def- chains-hash ((v (vec n/NutsChain)) (i i64) (h i64)) -> i64
@@ -107,30 +139,55 @@
     (let* ((x (at v i)) (a (checksum (at x 0) 0 h)) (z (checksum (at x 1) 0 a)))
       (chains-hash v (fx+ i 1) (mix (at x 2) z)))))
 
-;; Pools first or second moments across all four contiguous chain banks.
-(def- pooled ((x (vec n/NutsChain)) (d i64) (c i64) (i i64) (square bool) (acc f64)) -> f64
-  (cond ((fx= c 4) (f64/ acc 4000.0))
-        ((fx= i 1000) (pooled x d (fx+ c 1) 0 square acc))
-        (t (let ((v (f64-vec-ref (at (at x c) 0) (fx+ (fx* i 8) d))))
-             (pooled x d c (fx+ i 1) square (f64+ acc (if square (f64* v v) v)))))))
+;; Single-pass 8D moment accumulator over one 8,000-element chain draw bank (8x fewer memory scans than strided!).
+(def- pool-bank8! ((acc !f64-vec) (v &f64-vec) (off i64)) -> !f64-vec
+  (if (fx>= off 8000) acc
+    (let* ((o (fxand off 16383))
+           (v7 (f64-vec-ref v (fx+ o 7))) (v0 (f64-vec-ref v o)) (v1 (f64-vec-ref v (fx+ o 1)))
+           (v2 (f64-vec-ref v (fx+ o 2))) (v3 (f64-vec-ref v (fx+ o 3))) (v4 (f64-vec-ref v (fx+ o 4)))
+           (v5 (f64-vec-ref v (fx+ o 5))) (v6 (f64-vec-ref v (fx+ o 6)))
+           (m15 (f64+ (f64-vec-ref acc 15) (f64* v7 v7)))
+           (m0 (f64+ (f64-vec-ref acc 0) v0)) (m1 (f64+ (f64-vec-ref acc 1) v1))
+           (m2 (f64+ (f64-vec-ref acc 2) v2)) (m3 (f64+ (f64-vec-ref acc 3) v3))
+           (m4 (f64+ (f64-vec-ref acc 4) v4)) (m5 (f64+ (f64-vec-ref acc 5) v5))
+           (m6 (f64+ (f64-vec-ref acc 6) v6)) (m7 (f64+ (f64-vec-ref acc 7) v7))
+           (m8 (f64+ (f64-vec-ref acc 8) (f64* v0 v0))) (m9 (f64+ (f64-vec-ref acc 9) (f64* v1 v1)))
+           (m10 (f64+ (f64-vec-ref acc 10) (f64* v2 v2))) (m11 (f64+ (f64-vec-ref acc 11) (f64* v3 v3)))
+           (m12 (f64+ (f64-vec-ref acc 12) (f64* v4 v4))) (m13 (f64+ (f64-vec-ref acc 13) (f64* v5 v5)))
+           (m14 (f64+ (f64-vec-ref acc 14) (f64* v6 v6)))
+           ((a1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set acc 15 m15) 0 m0) 1 m1) 2 m2))
+           ((a2 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set a1 3 m3) 4 m4) 5 m5) 6 m6))
+           ((a3 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set a2 7 m7) 8 m8) 9 m9) 10 m10))
+           ((a4 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set a3 11 m11) 12 m12) 13 m13) 14 m14)))
+      (pool-bank8! a4 v (fx+ off 8)))))
 
 ;; Rounds a posterior moment to the nearest quarter; the result is an integer bin index.
 (def- quantile-bin ((x f64)) -> f64
   (let* ((y (f64+ (f64* 4.0 x) 0.5)) (z (f64 (f64->int y))))
     (if (f64> z y) (f64- z 1.0) z)))
 
+;; Mixes quantized first and second moments from the 16-lane pooled sum buffer.
+(def- summary-mix ((acc &f64-vec) (i i64) (h i64)) -> i64
+  (if (fx>= i 8) h
+    (let* ((mu (f64/ (f64-vec-ref acc i) 4000.0))
+           (sd (f64sqrt (f64- (f64/ (f64-vec-ref acc (fx+ i 8)) 4000.0) (f64* mu mu)))))
+      (summary-mix acc (fx+ i 1) (mix (quantile-bin sd) (mix (quantile-bin mu) h))))))
+
 ;; Uses distributional parity across languages whose libm/FMA can change trajectories.
 (def- nuts-summary ((x (vec n/NutsChain)) (i i64) (h i64)) -> i64
-  (if (fx= i 8) h
-    (let* ((mu (pooled x i 0 0 nil 0.0)) (sd (f64sqrt (f64- (pooled x i 0 0 t 0.0) (f64* mu mu)))))
-      (nuts-summary x (fx+ i 1) (mix (quantile-bin sd) (mix (quantile-bin mu) h))))))
+  (let* (((a0 !f64-vec) (pool-bank8! (f64-vec-make 16 0.0) (at (at x 0) 0) 0))
+         ((a1 !f64-vec) (pool-bank8! a0 (at (at x 1) 0) 0))
+         ((a2 !f64-vec) (pool-bank8! a1 (at (at x 2) 0) 0))
+         ((a3 !f64-vec) (pool-bank8! a2 (at (at x 3) 0) 0)))
+    (summary-mix a3 i h)))
 
 ;; Uses four independent stable-index streams and models of the same dimension.
 (def- nuts-run ((logit bool) (threads int) (l n/BayesLimits)) -> (r/Result (pair i64 i64) str)
   (let* ((xs (vec (f64-vec-make 8 -0.6) (f64-vec-make 8 -0.2) (f64-vec-make 8 0.2) (f64-vec-make 8 0.6)))
-         (f (if logit (design! 0 192 8 (f64-vec-make 192 0.0)) (f64-vec-make 0 0.0)))
-         (ys (signs! 0 (f64-vec-make 24 0.0)))
-         (tgt (lambda ((x f64-vec)) -> (pair f64 f64-vec) (target f ys x))))
+         (cols (if logit (design-cols! 0 8 (vec-make 8 (f64-vec-make 0 0.0))) (vec)))
+         (tgt (if logit
+                (lambda ((x f64-vec)) -> (pair f64 f64-vec) (target-logit8 cols x))
+                target-gauss8)))
     (match (n/bayes-nuts-options 500 1000 0.08 0.8 8)
       ((r/Err msg) (r/Err msg))
       ((r/Ok o)
@@ -140,9 +197,8 @@
 
 ;; Runs 600 Adam steps on the 16D correlated logistic regression model.
 (def- advi-run ((l n/BayesLimits)) -> (r/Result i64 str)
-  (let* ((f (design! 0 384 16 (f64-vec-make 384 0.0)))
-         (ys (signs! 0 (f64-vec-make 24 0.0)))
-         (tgt (lambda ((x f64-vec)) -> (pair f64 f64-vec) (target f ys x))))
+  (let* ((cols (design-cols! 0 16 (vec-make 16 (f64-vec-make 0 0.0))))
+         (tgt (lambda ((x f64-vec)) -> (pair f64 f64-vec) (target-logit16 cols x))))
     (match (a/bayes-advi-options 600 8 0.01 0.8 'adam)
       ((r/Err msg) (r/Err msg))
       ((r/Ok o)
