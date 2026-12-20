@@ -12,6 +12,6 @@ The 500 bodies are four static walls and 124 lanes, each with a falling disk, a 
 
 The checksum visits `(x, y, angle, vx, vy, omega)` for every body in ID order. It rounds each scalar to the nearest `1e-6` (ties away from zero) and folds the integers modulo `2^32` using `h = h * 65599 + q`. All arms must print `3225510397`. Exact, unquantized cross-mode SHA-256 is tested separately by the conformance suite.
 
-## Latest Verified Results (CPU 104, 7 Rounds, GCC 15.2.1, Rust 1.99.1, Go 1.27.3, Node v24.19.0, Python 3.12.15, Clang 21.1.0 C ASan+UBSan+LSan Clean, All Arms `med/min <= 1.056`)
+## Latest Verified Results (CPU 74, 7 Rounds, GCC 15.2.1, Rust 1.99.1, Go 1.27.3, Node v24.19.0, Python 3.12.15, Clang 21.1.0 C ASan+UBSan+LSan Clean, All 6 Arms `med/min <= 1.122`)
 
-- **`lane_500` (`1/1 = 100% #1` on wall time, exact checksum `3225510397`):** Alien `-O2` **8.93 ms**, beating Rust `-O` `14.26 ms` (**1.60x**), C `-O3 -march=native` `20.52 ms` (**2.30x**), Go `26.06 ms` (**2.92x**), Node V8 `123.35 ms` (**13.81x**), and Python `498.21 ms` (**55.78x**). Peak RSS: Alien `2,684 KiB` (`1.97x` of C `1,360 KiB` and `1.96x` of Rust `1,368 KiB`; `2.49x` smaller than Go `6,696 KiB`, `3.53x` smaller than Python `9,464 KiB`, `23.99x` smaller than Node V8 `64,384 KiB`).
+- **`lane_500` (`1/1 = 100% #1` on wall time, exact checksum `3225510397`):** Alien `-O2` **8.00 ms**, beating Rust `-O` `15.25 ms` (**1.91x**), C `-O3 -march=native` `20.62 ms` (**2.58x**), Go `26.60 ms` (**3.32x**), Node V8 `118.21 ms` (**14.78x**), and Python `492.60 ms` (**61.58x**). Peak RSS: Alien `2,656 KiB` (`1.95x` of C `1,360 KiB` and `1.99x` of Rust `1,332 KiB`; `2.52x` smaller than Go `6,696 KiB`, `4.08x` smaller than Python `10,824 KiB`, `24.15x` smaller than Node V8 `64,148 KiB`).
