@@ -20,10 +20,10 @@ Every arm runs the same core algorithms with the same constants: the Goldfarb-Id
 
 C uses `-O3 -march=native`, Rust `-C opt-level=3 -C target-cpu=native`, and Go `GOAMD64=v3`. Every arm runs pinned to the same single logical CPU. The fingerprint is FNV-1a over the final `x` and `f` of every solve, each rounded to a signed `1e-6` absolute unit and encoded as a 32-bit little-endian word. The runner verifies that all six fingerprints match and that each arm's total iteration count repeats across rounds. Counts can differ slightly between arms: the finite-difference Hessian magnifies last-bit floating-point differences. An untimed C run with all three sanitizers (ASan, UBSan, LSan) must pass and match the same fingerprint. Raw timings, iteration counts, fingerprints and sanitizer status are in [`results.json`](results.json).
 
-Median results of the recorded three-round run on CPU 159 (milliseconds for the whole repetition loop; `med/min <= 1.048`, GCC 15.2.1, Rust 1.99.1, Go 1.27.3, Node v24.19.0, Python 3.12.15 / NumPy 2.5.5, C ASan+UBSan+LSan clean; see [`results.json`](results.json) for samples, versions, and uptime):
+Median results of the recorded seven-round run on CPU 96 (milliseconds for the whole repetition loop; all 18 arms `med/min <= 1.028`, max Alien `1.017`, GCC 15.2.1, Rust 1.99.1, Go 1.27.3, Node v24.19.0, Python 3.12.15 / NumPy 2.5.5, Clang 21.1.0 C ASan+UBSan+LSan clean, `2.52x` equal-suite geomean vs best native; see [`results.json`](results.json) for samples, versions, and uptime):
 
-- **`ctrl` (`#1` overall):** Alien **`30.97`**, C `112.08` (**3.62x**), Rust `125.18` (**4.04x**), Go `168.61` (**5.44x**), Node `320.54` (**10.35x**), Python/NumPy `42,723.28`.
-- **`hs` (`#1` overall):** Alien **`34.29`**, C `40.17` (**1.17x**), Rust `77.82` (**2.27x**), Go `83.19` (**2.43x**), Node `485.01` (**14.14x**), Python/NumPy `8,216.11`.
-- **`pack` (`#1` overall):** Alien **`43.06`**, C `63.38` (**1.47x**), Rust `80.72` (**1.87x**), Go `115.76` (**2.69x**), Node `231.55` (**5.38x**), Python/NumPy `28,869.61`.
+- **`ctrl` (`#1` overall):** Alien **`18.19`**, C `110.68` (**6.08x**), Rust `123.44` (**6.79x**), Go `166.65` (**9.16x**), Node `316.25` (**17.39x**), Python/NumPy `42,033.09` (**2,310.95x**).
+- **`hs` (`#1` overall):** Alien **`33.84`**, C `39.21` (**1.16x**), Rust `77.40` (**2.29x**), Go `83.14` (**2.46x**), Node `487.39` (**14.40x**), Python/NumPy `8,025.20` (**237.12x**).
+- **`pack` (`#1` overall):** Alien **`27.64`**, C `62.59` (**2.26x**), Rust `76.77` (**2.78x**), Go `108.94` (**3.94x**), Node `219.15` (**7.93x**), Python/NumPy `28,288.31` (**1,023.30x**).
 
-Alien sweeps **3/3 = 100% `#1`** across all 6 languages (`1.17x-3.62x` faster than GCC 15.2.1 `-O3` and `1.87x-4.04x` faster than Rust 1.99.1 `-C opt-level=3`) with identical FNV-1a solution fingerprints and repeatable iteration counts.
+Alien sweeps **3/3 = 100% `#1`** across all 6 languages (`1.16x-6.08x` faster than GCC 15.2.1 `-O3` and `2.29x-6.79x` faster than Rust 1.99.1 `-C opt-level=3`) with identical FNV-1a solution fingerprints and repeatable iteration counts.
