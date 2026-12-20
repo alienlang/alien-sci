@@ -22,7 +22,7 @@ Every sample must match the quantized reference exactly. Geometry reports the to
 
 ## Latest Verified Results (3/3 #1 Clean Sweep)
 
-- **Pinned CPU 64 medians ([`results.json`](results.json), 7 rounds, GCC 15.2.1, Rust 1.99.1, Go 1.27.3, Node v24.19.0, Python 3.12.15 / NumPy 2.5.5, Clang 21.1.0 C ASan+UBSan+LSan clean, all compiled arms `med/min <= 1.04` and all 6 arms `<= 1.12`):**
-  - **Cotan + curvatures (`cotan_meyer_curvature_10242`, #1 overall):** Alien **2,380 us** (**1.49x** faster than C `3,543 us`, **1.52x** Rust `3,618 us`, **3.36x** Go `8,003 us`, **4.76x** Node `11,325 us`, **7.70x** Python/NumPy `18,326 us`).
-  - **Heat geodesics (`heat_2562`, #1 overall):** Alien **3,048 us** (**1.51x** faster than C `4,595 us`, **2.85x** Rust `8,681 us`, **2.95x** Go `9,001 us`, **5.06x** Python/NumPy `15,420 us`, **6.57x** Node `20,024 us`).
-  - **Mean curvature flow (`mean_curvature_flow_5x2562`, #1 overall):** Alien **5,034 us** (**1.71x** faster than C `8,611 us`, **2.72x** Rust `13,708 us`, **3.07x** Go `15,474 us`, **6.22x** Python/NumPy `31,289 us`, **8.27x** Node `41,618 us`).
+- **Pinned CPU 154 medians ([`results.json`](results.json), 7 rounds, GCC 15.2.1, Rust 1.99.1, Go 1.27.3, Node v24.19.0, Python 3.12.15 / NumPy 2.5.5, Clang 21.1.0 C ASan+UBSan+LSan clean, all 18 arms `med/min <= 1.100`, max Alien `1.028`, `1.39x` equal-suite geomean vs best native):**
+  - **Cotan + curvatures (`cotan_meyer_curvature_10242`, #1 overall):** Alien **2,981 us** (**1.19x** faster than C `3,532 us`, **1.23x** Rust `3,677 us`, **2.71x** Go `8,090 us`, **3.97x** Node `11,820 us`, **6.41x** Python/NumPy `19,102 us`).
+  - **Heat geodesics (`heat_2562`, #1 overall):** Alien **3,357 us** (**1.38x** faster than C `4,623 us`, **2.55x** Rust `8,573 us`, **2.66x** Go `8,941 us`, **4.58x** Python/NumPy `15,385 us`, **5.97x** Node `20,060 us`).
+  - **Mean curvature flow (`mean_curvature_flow_5x2562`, #1 overall):** Alien **5,159 us** (**1.66x** faster than C `8,541 us`, **2.61x** Rust `13,477 us`, **3.04x** Go `15,687 us`, **6.12x** Python/NumPy `31,594 us`, **8.18x** Node `42,204 us`).
