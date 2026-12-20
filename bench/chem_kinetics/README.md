@@ -16,10 +16,10 @@ Choose a CPU in the current affinity mask. The runner creates a unique scratch d
 
 The runner excludes compilation, startup, warm-up and checksums from workload timings. V8 runs 512 warm-ups per workload and uses Number/Float64Array arithmetic, with `Math.imul` for the 32-bit checksum. The C arm uses `-O3 -march=native -ffp-contract=fast`, Rust uses `opt-level=3` and `target-cpu=native`, and Go uses `GOAMD64=v3`. NumPy uses one BLAS thread. Checksums cover every output lane rounded to `1e-5` and must agree with the pinned values in all six arms. The same fixture also runs as a C11 `-Wall -Wextra -Werror` build under Clang ASan, UBSan and LSan before any timings are published.
 
-## Latest Verified Results (`results.json`, CPU 70, 7 Rounds, GCC 15.2.1, Rust 1.99.1, Go 1.27.3, Node v24.19.0, Python 3.12.15 / NumPy 2.5.5, Clang 21.1.0 C ASan+UBSan+LSan PASS)
+## Latest Verified Sweep (`results.json`, CPU 140, 9 Rounds, GCC 15.2.1, Rust 1.99.1, Go 1.27.3, Node v24.19.0, Python 3.12.15 / NumPy 2.5.5, Clang 21.1.0 C ASan+UBSan+LSan PASS)
 
-All 18 arms `med/min <= 1.060` (max Alien `1.029`), exact 6-language checksum parity (`43884699`, `2212941584`, `304142118`), `2.77x` equal-suite geomean vs best native (`2/3 #1` + 1 Active WIP vs GCC 15.2.1):
+All 18 arms `med/min <= 1.061` (max Alien `1.061`), exact 6-language checksum parity (`43884699`, `2212941584`, `304142118`), **`3.23x` (`3.225x`)** equal-suite geomean vs best native (**`3/3 #1`** sweep):
 
-- **Rates and Jacobian (`#1` overall):** Alien **4.28 ms** (**6.61x** vs C `28.28 ms`, **8.69x** vs Rust `37.18 ms`, **13.46x** vs Go `57.63 ms`, **25.68x** vs Node `109.91 ms`, **1,143.07x** vs Python/NumPy `4,892.92 ms`).
-- **Implicit reactor (`#1` overall):** Alien **0.096 ms** (**3.61x** vs C `0.348 ms`, **5.86x** vs Rust `0.564 ms`, **7.64x** vs Go `0.736 ms`, **12.18x** vs Node `1.174 ms`, **982.59x** vs Python/NumPy `94.699 ms`).
-- **Equilibrium (Active WIP vs GCC 15.2.1):** Alien **2.95 ms** beats Rust `4.67 ms` (**1.59x**), Go `6.69 ms` (**2.27x**), Node `18.87 ms` (**6.41x**), and Python/NumPy `159.88 ms` (**54.27x**), while trailing GCC 15.2.1 `2.63 ms` (`0.89x`, `+12.0%`; Active WIP).
+- **Equilibrium (`#1` overall):** Alien **2.349 ms** (**1.10x** vs C `2.576 ms`, **1.99x** vs Rust `4.669 ms`, **2.82x** vs Go `6.636 ms`, **8.05x** vs Node `18.912 ms`, **68.20x** vs Python/NumPy `160.243 ms`).
+- **Rates and Jacobian (`#1` overall):** Alien **3.744 ms** (**7.56x** vs C `28.304 ms`, **10.32x** vs Rust `38.649 ms`, **15.45x** vs Go `57.844 ms`, **29.44x** vs Node `110.192 ms`, **1,301.61x** vs Python/NumPy `4,872.641 ms`).
+- **Implicit reactor (`#1` overall):** Alien **0.086 ms** (**4.04x** vs C `0.348 ms`, **6.49x** vs Rust `0.559 ms`, **8.41x** vs Go `0.724 ms`, **13.84x** vs Node `1.191 ms`, **1,099.97x** vs Python/NumPy `94.663 ms`).
