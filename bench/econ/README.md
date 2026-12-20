@@ -13,3 +13,11 @@ Arguments are rounds, an allowed CPU, fits per timed sample, and warm-up fits pe
 - **AIPW**: 100,000 observations, 10 covariates. Ridge logistic Newton/IRLS, probability clipping and AIPW with supplied outcome predictions and sample influence variance.
 
 The [machine-readable timings](results.json) include every sample and host load before and after. The runner compares exact quantized checksums across arms and rounds. The checksum covers coefficient and covariance entries, IV F and J statistics, and the AIPW estimate and SE. It rounds coefficients and test statistics to `1e-7` (first-stage F to `1e-5`) and covariance entries and AIPW SE to `1e-9`. The checksums are cross-language regression checks, not substitutes for the analytical oracles.
+
+## Latest Verified Results (`results.json`, CPU 50, 7 Rounds, GCC 15.2.1, Rust 1.99.1, Go 1.27.3, Node v24.19.0, Python 3.12.15 / NumPy 2.5.5, Clang 21.1.0 C ASan+UBSan+LSan PASS)
+
+All 18 arms `med/min <= 1.093` (max Alien `1.034`), exact 6-language checksum parity (`120677068`, `1810652812`, `365836613`), `1.88x` equal-suite geomean vs best native (`3/3 #1` clean sweep):
+
+- **`panel` (`#1` overall):** Alien **28.33 ms** (**1.99x** vs Rust `56.30 ms`, **2.30x** C `65.19 ms`, **2.58x** Go `73.07 ms`, **3.14x** NumPy `89.06 ms`, **4.79x** Node `135.76 ms`).
+- **`iv` (`#1` overall):** Alien **51.08 ms** (**1.56x** vs NumPy `79.84 ms`, **1.99x** C `101.70 ms`, **2.20x** Rust `112.25 ms`, **2.66x** Go `135.89 ms`, **5.48x** Node `279.82 ms`).
+- **`aipw` (`#1` overall):** Alien **24.09 ms** (**1.21x** vs NumPy `29.21 ms`, **1.67x** C `40.31 ms`, **1.98x** Rust `47.60 ms`, **2.86x** Go `68.95 ms`, **5.08x** Node `122.38 ms`).
