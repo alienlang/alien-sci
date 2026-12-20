@@ -1109,14 +1109,19 @@
              (kkt3-grow-loop base kv1 is-ineq dw0 dlast 0)))
           (t (f64-vec-set kv1 0 -2.0))))))
 
-  ;; Row max of |base[i, j]| for j != i combined with |diag| (exact symmetric row max without copying base).
-  (def- prep-row-max ((base &f64-vec) (ib i64) (i i64) (j i64) (nn i64) (acc f64)) -> f64
-    (cond
-      ((fx>= j nn) acc)
-      ((fx= j i) (prep-row-max base ib i (fx+ j 1) nn acc))
-      (t (let* ((x (f64-vec-ref base (fx+ ib j))) (ax (if (f64< x 0.0) (f64- 0.0 x) x)))
-           (prep-row-max base ib i (fx+ j 1) nn (if (f64> ax acc) ax acc))))))
-
+  ;; 8-wide %zmm min/max reductions over base[j..end) for equilibration row maxima.
+  (def- row-min-zmm ((base &f64-vec) (j i64) (end i64) (acc f64)) -> f64
+    (if (fx>= j end) acc (let ((x (f64-vec-ref base j))) (row-min-zmm base (fx+ j 1) end (if (f64< x acc) x acc)))))
+  ;; 8-wide %zmm maximum reduction over base[j..end).
+  (def- row-max-zmm ((base &f64-vec) (j i64) (end i64) (acc f64)) -> f64
+    (if (fx>= j end) acc (let ((x (f64-vec-ref base j))) (row-max-zmm base (fx+ j 1) end (if (f64> x acc) x acc)))))
+  ;; Row max of |base[i, j]| for j != i combined with |diag| via 8-wide %zmm min/max over [0..i) and [i+1..nn).
+  (def- prep-row-max ((base &f64-vec) (ib i64) (i i64) (nn i64) (adi f64)) -> f64
+    (let* ((lo1 (row-min-zmm base ib (fx+ ib i) 0.0)) (hi1 (row-max-zmm base ib (fx+ ib i) 0.0))
+           (lo2 (row-min-zmm base (fx+ ib (fx+ i 1)) (fx+ ib nn) lo1))
+           (hi2 (row-max-zmm base (fx+ ib (fx+ i 1)) (fx+ ib nn) hi1))
+           (alo (f64- 0.0 lo2)) (m0 (if (f64> alo hi2) alo hi2)))
+      (if (f64> adi m0) adi m0)))
   ;; Branchless 1/sqrt(max) helper.
   (def- inv-sqrt-m ((m f64)) -> f64 (if (f64> m 0.0) (f64/ 1.0 (f64sqrt m)) 1.0))
 
@@ -1124,27 +1129,39 @@
   (def- prep-equil-loop ((base &f64-vec) (kv !f64-vec) (i i64) (nn i64)) -> !f64-vec
     (if (fx>= i nn) kv
       (let* ((di (f64-vec-ref kv (fx+ nn i))) (adi (if (f64< di 0.0) (f64- 0.0 di) di))
-             (mx (prep-row-max base (fx* i nn) i 0 nn adi)))
+             (mx (prep-row-max base (fx* i nn) i nn adi)))
         (prep-equil-loop base (f64-vec-set kv i (inv-sqrt-m mx)) (fx+ i 1) nn))))
 
   ;; Computes si * sj * v bit-identical to (si * sj) * v at normal scale, reassociating when si * sj overflows on subnormal rows.
   (def- cong-mul ((si f64) (sj f64) (v f64)) -> f64
     (let ((p (f64* si sj))) (if (f64= (f64- p p) 0.0) (f64* p v) (f64* si (f64* sj v)))))
 
-  ;; Scales strictly-lower row i of base into kwork (#505 writable BCE + 128-bit SLP).
+  ;; 8-wide %zmm lower-row congruence scaling kwork[k] = (si * sc[k - ib]) * base[k] when sc is in normal range.
+  (def- prep-cong-zmm! ((base &f64-vec) (kwork !f64-vec) (sc &f64-vec) (neg-ib i64) (si f64) (k i64) (kend i64)) -> !f64-vec
+    (if (fx>= k kend) kwork
+      (prep-cong-zmm! base (f64-vec-set kwork k (f64* (f64* si (f64-vec-ref sc (fx+ k neg-ib))) (f64-vec-ref base k)))
+        sc neg-ib si (fx+ k 1) kend)))
+
+  ;; Scales strictly-lower row i of base into kwork (safe overflow-reassociating fallback for extreme equilibration scales).
   (def- prep-cong-row ((base &f64-vec) (kwork !f64-vec) (sc &f64-vec) (ib i64) (si f64) (j i64) (i i64)) -> !f64-vec
     (if (fx>= j i) kwork
       (let ((ij (fx+ ib j)))
         (prep-cong-row base (f64-vec-set kwork ij (cong-mul si (f64-vec-ref sc j) (f64-vec-ref base ij))) sc ib si (fx+ j 1) i))))
 
-  ;; Fused lower-triangle congruence S K S - diag(0, dc) directly from base and shifted diag kv[nn..2*nn-1].
-  (def- prep-cong-loop ((base &f64-vec) (kwork !f64-vec) (kv &f64-vec) (i i64) (n i64) (nn i64) (dc f64)) -> !f64-vec
+  ;; Inner row loop for lower-triangle congruence S K S - diag(0, dc) using 8-wide %zmm when safe? holds.
+  (def- prep-cong-go ((base &f64-vec) (kwork !f64-vec) (kv &f64-vec) (i i64) (n i64) (nn i64) (dc f64) (safe? bool)) -> !f64-vec
     (if (fx>= i nn) kwork
       (let* ((ib (fx* i nn)) (si (f64-vec-ref kv i)) (di (f64-vec-ref kv (fx+ nn i)))
-             (dd (cong-mul si si di))
-             (dval (if (fx>= i n) (f64- dd dc) dd))
-             ((kw1 !f64-vec) (prep-cong-row base kwork kv ib si 0 i)))
-        (prep-cong-loop base (f64-vec-set kw1 (fx+ ib i) dval) kv (fx+ i 1) n nn dc))))
+             (dd (cong-mul si si di)) (dval (if (fx>= i n) (f64- dd dc) dd))
+             ((kw1 !f64-vec) (if (and safe? (fx>= i 8))
+                               (prep-cong-zmm! base kwork kv (fx- 0 ib) si ib (fx+ ib i))
+                               (prep-cong-row base kwork kv ib si 0 i))))
+        (prep-cong-go base (f64-vec-set kw1 (fx+ ib i) dval) kv (fx+ i 1) n nn dc safe?))))
+
+  ;; Fused lower-triangle congruence S K S - diag(0, dc) directly from base and shifted diag kv[nn..2*nn-1].
+  (def- prep-cong-loop ((base &f64-vec) (kwork !f64-vec) (kv &f64-vec) (i i64) (n i64) (nn i64) (dc f64)) -> !f64-vec
+    (let* ((smax (row-max-zmm kv 0 nn 0.0)) (safe? (and (f64< smax 1.0e150) (f64= (f64- smax smax) 0.0))))
+      (prep-cong-go base kwork kv i n nn dc safe?)))
 
   ;; Computes equilibration sc[0..nn-1] into kv[0..nn-1] from base off-diagonals and shifted diag kv[nn..2*nn-1].
   (def kkt-equil-bk ((base &f64-vec) (kv !f64-vec) (nn int)) -> !f64-vec
@@ -1700,99 +1717,70 @@
       (let ((ij (fx+ ib j)))
         (kkt-upd1-loop-j (f64-vec-set a ij (f64- (f64-vec-ref a ij) (f64* lik (f64-vec-ref kv (fx+ p0 j))))) kv p0 ib (fx+ j 1) end lik))))
 
-  ;; Rank-1 lower-triangle row update unpacking (p0, ib) before #489/#505 inner loop.
-  (def- kkt-upd1-row ((a !f64-vec) (kv &f64-vec) (pi i64) (j i64) (end i64) (lik f64)) -> !f64-vec
-    (kkt-upd1-loop-j a kv (fxand pi 1048575) (fxshr pi 20) j end lik))
+  ;; Scans kv[p0+j..p0+nn) for first and last nonzero indices, returning packed (fst | (lst1 << 20)) with fst >= lst1 if all zero.
+  (def- kkt-nz-span ((kv &f64-vec) (p0 i64) (j i64) (nn i64) (fst i64) (lst1 i64)) -> i64
+    (cond
+      ((fx>= j nn) (fxor fst (fxshl lst1 20)))
+      ((f64= (f64-vec-ref kv (fx+ p0 j)) 0.0)
+       (kkt-nz-span kv p0 (fx+ j 1) nn fst lst1))
+      (t (kkt-nz-span kv p0 (fx+ j 1) nn (if (fx= lst1 0) j fst) (fx+ j 1)))))
 
-  ;; Zero-spill 5-GP-arg rank-1 trailing update (p0base = nn, j0 = k+1; eliminates 7-arg TLS spills in sc-bk-one/bk-gen-one).
+  ;; Dense trimmed 8-wide %zmm rank-1 lower-triangle trailing update over [fst, min(i+1, lst1)).
+  (def- kkt-upd1-dense ((a !f64-vec) (kv &f64-vec) (p0 i64) (k i64) (fst i64) (lst1 i64) (i i64) (nn i64)) -> !f64-vec
+    (if (fx>= i nn) a
+      (let* ((ib (fx* i nn)) (lik (f64-vec-ref a (fx+ ib k))) (end0 (fx+ i 1)) (end (if (fx< end0 lst1) end0 lst1)))
+        (kkt-upd1-dense (if (or (f64= lik 0.0) (fx>= fst end)) a (kkt-upd1-loop-j a kv p0 ib fst end lik))
+          kv p0 k fst lst1 (fx+ i 1) nn))))
+
+  ;; Trimmed 8-wide %zmm rank-1 trailing update skipping leading/trailing zero blocks in sparse KKT columns.
   (def- kkt-upd1-fast ((a !f64-vec) (kv &f64-vec) (k i64) (i i64) (nn i64)) -> !f64-vec
-    (if (fx>= i nn) a
-      (let* ((ibase (fx* i nn)) (lik (f64-vec-ref a (fx+ ibase k))))
-        (if (f64= lik 0.0) (kkt-upd1-fast a kv k (fx+ i 1) nn)
-          (kkt-upd1-fast (kkt-upd1-row a kv (fxor nn (fxshl ibase 20)) (fx+ k 1) (fx+ i 1) lik) kv k (fx+ i 1) nn)))))
-
-  ;; Zero-spill 5-GP-arg rank-2 trailing update (p0base = nn, p1base = 2*nn, j0 = k+2; eliminates 8-arg TLS spills).
-  (def- kkt-upd2-fast ((a !f64-vec) (kv &f64-vec) (k i64) (i i64) (nn i64)) -> !f64-vec
-    (if (fx>= i nn) a
-      (let* ((ibase (fx* i nn)) (l0 (f64-vec-ref a (fx+ ibase k))) (l1 (f64-vec-ref a (fx+ ibase (fx+ k 1))))
-             (j0 (fx+ k 2)) (p1b (fx+ nn nn)))
-        (cond
-          ((and (f64= l0 0.0) (f64= l1 0.0)) (kkt-upd2-fast a kv k (fx+ i 1) nn))
-          ((f64= l1 0.0) (kkt-upd2-fast (kkt-upd1-row a kv (fxor nn (fxshl ibase 20)) j0 (fx+ i 1) l0) kv k (fx+ i 1) nn))
-          ((f64= l0 0.0) (kkt-upd2-fast (kkt-upd1-row a kv (fxor p1b (fxshl ibase 20)) j0 (fx+ i 1) l1) kv k (fx+ i 1) nn))
-          (t (kkt-upd2-fast (kkt-upd2-row a kv (fxor nn (fxshl p1b 20)) ibase (fxor j0 (fxshl (fx+ i 1) 16)) l0 l1) kv k (fx+ i 1) nn))))))
-
-  ;; Rank-1 lower-triangle trailing update skipping zero rows.
-  (def- kkt-upd1-loop ((a !f64-vec) (kv &f64-vec) (p0base i64) (k i64) (j0 i64) (i i64) (nn i64)) -> !f64-vec
-    (if (fx>= i nn) a
-      (let* ((ibase (fx* i nn)) (lik (f64-vec-ref a (fx+ ibase k))))
-        (if (f64= lik 0.0)
-          (kkt-upd1-loop a kv p0base k j0 (fx+ i 1) nn)
-          (kkt-upd1-loop (kkt-upd1-row a kv (fxor p0base (fxshl ibase 20)) j0 (fx+ i 1) lik) kv p0base k j0 (fx+ i 1) nn)))))
-
-  ;; Unpacked rank-1 lower-triangle trailing update fallback for large pivot offsets p0base >= 2^20.
-  (def- kkt-upd1-wide ((a !f64-vec) (kv &f64-vec) (p0base i64) (k i64) (j0 i64) (i i64) (nn i64)) -> !f64-vec
-    (if (fx>= i nn) a
-      (let* ((ibase (fx* i nn)) (lik (f64-vec-ref a (fx+ ibase k))))
-        (kkt-upd1-wide (if (f64= lik 0.0) a (kkt-upd1-loop-j a kv p0base ibase j0 (fx+ i 1) lik)) kv p0base k j0 (fx+ i 1) nn))))
+    (let ((j0 (fx+ k 1)))
+      (if (fx< (fx- nn j0) 16) (kkt-upd1-dense a kv nn k j0 nn i nn)
+        (let* ((sp (kkt-nz-span kv nn j0 nn nn 0)) (fst (fxand sp 1048575)) (lst1 (fxshr sp 20)))
+          (if (fx<= lst1 fst) a (kkt-upd1-dense a kv nn k fst lst1 (if (fx> i fst) i fst) nn))))))
 
   ;; Checked rank-1 lower-triangle trailing update reading pivot column from kv[p0base..p0base+nn-1].
   (def kkt-upd1 ((a !f64-vec) (kv &f64-vec) (p0base int) (k int) (j0 int) (i int) (nn int)) -> !f64-vec
     (if (and (fixnump p0base) (fixnump k) (fixnump j0) (fixnump i) (fixnump nn) (order-ok? nn)
           (fx>= p0base 0) (fx>= k 0) (fx< k nn) (fx>= j0 0) (fx<= j0 nn) (fx>= i 0) (fx<= i nn)
           (fx>= (f64-vec-len a) (fx* nn nn)) (fx<= p0base (fx- (f64-vec-len kv) nn)))
-      (if (fx< p0base 1048576) (kkt-upd1-loop a kv p0base k j0 i nn) (kkt-upd1-wide a kv p0base k j0 i nn))
-      a))
+      (kkt-upd1-dense a kv p0base k j0 nn i nn) a))
 
   ;; Checked 2x2 pivot multiplier scaling for rows [i..nn-1] below pivot columns (k, k1).
   (def kkt-scale2 ((a !f64-vec) (k int) (k1 int) (i int) (nn int) (p f64) (q f64) (s f64) (det f64)) -> !f64-vec
     (if (and (fixnump k) (fixnump k1) (fixnump i) (fixnump nn) (order-ok? nn)
           (fx>= k 0) (fx< k nn) (fx>= k1 0) (fx< k1 nn) (fx>= i 0) (fx<= i nn)
           (fx>= (f64-vec-len a) (fx* nn nn)) (finite? det) (not (f64= det 0.0)))
-      (scale2 a k k1 i nn p q s det)
-      a))
+      (scale2 a k k1 i nn p q s det) a))
 
-  ;; Rank-2 lower-triangle row update inner loop (#489 128-bit SLP + #505 writable BCE for ctrl/pack).
+  ;; Rank-2 lower-triangle row update inner loop (8-wide %zmm + #505 writable BCE for ctrl/pack).
   (def- kkt-upd2-loop-j ((a !f64-vec) (kv &f64-vec) (p0 i64) (p1 i64) (ib i64) (l0 f64) (l1 f64) (j i64) (end i64)) -> !f64-vec
     (if (fx>= j end) a
       (let ((ij (fx+ ib j)))
         (kkt-upd2-loop-j (f64-vec-set a ij (f64- (f64-vec-ref a ij) (f64+ (f64* l0 (f64-vec-ref kv (fx+ p0 j))) (f64* l1 (f64-vec-ref kv (fx+ p1 j))))))
           kv p0 p1 ib l0 l1 (fx+ j 1) end))))
 
-  ;; Rank-2 lower-triangle row update unpacking (p0, p1, j, end) before #489/#505 inner loop.
-  (def- kkt-upd2-row ((a !f64-vec) (kv &f64-vec) (p01 i64) (ib i64) (je i64) (l0 f64) (l1 f64)) -> !f64-vec
-    (kkt-upd2-loop-j a kv (fxand p01 1048575) (fxshr p01 20) ib l0 l1 (fxand je 65535) (fxshr je 16)))
-
   ;; Rank-2 lower-triangle trailing update skipping zero multipliers.
   (def- kkt-upd2-loop ((a !f64-vec) (kv &f64-vec) (p0base i64) (p1base i64) (k i64) (j0 i64) (i i64) (nn i64)) -> !f64-vec
     (if (fx>= i nn) a
       (let* ((ibase (fx* i nn)) (l0 (f64-vec-ref a (fx+ ibase k))) (l1 (f64-vec-ref a (fx+ ibase (fx+ k 1)))))
-        (cond
-          ((and (f64= l0 0.0) (f64= l1 0.0)) (kkt-upd2-loop a kv p0base p1base k j0 (fx+ i 1) nn))
-          ((f64= l1 0.0) (kkt-upd2-loop (kkt-upd1-row a kv (fxor p0base (fxshl ibase 20)) j0 (fx+ i 1) l0) kv p0base p1base k j0 (fx+ i 1) nn))
-          ((f64= l0 0.0) (kkt-upd2-loop (kkt-upd1-row a kv (fxor p1base (fxshl ibase 20)) j0 (fx+ i 1) l1) kv p0base p1base k j0 (fx+ i 1) nn))
-          (t (kkt-upd2-loop (kkt-upd2-row a kv (fxor p0base (fxshl p1base 20)) ibase (fxor j0 (fxshl (fx+ i 1) 16)) l0 l1) kv p0base p1base k j0 (fx+ i 1) nn))))))
-
-  ;; Unpacked rank-2 lower-triangle trailing update fallback for large pivot offsets p0base or p1base >= 2^20.
-  (def- kkt-upd2-wide ((a !f64-vec) (kv &f64-vec) (p0base i64) (p1base i64) (k i64) (j0 i64) (i i64) (nn i64)) -> !f64-vec
-    (if (fx>= i nn) a
-      (let* ((ibase (fx* i nn)) (l0 (f64-vec-ref a (fx+ ibase k))) (l1 (f64-vec-ref a (fx+ ibase (fx+ k 1)))))
-        (kkt-upd2-wide
+        (kkt-upd2-loop
           (cond ((and (f64= l0 0.0) (f64= l1 0.0)) a)
             ((f64= l1 0.0) (kkt-upd1-loop-j a kv p0base ibase j0 (fx+ i 1) l0))
             ((f64= l0 0.0) (kkt-upd1-loop-j a kv p1base ibase j0 (fx+ i 1) l1))
             (t (kkt-upd2-loop-j a kv p0base p1base ibase l0 l1 j0 (fx+ i 1))))
           kv p0base p1base k j0 (fx+ i 1) nn))))
 
+  ;; Zero-spill 5-GP-arg rank-2 trailing update delegating to kkt-upd2-loop.
+  (def- kkt-upd2-fast ((a !f64-vec) (kv &f64-vec) (k i64) (i i64) (nn i64)) -> !f64-vec
+    (kkt-upd2-loop a kv nn (fx+ nn nn) k (fx+ k 2) i nn))
+
   ;; Checked rank-2 lower-triangle trailing update reading pivot columns from kv[p0base..] and kv[p1base..].
   (def kkt-upd2 ((a !f64-vec) (kv &f64-vec) (p0base int) (p1base int) (k int) (j0 int) (i int) (nn int)) -> !f64-vec
     (if (and (fixnump p0base) (fixnump p1base) (fixnump k) (fixnump j0) (fixnump i) (fixnump nn) (order-ok? nn)
           (fx>= p0base 0) (fx>= p1base 0) (fx>= k 0) (fx< (fx+ k 1) nn) (fx>= j0 0) (fx<= j0 nn) (fx>= i 0) (fx<= i nn)
           (fx>= (f64-vec-len a) (fx* nn nn)) (fx<= p0base (fx- (f64-vec-len kv) nn)) (fx<= p1base (fx- (f64-vec-len kv) nn)))
-      (if (and (fx< p0base 1048576) (fx< p1base 1048576))
-        (kkt-upd2-loop a kv p0base p1base k j0 i nn)
-        (kkt-upd2-wide a kv p0base p1base k j0 i nn))
-      a))
+      (kkt-upd2-loop a kv p0base p1base k j0 i nn) a))
 
   ;; Eliminates column c of L from sol at kv[sbase..sbase+nn-1] (#505 writable BCE via nn*i for ctrl/pack).
   (def- kkt-elim-loop ((l &f64-vec) (kv !f64-vec) (sb i64) (c i64) (i i64) (nn i64) (v f64)) -> !f64-vec
@@ -1939,7 +1927,7 @@
                          (i64-vec-set (i64-vec-set piv k kp) k1 k1) kv n nn (fx+ (fx+ inert inc) inc2)))
                      (let* (((kv1 !f64-vec) (sc-copy-col a0 kv nn k k1 nn))
                             ((a1 !f64-vec) (scale-col a0 k k1 nn d)))
-                       (bk-gen (kkt-upd1-loop a1 kv1 nn k k1 k1 nn) (i64-vec-set piv k kp) kv1 (fx+ knn 65536) n (fx+ inert inc)))))))))))))
+                       (bk-gen (kkt-upd1-fast a1 kv1 k k1 nn) (i64-vec-set piv k kp) kv1 (fx+ knn 65536) n (fx+ inert inc)))))))))))))
 
   ;; Checks finiteness of kv[sbase..sbase+nn-1] for general nn.
   (def- gen-sol-fin? ((kv &f64-vec) (sbase i64) (i i64) (nn i64)) -> bool
