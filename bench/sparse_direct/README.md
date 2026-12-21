@@ -18,31 +18,31 @@ Head-to-head single-core pinned (`taskset -c`) comparison of pure Alien (`sparse
 
 ## Results (7 Rotated Pinned Rounds After Warmup, from [`results.json`](results.json))
 
-Recorded on an x86-64 EPYC host pinned to CPU 148 (`OPENBLAS_NUM_THREADS=1`, `OMP_NUM_THREADS=1`, `GOMAXPROCS=1`; `c_sanitizer_pass: true` ASan+UBSan+LSan clean across all 3 workloads in `results.json`; note that this suite's JSON schema omits `tool_versions` and per-sample arrays, recording medians only; the run invoked GCC 15.2.1 `-O3 -march=native` and Clang 21.1.0 for sanitizers; **1.09x** [`1.091x`] equal-suite geomean vs best native). Median **in-process compute time (ms)** (excluding process startup and `import numpy, scipy`):
+Recorded on an x86-64 EPYC host pinned to CPU 43 (`OPENBLAS_NUM_THREADS=1`, `OMP_NUM_THREADS=1`, `GOMAXPROCS=1`; `c_sanitizer_pass: true` ASan+UBSan+LSan clean across all 3 workloads in `results.json`; note that this suite's JSON schema omits `tool_versions` and per-sample arrays, recording medians only; the run invoked GCC 15.2.1 `-O3 -march=native` and Clang 23.1.3 for sanitizers; **1.13x** [`1.128x`] equal-suite geomean vs best native). Median **in-process compute time (ms)** (excluding process startup and `import numpy, scipy`):
 
-- **`chol64` (Active WIP vs C; beats Rust, Go, Python/SciPy, Node V8):**
-  - **Alien -O2 (ms):** 5.88 (`+8.7%` vs C `5.41 ms`, **1.07x** Rust, **1.43x** Go, **3.71x** Python/SciPy, **16.54x** Node V8)
-  - **C -O3 (ms):** 5.41
-  - **Rust -O3 (ms):** 6.32
-  - **Go (ms):** 8.39
-  - **Node V8 (ms):** 97.19
-  - **Python/SciPy (ms):** 21.81
+- **`chol64` (Active WIP vs C/Rust; beats Go, Python/SciPy, Node V8):**
+  - **Alien -O2 (ms):** 5.57 (`+16.8%` vs C `4.77 ms`, `+3.3%` vs Rust `5.39 ms`, **1.33x** Go, **3.41x** Python/SciPy, **17.86x** Node V8)
+  - **C -O3 (ms):** 4.77
+  - **Rust -O3 (ms):** 5.39
+  - **Go (ms):** 7.39
+  - **Node V8 (ms):** 99.48
+  - **Python/SciPy (ms):** 18.98
   - **Quantized Checksum:** `738756502`
 - **`eig10k` (`#1` overall):**
-  - **Alien -O2 (ms):** **128.10** (**1.28x** C, **1.58x** Rust, **2.23x** Python/SciPy, **3.26x** Go, **7.05x** Node V8)
-  - **C -O3 (ms):** 163.57
-  - **Rust -O3 (ms):** 202.98
-  - **Go (ms):** 418.12
-  - **Node V8 (ms):** 903.19
-  - **Python/SciPy (ms):** 286.05
+  - **Alien -O2 (ms):** **96.54** (**1.41x** C, **1.64x** Rust, **2.76x** Python/SciPy, **3.19x** Go, **7.77x** Node V8)
+  - **C -O3 (ms):** 136.14
+  - **Rust -O3 (ms):** 158.79
+  - **Go (ms):** 307.65
+  - **Node V8 (ms):** 749.65
+  - **Python/SciPy (ms):** 266.36
   - **Quantized Checksum:** `423189333`
 - **`svds2k` (`#1` overall):**
-  - **Alien -O2 (ms):** **15.73** (**1.11x** C, **1.38x** Rust, **2.63x** Go, **3.62x** Python/SciPy, **12.01x** Node V8)
-  - **C -O3 (ms):** 17.39
-  - **Rust -O3 (ms):** 21.67
-  - **Go (ms):** 41.45
-  - **Node V8 (ms):** 188.87
-  - **Python/SciPy (ms):** 56.97
+  - **Alien -O2 (ms):** **12.51** (**1.19x** C, **1.40x** Rust, **2.70x** Go, **3.96x** Python/SciPy, **13.50x** Node V8)
+  - **C -O3 (ms):** 14.87
+  - **Rust -O3 (ms):** 17.53
+  - **Go (ms):** 33.73
+  - **Node V8 (ms):** 168.84
+  - **Python/SciPy (ms):** 49.55
   - **Quantized Checksum:** `773046999`
 
 Notes:

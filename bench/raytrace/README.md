@@ -12,14 +12,14 @@ Pass `--out-json <path>` (or set `ALIEN_OUT_JSON`) to write structured JSON resu
 
 ## Reference Results (7 Interleaved Rounds, Pinned Physical Cores, 3/3 `#1`)
 
-Checked-in measurements live in [`results.json`](results.json) (CPU `6` for 1-core, 8 distinct physical CPUs `6,88,96,10,12,20,22,64` for 8-core, 7 interleaved rounds, GCC 15.2.1, `rustc 1.99.1`, Go 1.27.3, Node v24.19.0, Python 3.12.15, `clang 21.1.0` C ASan+UBSan+LSan clean; all 18 arms `med/min <= 1.137`, max Alien `1.100`):
+Checked-in measurements live in [`results.json`](results.json) (CPU `128` for 1-core, 8 distinct physical CPUs `127-134` for 8-core, 7 interleaved rounds, GCC 15.2.1, `rustc 1.99.1`, Go 1.27.3, Node v24.19.0, Python 3.12.15, `clang 23.1.3` C ASan+UBSan+LSan clean; max Alien `med/min = 1.034`, max across all 18 arms `1.250`, **`1.22x`** [`1.221x`] equal-suite geomean vs best native):
 
 - **SAH BVH build (50,000-triangle torus, 16 bins) (`#1` across all 6 languages):**
-  - **Alien `-O2`:** **47.31 ms** (**1.08x** Rust `51.01 ms`, **1.17x** C `55.41 ms`, **1.35x** Go `64.08 ms`, **2.21x** Node `104.59 ms`, **54.7x** Python `2,589.34 ms`; bit-exact `54331/27166/17`, `sah_bits=4041f205ea7a094a`)
+  - **Alien `-O2`:** **40.28 ms** (**1.19x** Rust `47.91 ms`, **1.25x** C `50.46 ms`, **1.43x** Go `57.80 ms`, **2.34x** Node `94.18 ms`, **53.56x** Python `2,157.64 ms`; bit-exact `54331/27166/17`, `sah_bits=4041f205ea7a094a`)
 - **Path tracing 1-core (640x480, 2 spp, 52,584 tris) (`#1` across all 6 languages):**
-  - **Alien `-O2`:** **883.58 ms** (**1.11x** Rust `978.04 ms`, **1.17x** C `1,036.43 ms`, **1.33x** Go `1,175.64 ms`, **2.68x** Node `2,364.78 ms`, **62.0x** Python `54,777.82 ms`; bit-exact `rgba_sha256=db27002aecb5328e6cf5855ed60dfe6ab9364d0797cc3278d4cee9a17c71af52`)
+  - **Alien `-O2`:** **818.75 ms** (**1.12x** Rust `917.99 ms`, **1.19x** C `973.40 ms`, **1.32x** Go `1,081.30 ms`, **2.68x** Node `2,192.40 ms`, **60.29x** Python `49,358.61 ms`; bit-exact `rgba_sha256=db27002aecb5328e6cf5855ed60dfe6ab9364d0797cc3278d4cee9a17c71af52`)
 - **Path tracing 8-core (640x480, 2 spp, 52,584 tris) (`#1` across all 6 languages):**
-  - **Alien `-O2`:** **124.84 ms** (**1.02x** Rust `127.24 ms`, **1.05x** C `130.71 ms`, **1.23x** Go `152.94 ms`, **3.59x** Node `448.65 ms`, **56.6x** Python `7,068.52 ms`; **7.08x** scaling across 8 physical cores)
+  - **Alien `-O2`:** **111.72 ms** (**1.36x** Rust `152.40 ms`, **1.43x** Go `160.30 ms`, **1.48x** C `165.60 ms`, **3.70x** Node `413.60 ms`, **58.48x** Python `6,533.12 ms`; **7.33x** scaling across 8 physical cores)
 
 ## Implementation Highlights
 
