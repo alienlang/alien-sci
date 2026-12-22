@@ -10,7 +10,7 @@ The three workloads use the same scalar binary64 formulas, inputs, solver iterat
 
 Per-workload checksums round a weighted sum to 0.001. The weights and order are fixed in the source. The data are not vectorized across atmospheric columns; NumPy initializes binary64 buffers for the Python scalar traversal. The Alien arm calls the public validated library; the other arms are standalone implementations of the same numerical path for these fixtures. Every arm does a full warm-up and Node also makes 500 untimed kernel calls using native `Number`. Timings include checksum calculation but exclude process launch, compilation, and warm-up. The runner pins all samples to the same logical CPU, preserves each sample and host `uptime`, and runs the C arm with Clang C11 ASan, UBSan and LSan before writing [`results.json`](results.json).
 
-For independent numerical validation (including Murphy–Koop Decimal references, SciPy DOP853 and matrix exponential oracles), run [`tests/run_pkg_test.aln`](../../tests/run_pkg_test.aln) with `atmo_met`. The benchmark checks checksum agreement, not the physical correctness of shared formulas.
+For independent numerical validation (including Murphy-Koop Decimal references, SciPy DOP853 and matrix exponential oracles), run [`tests/run_pkg_test.aln`](../../tests/run_pkg_test.aln) with `atmo_met`. The benchmark checks checksum agreement, not the physical correctness of shared formulas.
 
 ## Verified Results (`results.json`, CPU 84, 7 Rounds, GCC 15.2.1, Clang 21.1.0 C ASan+UBSan+LSan Clean)
 

@@ -6,7 +6,7 @@ Run from the repository root after building the Alien tools:
 PATH="$PWD/build:$PATH" ALIEN_BENCH_CPU_BASE=0 ./bench/fem2d/run.aln
 ```
 
-Select an idle CPU, and optionally set `ALIEN_FEM_ROUNDS` (3–30), `TMPDIR`, `ALIEN_CC`, `ALIEN_SANITIZER_CC`, `ALIEN_RUSTC`, `ALIEN_NODE_BIN`, `ALIEN_PYTHON_BIN`, or `ALIEN_FEM_RESULTS`. The runner needs `taskset`, `timeout`, `uptime`, C with ASan/UBSan/LSan, Rust, Go, Node and Python with NumPy. `results.json` records all samples and host load. Build output, paths and compiler vendor provenance are not included.
+Select an idle CPU, and optionally set `ALIEN_FEM_ROUNDS` (3-30), `TMPDIR`, `ALIEN_CC`, `ALIEN_SANITIZER_CC`, `ALIEN_RUSTC`, `ALIEN_NODE_BIN`, `ALIEN_PYTHON_BIN`, or `ALIEN_FEM_RESULTS`. The runner needs `taskset`, `timeout`, `uptime`, C with ASan/UBSan/LSan, Rust, Go, Node and Python with NumPy. `results.json` records all samples and host load. Build output, paths and compiler vendor provenance are not included.
 
 - **P1**: unit-source Poisson on a 128 × 128 grid, 32,768 triangles, 16,641 DOFs. Homogeneous Dirichlet data. SSOR-PCG (`omega=1`).
 - **P2**: unit-source Poisson on a 64 × 64 grid, 8,192 triangles, 16,641 DOFs. Same domain and boundary data, with shared edge midpoints. Jacobi-PCG.

@@ -7,7 +7,7 @@ PATH="$PWD/build:$PATH" ALIEN_CONE_CPU=0 ./bench/cone/run.aln
 ```
 
 Set `ALIEN_CONE_CPU` to one available, quiet CPU and `ALIEN_CONE_ROUNDS` to
-3–30 rounds (default 5). `ALIEN_CC`, `ALIEN_SANITIZER_CC`, `ALIEN_RUSTC`,
+3-30 rounds (default 5). `ALIEN_CC`, `ALIEN_SANITIZER_CC`, `ALIEN_RUSTC`,
 `ALIEN_GO_BIN`, `ALIEN_NODE_BIN` and `ALIEN_PYTHON_BIN` override tool paths.
 Python needs NumPy; the sanitizer compiler needs ASan, UBSan and LSan runtime
 libraries. The runner fails closed instead of printing a partial comparison.
