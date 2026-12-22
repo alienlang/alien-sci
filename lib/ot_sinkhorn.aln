@@ -168,9 +168,17 @@
   ;; Log-domain Sinkhorn & Unbalanced Sinkhorn
   ;; ---------------------------------------------------------------------------
 
-  ;; Checks whether every histogram bin has strictly positive mass so inner loops can skip zero-mask tests.
-  (def- all-pos? ((v f64-vec) (i i64) (n i64)) -> bool
-    (or (fx>= i n) (and (f64> (f64-vec-ref v i) 0.0) (all-pos? v (fx+ i 1) n))))
+  ;; Single-pass histogram support classifier: returns bitmask (bit 0 = has zero bin, bit 1 = has positive bin < 1e-250).
+  (def- mass-mask ((v f64-vec) (i i64) (n i64) (mask i64)) -> i64
+    (if (fx>= i n)
+      mask
+      (let* ((x (f64-vec-ref v i))
+             (m1
+               (cond
+                 ((f64= x 0.0) (fxor mask 1))
+                 ((f64< x 1.0e-250) (fxor mask 2))
+                 (t mask))))
+        (mass-mask v (fx+ i 1) n m1))))
 
   ;; Precomputes eps * log(w[i]) for positive histogram lanes once per solve.
   (def- prep-logw ((w f64-vec) (out !f64-vec) (i i64) (n i64) (eps f64)) -> f64-vec
@@ -178,65 +186,50 @@
       (let* ((x (f64-vec-ref w i)) (v (if (f64> x 0.0) (f64* eps (log-k x)) 0.0)))
         (prep-logw w (f64-vec-set out i v) (fx+ i 1) n eps))))
 
-  ;; Transposes once so both potential updates traverse contiguous cost rows.
+  ;; Transposes once using existing 4-column cache-line tile helper so both potential updates traverse contiguous rows.
   (def- transpose ((c f64-vec) (dst !f64-vec) (m i64) (n i64) (i i64) (j i64)) -> !f64-vec
     (cond
-      ((fx>= i m) dst)
-      ((fx>= j n) (transpose c dst m n (fx+ i 1) 0))
-      (t (transpose c (f64-vec-set dst (fx+ (fx* j m) i) (f64-vec-ref c (fx+ (fx* i n) j))) m n i (fx+ j 1)))))
+      ((and (fx= i 0) (fx<= (fx+ j 4) n))
+       (transpose c (transpose-flat-r4 c dst n m j (fx* j m) 0 m) m n 0 (fx+ j 4)))
+      ((fx>= j n) dst)
+      ((fx>= i m) (transpose c dst m n 0 (fx+ j 1)))
+      (t (transpose c (f64-vec-set dst (fx+ (fx* j m) i) (f64-vec-ref c (fx+ (fx* i n) j))) m n (fx+ i 1) j))))
 
-  ;; Branchless 4x-unrolled max pass with balanced maxsd tree for dense positive-support histograms.
-  (def- lse-max-dense ((c f64-vec) (g &f64-vec) (off i64) (j i64) (end i64) (peak f64)) -> f64
-    (cond
-      ((fx<= (fx+ j 4) end)
-       (let* ((oj (fx+ off j))
-              (d0 (f64- (f64-vec-ref g j) (f64-vec-ref c oj)))
-              (d1 (f64- (f64-vec-ref g (fx+ j 1)) (f64-vec-ref c (fx+ oj 1))))
-              (d2 (f64- (f64-vec-ref g (fx+ j 2)) (f64-vec-ref c (fx+ oj 2))))
-              (d3 (f64- (f64-vec-ref g (fx+ j 3)) (f64-vec-ref c (fx+ oj 3))))
-              (m01 (fmax d0 d1)) (m23 (fmax d2 d3)))
-         (lse-max-dense c g off (fx+ j 4) end (fmax peak (fmax m01 m23)))))
-      ((fx< j end)
-       (let ((d (f64- (f64-vec-ref g j) (f64-vec-ref c (fx+ off j)))))
-         (lse-max-dense c g off (fx+ j 1) end (fmax peak d))))
-      (t peak)))
-
-  ;; First log-sum-exp pass finds a reference in cost units, excluding zero-mass bins.
-  (def- lse-max-masked ((c f64-vec) (w f64-vec) (g &f64-vec) (off i64) (j i64) (end i64) (peak f64)) -> f64
+  ;; First log-sum-exp pass finds a reference in cost units, excluding zero-mass bins when pos-w is nil.
+  (def- lse-max ((c f64-vec) (w f64-vec) (pos-w bool) (g &f64-vec) (off i64) (j i64) (end i64) (peak f64)) -> f64
     (if (fx>= j end) peak
-      (let ((p (if (f64> (f64-vec-ref w j) 0.0)
+      (let ((p (if (or pos-w (f64> (f64-vec-ref w j) 0.0))
                  (fmax peak (f64- (f64-vec-ref g j) (f64-vec-ref c (fx+ off j)))) peak)))
-        (lse-max-masked c w g off (fx+ j 1) end p))))
+        (lse-max c w pos-w g off (fx+ j 1) end p))))
 
-  ;; Centered exponential sum for dense positive-support histograms (cold fallback when span >= 500 or small n).
-  (def- lse-sum-dense ((c f64-vec) (g &f64-vec) (off i64) (j i64) (end i64) (peak f64) (eps f64) (s f64)) -> f64
+  ;; Centered exponential sum with unboxed exp-k, excluding zero-mass bins when pos-w is nil.
+  (def- lse-sum ((c f64-vec) (w f64-vec) (pos-w bool) (g &f64-vec) (off i64) (j i64) (end i64)
+                 (peak f64) (eps f64) (s f64)) -> f64
     (if (fx>= j end) s
-      (let ((z (f64/ (f64- (f64- (f64-vec-ref g j) (f64-vec-ref c (fx+ off j))) peak) eps)))
-        (lse-sum-dense c g off (fx+ j 1) end peak eps (f64+ s (exp-k z))))))
-
-  ;; General centered exponential sum supporting zero-mass bins with unboxed exp-k.
-  (def- lse-sum-masked ((c f64-vec) (w f64-vec) (g &f64-vec) (off i64) (j i64) (end i64)
-                        (peak f64) (eps f64) (s f64)) -> f64
-    (if (fx>= j end) s
-      (let ((v (if (f64> (f64-vec-ref w j) 0.0)
+      (let ((v (if (or pos-w (f64> (f64-vec-ref w j) 0.0))
                  (f64+ s (exp-k (f64/ (f64- (f64- (f64-vec-ref g j) (f64-vec-ref c (fx+ off j))) peak) eps))) s)))
-        (lse-sum-masked c w g off (fx+ j 1) end peak eps v))))
+        (lse-sum c w pos-w g off (fx+ j 1) end peak eps v))))
 
   ;; Returns epsilon times log of the kernel-vector product without forming the kernel.
   (def- lse ((c f64-vec) (w f64-vec) (pos-w bool) (g &f64-vec) (i i64) (n i64) (eps f64)) -> f64
     (let* ((off (fx* i n)) (lo (f64/ -1.0 0.0))
-           (peak (if pos-w (lse-max-dense c g off 0 n lo) (lse-max-masked c w g off 0 n lo)))
-           (s (if pos-w (lse-sum-dense c g off 0 n peak eps 0.0) (lse-sum-masked c w g off 0 n peak eps 0.0))))
+           (peak (lse-max c w pos-w g off 0 n lo))
+           (s (lse-sum c w pos-w g off 0 n peak eps 0.0)))
       (f64+ peak (f64* eps (log-k s)))))
 
-  ;; Computes one dual half-sweep in place using precomputed log-weights, with zero on unused bins.
+  ;; Computes one dual half-sweep in place using GEMV product w when nonempty (per-row lse fallback on under/overflow), else lse.
   (def- update-dual ((c f64-vec) (a f64-vec) (loga f64-vec) (b f64-vec) (pos-b bool) (g &f64-vec)
-                     (out !f64-vec) (i i64) (m i64) (n i64) (eps f64) (rho f64)) -> !f64-vec
+                     (w &f64-vec) (shift f64) (out !f64-vec) (i i64) (m i64) (n i64) (eps f64) (rho f64)) -> !f64-vec
     (if (fx>= i m) out
-      (let* ((a0 (f64-vec-ref a i))
+      (let* ((a0 (f64-vec-ref a i)) (has-w (fx> (f64-vec-len w) 0))
              (x (if (f64> a0 0.0)
-                  (f64* rho (f64- (f64-vec-ref loga i) (lse c b pos-b g i n eps))) 0.0)))
-        (update-dual c a loga b pos-b g (f64-vec-set out i x) (fx+ i 1) m n eps rho))))
+                  (let ((wi (if has-w (f64-vec-ref w i) 0.0)))
+                    (f64* rho (f64- (f64-vec-ref loga i)
+                                (if (and has-w (f64> wi 1.0e-300) (f64< wi 1.0e300))
+                                  (f64+ shift (f64* eps (log-k wi)))
+                                  (lse c b pos-b g i n eps)))))
+                  0.0)))
+        (update-dual c a loga b pos-b g w shift (f64-vec-set out i x) (fx+ i 1) m n eps rho))))
 
   ;; Computes log of a relaxed marginal lane without forming an exponential before multiplying by its mass.
   (def- target-log ((w f64) (f f64) (tau f64)) -> f64
@@ -318,34 +311,48 @@
       (let* ((a (f64-vec-ref w i)) (expected (if (f64= a 0.0) 0.0 (exp-k (target-log a (f64-vec-ref f i) tau)))))
         (kl-certify x w f tau (fx+ i 1) n (f64+ sum (fabs (f64- (f64-vec-ref x i) expected)))))))
 
+  ;; Shared certification tail for both log-domain and Knight-scaling Sinkhorn completions.
+  (def- finish-sinkhorn ((p Problem) (plan f64-vec) (rows f64-vec) (cols f64-vec)
+                         (f f64-vec) (g f64-vec) (cost f64) (ent f64) (m i64) (n i64) (k i64) (mode sym)) -> (r/Result OtSinkhorn str)
+    (let* ((a (Problem-a p)) (b (Problem-b p)) (tol (Problem-tol p)) (tau (Problem-tau p))
+           (er (marginal rows a 0 m nil 0.0)) (ec (marginal cols b 0 n nil 0.0))
+           (reg (f64+ cost (f64* (Problem-eps p) ent)))
+           (obj (if (eq mode 'unbalanced)
+                  (f64+ reg (f64* tau (f64+ (marginal rows a 0 m t 0.0) (marginal cols b 0 n t 0.0)))) reg)))
+      (if (and (ffin? er) (ffin? ec) (ffin? obj) (ffin? cost)
+            (num/finite-vector? f) (num/finite-vector? g)
+            (cond ((eq mode 'balanced) (and (f64< er tol) (f64< ec tol)))
+              ((eq mode 'unbalanced) (f64< (f64+ (kl-certify rows a f tau 0 m 0.0) (kl-certify cols b g tau 0 n 0.0)) tol))
+              (t t)))
+        (r/Ok (make-OtSinkhorn plan cost obj f g k er ec))
+        (r/Err "ot-sinkhorn: nonfinite plan or marginal tolerance not attained"))))
+
   ;; Rejects nonfinite output and certifies the relevant primal convergence condition.
   (def- complete ((p Problem) (f f64-vec) (g f64-vec) (m i64) (n i64) (k i64) (mode sym)) -> (r/Result OtSinkhorn str)
     (bind (plan rows cols cost ent)
       (materialize (make-State p f g m n) (f64-vec-make (fx* m n) 0.0) (f64-vec-make m 0.0) (f64-vec-make n 0.0)
         0 0 (f64> (f64-vec-ref (Problem-a p) 0) 0.0) (f64-vec-ref f 0) 0 0.0 0.0 0.0)
-      (let* ((a (Problem-a p)) (b (Problem-b p)) (tol (Problem-tol p)) (tau (Problem-tau p))
-             (er (marginal rows a 0 m nil 0.0)) (ec (marginal cols b 0 n nil 0.0))
-             (reg (f64+ cost (f64* (Problem-eps p) ent)))
-             (obj (if (eq mode 'unbalanced)
-                    (f64+ reg (f64* tau (f64+ (marginal rows a 0 m t 0.0) (marginal cols b 0 n t 0.0)))) reg)))
-        (if (and (ffin? er) (ffin? ec) (ffin? obj) (ffin? cost)
-              (num/finite-vector? f) (num/finite-vector? g)
-              (cond ((eq mode 'balanced) (and (f64< er tol) (f64< ec tol)))
-                ((eq mode 'unbalanced) (f64< (f64+ (kl-certify rows a f tau 0 m 0.0) (kl-certify cols b g tau 0 n 0.0)) tol))
-                (t t)))
-          (r/Ok (make-OtSinkhorn plan cost obj f g k er ec))
-          (r/Err "ot-sinkhorn: nonfinite plan or marginal tolerance not attained")))))
+      (finish-sinkhorn p plan rows cols f g cost ent m n k mode)))
 
-  ;; Alternates zero-alloc in-place dual-coordinate updates and certifies relaxed KKT stationarity in mass units.
-  (def- iterate ((p Problem) (f !f64-vec) (g !f64-vec) (m i64) (n i64) (k i64) (limit i64) (mode sym))
+  ;; Alternates zero-alloc in-place dual updates (using preallocated vbuf/wbuf + 8-wide %zmm GEMV when kern is nonempty, else lse)
+  ;; and certifies exact balanced or relaxed KL KKT stationarity in mass units.
+  (def- iterate ((p Problem) (kern f64-vec) (kernt f64-vec) (cmin f64)
+                 (f !f64-vec) (g !f64-vec) (vbuf !f64-vec) (wbuf !f64-vec)
+                 (m i64) (n i64) (k i64) (limit i64) (mode sym))
     -> (r/Result OtSinkhorn str)
     (let* ((a (Problem-a p)) (b (Problem-b p)) (eps (Problem-eps p)) (rho (Problem-rho p)) (tau (Problem-tau p))
-           ((f1 !f64-vec) (update-dual (Problem-c p) a (Problem-loga p) b (Problem-pos-b p) g f 0 m n eps rho))
-           ((g1 !f64-vec) (update-dual (Problem-ct p) b (Problem-logb p) a (Problem-pos-a p) f1 g 0 n m eps rho))
+           (has-k (fx> (f64-vec-len kern) 0)) (lo (f64/ -1.0 0.0))
+           (gmax (if has-k (dual-max g b (Problem-pos-b p) 0 n lo) 0.0))
+           ((vb1 !f64-vec) (if has-k (unbal-prep! g b vbuf 0 n gmax eps) vbuf))
+           ((wb1 !f64-vec) (if has-k (gemv-outer kernt vb1 (zero-vec wbuf 0 m) m n 0 0) wbuf))
+           ((f1 !f64-vec) (update-dual (Problem-c p) a (Problem-loga p) b (Problem-pos-b p) g wb1 (f64- gmax cmin) f 0 m n eps rho))
+           (fmax (if has-k (dual-max f1 a (Problem-pos-a p) 0 m lo) 0.0))
+           ((vb2 !f64-vec) (if has-k (unbal-prep! f1 a vb1 0 m fmax eps) vb1))
+           ((wb2 !f64-vec) (if has-k (gemv-outer kern vb2 (zero-vec wb1 0 n) n m 0 0) wb1))
+           ((g1 !f64-vec) (update-dual (Problem-ct p) b (Problem-logb p) a (Problem-pos-a p) f1 wb2 (f64- fmax cmin) g 0 n m eps rho))
            (unb (eq mode 'unbalanced))
            (sh (if unb
-                 (let* ((lo (f64/ -1.0 0.0))
-                        (la (relaxed-log-mass a f1 tau 0 m lo 0.0)) (lb (relaxed-log-mass b g1 tau 0 n lo 0.0)))
+                 (let ((la (relaxed-log-mass a f1 tau 0 m lo 0.0)) (lb (relaxed-log-mass b g1 tau 0 n lo 0.0)))
                    (f64* tau (f64- (f64* 0.5 la) (f64* 0.5 lb))))
                  0.0))
            ((f2 !f64-vec) (if unb (shift-dual a f1 0 m sh) f1))
@@ -359,7 +366,20 @@
            (t (and (or (fx= k limit) (fx= (fxmod k 5) 0)) (f64< (residual p f2 g2 0 m n 0.0) (Problem-tol p)))))
          (complete p f2 g2 m n k mode))
         ((fx= k limit) (r/Err "ot-sinkhorn: iteration limit reached"))
-        (t (iterate p f2 g2 m n (fx+ k 1) limit mode)))))
+        (t (iterate p kern kernt cmin f2 g2 vb2 wb2 m n (fx+ k 1) limit mode)))))
+
+  ;; 8-wide %zmm 8-row outer-product accumulator: dst[j] += sum_{r=0..7} ar*src[j+diff+r*cols] (10 ZMMs <= 14, half dst traffic).
+  (def- axpy8-acc! ((src &f64-vec) (dst !f64-vec) (diff i64) (cols i64) (j i64) (jend i64)
+                    (a0 f64) (a1 f64) (a2 f64) (a3 f64) (a4 f64) (a5 f64) (a6 f64) (a7 f64)) -> !f64-vec
+    (if (fx>= j jend) dst
+      (let* ((k0 (fx+ j diff)) (k1 (fx+ k0 cols)) (k2 (fx+ k1 cols)) (k3 (fx+ k2 cols))
+             (k4 (fx+ k3 cols)) (k5 (fx+ k4 cols)) (k6 (fx+ k5 cols)) (k7 (fx+ k6 cols))
+             (s0 (f64+ (f64+ (f64* a0 (f64-vec-ref src k0)) (f64* a1 (f64-vec-ref src k1)))
+                       (f64+ (f64* a2 (f64-vec-ref src k2)) (f64* a3 (f64-vec-ref src k3)))))
+             (s1 (f64+ (f64+ (f64* a4 (f64-vec-ref src k4)) (f64* a5 (f64-vec-ref src k5)))
+                       (f64+ (f64* a6 (f64-vec-ref src k6)) (f64* a7 (f64-vec-ref src k7))))))
+        (axpy8-acc! src (f64-vec-set dst j (f64+ (f64-vec-ref dst j) (f64+ s0 s1)))
+                    diff cols (fx+ j 1) jend a0 a1 a2 a3 a4 a5 a6 a7))))
 
   ;; 8-wide %zmm 4-row outer-product accumulator: dst[j] += a0*src[j+d0] + ... + a3*src[j+d3] (zero f64-fma).
   (def- axpy4-acc! ((src &f64-vec) (dst !f64-vec) (diff i64) (cols i64) (j i64) (jend i64)
@@ -377,36 +397,39 @@
       (axpy1-acc! src (f64-vec-set dst j (f64+ (f64-vec-ref dst j) (f64* a0 (f64-vec-ref src (fx+ j diff)))))
                   diff (fx+ j 1) jend a0)))
 
-  ;; Scans c[0..n) once for finiteness, minimum, and maximum.
-  (def- c-minmax ((c f64-vec) (i i64) (n i64) (lo f64) (hi f64)) -> (values bool f64 f64)
-    (if (fx>= i n) (values t lo hi)
-      (let ((x (f64-vec-ref c i)))
-        (if (not (ffin? x)) (values nil 0.0 0.0)
-          (c-minmax c (fx+ i 1) n (if (f64< x lo) x lo) (if (f64> x hi) x hi))))))
-
-  ;; Builds Gibbs kernel K[k] = exp((cmin - c[k]) / eps) once before the Sinkhorn sweep loop.
-  (def- build-kern ((c f64-vec) (out !f64-vec) (i i64) (n i64) (cmin f64) (inv-eps f64) (eps f64) (win? bool)) -> f64-vec
+  ;; 8-wide %zmm pass 1 for Gibbs kernel: out[i] = exp((cmin - c[i]) / (128 * eps)) for span < 32 (|r| <= 0.25, rel err <= 1e-12 after 7 squarings).
+  (def- build-kern-p1! ((c f64-vec) (out !f64-vec) (i i64) (n i64) (cmin f64) (s128 f64)) -> !f64-vec
     (if (fx>= i n) out
-      (let ((z (if win? (f64* (f64- cmin (f64-vec-ref c i)) inv-eps)
-                 (f64/ (f64- cmin (f64-vec-ref c i)) eps))))
-        (build-kern c (f64-vec-set out i (exp-k z)) (fx+ i 1) n cmin inv-eps eps win?))))
+      (let* ((r (f64* (f64- cmin (f64-vec-ref c i)) s128))
+             (r2 (f64* r r)) (r4 (f64* r2 r2)) (r8 (f64* r4 r4))
+             (p0 (f64+ (f64+ 1.0 r) (f64* r2 (f64+ 0.5 (f64* r 0.16666666666666666)))))
+             (p1 (f64+ (f64+ 0.041666666666666664 (f64* r 0.008333333333333333))
+                       (f64* r2 (f64+ 0.001388888888888889 (f64* r 0.0001984126984126984)))))
+             (p2 (f64+ 2.48015873015873e-05 (f64* r (f64+ 2.7557319223985893e-06 (f64* r 2.755731922398589e-07)))))
+             (e0 (f64+ p0 (f64+ (f64* r4 p1) (f64* r8 p2)))))
+        (build-kern-p1! c (f64-vec-set out i e0) (fx+ i 1) n cmin s128))))
 
-  ;; Maximum over active lanes of dual vector g (excluding zero-mass bins).
-  (def- dual-max ((g &f64-vec) (w f64-vec) (pos-w bool) (i i64) (n i64) (peak f64)) -> f64
-    (if (fx>= i n) peak
-      (let ((p (if (or pos-w (f64> (f64-vec-ref w i) 0.0)) (fmax peak (f64-vec-ref g i)) peak)))
-        (dual-max g w pos-w (fx+ i 1) n p))))
+  ;; 8-wide %zmm pass 2 for Gibbs kernel: squares out[i] 7 times in place (e0^128 = exp((cmin - c[i]) / eps)).
+  (def- build-kern-sq7! ((out !f64-vec) (i i64) (n i64)) -> f64-vec
+    (if (fx>= i n) out
+      (let* ((e0 (f64-vec-ref out i)) (e1 (f64* e0 e0)) (e2 (f64* e1 e1)) (e3 (f64* e2 e2))
+             (e4 (f64* e3 e3)) (e5 (f64* e4 e4)) (e6 (f64* e5 e5)))
+        (build-kern-sq7! (f64-vec-set out i (f64* e6 e6)) (fx+ i 1) n))))
 
-  ;; Scales shifted dual into vbuf[j] = exp((g[j] - gmax) / eps) for active bins, 0 for masked bins.
-  (def- prep-v ((g &f64-vec) (w f64-vec) (pos-w bool) (vbuf !f64-vec) (i i64) (n i64) (gmax f64) (eps f64)) -> !f64-vec
-    (if (fx>= i n) vbuf
-      (let ((val (if (or pos-w (f64> (f64-vec-ref w i) 0.0))
-                   (exp-k (f64/ (f64- (f64-vec-ref g i) gmax) eps)) 0.0)))
-        (prep-v g w pos-w (f64-vec-set vbuf i val) (fx+ i 1) n gmax eps))))
+  ;; General Gibbs kernel builder for wider cost spans (32 <= span < 500): out[i] = exp((cmin - c[i]) / eps).
+  (def- build-kern-exp! ((c f64-vec) (out !f64-vec) (i i64) (n i64) (cmin f64) (eps f64)) -> f64-vec
+    (if (fx>= i n) out
+      (build-kern-exp! c (f64-vec-set out i (exp-k (f64/ (f64- cmin (f64-vec-ref c i)) eps))) (fx+ i 1) n cmin eps)))
 
-  ;; Computes wbuf[0..m) = sum_{j=0..n-1} vbuf[j] * mat[j*m + 0..m) via 8-wide %zmm 4-row outer products.
+  ;; Computes wbuf[0..m) = sum_{j=0..n-1} vbuf[j] * mat[j*m + 0..m) via 8-wide %zmm 8-row outer products.
   (def- gemv-outer ((mat f64-vec) (v &f64-vec) (w !f64-vec) (m i64) (n i64) (j i64) (off i64)) -> !f64-vec
     (cond
+      ((fx<= (fx+ j 8) n)
+       (let ((a0 (f64-vec-ref v j)) (a1 (f64-vec-ref v (fx+ j 1)))
+             (a2 (f64-vec-ref v (fx+ j 2))) (a3 (f64-vec-ref v (fx+ j 3)))
+             (a4 (f64-vec-ref v (fx+ j 4))) (a5 (f64-vec-ref v (fx+ j 5)))
+             (a6 (f64-vec-ref v (fx+ j 6))) (a7 (f64-vec-ref v (fx+ j 7))))
+         (gemv-outer mat v (axpy8-acc! mat w off m 0 m a0 a1 a2 a3 a4 a5 a6 a7) m n (fx+ j 8) (fx+ off (fxshl m 3)))))
       ((fx<= (fx+ j 4) n)
        (let ((a0 (f64-vec-ref v j)) (a1 (f64-vec-ref v (fx+ j 1)))
              (a2 (f64-vec-ref v (fx+ j 2))) (a3 (f64-vec-ref v (fx+ j 3))))
@@ -415,54 +438,118 @@
        (gemv-outer mat v (axpy1-acc! mat w off 0 m (f64-vec-ref v j)) m n (fx+ j 1) (fx+ off m)))
       (t w)))
 
-  ;; Writes stabilized log-domain dual update from wbuf = K * v, falling back per-row to exact lse on underflow/nonfinite.
-  (def- finish-dual-kern ((c f64-vec) (a f64-vec) (loga f64-vec) (b f64-vec) (pos-b bool) (g &f64-vec)
-                          (w &f64-vec) (out !f64-vec) (i i64) (m i64) (n i64)
-                          (shift f64) (eps f64) (rho f64)) -> !f64-vec
-    (if (fx>= i m) out
-      (let* ((a0 (f64-vec-ref a i))
-             (x (if (f64> a0 0.0)
-                  (let* ((wi (f64-vec-ref w i))
-                         (lv (if (and (f64> wi 1.0e-250) (ffin? wi))
-                               (f64+ shift (f64* eps (log-k wi)))
-                               (lse c b pos-b g i n eps))))
-                    (f64* rho (f64- (f64-vec-ref loga i) lv)))
-                  0.0)))
-        (finish-dual-kern c a loga b pos-b g w (f64-vec-set out i x) (fx+ i 1) m n shift eps rho))))
+  ;; Converts primal scaling u[i] with log-shift su and additive offset off into dual f[i] = eps * (log(u[i]) + su) + off (0 on zero-mass bins).
+  (def- primal->dual! ((u &f64-vec) (out !f64-vec) (i i64) (n i64) (su f64) (off f64) (eps f64)) -> !f64-vec
+    (if (fx>= i n) out
+      (let ((ui (f64-vec-ref u i)))
+        (primal->dual! u (f64-vec-set out i (if (f64> ui 0.0) (f64+ off (f64* eps (f64+ (log-k ui) su))) 0.0))
+          (fx+ i 1) n su off eps))))
 
-  ;; Stabilized kernel-absorption Sinkhorn sweep loop (0 per-iter allocations; 8-wide %zmm GEMV + per-row log-lse fallback).
-  (def- iterate-kern ((p Problem) (kern f64-vec) (kernt f64-vec) (cmin f64)
-                      (f !f64-vec) (g !f64-vec) (vbuf !f64-vec) (wbuf !f64-vec)
-                      (m i64) (n i64) (k i64) (limit i64) (mode sym)) -> (r/Result OtSinkhorn str)
-    (let* ((a (Problem-a p)) (b (Problem-b p)) (eps (Problem-eps p)) (rho (Problem-rho p)) (tau (Problem-tau p))
-           (lo (f64/ -1.0 0.0))
-           (gmax (dual-max g b (Problem-pos-b p) 0 n lo))
-           ((vb1 !f64-vec) (prep-v g b (Problem-pos-b p) vbuf 0 n gmax eps))
-           ((wb1 !f64-vec) (gemv-outer kernt vb1 (zero-vec wbuf 0 m) m n 0 0))
-           ((f1 !f64-vec) (finish-dual-kern (Problem-c p) a (Problem-loga p) b (Problem-pos-b p) g wb1 f 0 m n
-                            (f64- gmax cmin) eps rho))
-           (fmax0 (dual-max f1 a (Problem-pos-a p) 0 m lo))
-           ((vb2 !f64-vec) (prep-v f1 a (Problem-pos-a p) vb1 0 m fmax0 eps))
-           ((wb2 !f64-vec) (gemv-outer kern vb2 (zero-vec wb1 0 n) n m 0 0))
-           ((g1 !f64-vec) (finish-dual-kern (Problem-ct p) b (Problem-logb p) a (Problem-pos-a p) f1 wb2 g 0 n m
-                            (f64- fmax0 cmin) eps rho))
-           (unb (eq mode 'unbalanced))
-           (sh (if unb
-                 (let ((la (relaxed-log-mass a f1 tau 0 m lo 0.0)) (lb (relaxed-log-mass b g1 tau 0 n lo 0.0)))
-                   (f64* tau (f64- (f64* 0.5 la) (f64* 0.5 lb))))
-                 0.0))
-           ((f2 !f64-vec) (if unb (shift-dual a f1 0 m sh) f1))
-           ((g2 !f64-vec) (if unb (shift-dual b g1 0 n (f64- 0.0 sh)) g1)))
-      (cond
-        ((not (and (vec-fin? f2) (vec-fin? g2))) (r/Err "ot-sinkhorn: nonfinite dual update"))
-        ((cond ((eq mode 'fixed) (fx= k limit))
-           (unb
-            (f64< (f64+ (kl-checkpoint (Problem-c p) a b (Problem-pos-b p) f2 g2 0 m n eps tau 0.0)
-                     (kl-checkpoint (Problem-ct p) b a (Problem-pos-a p) g2 f2 0 n m eps tau 0.0)) (Problem-tol p)))
-           (t (and (or (fx= k limit) (fx= (fxmod k 5) 0)) (f64< (residual p f2 g2 0 m n 0.0) (Problem-tol p)))))
-         (complete p f2 g2 m n k mode))
-        ((fx= k limit) (r/Err "ot-sinkhorn: iteration limit reached"))
-        (t (iterate-kern p kern kernt cmin f2 g2 vb2 wb2 m n (fx+ k 1) limit mode)))))
+  ;; 8-wide %zmm row materialization: plan[off+j] = ui * v[j] * kern[off+j] (zero exp!).
+  (def- mat-plan-row! ((kern f64-vec) (v &f64-vec) (plan !f64-vec) (off i64) (j i64) (n i64) (ui f64)) -> !f64-vec
+    (if (fx>= j n) plan
+      (let ((k (fx+ off j)))
+        (mat-plan-row! kern v (f64-vec-set plan k (f64* (f64* ui (f64-vec-ref v j)) (f64-vec-ref kern k))) off (fx+ j 1) n ui))))
+
+  ;; Contiguous row sum over plan[off..off+n).
+  (def- row-sum-zmm ((plan &f64-vec) (off i64) (j i64) (n i64) (acc f64)) -> f64
+    (if (fx>= j n) acc (row-sum-zmm plan off (fx+ j 1) n (f64+ acc (f64-vec-ref plan (fx+ off j))))))
+
+  ;; Tail-recursive plan materialization loop from converged Knight scalings (zero exp(), zero log()).
+  (def- mat-knight-loop ((p Problem) (kern f64-vec) (u &f64-vec) (v &f64-vec)
+                         (plan !f64-vec) (rows !f64-vec) (cols !f64-vec)
+                         (stot f64) (m i64) (n i64) (i i64) (off i64) (mass f64)) -> (values f64-vec f64-vec f64-vec f64)
+    (if (fx>= i m) (values plan rows cols mass)
+      (let* (((p1 !f64-vec) (mat-plan-row! kern v plan off 0 n (f64* (f64-vec-ref u i) stot)))
+             ((c1 !f64-vec) (axpy1-acc! p1 cols off 0 n 1.0))
+             (rs (row-sum-zmm p1 off 0 n 0.0)))
+        (mat-knight-loop p kern u v p1 (f64-vec-set rows i rs) c1 stot m n (fx+ i 1) (fx+ off n) (f64+ mass rs)))))
+
+  ;; 8-wide %zmm plan materialization directly from converged Knight scalings (u, v, exp(su+sv)) without any exp() or log():
+  ;; uses f64-vec-dot for cost and exact identity ent = (f.rows + g.cols - cost)/eps - sum(rows).
+  (def- complete-knight ((p Problem) (kern f64-vec) (u &f64-vec) (v &f64-vec) (f f64-vec) (g f64-vec)
+                         (stot f64) (m i64) (n i64) (k i64) (mode sym)) -> (r/Result OtSinkhorn str)
+    (bind (plan rows cols mass)
+      (mat-knight-loop p kern u v (f64-vec-make (fx* m n) 0.0) (f64-vec-make m 0.0) (f64-vec-make n 0.0)
+        stot m n 0 0 0.0)
+      (let* ((cost (f64-vec-dot plan (Problem-c p)))
+             (ent (f64- (f64/ (f64- (f64+ (f64-vec-dot f rows) (f64-vec-dot g cols)) cost) (Problem-eps p)) mass)))
+        (finish-sinkhorn p plan rows cols f g cost ent m n k mode))))
+
+  ;; Balanced marginal L1 error from primal Knight scalings: sum_i |a[i] - (u[i] * stot) * (K * v)[i]|.
+  (def- knight-row-err ((a f64-vec) (u &f64-vec) (kv &f64-vec) (stot f64) (i i64) (m i64) (acc f64)) -> f64
+    (if (fx>= i m) acc
+      (knight-row-err a u kv stot (fx+ i 1) m
+        (f64+ acc (fabs (f64- (f64-vec-ref a i) (f64* (f64* (f64-vec-ref u i) stot) (f64-vec-ref kv i))))))))
+
+  ;; Shared fail-closed handoff from Knight primal scaling to exact log-domain iterate.
+  (def- knight-fallback ((p Problem) (cmin f64) (u &f64-vec) (v &f64-vec)
+                         (su f64) (sv f64) (m i64) (n i64) (k i64) (limit i64) (mode sym)) -> (r/Result OtSinkhorn str)
+    (let* ((a (Problem-a p)) (b (Problem-b p)) (c (Problem-c p)) (eps (Problem-eps p)) (z (f64-vec-make 0 0.0))
+           (p2 (make-Problem a b c (transpose c (f64-vec-make (fx* m n) 0.0) m n 0 0)
+                 (prep-logw a (f64-vec-make m 0.0) 0 m eps) (prep-logw b (f64-vec-make n 0.0) 0 n eps)
+                 (Problem-pos-a p) (Problem-pos-b p) eps (Problem-tau p) (Problem-rho p) (Problem-tol p))))
+      (iterate p2 z z 0.0 (primal->dual! u (f64-vec-make m 0.0) 0 m su cmin eps)
+        (primal->dual! v (f64-vec-make n 0.0) 0 n sv 0.0 eps) (f64-vec-make 0 0.0) (f64-vec-make 0 0.0) m n k limit mode)))
+
+  ;; Checks whether all lanes of w[0..n) lie inside the safe finite window (1e-130, 1e130).
+  (def- safe-range? ((w &f64-vec) (n i64)) -> bool
+    (let* ((w0 (f64-vec-ref w 0)) (lo (vec-min-zmm w 0 n w0)) (hi (vec-max-zmm w 0 n w0)))
+      (and (ffin? lo) (ffin? hi) (f64> lo 1.0e-130) (f64< hi 1.0e130))))
+
+  ;; Stabilized Knight-Sinkhorn primal scaling loop for balanced/fixed problems with span < 500 (handles zero-mass bins via uhi scaling,
+  ;; ZERO exp/log inside loop; fails closed via safe-range? to exact log-domain iterate).
+  (def- iterate-knight ((p Problem) (kern f64-vec) (kernt f64-vec) (cmin f64)
+                        (u !f64-vec) (v !f64-vec) (wbuf !f64-vec)
+                        (su f64) (sv f64) (m i64) (n i64) (k i64) (limit i64) (mode sym)) -> (r/Result OtSinkhorn str)
+    (let* ((a (Problem-a p)) (b (Problem-b p)) (eps (Problem-eps p))
+           ((wb1 !f64-vec) (gemv-outer kernt v (zero-vec wbuf 0 m) m n 0 0)))
+      (if (not (safe-range? wb1 m))
+        (knight-fallback p cmin u v su sv m n k limit mode)
+        (let* (((u1 !f64-vec) (quot-flat-zmm! a wb1 u 0 m))
+               (uhi (vec-max-zmm u1 0 m (f64-vec-ref u1 0))))
+          (if (not (and (ffin? uhi) (f64> uhi 0.0)))
+            (knight-fallback p cmin u1 v su sv m n k limit mode)
+            (let* ((renu (or (f64> uhi 1.0e40) (f64< uhi 1.0e-40)))
+                   (su1 (if renu (f64+ (f64- 0.0 sv) (log-k uhi)) (f64- 0.0 sv)))
+                   ((u2 !f64-vec) (if renu (scale-inplace u1 (f64/ 1.0 uhi) nil 0 m) u1))
+                   ((wb2 !f64-vec) (gemv-outer kern u2 (zero-vec wb1 0 n) n m 0 0)))
+              (if (not (safe-range? wb2 n))
+                (knight-fallback p cmin u2 v su1 sv m n k limit mode)
+                (let* (((v1 !f64-vec) (quot-flat-zmm! b wb2 v 0 n))
+                       (vhi (vec-max-zmm v1 0 n (f64-vec-ref v1 0))))
+                  (if (not (and (ffin? vhi) (f64> vhi 0.0)))
+                    (knight-fallback p cmin u2 v1 su1 sv m n k limit mode)
+                    (let* ((renv (or (f64> vhi 1.0e40) (f64< vhi 1.0e-40)))
+                           (sv1 (if renv (f64+ (f64- 0.0 su1) (log-k vhi)) (f64- 0.0 su1)))
+                           ((v2 !f64-vec) (if renv (scale-inplace v1 (f64/ 1.0 vhi) nil 0 n) v1))
+                           (chk-bal (and (eq mode 'balanced) (or (fx= k limit) (fx= (fxmod k 5) 0))))
+                           (stot (exp-k (f64+ su1 sv1)))
+                           ((wb3 !f64-vec) (if chk-bal (gemv-outer kernt v2 (zero-vec wb2 0 m) m n 0 0) wb2))
+                           (done (if (eq mode 'fixed) (fx= k limit)
+                                   (and chk-bal (f64< (knight-row-err a u2 wb3 stot 0 m 0.0) (Problem-tol p))))))
+                      (cond
+                        (done
+                         (let ((f (primal->dual! u2 (f64-vec-make m 0.0) 0 m su1 cmin eps))
+                               (g (primal->dual! v2 (f64-vec-make n 0.0) 0 n sv1 0.0 eps)))
+                           (if (and (ffin? stot) (f64> stot 1.0e-200) (f64< stot 1.0e200))
+                             (complete-knight p kern u2 v2 f g stot m n k mode)
+                             (complete p f g m n k mode))))
+                        ((fx= k limit) (r/Err "ot-sinkhorn: iteration limit reached"))
+                        (t (iterate-knight p kern kernt cmin u2 v2 wb3 su1 sv1 m n (fx+ k 1) limit mode)))))))))))))
+
+  ;; Unbalanced Sinkhorn update: converts dual g into scaled exp vector v[j] = exp((g[j]-gmax)/eps) for positive-mass bins.
+  (def- unbal-prep! ((g &f64-vec) (b f64-vec) (out !f64-vec) (i i64) (n i64) (gmax f64) (eps f64)) -> !f64-vec
+    (if (fx>= i n) out
+      (unbal-prep! g b
+        (f64-vec-set out i (if (f64> (f64-vec-ref b i) 0.0) (exp-k (f64/ (f64- (f64-vec-ref g i) gmax) eps)) 0.0))
+        (fx+ i 1) n gmax eps)))
+
+  ;; Maximum of dual vector g over active (b[j] > 0) bins only, so zero-mass bins never skew scaling shift gmax.
+  (def- dual-max ((g &f64-vec) (b f64-vec) (pos-b bool) (i i64) (n i64) (best f64)) -> f64
+    (if (fx>= i n) best
+      (let ((gi (f64-vec-ref g i)))
+        (dual-max g b pos-b (fx+ i 1) n (if (and (or pos-b (f64> (f64-vec-ref b i) 0.0)) (f64> gi best)) gi best)))))
 
   ;; Checks shape, scalar ranges and mass before a solver allocates any scratch workspace.
   (def- solve ((a f64-vec) (b f64-vec) (c f64-vec) (eps f64) (tau f64) (tol f64)
@@ -475,27 +562,40 @@
                 (or (not unbal) (and (ffin? tau) (f64> tau 0.0)))))
          (r/Err "ot-sinkhorn: epsilon, tolerance and KL strength must be positive and finite"))
         (t (let* ((sa (ot/ot-mass a)) (sb (ot/ot-mass b)) (rho (if unbal (f64/ tau (f64+ tau eps)) 1.0))
-                  (mn (fx* m n)))
-             (bind (cfin cmin cmax) (c-minmax c 0 mn (f64/ 1.0 0.0) (f64/ -1.0 0.0))
-               (if (and cfin
-                     (if unbal (and (f64> sa 0.0) (f64> sb 0.0) (f64> rho 0.0) (f64< rho 1.0))
-                       (and (ot/ot-unit? sa) (ot/ot-unit? sb))))
-                 (let* ((ct (transpose c (f64-vec-make mn 0.0) m n 0 0))
-                        (p (make-Problem a b c ct
-                             (prep-logw a (f64-vec-make m 0.0) 0 m eps) (prep-logw b (f64-vec-make n 0.0) 0 n eps)
-                             (all-pos? a 0 m) (all-pos? b 0 n) eps tau rho tol))
-                        (it (if (fixnump iters) iters 0))
-                        (span (f64/ (f64- cmax cmin) eps))
-                        (inv-eps (f64/ 1.0 eps)))
-                   (if (and (ffin? span) (f64< span 500.0) (fx>= m 8) (fx>= n 8) (ot/ot-size? 2 mn lim))
-                     (let* ((win? (and (f64< span 80.0) (ffin? inv-eps)))
-                            (kern (build-kern c (f64-vec-make mn 0.0) 0 mn cmin inv-eps eps win?))
-                            (kernt (transpose kern (f64-vec-make mn 0.0) m n 0 0))
-                            (mx (if (fx> m n) m n)))
-                       (iterate-kern p kern kernt cmin (f64-vec-make m 0.0) (f64-vec-make n 0.0)
-                         (f64-vec-make mx 0.0) (f64-vec-make mx 0.0) m n 1 it mode))
-                     (iterate p (f64-vec-make m 0.0) (f64-vec-make n 0.0) m n 1 it mode)))
-                 (r/Err "ot-sinkhorn: invalid mass, cost or KL scaling"))))))))
+                  (mn (fx* m n)) (cfin (vec-fin? c)))
+             (if (and cfin
+                   (if unbal (and (f64> sa 0.0) (f64> sb 0.0) (f64> rho 0.0) (f64< rho 1.0))
+                     (and (ot/ot-unit? sa) (ot/ot-unit? sb))))
+               (let* ((c0 (f64-vec-ref c 0))
+                      (cmin (vec-min-zmm c 0 mn c0)) (cmax (vec-max-zmm c 0 mn c0))
+                      (it (if (fixnump iters) iters 0))
+                      (span (f64/ (f64- cmax cmin) eps))
+                      (inv-eps (f64/ 1.0 eps))
+                      (ma (mass-mask a 0 m 0)) (mb (mass-mask b 0 n 0))
+                      (pos-a (fx= (fxand ma 1) 0)) (pos-b (fx= (fxand mb 1) 0))
+                      (kern-ok (and (ffin? span) (f64< span 500.0) (fx>= m 8) (fx>= n 8) (ot/ot-size? 2 mn lim)))
+                      (knight (and kern-ok (not unbal) (fx= (fxand (fxor ma mb) 2) 0)))
+                      (z (f64-vec-make 0 0.0))
+                      (ct (if knight z (transpose c (f64-vec-make mn 0.0) m n 0 0)))
+                      (p (make-Problem a b c ct
+                           (if knight z (prep-logw a (f64-vec-make m 0.0) 0 m eps))
+                           (if knight z (prep-logw b (f64-vec-make n 0.0) 0 n eps))
+                           pos-a pos-b eps tau rho tol)))
+                 (if kern-ok
+                   (let* ((kern (if (and (f64< span 32.0) (ffin? inv-eps))
+                                  (build-kern-sq7! (build-kern-p1! c (f64-vec-make mn 0.0) 0 mn cmin (f64* inv-eps 0.0078125)) 0 mn)
+                                  (build-kern-exp! c (f64-vec-make mn 0.0) 0 mn cmin eps)))
+                          (kernt (transpose kern (f64-vec-make mn 0.0) m n 0 0))
+                          (mx (if (fx> m n) m n)))
+                     (if knight
+                       (iterate-knight p kern kernt cmin (f64-vec-make m 1.0)
+                         (unbal-prep! (f64-vec-make n 0.0) b (f64-vec-make n 0.0) 0 n 0.0 1.0)
+                         (f64-vec-make mx 0.0) 0.0 0.0 m n 1 it mode)
+                       (iterate p kern kernt cmin (f64-vec-make m 0.0) (f64-vec-make n 0.0)
+                         (f64-vec-make mx 0.0) (f64-vec-make mx 0.0) m n 1 it mode)))
+                   (iterate p z z 0.0 (f64-vec-make m 0.0) (f64-vec-make n 0.0)
+                     (f64-vec-make 0 0.0) (f64-vec-make 0 0.0) m n 1 it mode)))
+               (r/Err "ot-sinkhorn: invalid mass, cost or KL scaling")))))))
 
   ;; Solves balanced entropic transport, returning Err if either marginal misses the L1 tolerance.
   (def ot-sinkhorn-log ((a f64-vec) (b f64-vec) (c f64-vec) (eps f64) (tol f64) (iters int) (lim ot/OtLimits))
@@ -597,34 +697,15 @@
         (dot-half kern v c roff (fx+ j 1) stop
           (f64+ s (f64* (f64-vec-ref kern d) (f64-vec-ref v (fx+ roff j))))))))
 
-  ;; Single-IV #505-BCE'd 1-row x 4-col transposed convolution tile for full-support symmetric fallback rows.
-  (def- dot1x4-full ((ksym f64-vec) (v &f64-vec) (dst !f64-vec)
-                     (kbase i64) (r0 i64) (j i64) (cols i64) (ob i64) (os i64)
-                     (s0 f64) (s1 f64) (s2 f64) (s3 f64)) -> !f64-vec
-    (if (fx>= j cols)
-      (let* ((o1 (fx+ ob os)) (o2 (fx+ o1 os)) (o3 (fx+ o2 os))
-             ((d1 !f64-vec) (f64-vec-set (f64-vec-set dst ob s0) o1 s1)))
-        (f64-vec-set (f64-vec-set d1 o2 s2) o3 s3))
-      (let* ((a0 (f64-vec-ref v (fx+ r0 j))) (kj (fx+ kbase j))
-             (k0 (f64-vec-ref ksym kj)) (k1 (f64-vec-ref ksym (fx- kj 1)))
-             (k2 (f64-vec-ref ksym (fx- kj 2))) (k3 (f64-vec-ref ksym (fx- kj 3))))
-        (dot1x4-full ksym v dst kbase r0 (fx+ j 1) cols ob os
-          (f64+ s0 (f64* k0 a0)) (f64+ s1 (f64* k1 a0)) (f64+ s2 (f64* k2 a0)) (f64+ s3 (f64* k3 a0))))))
-
-  ;; Convolves one row and writes results transposed into dst starting at doff (uses dot1x4-full on full sym rows).
+  ;; Convolves one row and writes results transposed into dst starting at doff (fallback for small grids < 1024).
   (def- filter-row-t ((ksym f64-vec) (v &f64-vec) (dst !f64-vec) (doff i64) (rows i64) (cols i64) (rad i64)
                       (r i64) (roff i64) (c i64) (sym bool)) -> !f64-vec
-    (cond
-      ((fx>= c cols) dst)
-      ((and sym (fx>= rad (fx- cols 1)) (fx<= (fx+ c 4) cols))
-       (filter-row-t ksym v
-         (dot1x4-full ksym v dst (fx- rad c) roff 0 cols (fx+ doff (fx+ (fx* c rows) r)) rows 0.0 0.0 0.0 0.0)
-         doff rows cols rad r roff (fx+ c 4) sym))
-      (t (let* ((j0 (if (fx> c rad) (fx- c rad) 0))
-                (j1 (if (fx< (fx+ (fx+ c rad) 1) cols) (fx+ (fx+ c rad) 1) cols))
-                (s (if sym (dot-sym ksym v (fx- rad c) roff j0 j1 0.0) (dot-half ksym v c roff j0 j1 0.0))))
-           (filter-row-t ksym v (f64-vec-set dst (fx+ doff (fx+ (fx* c rows) r)) s)
-             doff rows cols rad r roff (fx+ c 1) sym)))))
+    (if (fx>= c cols) dst
+      (let* ((j0 (if (fx> c rad) (fx- c rad) 0))
+             (j1 (if (fx< (fx+ (fx+ c rad) 1) cols) (fx+ (fx+ c rad) 1) cols))
+             (s (if sym (dot-sym ksym v (fx- rad c) roff j0 j1 0.0) (dot-half ksym v c roff j0 j1 0.0))))
+        (filter-row-t ksym v (f64-vec-set dst (fx+ doff (fx+ (fx* c rows) r)) s)
+          doff rows cols rad r roff (fx+ c 1) sym))))
 
   ;; Convolves every row of a rows x cols slice at v[voff..] and writes the transposed cols x rows result at dst[doff..].
   (def- filter-pass-t ((ksym f64-vec) (v &f64-vec) (dst !f64-vec) (doff i64) (rows i64) (cols i64) (rad i64)
@@ -637,30 +718,6 @@
   (def- zero-vec ((out !f64-vec) (i i64) (n i64)) -> !f64-vec
     (if (fx>= i n) out (zero-vec (f64-vec-set out i 0.0) (fx+ i 1) n)))
 
-  ;; Divides elementwise a[i] / b[i] with zero-mass convention into out[i] in place (#505 BCE).
-  (def- quotient-at ((a f64-vec) (b &f64-vec) (out !f64-vec) (i i64) (n i64)) -> !f64-vec
-    (if (fx>= i n) out
-      (let ((x (f64-vec-ref a i)))
-        (quotient-at a b (f64-vec-set out i (if (f64= x 0.0) 0.0 (f64/ x (f64-vec-ref b i)))) (fx+ i 1) n))))
-
-  ;; Divides q[i] / zs[zoff + i] into v[voff + i] in place with zero-mass convention (#505 BCE).
-  (def- scale-one ((q &f64-vec) (zs &f64-vec) (v !f64-vec) (off i64) (i i64) (n i64)) -> !f64-vec
-    (if (fx>= i n) v
-      (let ((x (f64-vec-ref q i)))
-        (scale-one q zs (f64-vec-set v (fx+ off i) (if (f64= x 0.0) 0.0 (f64/ x (f64-vec-ref zs (fx+ off i)))))
-          off (fx+ i 1) n))))
-
-  ;; Adds one measure's log contribution zs[zoff + i] weighted by w into logq[i] in place (#505 BCE).
-  (def- log-add-at ((zs &f64-vec) (zoff i64) (out !f64-vec) (w f64) (i i64) (n i64)) -> !f64-vec
-    (if (fx>= i n) out
-      (let* ((v (f64-vec-ref zs (fx+ zoff i))) (s (f64-vec-ref out i)))
-        (log-add-at zs zoff (f64-vec-set out i (f64+ s (f64* w (log-k v)))) w (fx+ i 1) n))))
-
-  ;; Converts logq[i] into density q[i] = exp(logq[i]) in place (#505 BCE).
-  (def- exp-grid ((x &f64-vec) (out !f64-vec) (i i64) (n i64)) -> !f64-vec
-    (if (fx>= i n) out
-      (exp-grid x (f64-vec-set out i (exp-k (f64-vec-ref x i))) (fx+ i 1) n)))
-
   ;; Compensated nonnegative mass check borrowing a unique or shared f64-vec (bit-exact to ot/ot-mass).
   (def- mass-b ((v &f64-vec) (i i64) (end i64) (s f64) (err f64)) -> f64
     (if (fx>= i end) s
@@ -669,20 +726,18 @@
           (let* ((y (f64- w err)) (t0 (f64+ s y)))
             (if (ffin? t0) (mass-b v (fx+ i 1) end t0 (f64- (f64- t0 s) y)) -1.0))))))
 
-  ;; Scales v[i] *= sc in place for final barycenter normalization (#505 BCE).
-  (def- scale-inplace ((v !f64-vec) (sc f64) (i i64) (n i64)) -> f64-vec
-    (if (fx>= i n) v (scale-inplace (f64-vec-set v i (f64* (f64-vec-ref v i) sc)) sc (fx+ i 1) n)))
-
-  ;; Direct-division normalization for subnormal mass totals (<= 1e-300) where 1.0 / s overflows to +Inf.
-  (def- scale-div-inplace ((v !f64-vec) (s f64) (i i64) (n i64)) -> f64-vec
-    (if (fx>= i n) v (scale-div-inplace (f64-vec-set v i (f64/ (f64-vec-ref v i) s)) s (fx+ i 1) n)))
+  ;; Scales v[i] *= sc (or v[i] /= sc when divp) in place for barycenter normalization and Knight scaling (#505 BCE).
+  (def- scale-inplace ((v !f64-vec) (sc f64) (divp bool) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) v
+      (let ((x (f64-vec-ref v i)))
+        (scale-inplace (f64-vec-set v i (if divp (f64/ x sc) (f64* x sc))) sc divp (fx+ i 1) n))))
 
   ;; Updates all active measure scalings v[i*size..] = q / zs[i*size..] in place with zero allocations.
   (def- scale-measures ((q &f64-vec) (zs &f64-vec) (weights f64-vec) (v !f64-vec) (i i64) (n i64) (size i64)) -> !f64-vec
     (cond
       ((fx>= i n) v)
       ((f64= (f64-vec-ref weights i) 0.0) (scale-measures q zs weights v (fx+ i 1) n size))
-      (t (scale-measures q zs weights (scale-one q zs v (fx* i size) 0 size) (fx+ i 1) n size))))
+      (t (scale-measures q zs weights (scale-v-row q zs v 0 (fx* i size) 0 size) (fx+ i 1) n size))))
 
   ;; Convolves every active measure using reusable tmp1/tmp2/zs/logq buffers, then finishes the Solomon sweep in place.
   (def- bary-step ((g Grid) (a (vec f64-vec)) (weights f64-vec)
@@ -690,12 +745,12 @@
                    (i i64) (n i64) (k i64)) -> (r/Result f64-vec str)
     (let ((size (Grid-size g)))
       (if (fx>= i n)
-        (let* (((q1 !f64-vec) (exp-grid logq q 0 size))
+        (let* (((q1 !f64-vec) (exp-into logq q 0 0 0 size))
                (s (mass-b q1 0 size 0.0 0.0)))
           (cond
             ((not (f64> s 0.0)) (r/Err "ot-barycenter-2d: no common kernel support or numerical overflow"))
             ((fx= k 1)
-             (let ((v0 (if (f64> s 1.0e-300) (scale-inplace q1 (f64/ 1.0 s) 0 size) (scale-div-inplace q1 s 0 size))))
+             (let ((v0 (if (f64> s 1.0e-300) (scale-inplace q1 (f64/ 1.0 s) nil 0 size) (scale-inplace q1 s t 0 size))))
                (if (ot/ot-unit? (ot/ot-mass v0)) (r/Ok v0) (r/Err "ot-barycenter-2d: normalization failed"))))
             (t (bary-step g a weights (scale-measures q1 zs weights v 0 n size)
                  zs tmp1 tmp2 (zero-vec logq 0 size) q1 0 n (fx- k 1)))))
@@ -706,10 +761,10 @@
                    (moff (fx* i size))
                    ((t1 !f64-vec) (filter-pass-t ksym v tmp1 0 h wid rad 0 moff sym))
                    ((t2 !f64-vec) (filter-pass-t ksym t1 tmp2 0 wid h rad 0 0 sym))
-                   ((u1 !f64-vec) (quotient-at (at a i) t2 t1 0 size))
+                   ((u1 !f64-vec) (quot-flat-safe! (at a i) t2 t1 0 size))
                    ((t3 !f64-vec) (filter-pass-t ksym u1 t2 0 h wid rad 0 0 sym))
                    ((zs1 !f64-vec) (filter-pass-t ksym t3 zs moff wid h rad 0 0 sym))
-                   ((lq1 !f64-vec) (log-add-at zs1 moff logq w 0 size)))
+                   ((lq1 !f64-vec) (log-flat-row zs1 logq moff 0 w 0 size)))
               (bary-step g a weights v zs1 u1 t3 lq1 q (fx+ i 1) n k)))))))
 
   ;; Checks each measure independently before constructing convolution buffers.
@@ -774,18 +829,18 @@
             (f64+ (f64+ (f64+ (f64+ (f64-vec-ref din (fx+ p 768)) (f64* v0 t0)) (f64* v1 t1)) (f64* v2 t2)) (f64* v3 t3)))
           s0 d0 (fx+ j 1) t0 t1 t2 t3 t4 t5 t6))))
 
-  ;; Advances k across all source rows for flat output row i into dst[doff..doff+cols) via 8-wide %zmm axpy4 (zero f64-fma).
+  ;; Advances k across all source rows for flat output row i into dst[doff..doff+cols) via 8-wide %zmm axpy8 (zero f64-fma).
   (def- mm-k-flat ((ksym f64-vec) (src &f64-vec) (dst !f64-vec)
                    (rows i64) (cols i64) (kb i64) (doff i64) (k i64) (s0 i64)) -> !f64-vec
     (let ((jend (fx+ doff cols)) (diff (fx- s0 doff)))
       (cond
-        ((fx<= (fx+ k 4) rows)
-         (let ((a0 (f64-vec-ref ksym (fx+ kb k)))
-               (a1 (f64-vec-ref ksym (fx+ kb (fx+ k 1))))
-               (a2 (f64-vec-ref ksym (fx+ kb (fx+ k 2))))
-               (a3 (f64-vec-ref ksym (fx+ kb (fx+ k 3)))))
-           (mm-k-flat ksym src (axpy4-acc! src dst diff cols doff jend a0 a1 a2 a3)
-             rows cols kb doff (fx+ k 4) (fx+ s0 (fxshl cols 2)))))
+        ((fx<= (fx+ k 8) rows)
+         (let ((a0 (f64-vec-ref ksym (fx+ kb k))) (a1 (f64-vec-ref ksym (fx+ kb (fx+ k 1))))
+               (a2 (f64-vec-ref ksym (fx+ kb (fx+ k 2)))) (a3 (f64-vec-ref ksym (fx+ kb (fx+ k 3))))
+               (a4 (f64-vec-ref ksym (fx+ kb (fx+ k 4)))) (a5 (f64-vec-ref ksym (fx+ kb (fx+ k 5))))
+               (a6 (f64-vec-ref ksym (fx+ kb (fx+ k 6)))) (a7 (f64-vec-ref ksym (fx+ kb (fx+ k 7)))))
+           (mm-k-flat ksym src (axpy8-acc! src dst diff cols doff jend a0 a1 a2 a3 a4 a5 a6 a7)
+             rows cols kb doff (fx+ k 8) (fx+ s0 (fxshl cols 3)))))
         ((fx< k rows)
          (mm-k-flat ksym src (axpy1-acc! src dst diff doff jend (f64-vec-ref ksym (fx+ kb k)))
            rows cols kb doff (fx+ k 1) (fx+ s0 cols)))
@@ -843,49 +898,6 @@
     (let (((w1 !f64-vec) (quot-flat-zmm! at bk work 0 msize)))
       (if (vec-fin? w1) w1 (quot-flat-safe! at bk w1 0 msize))))
 
-  ;; 8-wide %zmm row product: work[dst + x] = bk[b0 + x] * bk[b1 + x] for x in [0, w).
-  (def- mul2-row-zmm! ((bk &f64-vec) (work !f64-vec) (b0 i64) (b1 i64) (dst i64) (x i64) (w i64)) -> !f64-vec
-    (if (fx>= x w) work
-      (mul2-row-zmm! bk (f64-vec-set work (fx+ dst x) (f64* (f64-vec-ref bk (fx+ b0 x)) (f64-vec-ref bk (fx+ b1 x))))
-                     b0 b1 dst (fx+ x 1) w)))
-
-  ;; 8-wide %zmm in-place row product: work[dst + x] *= bk[boff + x] for x in [0, w).
-  (def- mul-acc-row-zmm! ((bk &f64-vec) (work !f64-vec) (boff i64) (dst i64) (x i64) (w i64)) -> !f64-vec
-    (if (fx>= x w) work
-      (let ((di (fx+ dst x)))
-        (mul-acc-row-zmm! bk (f64-vec-set work di (f64* (f64-vec-ref work di) (f64-vec-ref bk (fx+ boff x))))
-                          boff dst (fx+ x 1) w))))
-
-  ;; Multiplies measures 2..m-1 into product row work[dst..dst+w) via 8-wide %zmm.
-  (def- mul-rest-row ((bk &f64-vec) (work !f64-vec) (rbase i64) (dst i64) (idx i64) (m i64) (w i64)) -> !f64-vec
-    (if (fx>= idx m) work
-      (mul-rest-row bk (mul-acc-row-zmm! bk work (fx+ rbase (fx* idx w)) dst 0 w) rbase dst (fx+ idx 1) m w)))
-
-  ;; Fallback sum_idx w0 * log-k(bk[rbase + idx*w + x]) for one extreme-scale lane where product left (1e-250, 1e250).
-  (def- log-sum-lane ((bk &f64-vec) (rbase i64) (x i64) (idx i64) (m i64) (w i64) (w0 f64) (acc f64)) -> f64
-    (if (fx>= idx m) acc
-      (log-sum-lane bk rbase x (fx+ idx 1) m w w0
-        (f64+ acc (f64* w0 (log-k (f64-vec-ref bk (fx+ rbase (fx+ (fx* idx w) x)))))))))
-
-  ;; Takes one log per pixel from the product row when in (1e-250, 1e250), falling back per-lane to sum of logs otherwise.
-  (def- log-prod-finish ((bk &f64-vec) (work !f64-vec) (rbase i64) (poff i64) (qoff i64)
-                         (x i64) (w i64) (m i64) (w0 f64)) -> !f64-vec
-    (if (fx>= x w) work
-      (let* ((p (f64-vec-ref work (fx+ poff x)))
-             (lv (if (and (f64> p 1.0e-250) (f64< p 1.0e250))
-                   (f64* w0 (log-k p))
-                   (log-sum-lane bk rbase x 0 m w w0 0.0))))
-        (log-prod-finish bk (f64-vec-set work (fx+ qoff x) lv) rbase poff qoff (fx+ x 1) w m w0))))
-
-  ;; Equal-weight fast log-barycenter across all rows y = 0..h-1 (cuts log calls by factor m via %zmm products).
-  (def- log-flat-eq ((bk &f64-vec) (work !f64-vec) (lqoff i64) (qbase i64) (h i64) (w i64) (m i64)
-                     (w0 f64) (y i64)) -> !f64-vec
-    (if (fx>= y h) work
-      (let* ((rbase (fx* y (fx* m w))) (poff (fx+ qbase (fx* y w))) (qoff (fx+ lqoff (fx* y w)))
-             ((w1 !f64-vec) (mul2-row-zmm! bk work rbase (fx+ rbase w) poff 0 w))
-             ((w2 !f64-vec) (mul-rest-row bk w1 rbase poff 2 m w)))
-        (log-flat-eq bk (log-prod-finish bk w2 rbase poff qoff 0 w m w0) lqoff qbase h w m w0 (fx+ y 1)))))
-
   ;; Accumulates wt * log(bk[boff + x]) into work[qoff + x] for one measure row.
   (def- log-flat-row ((bk &f64-vec) (work !f64-vec) (boff i64) (qoff i64) (wt f64) (x i64) (w i64)) -> !f64-vec
     (if (fx>= x w) work
@@ -902,6 +914,11 @@
       (t (let* ((wt (f64-vec-ref aw idx)) (boff (fx+ (fx* y (fx* m w)) (fx* idx w)))
                 (qoff (fx+ lqoff (fx* y w))))
            (log-flat-gen aw bk (log-flat-row bk work boff qoff wt 0 w) lqoff h w m y (fx+ idx 1))))))
+
+  ;; Exponentiates src[soff..soff+size) into dst[doff..doff+size) in place.
+  (def- exp-into ((src &f64-vec) (dst !f64-vec) (soff i64) (doff i64) (i i64) (size i64)) -> !f64-vec
+    (if (fx>= i size) dst
+      (exp-into src (f64-vec-set dst (fx+ doff i) (exp-k (f64-vec-ref src (fx+ soff i)))) soff doff (fx+ i 1) size)))
 
   ;; Exponentiates work[lqoff..lqoff+size) into work[qoff..qoff+size) in place.
   (def- exp-lq ((work !f64-vec) (lqoff i64) (qoff i64) (i i64) (size i64)) -> !f64-vec
@@ -967,8 +984,8 @@
   (def- vec-max-zmm ((v &f64-vec) (i i64) (n i64) (acc f64)) -> f64
     (if (fx>= i n) acc (let ((x (f64-vec-ref v i))) (vec-max-zmm v (fx+ i 1) n (if (f64> x acc) x acc)))))
 
-  ;; Single self-tail-recursive Solomon sweep state machine (O(1) Wasm32 stack, zero per-sweep alloc, 4x4 %zmm ping-pong).
-  ;; Stages 0..3 run the 4 separable matmuls (K_h@V, K_w@T, K_w@U^T, K_h@T); stage 4 finishes geometric mean and scaling.
+  ;; Single self-tail-recursive Solomon sweep state machine (O(1) Wasm32 stack, zero per-sweep alloc)
+  ;; dispatching 8-wide %zmm 4x4 stride-256 GEMM panels and 4-measure fused bary-step-v4! updates.
   (def- bary-mm-step ((fg FastBary) (rem i64) (v !f64-vec) (work !f64-vec) (bk !f64-vec)
                       (st i64) (i i64) (k i64) (to-dst bool)) -> (r/Result f64-vec str)
     (let* ((h (FastBary-h fg))
@@ -989,11 +1006,8 @@
                    (f64> lo 1.0e-140) (f64< hi 1.0e140))
             (let (((v1 !f64-vec) (bary-step-rows4 bk v h w mw 0)))
               (bary-mm-step fg (fx- rem 1) v1 work bk 0 0 0 nil))
-            (let* ((eq-safe (and fin3 (f64> lo 1.0e-30) (f64< hi 1.0e30)))
-                   ((w2b !f64-vec) (if eq-safe
-                                     (log-flat-eq bk work lqoff qbase h w m (f64-vec-ref (FastBary-aw fg) 0) 0)
-                                     (log-flat-gen (FastBary-aw fg) bk (zero-vec work lqoff (fx+ lqoff size))
-                                                   lqoff h w m 0 0)))
+            (let* (((w2b !f64-vec) (log-flat-gen (FastBary-aw fg) bk (zero-vec work lqoff (fx+ lqoff size))
+                                     lqoff h w m 0 0))
                    ((w3 !f64-vec) (exp-lq w2b lqoff qbase 0 size))
                    (s (mass-b w3 qbase (fx+ qbase size) 0.0 0.0)))
               (cond
