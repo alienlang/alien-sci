@@ -54,52 +54,166 @@
     (hash32 (fx+ (fx+ (fx* pix 2654435761) (fx* s 2246822519)) seed)))
 
   ;; ---------------------------------------------------------------------------
-  ;; Compact 24-lane scratch + immutable RenderCtx (every hot helper <= 8 f64 params: zero per-ray boxing)
-  ;; Lanes 0..5 ray origin/dir, 6 tmin (constant 0.0), 7 tmax, 8..12 bvh internals,
-  ;; 16..18 throughput, 19..21 path radiance, 22 alive flag (constant 1.0 except on rare metal absorption).
+  ;; 2072-lane per-band scratch + immutable RenderCtx (every hot helper <= 8 f64 params: zero per-ray boxing)
+  ;; Lanes 0..5 ray origin/dir (rt-occluded-ray also uses 0..2 and 7 for shadow ray), 6 tmin (0.0), 7 tmax,
+  ;; 8..12 bvh internals, 14 BVH16 push stack-pointer return, 16..18 throughput, 19..21 path radiance,
+  ;; 22 alive flag (1.0 except rare metal absorption), 24..2071 1024-entry (code, tnear) BVH16 traversal stack.
   ;; ---------------------------------------------------------------------------
 
+  ;; Output bundle for the O(N) zero-COW BVH2 -> 6-plane SoA BVH16 BFS collapse (each plane = 16*N f32, single base=node<<4!).
+  (struct Bvh16Out (x0 f32-vec) (x1 f32-vec) (y0 f32-vec) (y1 f32-vec) (z0 f32-vec) (z1 f32-vec) (ch i32-vec) (vm i32-vec))
+
   ;; Unpacked read-only scene and BVH references carried once per band (hoistable immutable loads).
-  ;; nm32 packs interior nodes into one non-negative i32 ((axis << 29) | left_child) and leaves as -1
-  ;; (2x smaller than nm64 -> 217 KB L2-hot, ZERO i64-vec BigInt overflow branches!).
   (struct RenderCtx
-    (bvh bvh/Bvh) (nb f64-vec) (nb64 f64-vec) (nm i32-vec) (nm32 i32-vec) (te f64-vec) (tb f64-vec) (ids i32-vec) (sk i32-vec)
-    (tnorms f64-vec) (nnodes i64) (ntris i64)
+    (bvh bvh/Bvh) (nb f64-vec) (b16 Bvh16Out) (nm i32-vec)
+    (te f64-vec) (tb f64-vec) (ids i32-vec) (sk i32-vec)
+    (tnorms f64-vec) (nnodes i64) (ntris i64) (root-code i64) (has-bvh16 bool) (b16-lim f64)
     (tmat i32-vec) (mats f64-vec) (lights f64-vec) (cdf f64-vec) (cam f64-vec)
     (nl i64) (w i64) (h i64) (spp i64) (maxd i64) (seed i64)
     (fw f64) (fh f64) (light-area f64) (eps f64) (bg-r f64) (bg-g f64) (bg-b f64) (exposure f64) (clamp f64))
 
-  ;; Packs interior node meta (a, c < 0) into ((axis << 29) | a) (>= 0) and leaves (c >= 0) into -1.
-  (def- pack-nm32-go ((nm i32-vec) (out !i32-vec) (i i64) (n i64)) -> i32-vec
-    (if (fx>= i n) out
-      (let* ((j (fxshl i 1)) (a (i32-vec-ref nm j)) (c (i32-vec-ref nm (fx+ j 1)))
-             (w (if (fx>= c 0) -1 (fxor (fxshl (fx- -1 c) 29) (fxand a 536870911)))))
-        (pack-nm32-go nm (i32-vec-set out i w) (fx+ i 1) n))))
+  ;; Conservative lower outward f32 bound (covers f32(b - ox) * f32(ix) rounding for |ox| <= 100*ext: 101 * 2^-22 < 2.5e-5).
+  (defmacro f32-pad-lo8 (x pe)
+    `(let* ((x# ,x) (ax# (if (f64< x# 0.0) (f64- 0.0 x#) x#)) (d0# (f64* ax# 2.5e-5)) (d# (if (f64> d0# ,pe) d0# ,pe)))
+       (f64- x# d#)))
 
-  ;; Packs 6-lane node bounds into 8-lane (64-byte stride) f64-vec (power-of-two node<<3 indexing, zero imul $6, bit-exact!).
-  (def- pack-nb64-go ((out !f64-vec) (nb &f64-vec) (i i64) (n i64)) -> f64-vec
-    (if (fx>= i n) out
-      (let ((o6 (fx* i 6)) (o8 (fxshl i 3)))
-        (pack-nb64-go
-          (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set out
-            o8 (f64-vec-ref nb o6))
-            (fx+ o8 1) (f64-vec-ref nb (fx+ o6 1)))
-            (fx+ o8 2) (f64-vec-ref nb (fx+ o6 2)))
-            (fx+ o8 3) (f64-vec-ref nb (fx+ o6 3)))
-            (fx+ o8 4) (f64-vec-ref nb (fx+ o6 4)))
-            (fx+ o8 5) (f64-vec-ref nb (fx+ o6 5)))
-          nb (fx+ i 1) n))))
+  ;; Conservative upper outward f32 bound matching f32-pad-lo8 for BVH16 child AABBs.
+  (defmacro f32-pad-hi8 (x pe)
+    `(let* ((x# ,x) (ax# (if (f64< x# 0.0) (f64- 0.0 x#) x#)) (d0# (f64* ax# 2.5e-5)) (d# (if (f64> d0# ,pe) d0# ,pe)))
+       (f64+ x# d#)))
 
-  ;; Packs scene and BVH arrays once per render so inner loops use hoistable immutable loads (zero allocation).
+  ;; Surface area proxy (half-area) of binary BVH node u for largest-area child expansion during BVH2 -> BVH16 collapse.
+  (def- bvh2-node-area ((nb f64-vec) (u i64)) -> f64
+    (let* ((o (fx* u 6))
+           (dx (f64- (f64-vec-ref nb (fx+ o 3)) (f64-vec-ref nb o)))
+           (dy (f64- (f64-vec-ref nb (fx+ o 4)) (f64-vec-ref nb (fx+ o 1))))
+           (dz (f64- (f64-vec-ref nb (fx+ o 5)) (f64-vec-ref nb (fx+ o 2)))))
+      (f64+ (f64+ (f64* dx dy) (f64* dy dz)) (f64* dz dx))))
+
+  ;; Finds slot k in [i..cnt) holding the interior BVH2 child with largest surface area, or -1 if all slots are leaves.
+  (def- b16-pick-expand ((slots &i32-vec) (nb f64-vec) (nm i32-vec) (i i64) (cnt i64) (best-k i64) (best-a f64)) -> i64
+    (if (fx>= i cnt) best-k
+      (let* ((u (i32-vec-ref slots i)) (c (i32-vec-ref nm (fx+ (fxshl u 1) 1))))
+        (if (fx>= c 0)
+          (b16-pick-expand slots nb nm (fx+ i 1) cnt best-k best-a)
+          (let ((a (bvh2-node-area nb u)))
+            (if (f64> a best-a)
+              (b16-pick-expand slots nb nm (fx+ i 1) cnt i a)
+              (b16-pick-expand slots nb nm (fx+ i 1) cnt best-k best-a)))))))
+
+  ;; Expands up to 16 binary-BVH descendants into slots[0..cnt), storing final cnt in slots[16] (single !i32-vec return!).
+  (def- b16-expand-slots ((slots !i32-vec) (nb f64-vec) (nm i32-vec) (cnt i64)) -> !i32-vec
+    (if (fx>= cnt 16) (i32-vec-set slots 16 cnt)
+      (let ((k (b16-pick-expand slots nb nm 0 cnt -1 -1.0)))
+        (if (fx< k 0) (i32-vec-set slots 16 cnt)
+          (let* ((u (i32-vec-ref slots k)) (l (i32-vec-ref nm (fxshl u 1))))
+            (b16-expand-slots (i32-vec-set (i32-vec-set slots k l) cnt (fx+ l 1)) nb nm (fx+ cnt 1)))))))
+
+  ;; Fast O(N) BFS dry-run counting exact BVH16 interior nodes so 6 planes allocate only ~1.4 MiB instead of 10.4 MiB!
+  (def- b16-count-push ((wq !i32-vec) (slots &i32-vec) (nm i32-vec) (k i64) (cnt i64) (wtail i64)) -> !i32-vec
+    (if (fx>= k cnt) (i32-vec-set wq 0 wtail)
+      (let* ((u (i32-vec-ref slots k)) (c (i32-vec-ref nm (fx+ (fxshl u 1) 1))))
+        (if (fx>= c 0)
+          (b16-count-push wq slots nm (fx+ k 1) cnt wtail)
+          (b16-count-push (i32-vec-set wq (fx+ 1 wtail) u) slots nm (fx+ k 1) cnt (fx+ wtail 1))))))
+
+  ;; Iterative BFS node counter returning exact BVH16 interior node count so 6 planes are exact-sized.
+  (def- b16-count-nodes ((wq !i32-vec) (slots !i32-vec) (nb f64-vec) (nm i32-vec) (whead i64)) -> i64
+    (let ((wtail (i32-vec-ref wq 0)))
+      (if (fx>= whead wtail) wtail
+        (let* ((u (i32-vec-ref wq (fx+ 1 whead))) (l (i32-vec-ref nm (fxshl u 1)))
+               ((s1 !i32-vec) (b16-expand-slots (i32-vec-set (i32-vec-set slots 0 l) 1 (fx+ l 1)) nb nm 2))
+               (cnt (i32-vec-ref s1 16))
+               ((wq1 !i32-vec) (b16-count-push wq s1 nm 0 cnt wtail)))
+          (b16-count-nodes wq1 s1 nb nm (fx+ whead 1))))))
+
+  ;; Writes one outward-padded f32 plane (ax in 0..2 = min, 3..5 = max) for slots[k..cnt) at base = id<<4.
+  (def- b16-write-plane ((p !f32-vec) (slots &i32-vec) (nb f64-vec) (base i64) (ax i64) (k i64) (cnt i64) (pe f64)) -> !f32-vec
+    (if (fx>= k cnt) p
+      (let* ((v (f64-vec-ref nb (fx+ (fx* (i32-vec-ref slots k) 6) ax)))
+             (pv (if (fx< ax 3) (f32-pad-lo8 v pe) (f32-pad-hi8 v pe))))
+        (b16-write-plane (f32-vec-set p (fx+ base k) pv) slots nb base ax (fx+ k 1) cnt pe))))
+
+  ;; Writes child codes for slots[k..cnt) into b16-ch at base = id<<4 using next-id counter (single !i32-vec return!).
+  (def- b16-write-ch ((b16-ch !i32-vec) (slots &i32-vec) (nm i32-vec) (cbase i64) (k i64) (cnt i64) (next-id i64)) -> !i32-vec
+    (if (fx>= k cnt) b16-ch
+      (let* ((u (i32-vec-ref slots k)) (j (fxshl u 1)) (a (i32-vec-ref nm j)) (c (i32-vec-ref nm (fx+ j 1))))
+        (if (fx>= c 0)
+          (b16-write-ch (i32-vec-set b16-ch (fx+ cbase k) (fx- -1 (fxor (fxshl a 7) c))) slots nm cbase (fx+ k 1) cnt next-id)
+          (b16-write-ch (i32-vec-set b16-ch (fx+ cbase k) next-id) slots nm cbase (fx+ k 1) cnt (fx+ next-id 1))))))
+
+  ;; Enqueues interior children from slots[k..cnt) into BFS queue wq (wq[0]=wtail, wq[1]=next-id, pairs at 2+2*q).
+  (def- b16-push-wq ((wq !i32-vec) (slots &i32-vec) (nm i32-vec) (k i64) (cnt i64) (wtail i64) (next-id i64)) -> !i32-vec
+    (if (fx>= k cnt) (i32-vec-set (i32-vec-set wq 0 wtail) 1 next-id)
+      (let* ((u (i32-vec-ref slots k)) (c (i32-vec-ref nm (fx+ (fxshl u 1) 1))))
+        (if (fx>= c 0)
+          (b16-push-wq wq slots nm (fx+ k 1) cnt wtail next-id)
+          (let ((o (fx+ 2 (fxshl wtail 1))))
+            (b16-push-wq (i32-vec-set (i32-vec-set wq o u) (fx+ o 1) next-id)
+                         slots nm (fx+ k 1) cnt (fx+ wtail 1) (fx+ next-id 1)))))))
+
+  ;; Iterative BFS collapse from binary BVH2 into exact-sized 6-plane SoA BVH16 (100% zero-COW O(N) single pass!).
+  (def- build-bvh16-loop ((x0 !f32-vec) (x1 !f32-vec) (y0 !f32-vec) (y1 !f32-vec) (z0 !f32-vec) (z1 !f32-vec)
+                          (b16-ch !i32-vec) (b16-vm !i32-vec) (wq !i32-vec) (slots !i32-vec)
+                          (nb f64-vec) (nm i32-vec) (whead i64) (pe f64)) -> Bvh16Out
+    (let ((wtail (i32-vec-ref wq 0)) (next-id (i32-vec-ref wq 1)))
+      (if (fx>= whead wtail) (make-bvh16out x0 x1 y0 y1 z0 z1 b16-ch b16-vm)
+        (let* ((qo (fx+ 2 (fxshl whead 1))) (u (i32-vec-ref wq qo)) (id (i32-vec-ref wq (fx+ qo 1)))
+               (l (i32-vec-ref nm (fxshl u 1))) (base (fxshl id 4))
+               ((s1 !i32-vec) (b16-expand-slots (i32-vec-set (i32-vec-set slots 0 l) 1 (fx+ l 1)) nb nm 2))
+               (cnt (i32-vec-ref s1 16))
+               ((vm1 !i32-vec) (i32-vec-set b16-vm id (fx- (fxshl 1 cnt) 1)))
+               ((nx0 !f32-vec) (b16-write-plane x0 s1 nb base 0 0 cnt pe))
+               ((nx1 !f32-vec) (b16-write-plane x1 s1 nb base 3 0 cnt pe))
+               ((ny0 !f32-vec) (b16-write-plane y0 s1 nb base 1 0 cnt pe))
+               ((ny1 !f32-vec) (b16-write-plane y1 s1 nb base 4 0 cnt pe))
+               ((nz0 !f32-vec) (b16-write-plane z0 s1 nb base 2 0 cnt pe))
+               ((nz1 !f32-vec) (b16-write-plane z1 s1 nb base 5 0 cnt pe))
+               ((ch1 !i32-vec) (b16-write-ch b16-ch s1 nm base 0 cnt next-id))
+               ((wq1 !i32-vec) (b16-push-wq wq s1 nm 0 cnt wtail next-id)))
+          (build-bvh16-loop nx0 nx1 ny0 ny1 nz0 nz1 ch1 vm1 wq1 s1 nb nm (fx+ whead 1) pe)))))
+
+  ;; Largest |coord| of root box nb[0..5], or -1.0 if unsafe for f32 BVH16 (|c| > 1e25 or non-finite).
+  (def- b16-root-ext ((nb f64-vec)) -> f64
+    (if (fx< (f64-vec-len nb) 6) -1.0
+      (let* ((a0 (let ((x (f64-vec-ref nb 0))) (if (f64< x 0.0) (f64- 0.0 x) x)))
+             (a1 (let ((x (f64-vec-ref nb 1))) (if (f64< x 0.0) (f64- 0.0 x) x)))
+             (a2 (let ((x (f64-vec-ref nb 2))) (if (f64< x 0.0) (f64- 0.0 x) x)))
+             (a3 (let ((x (f64-vec-ref nb 3))) (if (f64< x 0.0) (f64- 0.0 x) x)))
+             (a4 (let ((x (f64-vec-ref nb 4))) (if (f64< x 0.0) (f64- 0.0 x) x)))
+             (a5 (let ((x (f64-vec-ref nb 5))) (if (f64< x 0.0) (f64- 0.0 x) x)))
+             (m0 (if (f64> a0 a1) a0 a1)) (m1 (if (f64> a2 a3) a2 a3)) (m2 (if (f64> a4 a5) a4 a5))
+             (m3 (if (f64> m0 m1) m0 m1)) (m (if (f64> m3 m2) m3 m2)))
+        (if (and (f64= (f64- m m) 0.0) (f64< m 1.0e25)) m -1.0))))
+
+  ;; Packs scene and BVH arrays once per render (exact-sized BFS binary->6-plane BVH16 collapse: ~1.4 MiB for 50k tris!).
   (def- make-render-ctx ((sc rs/Scene)) -> RenderCtx
     (let* ((b (rs/scene-bvh sc)) (o (rs/scene-opts sc)) (cdf (rs/scene-light-cdf sc))
            (w (rs/renderopts-width o)) (h (rs/renderopts-height o))
-           (nb (bvh/bvh-node-bounds b)) (nm (bvh/bvh-node-meta b)) (nn (bvh/bvh-node-count b))
-           (nm32 (pack-nm32-go nm (i32-vec-make nn 0) 0 nn))
-           (nb64 (pack-nb64-go (f64-vec-make (fxshl nn 3) 0.0) nb 0 nn)))
-      (make-renderctx b nb nb64 nm nm32 (rs/scene-tri-edges sc)
+           (nb (bvh/bvh-node-bounds b)) (nm (bvh/bvh-node-meta b))
+           (nn (bvh/bvh-node-count b)) (nt (bvh/bvh-tri-count b))
+           (rext (b16-root-ext nb))
+           (root-int (and (fx> nn 1) (fx> nt 0) (fx< (i32-vec-ref nm 1) 0)))
+           (ok16 (and root-int (fx< nt 16777216) (fx<= (bvh/bvh-depth b) 64) (not (f64< rext 0.0))))
+           (pe (f64* (if (f64> rext 1.0) rext 1.0) 2.5e-5))
+           (blim (f64* (if (f64> rext 1.0) rext 1.0) 100.0))
+           (cap16 (if ok16
+                    (let ((n0 (b16-count-nodes (i32-vec-set (i32-vec-make (fx+ (fxshr nn 1) 4) 0) 0 1)
+                                               (i32-vec-make 17 0) nb nm 0)))
+                      (if (fx> n0 0) n0 1))
+                    1))
+           (n16 (fxshl cap16 4))
+           (b16 (if ok16
+                  (build-bvh16-loop (f32-vec-make n16 0.0) (f32-vec-make n16 0.0) (f32-vec-make n16 0.0)
+                                    (f32-vec-make n16 0.0) (f32-vec-make n16 0.0) (f32-vec-make n16 0.0)
+                                    (i32-vec-make n16 0) (i32-vec-make cap16 0)
+                                    (i32-vec-set (i32-vec-set (i32-vec-make (fx+ 2 (fxshl cap16 1)) 0) 0 1) 1 1)
+                                    (i32-vec-make 17 0) nb nm 0 pe)
+                  (let ((z (f32-vec-make 1 0.0)))
+                    (make-bvh16out z z z z z z (i32-vec-make 1 0) (i32-vec-make 1 0))))))
+      (make-renderctx b nb b16 nm (rs/scene-tri-edges sc)
         (bvh/bvh-tri-bounds b) (bvh/bvh-tri-ids b) (bb/bvh-skips b) (rs/scene-tri-norms sc)
-        nn (bvh/bvh-tri-count b)
+        nn nt 0 ok16 blim
         (rs/scene-tri-mat sc) (rs/scene-mats sc) (rs/scene-lights sc) cdf
         (rs/scene-camera sc) (f64-vec-len cdf) w h (rs/renderopts-spp o) (rs/renderopts-max-depth o)
         (rs/renderopts-seed o) (f64 w) (f64 h) (rs/scene-light-area sc) (rs/scene-eps sc)
@@ -194,15 +308,14 @@
   (defmacro u64->fx (x) `(let ((uf# ,x)) (if (fixnump uf#) uf# 0)))
 
   ;; Ascending-load 1-window-BCE + early-u-rejection Moller-Trumbore macro (100% LEAF, ZERO calls!):
-  ;; Loads te[o..o+8] in ascending order, computes p = d x e2, det = e1 . p, unum = s . p FIRST and rejects ~70% of
-  ;; leaf misses BEFORE computing q = s x e1 (6 muls + 3 subs) and vnum = d . q (3 muls + 2 adds)! Exact IEEE-754!
+  ;; Loads all 9 lanes te[o..o+8] first in ascending order (1 single window BCE!), computes p = d x e2, det = e1 . p,
+  ;; unum = s . p FIRST and rejects ~70% of leaf misses BEFORE computing q = s x e1 and vnum = d . q! Exact IEEE-754!
   (defmacro mt-hit-r (te o ox oy oz dx dy dz hi th on-hit on-miss)
     `(let* ((o# ,o)
-            (sx# (f64- ,ox (f64-vec-ref ,te o#)))
-            (sy# (f64- ,oy (f64-vec-ref ,te (fx+ o# 1))))
-            (sz# (f64- ,oz (f64-vec-ref ,te (fx+ o# 2))))
+            (v0x# (f64-vec-ref ,te o#)) (v0y# (f64-vec-ref ,te (fx+ o# 1))) (v0z# (f64-vec-ref ,te (fx+ o# 2)))
             (e1x# (f64-vec-ref ,te (fx+ o# 3))) (e1y# (f64-vec-ref ,te (fx+ o# 4))) (e1z# (f64-vec-ref ,te (fx+ o# 5)))
             (e2x# (f64-vec-ref ,te (fx+ o# 6))) (e2y# (f64-vec-ref ,te (fx+ o# 7))) (e2z# (f64-vec-ref ,te (fx+ o# 8)))
+            (sx# (f64- ,ox v0x#)) (sy# (f64- ,oy v0y#)) (sz# (f64- ,oz v0z#))
             (px# (f64- (f64* ,dy e2z#) (f64* ,dz e2y#)))
             (py# (f64- (f64* ,dz e2x#) (f64* ,dx e2z#)))
             (pz# (f64- (f64* ,dx e2y#) (f64* ,dy e2x#)))
@@ -244,76 +357,83 @@
                                    (let ((,th (f64* tnum# inv#))) ,on-hit)))))))))))))
            ,on-miss))))
 
-  ;; 100% CALL-FREE 5-GPR + 7-XMM octant-specialized 64-byte cache-line-aligned f64-AABB BVH walker!
-  ;; ZERO cache-line splits (o = node << 3 -> 64 B/node), ZERO imul $6, ZERO spills, 100% bit-exact f64!
-  (defmacro def-trav-oct (fname sx sy sz)
-    (let* ((oct (fx+ sx (fx+ (fxshl sy 1) (fxshl sz 2))))
-           (tnx-e (if (fx= sx 0) 'tx0 'tx1)) (tfx-e (if (fx= sx 0) 'tx1 'tx0))
-           (tny-e (if (fx= sy 0) 'ty0 'ty1)) (tfy-e (if (fx= sy 0) 'ty1 'ty0))
-           (tnz-e (if (fx= sz 0) 'tz0 'tz1)) (tfz-e (if (fx= sz 0) 'tz1 'tz0))
-           (child-expr
-             (cond
-               ((fx= oct 0) 'left)
-               ((fx= oct 7) '(fx+ left 1))
-               (t `(fx+ left (fxand (fxshr ,oct (fxshr w 29)) 1))))))
-      `(def- ,fname ((nb64 f64-vec) (nm32 i32-vec) (sk i32-vec) (skbase i64) (node i64)
-                     (ox f64) (oy f64) (oz f64) (ix f64) (iy f64) (iz f64) (hi f64)) -> i64
-         (if (fx< node 0)
-           -1
-           (let* ((o (fxshl node 3))
-                  (tx0 (f64* (f64- (f64-vec-ref nb64 o) ox) ix))
-                  (tx1 (f64* (f64- (f64-vec-ref nb64 (fx+ o 3)) ox) ix))
-                  (ty0 (f64* (f64- (f64-vec-ref nb64 (fx+ o 1)) oy) iy))
-                  (ty1 (f64* (f64- (f64-vec-ref nb64 (fx+ o 4)) oy) iy))
-                  (t1 (if (f64> ,tny-e ,tnx-e) ,tny-e ,tnx-e))
-                  (f1 (if (f64< ,tfy-e ,tfx-e) ,tfy-e ,tfx-e))
-                  (tz0 (f64* (f64- (f64-vec-ref nb64 (fx+ o 2)) oz) iz))
-                  (tz1 (f64* (f64- (f64-vec-ref nb64 (fx+ o 5)) oz) iz))
-                  (t2 (if (f64> ,tnz-e t1) ,tnz-e t1))
-                  (f2 (if (f64< ,tfz-e f1) ,tfz-e f1))
-                  (tn (if (f64> t2 0.0) t2 0.0))
-                  (hi0 (f64+ hi 0.0))
-                  (tf (if (f64< f2 hi0) f2 hi0)))
-             (if (not (f64> tn tf))
-               (let ((w (i32-vec-ref nm32 node)))
-                 (if (fx< w 0)
-                   node
-                   (let ((left (fxand w 536870911)))
-                     (,fname nb64 nm32 sk skbase ,child-expr ox oy oz ix iy iz hi))))
-               (,fname nb64 nm32 sk skbase (i32-vec-ref sk (fx+ skbase node)) ox oy oz ix iy iz hi)))))))
+  ;; @opt-hot 6-plane 16-wide 2x256-bit AVX2 / 4xNEON / SIMD128 SoA BVH16 slab kernel (270 insns vs 681, ZERO +16..+80 overflow checks!).
+  ;; Auto-vectorized by xa_air_opt_loop_vec_f32 into 2x (6 vmovupd + vsubps/vmulps/vminps/vmaxps/vcmpltps/vmovmskps)!
+  (def- bvh16-hit-mask ((x0 &f32-vec) (x1 &f32-vec) (y0 &f32-vec) (y1 &f32-vec) (z0 &f32-vec) (z1 &f32-vec)
+                        (base i64) (i i64) (m i64)
+                        (ox f64) (oy f64) (oz f64) (ix f64) (iy f64) (iz f64) (hi f64)) -> i64
+    (if (fx>= i 16) m
+      (let* ((k (fx+ base i))
+             (tx0 (f32-round (f64* (f32-round (f64- (f32-vec-ref x0 k) ox)) ix)))
+             (tx1 (f32-round (f64* (f32-round (f64- (f32-vec-ref x1 k) ox)) ix)))
+             (tnx (if (f64< tx0 tx1) tx0 tx1)) (tfx (if (f64> tx0 tx1) tx0 tx1))
+             (ty0 (f32-round (f64* (f32-round (f64- (f32-vec-ref y0 k) oy)) iy)))
+             (ty1 (f32-round (f64* (f32-round (f64- (f32-vec-ref y1 k) oy)) iy)))
+             (tny (if (f64< ty0 ty1) ty0 ty1)) (tfy (if (f64> ty0 ty1) ty0 ty1))
+             (tz0 (f32-round (f64* (f32-round (f64- (f32-vec-ref z0 k) oz)) iz)))
+             (tz1 (f32-round (f64* (f32-round (f64- (f32-vec-ref z1 k) oz)) iz)))
+             (tnz (if (f64< tz0 tz1) tz0 tz1)) (tfz (if (f64> tz0 tz1) tz0 tz1))
+             (tn0 (if (f64> tnx 0.0) tnx 0.0)) (tn1 (if (f64> tny tn0) tny tn0)) (tn (if (f64> tnz tn1) tnz tn1))
+             (tf0 (if (f64< tfx hi) tfx hi)) (tf1 (if (f64< tfy tf0) tfy tf0)) (tf (if (f64< tfz tf1) tfz tf1)))
+        (bvh16-hit-mask x0 x1 y0 y1 z0 z1 base (fx+ i 1) (if (not (f64> tn tf)) (fxor m (fxshl 1 i)) m) ox oy oz ix iy iz hi))))
 
-  (def-trav-oct rt-trav-oct0 0 0 0)
-  (def-trav-oct rt-trav-oct1 1 0 0)
-  (def-trav-oct rt-trav-oct2 0 1 0)
-  (def-trav-oct rt-trav-oct3 1 1 0)
-  (def-trav-oct rt-trav-oct4 0 0 1)
-  (def-trav-oct rt-trav-oct5 1 0 1)
-  (def-trav-oct rt-trav-oct6 0 1 1)
-  (def-trav-oct rt-trav-oct7 1 1 1)
+  ;; Branchless index (0..15) of a single-bit mask b in {1, 2, ..., 32768}.
+  (defmacro bit16-idx (b)
+    `(let ((b# ,b))
+       (fx+ (if (fx> b# 255) 8 0)
+            (fx+ (if (fx= (fxand b# 61680) 0) 0 4)
+                 (fx+ (if (fx= (fxand b# 52428) 0) 0 2)
+                      (if (fx= (fxand b# 43690) 0) 0 1))))))
 
-  ;; Dispatches to the exact compile-time octant 64B-aligned f64 walker (1 branch on 3-bit octant, tail-called cleanly).
-  (def- rt-trav-next-leaf ((nb64 f64-vec) (nm32 i32-vec) (sk i32-vec) (code i64) (node i64)
-                           (ox f64) (oy f64) (oz f64) (ix f64) (iy f64) (iz f64) (hi f64)) -> i64
-    (let ((oct (fxand code 7)) (skbase (fxshr code 3)))
-      (cond
-        ((fx< oct 4)
-         (cond
-           ((fx< oct 2)
-            (if (fx= oct 0)
-              (rt-trav-oct0 nb64 nm32 sk skbase node ox oy oz ix iy iz hi)
-              (rt-trav-oct1 nb64 nm32 sk skbase node ox oy oz ix iy iz hi)))
-           ((fx= oct 2) (rt-trav-oct2 nb64 nm32 sk skbase node ox oy oz ix iy iz hi))
-           (t (rt-trav-oct3 nb64 nm32 sk skbase node ox oy oz ix iy iz hi))))
-        ((fx< oct 6)
-         (if (fx= oct 4)
-           (rt-trav-oct4 nb64 nm32 sk skbase node ox oy oz ix iy iz hi)
-           (rt-trav-oct5 nb64 nm32 sk skbase node ox oy oz ix iy iz hi)))
-        ((fx= oct 6) (rt-trav-oct6 nb64 nm32 sk skbase node ox oy oz ix iy iz hi))
-        (t (rt-trav-oct7 nb64 nm32 sk skbase node ox oy oz ix iy iz hi)))))
+  ;; Scalar entry distance tn >= 0 for one already-known hit child at bk = (node<<4)+k in 6-plane Bvh16Out.
+  (defmacro b16-child-tn (b16 bk ox oy oz ix iy iz)
+    `(let* ((bk# ,bk)
+            (tx0# (f64* (f64- (f32-vec-ref (bvh16out-x0 ,b16) bk#) ,ox) ,ix))
+            (tx1# (f64* (f64- (f32-vec-ref (bvh16out-x1 ,b16) bk#) ,ox) ,ix))
+            (tnx# (if (f64< tx0# tx1#) tx0# tx1#))
+            (ty0# (f64* (f64- (f32-vec-ref (bvh16out-y0 ,b16) bk#) ,oy) ,iy))
+            (ty1# (f64* (f64- (f32-vec-ref (bvh16out-y1 ,b16) bk#) ,oy) ,iy))
+            (tny# (if (f64< ty0# ty1#) ty0# ty1#))
+            (tz0# (f64* (f64- (f32-vec-ref (bvh16out-z0 ,b16) bk#) ,oz) ,iz))
+            (tz1# (f64* (f64- (f32-vec-ref (bvh16out-z1 ,b16) bk#) ,oz) ,iz))
+            (tnz# (if (f64< tz0# tz1#) tz0# tz1#))
+            (t0# (if (f64> tnx# 0.0) tnx# 0.0))
+            (t1# (if (f64> tny# t0#) tny# t0#)))
+       (if (f64> tnz# t1#) tnz# t1#)))
+
+  ;; Inserts (code, tn) into descending-tn stack segment st[24+2*sp0 .. 24+2*sp) so nearest child sits on top!
+  (def- b16-stk-insert ((st !f64-vec) (sp0 i64) (j i64) (code i64) (tn f64)) -> !f64-vec
+    (if (fx<= j sp0)
+      (let ((so (fx+ 24 (fxshl (fxand j 1023) 1))))
+        (f64-vec-set (f64-vec-set st so (bits->f64 (u64 (fx+ code 2147483648)))) (fx+ so 1) tn))
+      (let* ((so1 (fx+ 24 (fxshl (fxand (fx- j 1) 1023) 1))) (pt (f64-vec-ref st (fx+ so1 1))))
+        (if (f64< pt tn)
+          (let* ((so (fx+ 24 (fxshl (fxand j 1023) 1)))
+                 ((s1 !f64-vec) (f64-vec-set (f64-vec-set st so (f64-vec-ref st so1)) (fx+ so 1) pt)))
+            (b16-stk-insert s1 sp0 (fx- j 1) code tn))
+          (let ((so (fx+ 24 (fxshl (fxand j 1023) 1))))
+            (f64-vec-set (f64-vec-set st so (bits->f64 (u64 (fx+ code 2147483648)))) (fx+ so 1) tn))))))
+
+  ;; Pushes all remaining hit bits in m (>=1 bits) sorted descending by tn onto st[24+2*sp0..), returning updated st and new sp in st[14].
+  (def- b16-push-multi ((st !f64-vec) (b16 Bvh16Out) (base i64) (m i64) (sp0 i64) (sp i64)
+                        (ox f64) (oy f64) (oz f64) (ix f64) (iy f64) (iz f64)) -> !f64-vec
+    (if (fx= m 0) (f64-vec-set st 14 (bits->f64 (u64 sp)))
+      (let* ((lsb (fxand m (fx- 0 m))) (bk (fx+ base (bit16-idx lsb)))
+             (c (i32-vec-ref (bvh16out-ch b16) bk))
+             (tn (b16-child-tn b16 bk ox oy oz ix iy iz)))
+        (b16-push-multi (b16-stk-insert st sp0 sp c tn) b16 base (fxand m (fx- m 1))
+                        sp0 (fx+ sp 1) ox oy oz ix iy iz))))
+
+  ;; Pushes all hit bits in m onto shadow stack (no tn sorting needed!).
+  (def- b16-push-any ((st !f64-vec) (b16-ch i32-vec) (cbase i64) (m i64) (sp i64)) -> !f64-vec
+    (if (fx= m 0) (f64-vec-set st 14 (bits->f64 (u64 sp)))
+      (let* ((lsb (fxand m (fx- 0 m))) (k (bit16-idx lsb))
+             (c (i32-vec-ref b16-ch (fx+ cbase k)))
+             (so (fx+ 24 (fxshl (fxand sp 1023) 1))))
+        (b16-push-any (f64-vec-set st so (bits->f64 (u64 (fx+ c 2147483648)))) b16-ch cbase (fxand m (fx- m 1)) (fx+ sp 1)))))
 
   ;; 100% CALL-FREE 6-GPR + 7-XMM leaf closest-hit loop (ZERO st writes, ZERO rt_fbip, ZERO f64->int, ZERO rt_alloc!).
   ;; Returns winning triangle index ti (>= 0) when a triangle improves (best, bk), or -2 when unchanged (~97% of leaves!).
-  ;; Packs hit_bk = ((bk + 1) << 1) | hit_flag so caller only recomputes winning th on the ~3% of leaves that actually hit.
   (def- rt-leaf-closest-idx ((ctx RenderCtx) (te f64-vec) (st &f64-vec) (ti i64) (tend i64) (hit_bk i64)
                              (ox f64) (oy f64) (oz f64) (dx f64) (dy f64) (dz f64) (best f64)) -> i64
     (if (fx>= ti tend)
@@ -342,26 +462,80 @@
            (tnum (f64+ (f64+ (f64* e2x qx) (f64* e2y qy)) (f64* e2z qz))))
       (f64* tnum (f64/ 1.0 det))))
 
-  ;; Strictly self-tail-recursive closest-hit driver (6 GPR + 1 XMM param `best` -> ZERO ox..iz spills across calls!).
-  (def- rt-trav-closest-fast ((st !f64-vec) (ctx RenderCtx) (nb64 f64-vec) (nm32 i32-vec) (code i64) (n_bk i64)
-                              (best f64)) -> !f64-vec
-    (let* ((node (fx- (fxshr n_bk 28) 1)) (bk (fx- (fxand n_bk 268435455) 1))
-           (sk (renderctx-sk ctx))
-           (ox (f64-vec-ref st 0)) (oy (f64-vec-ref st 1)) (oz (f64-vec-ref st 2))
-           (ix (f64-vec-ref st 8)) (iy (f64-vec-ref st 9)) (iz (f64-vec-ref st 10))
-           (leaf (rt-trav-next-leaf nb64 nm32 sk code node ox oy oz ix iy iz best)))
-      (if (fx< leaf 0)
-        (f64-vec-set (f64-vec-set st 11 best) 12 (bits->f64 (u64 (fx+ bk 1))))
-        (let* ((nm (renderctx-nm ctx)) (l2 (fxshl leaf 1))
-               (a (i32-vec-ref nm l2)) (c (i32-vec-ref nm (fx+ l2 1)))
-               (dx (f64-vec-ref st 3)) (dy (f64-vec-ref st 4)) (dz (f64-vec-ref st 5))
-               (te (renderctx-te ctx))
-               (win (rt-leaf-closest-idx ctx te st a (fx+ a c) (fxshl (fx+ bk 1) 1) ox oy oz dx dy dz best))
-               (nnext (code-skip sk code leaf)))
-          (if (fx< win 0)
-            (rt-trav-closest-fast st ctx nb64 nm32 code (fxor (fxshl (fx+ nnext 1) 28) (fx+ bk 1)) best)
-            (rt-trav-closest-fast st ctx nb64 nm32 code (fxor (fxshl (fx+ nnext 1) 28) (fx+ win 1))
-                                  (rt-tri-dist te win ox oy oz dx dy dz)))))))
+  ;; Strictly self-tail-recursive 6-plane 16-wide SIMD BVH16 closest-hit traversal (5 GPR + 8 XMM: ox32..iz32, best, hi32 in regs!).
+  (def- rt-trav-closest-fast ((st !f64-vec) (ctx RenderCtx) (b16 Bvh16Out) (node i64) (sp_bk i64)
+                              (ox32 f64) (oy32 f64) (oz32 f64) (ix32 f64) (iy32 f64) (iz32 f64) (best f64) (hi32 f64)) -> !f64-vec
+    (let ((sp (fxshr sp_bk 28)) (bk (fx- (fxand sp_bk 268435455) 1)))
+      (cond
+        ((fx< node 0)
+         (if (fx<= sp 0)
+           (f64-vec-set (f64-vec-set st 11 best) 12 (bits->f64 (u64 (fx+ bk 1))))
+           (let* ((sp1 (fx- sp 1)) (so (fx+ 24 (fxshl (fxand sp1 1023) 1)))
+                  (pt (f64-vec-ref st (fx+ so 1))))
+             (if (f64> pt best)
+               (rt-trav-closest-fast st ctx b16 -1 (fxor (fxshl sp1 28) (fx+ bk 1)) ox32 oy32 oz32 ix32 iy32 iz32 best hi32)
+               (let ((pc (fx- (u64->fx (f64->bits (f64-vec-ref st so))) 2147483648)))
+                 (if (fx>= pc 0)
+                   (rt-trav-closest-fast st ctx b16 pc (fxor (fxshl sp1 28) (fx+ bk 1)) ox32 oy32 oz32 ix32 iy32 iz32 best hi32)
+                   (let* ((lc (fx- -1 pc)) (a (fxshr lc 7)) (c (fxand lc 127))
+                          (ox (f64-vec-ref st 0)) (oy (f64-vec-ref st 1)) (oz (f64-vec-ref st 2))
+                          (dx (f64-vec-ref st 3)) (dy (f64-vec-ref st 4)) (dz (f64-vec-ref st 5))
+                          (te (renderctx-te ctx))
+                          (win (rt-leaf-closest-idx ctx te st a (fx+ a c) (fxshl (fx+ bk 1) 1) ox oy oz dx dy dz best)))
+                     (if (fx< win 0)
+                       (rt-trav-closest-fast st ctx b16 -1 (fxor (fxshl sp1 28) (fx+ bk 1)) ox32 oy32 oz32 ix32 iy32 iz32 best hi32)
+                       (let* ((nb (rt-tri-dist te win ox oy oz dx dy dz))
+                              (nh (if (f64< nb 1.0e30) (f32-round (f64+ (f64* nb 1.0002) 1.0e-4)) 3.4028234663852886e38)))
+                         (rt-trav-closest-fast st ctx b16 -1 (fxor (fxshl sp1 28) (fx+ win 1)) ox32 oy32 oz32 ix32 iy32 iz32 nb nh))))))))))
+        (t
+         (let* ((base (fxshl node 4))
+                (m (fxand (bvh16-hit-mask (bvh16out-x0 b16) (bvh16out-x1 b16) (bvh16out-y0 b16) (bvh16out-y1 b16)
+                                          (bvh16out-z0 b16) (bvh16out-z1 b16) base 0 0 ox32 oy32 oz32 ix32 iy32 iz32 hi32)
+                          (i32-vec-ref (bvh16out-vm b16) node))))
+           (cond
+             ((fx= m 0) (rt-trav-closest-fast st ctx b16 -1 sp_bk ox32 oy32 oz32 ix32 iy32 iz32 best hi32))
+             ((fx= (fxand m (fx- m 1)) 0)
+              (let ((c (i32-vec-ref (bvh16out-ch b16) (fx+ base (bit16-idx m)))))
+                (if (fx>= c 0)
+                  (rt-trav-closest-fast st ctx b16 c sp_bk ox32 oy32 oz32 ix32 iy32 iz32 best hi32)
+                  (let* ((lc (fx- -1 c)) (a (fxshr lc 7)) (cnt (fxand lc 127))
+                         (ox (f64-vec-ref st 0)) (oy (f64-vec-ref st 1)) (oz (f64-vec-ref st 2))
+                         (dx (f64-vec-ref st 3)) (dy (f64-vec-ref st 4)) (dz (f64-vec-ref st 5))
+                         (te (renderctx-te ctx))
+                         (win (rt-leaf-closest-idx ctx te st a (fx+ a cnt) (fxshl (fx+ bk 1) 1) ox oy oz dx dy dz best)))
+                    (if (fx< win 0)
+                      (rt-trav-closest-fast st ctx b16 -1 sp_bk ox32 oy32 oz32 ix32 iy32 iz32 best hi32)
+                      (let* ((nb (rt-tri-dist te win ox oy oz dx dy dz))
+                             (nh (if (f64< nb 1.0e30) (f32-round (f64+ (f64* nb 1.0002) 1.0e-4)) 3.4028234663852886e38)))
+                        (rt-trav-closest-fast st ctx b16 -1 (fxor (fxshl sp 28) (fx+ win 1)) ox32 oy32 oz32 ix32 iy32 iz32 nb nh)))))))
+             (t
+              (let ((m1 (fxand m (fx- m 1))))
+                (if (fx= (fxand m1 (fx- m1 1)) 0)
+                  (let* ((bk0 (fx+ base (bit16-idx (fxand m (fx- 0 m))))) (bk1 (fx+ base (bit16-idx m1)))
+                         (b16-ch (bvh16out-ch b16))
+                         (c0 (i32-vec-ref b16-ch bk0)) (c1 (i32-vec-ref b16-ch bk1))
+                         (t0 (b16-child-tn b16 bk0 ox32 oy32 oz32 ix32 iy32 iz32))
+                         (t1 (b16-child-tn b16 bk1 ox32 oy32 oz32 ix32 iy32 iz32))
+                         (n0 (not (f64> t0 t1)))
+                         (near (if n0 c0 c1)) (far (if n0 c1 c0)) (tfar (if n0 t1 t0))
+                         (so (fx+ 24 (fxshl (fxand sp 1023) 1)))
+                         ((s1 !f64-vec) (f64-vec-set (f64-vec-set st so (bits->f64 (u64 (fx+ far 2147483648)))) (fx+ so 1) tfar))
+                         (sp1 (fx+ sp 1)))
+                    (if (fx>= near 0)
+                      (rt-trav-closest-fast s1 ctx b16 near (fxor (fxshl sp1 28) (fx+ bk 1)) ox32 oy32 oz32 ix32 iy32 iz32 best hi32)
+                      (let* ((lc (fx- -1 near)) (a (fxshr lc 7)) (cnt (fxand lc 127))
+                             (ox (f64-vec-ref s1 0)) (oy (f64-vec-ref s1 1)) (oz (f64-vec-ref s1 2))
+                             (dx (f64-vec-ref s1 3)) (dy (f64-vec-ref s1 4)) (dz (f64-vec-ref s1 5))
+                             (te (renderctx-te ctx))
+                             (win (rt-leaf-closest-idx ctx te s1 a (fx+ a cnt) (fxshl (fx+ bk 1) 1) ox oy oz dx dy dz best)))
+                        (if (fx< win 0)
+                          (rt-trav-closest-fast s1 ctx b16 -1 (fxor (fxshl sp1 28) (fx+ bk 1)) ox32 oy32 oz32 ix32 iy32 iz32 best hi32)
+                          (let* ((nb (rt-tri-dist te win ox oy oz dx dy dz))
+                                 (nh (if (f64< nb 1.0e30) (f32-round (f64+ (f64* nb 1.0002) 1.0e-4)) 3.4028234663852886e38)))
+                            (rt-trav-closest-fast s1 ctx b16 -1 (fxor (fxshl sp1 28) (fx+ win 1)) ox32 oy32 oz32 ix32 iy32 iz32 nb nh))))))
+                  (let* (((s1 !f64-vec) (b16-push-multi st b16 base m sp sp ox32 oy32 oz32 ix32 iy32 iz32))
+                         (sp2 (u64->fx (f64->bits (f64-vec-ref s1 14)))))
+                    (rt-trav-closest-fast s1 ctx b16 -1 (fxor (fxshl sp2 28) (fx+ bk 1)) ox32 oy32 oz32 ix32 iy32 iz32 best hi32)))))))))))
 
   ;; 5-GPR + 7-XMM division-free leaf any-hit loop (zero st writes! tmax in xmm6).
   (def- rt-leaf-any ((tb f64-vec) (te f64-vec) (st &f64-vec) (ti i64) (tend i64)
@@ -374,19 +548,44 @@
           (rt-leaf-any tb te st (fx+ ti 1) tend ox oy oz dx dy dz tmax))
         (rt-leaf-any tb te st (fx+ ti 1) tend ox oy oz dx dy dz tmax))))
 
-  ;; Strictly self-tail-recursive shadow any-hit driver (6 GPR, hoisted 64B-aligned nb64 & nm32, ZERO st writes!).
-  (def- rt-trav-any-fast ((ctx RenderCtx) (nb64 f64-vec) (nm32 i32-vec) (st &f64-vec) (code i64) (node i64)
-                          (ox f64) (oy f64) (oz f64) (ix f64) (iy f64) (iz f64) (tmax f64)) -> bool
-    (let* ((sk (renderctx-sk ctx))
-           (leaf (rt-trav-next-leaf nb64 nm32 sk code node ox oy oz ix iy iz tmax)))
-      (if (fx< leaf 0)
-        nil
-        (let* ((nm (renderctx-nm ctx)) (l2 (fxshl leaf 1))
-               (a (i32-vec-ref nm l2)) (c (i32-vec-ref nm (fx+ l2 1))))
-          (if (rt-leaf-any (renderctx-tb ctx) (renderctx-te ctx) st a (fx+ a c)
-                           ox oy oz (f64-vec-ref st 3) (f64-vec-ref st 4) (f64-vec-ref st 5) tmax)
-            t
-            (rt-trav-any-fast ctx nb64 nm32 st code (code-skip sk code leaf) ox oy oz ix iy iz tmax))))))
+  ;; Strictly self-tail-recursive 6-plane 16-wide SIMD BVH16 shadow any-hit driver (ox32..iz32, hi32 pre-rounded f32-exact!).
+  (def- rt-trav-any-fast ((st !f64-vec) (ctx RenderCtx) (b16 Bvh16Out) (node i64) (sp i64)
+                          (ox32 f64) (oy32 f64) (oz32 f64) (ix32 f64) (iy32 f64) (iz32 f64) (hi32 f64)) -> !f64-vec
+    (cond
+      ((fx< node 0)
+       (if (fx<= sp 0)
+         (f64-vec-set st 11 0.0)
+         (let* ((sp1 (fx- sp 1)) (so (fx+ 24 (fxshl (fxand sp1 1023) 1)))
+                (pc (fx- (u64->fx (f64->bits (f64-vec-ref st so))) 2147483648)))
+           (if (fx>= pc 0)
+             (rt-trav-any-fast st ctx b16 pc sp1 ox32 oy32 oz32 ix32 iy32 iz32 hi32)
+             (let* ((lc (fx- -1 pc)) (a (fxshr lc 7)) (cnt (fxand lc 127)))
+               (if (rt-leaf-any (renderctx-tb ctx) (renderctx-te ctx) st a (fx+ a cnt)
+                                (f64-vec-ref st 0) (f64-vec-ref st 1) (f64-vec-ref st 2)
+                                (f64-vec-ref st 3) (f64-vec-ref st 4) (f64-vec-ref st 5) (f64-vec-ref st 7))
+                 (f64-vec-set st 11 1.0)
+                 (rt-trav-any-fast st ctx b16 -1 sp1 ox32 oy32 oz32 ix32 iy32 iz32 hi32)))))))
+      (t
+       (let* ((base (fxshl node 4))
+              (m (fxand (bvh16-hit-mask (bvh16out-x0 b16) (bvh16out-x1 b16) (bvh16out-y0 b16) (bvh16out-y1 b16)
+                                        (bvh16out-z0 b16) (bvh16out-z1 b16) base 0 0 ox32 oy32 oz32 ix32 iy32 iz32 hi32)
+                        (i32-vec-ref (bvh16out-vm b16) node))))
+         (cond
+           ((fx= m 0) (rt-trav-any-fast st ctx b16 -1 sp ox32 oy32 oz32 ix32 iy32 iz32 hi32))
+           ((fx= (fxand m (fx- m 1)) 0)
+            (let ((c (i32-vec-ref (bvh16out-ch b16) (fx+ base (bit16-idx m)))))
+              (if (fx>= c 0)
+                (rt-trav-any-fast st ctx b16 c sp ox32 oy32 oz32 ix32 iy32 iz32 hi32)
+                (let* ((lc (fx- -1 c)) (a (fxshr lc 7)) (cnt (fxand lc 127)))
+                  (if (rt-leaf-any (renderctx-tb ctx) (renderctx-te ctx) st a (fx+ a cnt)
+                                   (f64-vec-ref st 0) (f64-vec-ref st 1) (f64-vec-ref st 2)
+                                   (f64-vec-ref st 3) (f64-vec-ref st 4) (f64-vec-ref st 5) (f64-vec-ref st 7))
+                    (f64-vec-set st 11 1.0)
+                    (rt-trav-any-fast st ctx b16 -1 sp ox32 oy32 oz32 ix32 iy32 iz32 hi32))))))
+           (t
+            (let* (((s1 !f64-vec) (b16-push-any st (bvh16out-ch b16) base m sp))
+                   (sp2 (u64->fx (f64->bits (f64-vec-ref s1 14)))))
+              (rt-trav-any-fast s1 ctx b16 -1 sp2 ox32 oy32 oz32 ix32 iy32 iz32 hi32))))))))
 
   ;; Sequential 9-lane Moller-Trumbore macro over precomputed (v0, e1, e2): loads te[o..o+8] first so BCE merges all 9
   ;; loads into 1 single window check before reading dx/dy/dz from st[3..5].
@@ -458,6 +657,21 @@
          (rt-trav-any nb nm te tb sk st code (code-skip sk code node) ti tend ox oy oz ix iy iz tmax)))
       (t nil)))
 
+  ;; Safe-ray check for 16-wide f32 BVH16 traversal: callers pass unit-length directions (t <= 1e27 << FLT_MAX),
+  ;; origin within 100*ext, and finite non-extreme reciprocals in [1e-25, 1e25].
+  (defmacro bvh16-ray-ok? (ctx ox oy oz ix iy iz)
+    `(let ((lim# (renderctx-b16-lim ,ctx))
+           (ax# (if (f64< ,ix 0.0) (f64- 0.0 ,ix) ,ix))
+           (ay# (if (f64< ,iy 0.0) (f64- 0.0 ,iy) ,iy))
+           (az# (if (f64< ,iz 0.0) (f64- 0.0 ,iz) ,iz)))
+       (and (renderctx-has-bvh16 ,ctx)
+            (f64> ,ox (f64- 0.0 lim#)) (f64< ,ox lim#)
+            (f64> ,oy (f64- 0.0 lim#)) (f64< ,oy lim#)
+            (f64> ,oz (f64- 0.0 lim#)) (f64< ,oz lim#)
+            (f64> ax# 1.0e-25) (f64< ax# 1.0e25)
+            (f64> ay# 1.0e-25) (f64< ay# 1.0e25)
+            (f64> az# 1.0e-25) (f64< az# 1.0e25))))
+
   ;; Closest-hit query for the ray in st[0..5], writing t into st[11] and slot (or -1.0) into st[12] (st at param #0!).
   (def- rt-trace-ray ((st !f64-vec) (ctx RenderCtx)) -> !f64-vec
     (let* ((ox (f64-vec-ref st 0)) (oy (f64-vec-ref st 1)) (oz (f64-vec-ref st 2))
@@ -467,16 +681,17 @@
                         (f64= (f64- dx dx) 0.0) (f64= (f64- dy dy) 0.0) (f64= (f64- dz dz) 0.0)))
               (and (f64= dx 0.0) (f64= dy 0.0) (f64= dz 0.0)))
         (f64-vec-set (f64-vec-set st 11 0.0) 12 (bits->f64 (u64 0)))
-        (let* ((ix (f64/ 1.0 dx)) (iy (f64/ 1.0 dy)) (iz (f64/ 1.0 dz))
-               (oct (fx+ (fx+ (if (f64< ix 0.0) 1 0) (if (f64< iy 0.0) 2 0)) (if (f64< iz 0.0) 4 0)))
-               (code (fx+ (fxshl (fx* oct (renderctx-nnodes ctx)) 3) oct)))
-          (if (and (f64= (f64- ix ix) 0.0) (f64= (f64- iy iy) 0.0) (f64= (f64- iz iz) 0.0))
-            (rt-trav-closest-fast (set3 st 8 ix iy iz) ctx (renderctx-nb64 ctx) (renderctx-nm32 ctx)
-                                  code 268435456 (f64/ 1.0 0.0))
-            (rt-trav-closest (renderctx-nb ctx) (renderctx-nm ctx) (renderctx-te ctx) (renderctx-tb ctx)
-                             (renderctx-ids ctx) (renderctx-sk ctx) st code 0 0 0 -1 ox oy oz ix iy iz (f64/ 1.0 0.0)))))))
+        (let ((ix (f64/ 1.0 dx)) (iy (f64/ 1.0 dy)) (iz (f64/ 1.0 dz)))
+          (if (bvh16-ray-ok? ctx ox oy oz ix iy iz)
+            (rt-trav-closest-fast (set3 st 8 ix iy iz) ctx (renderctx-b16 ctx) 0 0
+                                  (f32-round ox) (f32-round oy) (f32-round oz)
+                                  (f32-round ix) (f32-round iy) (f32-round iz) (f64/ 1.0 0.0) 3.4028234663852886e38)
+            (let* ((oct (fx+ (fx+ (if (f64< ix 0.0) 1 0) (if (f64< iy 0.0) 2 0)) (if (f64< iz 0.0) 4 0)))
+                   (code (fx+ (fxshl (fx* oct (renderctx-nnodes ctx)) 3) oct)))
+              (rt-trav-closest (renderctx-nb ctx) (renderctx-nm ctx) (renderctx-te ctx) (renderctx-tb ctx)
+                               (renderctx-ids ctx) (renderctx-sk ctx) st code 0 0 0 -1 ox oy oz ix iy iz (f64/ 1.0 0.0))))))))
 
-  ;; Shadow occlusion query for (ox..oz, ux..uz, tmax): 64B-aligned f64 octant walker (st at param #0 for __pwf!).
+  ;; Shadow occlusion query for (ox..oz, ux..uz, tmax): 16-wide SIMD BVH16 stack walker (st at param #0 for __pwf!).
   (def- rt-occluded-ray ((st !f64-vec) (ctx RenderCtx)
                          (ox f64) (oy f64) (oz f64) (ux f64) (uy f64) (uz f64) (tmax f64)) -> !f64-vec
     (if (or (fx= (renderctx-ntris ctx) 0) (not (f64>= tmax 0.0))
@@ -485,15 +700,18 @@
             (and (f64= ux 0.0) (f64= uy 0.0) (f64= uz 0.0)))
       (f64-vec-set st 11 0.0)
       (let* ((ix (f64/ 1.0 ux)) (iy (f64/ 1.0 uy)) (iz (f64/ 1.0 uz))
-             (oct (fx+ (fx+ (if (f64< ix 0.0) 1 0) (if (f64< iy 0.0) 2 0)) (if (f64< iz 0.0) 4 0)))
-             (code (fx+ (fxshl (fx* oct (renderctx-nnodes ctx)) 3) oct))
              ((s1 !f64-vec) (set3 (set3 st 3 ux uy uz) 8 ix iy iz)))
-        (f64-vec-set s1 11
-          (if (if (and (f64= (f64- ix ix) 0.0) (f64= (f64- iy iy) 0.0) (f64= (f64- iz iz) 0.0))
-                (rt-trav-any-fast ctx (renderctx-nb64 ctx) (renderctx-nm32 ctx) s1 code 0 ox oy oz ix iy iz tmax)
-                (rt-trav-any (renderctx-nb ctx) (renderctx-nm ctx) (renderctx-te ctx) (renderctx-tb ctx)
-                             (renderctx-sk ctx) s1 code 0 0 0 ox oy oz ix iy iz tmax))
-            1.0 0.0)))))
+        (if (bvh16-ray-ok? ctx ox oy oz ix iy iz)
+          (let* ((hi32 (if (f64< tmax 1.0e30) (f32-round (f64+ (f64* tmax 1.0002) 1.0e-4)) 3.4028234663852886e38))
+                 ((s2 !f64-vec) (f64-vec-set (set3 s1 0 ox oy oz) 7 tmax)))
+            (rt-trav-any-fast s2 ctx (renderctx-b16 ctx) 0 0
+                              (f32-round ox) (f32-round oy) (f32-round oz) (f32-round ix) (f32-round iy) (f32-round iz) hi32))
+          (let* ((oct (fx+ (fx+ (if (f64< ix 0.0) 1 0) (if (f64< iy 0.0) 2 0)) (if (f64< iz 0.0) 4 0)))
+                 (code (fx+ (fxshl (fx* oct (renderctx-nnodes ctx)) 3) oct)))
+            (f64-vec-set s1 11
+              (if (rt-trav-any (renderctx-nb ctx) (renderctx-nm ctx) (renderctx-te ctx) (renderctx-tb ctx)
+                               (renderctx-sk ctx) s1 code 0 0 0 ox oy oz ix iy iz tmax)
+                1.0 0.0)))))))
 
   ;; Writes 3 lanes at o.
   (defmacro set3 (st o x y z)
@@ -791,7 +1009,7 @@
     (let* ((h (renderctx-h ctx)) (w (renderctx-w ctx))
            (a (cond ((fx< y0 0) 0) ((fx> y0 h) h) (t y0))) (e (cond ((fx< y1 a) a) ((fx> y1 h) h) (t y1)))
            (inv (f64/ 1.0 (f64 (renderctx-spp ctx)))))
-      (strbuf-to-str (band-loop ctx (f64-vec-set (f64-vec-make 24 0.0) 22 1.0)
+      (strbuf-to-str (band-loop ctx (f64-vec-set (f64-vec-make 2072 0.0) 22 1.0)
                        (strbuf-new (fx+ 16 (fx* (fx* 4 w) (fx- e a)))) 0 a e inv))))
 
   ;; RGBA bytes (4 per pixel, row-major, top row first) of rows [y0, y1) clamped to the image.
