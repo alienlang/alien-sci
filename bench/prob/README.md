@@ -26,7 +26,7 @@ All four workloads compile cleanly at `-O2` from `bench/prob/alien_arm.aln`. AMD
   - **Node V8:** 584.19 ms
   - **Python/NumPy:** 714.40 ms
 - **`bn` (200 exact queries on 20-node cascade, `#1` overall):**
-  - **Alien -O2:** **5.37 ms** (**1.17x** faster than Rust `6.29 ms`, **1.17x** Go `6.31 ms`, **1.18x** C `6.33 ms`, **24.71x** Python, **70.94x** Node V8; flat-slab VE in `lib/bayes_net.aln` validating the graph and using min-fill log-space elimination)
+  - **Alien -O2:** **5.37 ms** (**1.17x** faster than Rust `6.29 ms`, **1.17x** Go `6.31 ms`, **1.18x** C `6.33 ms`, **24.71x** Python, **70.94x** Node V8; flat-slab VE in `lib/stats/bayes_net.aln` validating the graph and using min-fill log-space elimination)
   - **Rust -O:** 6.29 ms
   - **Go:** 6.31 ms
   - **C -O3:** 6.33 ms
