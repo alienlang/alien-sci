@@ -1,5 +1,7 @@
 """Independent references for the deterministic time-series fixtures."""
 import math
+import subprocess
+from pathlib import Path
 
 import numpy as np
 from scipy import linalg, optimize, special
@@ -13,77 +15,21 @@ from statsmodels.tsa.stattools import acf, adfuller, pacf_yw
 Y = np.array([0.2, -0.4, 0.7, 1.1, -0.2, 0.5, 0.8, -0.3, -0.9, 0.0, 0.1, -0.7, 0.8, 0.2, -0.5, 0.3])
 
 
-def normal(seed):
-    """Twelve centered uniforms, for reproducible synthetic input, not simulation quality."""
-    while True:
-        total = -6.0
-        for _ in range(12):
-            seed = (seed * 48271) % 2147483647
-            total += seed / 2147483647.0
-        yield total
-
-
-def arma_series(n):
-    """Burn in an ARMA(2,1) with an AR pair well separated from the MA zero."""
-    z = normal(200)
-    prev = older = e0 = 0.0
-    out = []
-    for i in range(n + 100):
-        e = next(z)
-        new = ((0.65 * prev - 0.28 * older) + (e + 0.35 * e0))
-        if i >= 100:
-            out.append(new)
-        older, prev, e0 = prev, new, e
-    return np.array(out)
-
-
-def var_series(n):
-    """A causal first-to-second predictor; the third equation has independent innovations."""
-    z = normal(9821)
-    prev = np.zeros(3)
-    older = np.zeros(3)
-    out = []
-    for i in range(n + 100):
-        e = list(next(z) for _ in range(3))
-        new = np.array([(0.4 * prev[0] - 0.2 * older[0]) + e[0],
-                        (0.65 * prev[0] + 0.35 * prev[1]) + (0.2 * older[0] + e[1]),
-                        (0.4 * prev[2] - 0.15 * older[2]) + e[2]])
-        if i >= 100:
-            out.append(new)
-        older, prev = prev, new
-    return np.array(out)
-
-
-def garch_series(n):
-    """Plant a persistent Gaussian GARCH(1,1)."""
-    z = normal(7583)
-    h = 1.0
-    out = []
-    for i in range(n + 100):
-        e = math.sqrt(h) * next(z)
-        h = 0.08 + 0.12 * (e * e) + 0.8 * h
-        if i >= 100:
-            out.append(e)
-    return np.array(out)
-
-
-def gjr_series(n):
-    """Variance-standardized t_8 innovations, using the same deterministic normals as the Alien fixture."""
-    z = normal(39581)
-    h = 1.0
-    out = []
-    for i in range(n + 100):
-        a = next(z)
-        s = 0.0
-        for _ in range(8):
-            x = next(z)
-            s += x * x
-        e = math.sqrt(h) * (a * math.sqrt(6.0 / s))
-        v = e * e
-        h = ((0.08 + 0.10 * v) + 0.12 * (v if e < 0.0 else 0.0)) + 0.78 * h
-        if i >= 100:
-            out.append(e)
-    return np.array(out)
+def reference_series():
+    """Read the planted series without a decimal round trip."""
+    script = Path(__file__).resolve().with_name("tsa_reference_series.aln")
+    repo = script.parents[2]
+    result = subprocess.run(
+        [str(repo / "build" / "alien-run"), "--strict-types", str(script)],
+        cwd=repo, check=True, text=True, stdout=subprocess.PIPE, timeout=120,
+    )
+    arma, var, garch, gjr = (
+        np.fromiter(map(int, row.split()), dtype=np.uint64).view(np.float64)
+        for row in result.stdout.splitlines()
+    )
+    if (arma.size, var.size, garch.size, gjr.size) != (500, 1500, 1000, 1000):
+        raise ValueError("wrong deterministic TSA series lengths")
+    return arma, var.reshape(500, 3), garch, gjr
 
 
 def garch_loss(y, z, back):
@@ -149,6 +95,7 @@ def arma_oracle(y, ar, ma, d=0):
 
 
 def show():
+    _, var, y, gjr = reference_series()
     np.set_printoptions(precision=17)
     for ar, ma, d in [([.48, -.31], [], 0), ([], [.24, -.35], 0), ([.51, -.27], [.32], 0), ([.45], [.3], 1)]:
         print('ARMA', ar, ma, d, *arma_oracle(Y, ar, ma, d))
@@ -160,7 +107,6 @@ def show():
     for z in ([.08,.12,.8],[.07,.16,-.04,.76,7.7]):
         ll, s, h = garch_loss(Y, z, 0.6)
         print('GARCH',z,ll,s.sum(axis=0),h)
-    y = garch_series(1000)
     weights = .94 ** np.arange(75)
     bc = weights @ (y[:75] ** 2) / weights.sum()
     def loss(z):
@@ -178,19 +124,18 @@ def show():
     except ImportError:
         print('[SKIP] Student GJR fit: arch not importable')
     else:
-        fit = arch_model(gjr_series(1000), mean='Zero', p=1, o=1, q=1, dist='t').fit(disp='off', tol=1e-11)
+        fit = arch_model(gjr, mean='Zero', p=1, o=1, q=1, dist='t').fit(disp='off', tol=1e-11)
         assert fit.convergence_flag == 0
         print('GJR fit', fit.loglikelihood, fit.params.values, fit.std_err.values)
-    for n in (500,):
-        z = VAR(var_series(n)).fit(2)
-        print('VAR coef', z.params.ravel())
-        print('VAR cov', z.sigma_u.ravel())
-        print('VAR ic',z.aic,z.bic,z.hqic, max(abs(1/z.roots)))
-        print('VAR first irfs', z.irf(3).orth_irfs[:2].ravel())
-        print('VAR last forecast', z.forecast(z.endog[-2:],3)[-1])
-        print('VAR select',VAR(var_series(n)).select_order(5).selected_orders)
-        for i in (0,2):
-            print('VAR granger',i,z.test_causality(1,[i]).test_statistic,z.test_causality(1,[i]).pvalue)
+    z = VAR(var).fit(2)
+    print('VAR coef', z.params.ravel())
+    print('VAR cov', z.sigma_u.ravel())
+    print('VAR ic',z.aic,z.bic,z.hqic, max(abs(1/z.roots)))
+    print('VAR first irfs', z.irf(3).orth_irfs[:2].ravel())
+    print('VAR last forecast', z.forecast(z.endog[-2:],3)[-1])
+    print('VAR select',VAR(var).select_order(5).selected_orders)
+    for i in (0,2):
+        print('VAR granger',i,z.test_causality(1,[i]).test_statistic,z.test_causality(1,[i]).pvalue)
 
 
 if __name__ == '__main__':
