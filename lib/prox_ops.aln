@@ -233,43 +233,51 @@
              (r (digit-passes s (digit-count s 0 n c (i64-vec-make (fx+ c 12288) 0)) 0 n c 0 n)))
         (gather d (cdr r) (car r) 0 n (f64-vec-make n 0.0)))))
 
-  ;; Pure 8-wide %zmm SIMD simplex output out[i] = max(0.0, x[i] - tau) (zero divisions, zero branches).
-  (def- emit-tau-zmm! ((x f64-vec) (tau f64) (i i64) (n i64) (out !f64-vec)) -> !f64-vec
-    (if (fx>= i n) out
+  ;; Borrowed 512-bit %zmm built-in sum over full vector v without consuming uniqueness.
+  (def- vec-sum-b ((v &f64-vec)) -> f64 (f64-vec-sum v))
+
+  ;; Scalar tail sum of max(0, x[i]-tau) over the <2048 remainder (runs at most once per pass; zero extra SIMD code in Wasm32).
+  (def- tail-pos-sum ((x f64-vec) (tau f64) (i i64) (n i64) (s f64)) -> f64
+    (if (fx>= i n) s
       (let ((d (f64- (f64-vec-ref x i) tau)))
-        (emit-tau-zmm! x tau (fx+ i 1) n (f64-vec-set out i (if (f64> d 0.0) d 0.0))))))
+        (tail-pos-sum x tau (fx+ i 1) n (if (f64> d 0.0) (f64+ s d) s)))))
 
-  ;; Borrowed SIMD sum of projected lanes for fast secant iteration updates without consuming uniqueness.
-  (def- out-sum-b ((v &f64-vec)) -> f64 (f64-vec-sum v))
+  ;; Pure 8-wide %zmm fill: dst[doff+j] = max(zero, x[soff+j] - tau) (serves both L1-chunk eval and full output emit!).
+  (def- chunk1-tau! ((dst !f64-vec) (x f64-vec) (soff i64) (doff i64) (tau f64) (zero f64) (j i64) (k i64)) -> !f64-vec
+    (if (fx>= j k) dst
+      (let ((d (f64- (f64-vec-ref x (fx+ soff j)) tau)))
+        (chunk1-tau! (f64-vec-set dst (fx+ doff j) (if (f64> d zero) d zero)) x soff doff tau zero (fx+ j 1) k))))
 
-  ;; Compensated Kahan sum over borrowed output lanes to certify final simplex mass to O(eps * z).
-  (def- kahan-sum-b ((v &f64-vec) (i i64) (n i64) (s f64) (c f64)) -> f64
-    (if (fx>= i n) (f64- s c)
-      (let* ((y (f64- (f64-vec-ref v i) c)) (t0 (f64+ s y)))
-        (kahan-sum-b v (fx+ i 1) n t0 (f64- (f64- t0 s) y)))))
+  ;; Single-read L1-tiled %zmm evaluation of sum(max(0, x_i - tau)) via built-in ZMM f64-vec-sum over 16 KiB buf (0 2MB writes!).
+  (def- eval-tau1 ((buf !f64-vec) (x f64-vec) (tau f64) (off i64) (n i64) (s f64) (c f64)) -> !f64-vec
+    (let ((rem (fx- n off)))
+      (cond
+        ((fx<= rem 0) (f64-vec-set buf 0 (f64- s c)))
+        ((fx< rem 2048)
+         (let* ((bk (tail-pos-sum x tau off n 0.0)) (y (f64- bk c)) (s1 (f64+ s y)))
+           (f64-vec-set buf 0 (f64- s1 (f64- (f64- s1 s) y)))))
+        (t
+         (let* (((b1 !f64-vec) (chunk1-tau! buf x off 0 tau 0.0 0 2048))
+                (bk (vec-sum-b b1)) (y (f64- bk c)) (s1 (f64+ s y)))
+           (eval-tau1 b1 x tau (fx+ off 2048) n s1 (f64- (f64- s1 s) y)))))))
 
-  ;; Certifies Illinois-Secant output mass via compensated Kahan sum before accepting, else triggers O(n) sorted fallback.
-  (def- accept-simplex ((o !f64-vec) (z f64) (n i64)) -> (r/Result f64-vec str)
-    (if (not (f64> (f64abs (f64- (kahan-sum-b o 0 n 0.0 0.0) z)) (f64* 1.0e-13 z)))
-      (r/Ok o) (r/Err "")))
-
-  ;; Illinois-Secant root finder reusing out for 8-wide %zmm F(tau) = sum(max(0, x_i - tau)) - z (n >= 8192);
-  ;; certifies final mass via compensated Kahan sum or returns (r/Err "") to invoke exact O(n) sorted fallback.
+  ;; Read-only L1-tiled %zmm Illinois-Secant root finder (zero 2 MB writes during iteration; 1 final write on convergence).
   (def- illinois-simplex ((x f64-vec) (z f64) (n i64) (lo f64) (hi f64)
-                          (flo f64) (fhi f64) (side i64) (left i64) (out !f64-vec)) -> (r/Result f64-vec str)
+                          (flo f64) (fhi f64) (side i64) (left i64) (buf !f64-vec)) -> (r/Result f64-vec str)
     (if (fx<= left 0) (r/Err "")
       (let* ((den (f64- fhi flo))
              (t0 (if (f64= den 0.0) (f64* 0.5 (f64+ lo hi)) (f64/ (f64- (f64* lo fhi) (f64* hi flo)) den)))
              (t1 (if (and (f64> t0 lo) (f64< t0 hi)) t0 (f64* 0.5 (f64+ lo hi))))
-             ((o1 !f64-vec) (emit-tau-zmm! x t1 0 n out))
-             (ft (f64- (out-sum-b o1) z)))
+             ((b1 !f64-vec) (eval-tau1 buf x t1 0 n 0.0 0.0))
+             (ft (f64- (f64-vec-ref b1 0) z)))
         (cond
           ((not (f64-finite? ft)) (r/Err ""))
-          ((not (f64> (f64abs ft) (f64* 1.0e-13 z))) (accept-simplex o1 z n))
+          ((not (f64> (f64abs ft) (f64* 1.0e-13 z)))
+           (r/Ok (chunk1-tau! (f64-vec-make n 0.0) x 0 0 t1 0.0 0 n)))
           ((f64> ft 0.0)
-           (illinois-simplex x z n t1 hi ft (if (fx= side 1) (f64* 0.5 fhi) fhi) 1 (fx- left 1) o1))
+           (illinois-simplex x z n t1 hi ft (if (fx= side 1) (f64* 0.5 fhi) fhi) 1 (fx- left 1) b1))
           (t
-           (illinois-simplex x z n lo t1 (if (fx= side -1) (f64* 0.5 flo) flo) ft -1 (fx- left 1) o1))))))
+           (illinois-simplex x z n lo t1 (if (fx= side -1) (f64* 0.5 flo) flo) ft -1 (fx- left 1) b1))))))
 
   ;; Find the maximum lane with #505 loop-BCE.
   (def- peak-plain ((x f64-vec) (i i64) (n i64) (best f64)) -> f64
@@ -320,36 +328,40 @@
       (bind (prev delta) (level sorted 1 n 0.0 0.0 0.0)
         (emit-proj x m z prev delta abs-p 0 n 0.0 0.0 0 t sorted))))
 
-  ;; Zero-sort %zmm Illinois-Secant simplex projection with Kahan mass certification and exact O(n) radix-sorted fallback.
-  (def- project-mass ((x f64-vec) (z f64) (abs-p bool) (cap i64)) -> (r/Result f64-vec str)
+  ;; Zero-sort L1-tiled %zmm Illinois-Secant simplex projection (0 2MB writes during search; single-pass emit+cert!).
+  (def- project-mass ((x f64-vec) (z f64) (abs-p bool) (cap i64) (sx f64)) -> (r/Result f64-vec str)
     (let* ((n (f64-vec-len x))
            (m (if abs-p (magnitude x 1 n (f64abs (f64-vec-ref x 0))) (peak-plain x 1 n (f64-vec-ref x 0))))
            (fast
              (if (or abs-p (fx< n 8192) (not (f64> z 1.0e-100)) (not (f64< z 1.0e100))
-                     (not (f64< (f64abs m) 1.0e100)) (not (f64< (f64* (f64 n) (f64abs m)) 1.0e140)))
+                     (not (f64< (f64abs m) 1.0e100)) (not (f64< (f64* (f64 n) (f64abs m)) 1.0e140))
+                     (not (f64-finite? sx)))
                (r/Err "")
-               (let* ((lo (f64/ (f64- (f64-vec-sum x) z) (f64 n)))
+               (let* ((lo (f64/ (f64- sx z) (f64 n)))
                       (hi (f64- m (f64/ z (f64 n))))
-                      ((o0 !f64-vec) (emit-tau-zmm! x lo 0 n (f64-vec-make n 0.0)))
-                      (flo (f64- (out-sum-b o0) z)))
+                      ((b0 !f64-vec) (eval-tau1 (f64-vec-make 2048 0.0) x lo 0 n 0.0 0.0))
+                      (flo (f64- (f64-vec-ref b0 0) z)))
                  (cond
                    ((not (and (f64-finite? flo) (not (f64< flo 0.0)))) (r/Err ""))
-                   ((f64< (f64/ flo z) 1.0e-13) (accept-simplex o0 z n))
+                   ((f64< (f64/ flo z) 1.0e-13) (r/Ok (chunk1-tau! (f64-vec-make n 0.0) x 0 0 lo 0.0 0 n)))
                    (t
-                    (let* (((o1 !f64-vec) (emit-tau-zmm! x hi 0 n o0))
-                           (fhi (f64- (out-sum-b o1) z)))
+                    (let* (((b1 !f64-vec) (eval-tau1 b0 x hi 0 n 0.0 0.0))
+                           (fhi (f64- (f64-vec-ref b1 0) z)))
                       (cond
                         ((not (and (f64-finite? fhi) (not (f64> fhi 0.0)))) (r/Err ""))
-                        ((f64< (f64/ (f64abs fhi) z) 1.0e-13) (accept-simplex o1 z n))
-                        (t (illinois-simplex x z n lo hi flo fhi 0 14 o1))))))))))
+                        ((f64< (f64/ (f64abs fhi) z) 1.0e-13) (r/Ok (chunk1-tau! (f64-vec-make n 0.0) x 0 0 hi 0.0 0 n)))
+                        (t (illinois-simplex x z n lo hi flo fhi 0 14 b1))))))))))
       (match fast
         ((r/Ok res) (r/Ok res))
         ((r/Err _) (project-mass-sorted x m z abs-p n cap)))))
 
   ;; Project onto the nonnegative simplex of strictly positive prescribed mass.
   (def (proj-simplex lim) ((x f64-vec) (radius f64) (l lim)) -> (r/Result f64-vec str)
-    (if (and (f64-finite? radius) (f64> radius 0.0) (prox-data-valid? x l))
-      (project-mass x radius nil (lane-cap l)) (r/Err "prox: invalid simplex input")))
+    (if (and (f64-finite? radius) (f64> radius 0.0) (prox-shape-valid? 1 (f64-vec-len x) l))
+      (let* ((n (f64-vec-len x)) (sx (if (fx>= n 16) (f64-vec-sum x) 0.0))
+             (ok (if (fx>= n 16) (or (f64-finite? sx) (vec-finite-scan? x 0 n)) (vec-finite-scan? x 0 n))))
+        (if ok (project-mass x radius nil (lane-cap l) sx) (r/Err "prox: invalid simplex input")))
+      (r/Err "prox: invalid simplex input")))
 
   ;; Compensated L1 norm in radius units, stopping before a sum can overflow (#505 BCE).
   (def- within-l1? ((x f64-vec) (z f64) (i i64) (n i64) (s f64) (c f64)) -> bool
@@ -361,59 +373,60 @@
   ;; Interior points are fixed; boundary projection is a simplex on magnitudes.
   (def (proj-l1-ball lim) ((x f64-vec) (radius f64) (l lim)) -> (r/Result f64-vec str)
     (if (and (f64-finite? radius) (f64> radius 0.0) (prox-data-valid? x l))
-      (if (within-l1? x radius 0 (f64-vec-len x) 0.0 0.0) (r/Ok x) (project-mass x radius t (lane-cap l)))
+      (if (within-l1? x radius 0 (f64-vec-len x) 0.0 0.0) (r/Ok x) (project-mass x radius t (lane-cap l) 0.0))
       (r/Err "prox: invalid l1 ball input")))
 
-  ;; Exact power-of-two reciprocal for Condat taut-string updates (dc=1 -> *0.5 covers 70.5%, dc=3 -> *0.25, 0-ULP bit-exact!).
+  ;; Exact power-of-two reciprocal for Condat taut-string updates (dc=1 -> *0.5, dc=3 -> *0.25, dc=7 -> *0.125, 0-ULP bit-exact!).
   (def- div-dc ((x f64) (dc i64)) -> f64
     (cond ((fx= dc 1) (f64* x 0.5))
           ((fx= dc 3) (f64* x 0.25))
+          ((fx= dc 7) (f64* x 0.125))
           (t (f64/ x (f64 (fx+ dc 1))))))
 
-  ;; Compact pure-leaf Condat direct taut string (km < 0 signals inline segment-fill mode; zero external calls, zero spills!).
-  ;; Fast-paths 1-element jumps (64% of segments on noisy signals) directly without entering fill mode or reloading y[j].
-  (def- tv-direct ((y f64-vec) (l f64) (neg-l f64) (start i64) (k i64) (km i64) (kp i64)
-                   (lo f64) (hi f64) (um f64) (up f64) (fuel i64) (out !f64-vec)) -> f64-vec
+  ;; Compact 100% pure-leaf Condat direct taut string (out at param 0 -> __pwf, km < 0 inline fill, 0 calls, 0 spills!).
+  (def- tv-direct ((out !f64-vec) (y f64-vec) (l f64) (neg-l f64) (start i64) (k i64) (km i64) (kp i64)
+                   (lo f64) (hi f64) (um f64) (up f64) (fuel i64)) -> f64-vec
     (cond
       ((fx< km 0)
        (let (((o1 !f64-vec) (f64-vec-set out start lo))
              (ns (fx+ start 1)))
          (cond
-           ((fx<= ns k) (tv-direct y l neg-l ns k km kp lo hi um up fuel o1))
+           ((fx<= ns k) (tv-direct o1 y l neg-l ns k km kp lo hi um up fuel))
            ((fx= kp 2) o1)
            (t
             (let* ((nk (fx+ k 1)) (b (f64-vec-ref y nk)) (tw (f64+ l l)) (dn (fx= kp 1)))
-              (tv-direct y l neg-l nk nk nk nk (if dn b (f64- b tw)) (if dn (f64+ b tw) b) l neg-l fuel o1))))))
-      ((fx= fuel 0) (f64-vec-make 0 0.0))
+              (tv-direct o1 y l neg-l nk nk nk nk (if dn b (f64- b tw)) (if dn (f64+ b tw) b) l neg-l fuel))))))
+      ((fx<= fuel 0) (f64-vec-make 0 0.0))
       (t (let ((j (fx+ k 1)))
            (if (fx>= j (f64-vec-len y))
-             (cond ((f64< um 0.0) (tv-direct y l neg-l start km -1 1 lo 0.0 0.0 0.0 (fx- fuel 1) out))
-                   ((f64> up 0.0) (tv-direct y l neg-l start kp -1 0 hi 0.0 0.0 0.0 (fx- fuel 1) out))
-                   (t (tv-direct y l neg-l start k -1 2 (f64+ lo (f64/ um (f64 (fx+ (fx- k start) 1)))) 0.0 0.0 0.0 fuel out)))
+             (cond ((f64< um 0.0) (tv-direct out y l neg-l start km -1 1 lo 0.0 0.0 0.0 (fx- fuel (fx+ (fx- k start) 1))))
+                   ((f64> up 0.0) (tv-direct out y l neg-l start kp -1 0 hi 0.0 0.0 0.0 (fx- fuel (fx+ (fx- k start) 1))))
+                   (t (tv-direct out y l neg-l start k -1 2 (f64+ lo (f64/ um (f64 (fx+ (fx- k start) 1)))) 0.0 0.0 0.0 fuel)))
              (let* ((v (f64-vec-ref y j)) (a (f64+ um (f64- v lo))) (b (f64+ up (f64- v hi))))
                (cond
                  ((f64< a neg-l)
-                  (if (fx= km start)
-                    (let* ((nk (fx+ start 1)) (b0 (if (fx= nk j) v (f64-vec-ref y nk))))
-                      (tv-direct y l neg-l nk nk nk nk b0 (f64+ b0 (f64+ l l)) l neg-l (fx- fuel 1) (f64-vec-set out start lo)))
-                    (tv-direct y l neg-l start km -1 1 lo 0.0 0.0 0.0 (fx- fuel 1) out)))
+                  (let ((nf (fx- fuel (fx- j start))))
+                    (if (fx= km start)
+                      (let* ((nk (fx+ start 1)) (b0 (if (fx= nk j) v (f64-vec-ref y nk))))
+                        (tv-direct (f64-vec-set out start lo) y l neg-l nk nk nk nk b0 (f64+ b0 (f64+ l l)) l neg-l nf))
+                      (tv-direct out y l neg-l start km -1 1 lo 0.0 0.0 0.0 nf))))
                  ((f64> b l)
-                  (if (fx= kp start)
-                    (let* ((nk (fx+ start 1)) (b0 (if (fx= nk j) v (f64-vec-ref y nk))))
-                      (tv-direct y l neg-l nk nk nk nk (f64- b0 (f64+ l l)) b0 l neg-l (fx- fuel 1) (f64-vec-set out start hi)))
-                    (tv-direct y l neg-l start kp -1 0 hi 0.0 0.0 0.0 (fx- fuel 1) out)))
+                  (let ((nf (fx- fuel (fx- j start))))
+                    (if (fx= kp start)
+                      (let* ((nk (fx+ start 1)) (b0 (if (fx= nk j) v (f64-vec-ref y nk))))
+                        (tv-direct (f64-vec-set out start hi) y l neg-l nk nk nk nk (f64- b0 (f64+ l l)) b0 l neg-l nf))
+                      (tv-direct out y l neg-l start kp -1 0 hi 0.0 0.0 0.0 nf))))
                  ((not (f64< a l))
                   (let ((dc (fx- j start)))
                     (if (not (f64> b neg-l))
-                      (tv-direct y l neg-l start j j j
-                                 (f64+ lo (div-dc (f64- a l) dc)) (f64+ hi (div-dc (f64+ b l) dc))
-                                 l neg-l (fx- fuel 1) out)
-                      (tv-direct y l neg-l start j j kp
-                                 (f64+ lo (div-dc (f64- a l) dc)) hi l b (fx- fuel 1) out))))
+                      (tv-direct out y l neg-l start j j j
+                                 (f64+ lo (div-dc (f64- a l) dc)) (f64+ hi (div-dc (f64+ b l) dc)) l neg-l fuel)
+                      (tv-direct out y l neg-l start j j kp
+                                 (f64+ lo (div-dc (f64- a l) dc)) hi l b fuel))))
                  ((not (f64> b neg-l))
-                  (tv-direct y l neg-l start j km j
-                             lo (f64+ hi (div-dc (f64+ b l) (fx- j start))) a neg-l (fx- fuel 1) out))
-                 (t (tv-direct y l neg-l start j km kp lo hi a b (fx- fuel 1) out)))))))))
+                  (tv-direct out y l neg-l start j km j
+                             lo (f64+ hi (div-dc (f64+ b l) (fx- j start))) a neg-l fuel))
+                 (t (tv-direct out y l neg-l start j km kp lo hi a b fuel)))))))))
 
   ;; A sufficiently large penalty makes the global compensated sample mean optimal (#505 BCE).
   (def- tv-mean ((y f64-vec) (i i64) (n i64) (s f64) (c f64)) -> f64
@@ -430,8 +443,8 @@
           ((or (fx= n 1) (f64= lambda 0.0) (f64= m 0.0)) (r/Ok y))
           ((f64> m 1.0e290) (r/Err "prox: TV magnitude exceeds arithmetic budget"))
           ((not (f64< lambda (f64* (f64 (fx* 2 n)) m))) (r/Ok (f64-vec-make n (tv-mean y 0 n 0.0 0.0))))
-          (t (let ((x (tv-direct y lambda (f64- 0.0 lambda) 0 0 0 0 (f64- first lambda) (f64+ first lambda)
-                                 lambda (f64- 0.0 lambda) (fx* 8 n) (f64-vec-make n 0.0))))
+          (t (let ((x (tv-direct (f64-vec-make n 0.0) y lambda (f64- 0.0 lambda) 0 0 0 0 (f64- first lambda) (f64+ first lambda)
+                                 lambda (f64- 0.0 lambda) (fx* 8 n))))
                (if (fx= (f64-vec-len x) n) (r/Ok x) (tv-linear y lambda n l))))))))
 
   ;; Back-substitute through the prefix problems' clipping intervals.
