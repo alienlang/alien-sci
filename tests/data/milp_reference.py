@@ -1,6 +1,7 @@
 """Generate independent SciPy/HiGHS MILP objective and status assertions for Alien."""
 
 import sys
+from pathlib import Path
 
 try:
     import numpy as np
@@ -114,55 +115,8 @@ def gmi_cases():
 def main():
     terms = [as_alien(case) for case in cases()]
     cuts = list(gmi_cases())
-    print(''';;; Generated from independently solved SciPy/HiGHS cases.
-(import milp :as m)
-(import milp_simplex :as lp)
-(import stats_num :as n)
-(import milp_cut :as cut)
-(import result :as r)
-
-;; Each case checks the objective independently and checks the returned source-space certificate.
-(def- check ((name str) (model (r/Result m/MilpModel str)) (status i64) (value f64)) -> str
-  (match model
-    ((r/Err e) (error (cat name " model: " e)))
-    ((r/Ok p)
-     (match (m/milp-solve-model p (m/default-milp-limits))
-       ((r/Err e) (error (cat name " solve: " e)))
-       ((r/Ok answer)
-        (match answer
-          ((m/Optimal v x lb nodes cuts)
-           (if (and (fx= status 0) (f64< (n/abs (f64- v value)) 1e-9) (lp/primal-feasible? p x t)
-                    (not (f64> lb v)) (not (f64> (f64- v lb) (f64* 1e-9 (n/max-f 1.0 (n/abs v))))))
-             (cat name ":" (str v) ":" (str nodes) ":" (str cuts))
-             (error (cat name " unexpected optimum " (str v) ", reference " (str value)))))
-          ((m/Infeasible _) (if (fx= status 2) (cat name ":infeasible") (error (cat name " unexpected infeasible"))))
-          ((m/Unbounded _) (if (fx= status 3) (cat name ":unbounded") (error (cat name " unexpected unbounded"))))
-          ((m/NodeLimit _ _ _ _) (error (cat name " node limit")))))))))
-
-  ;; Compares the generated GMI halfspace to the independently solved integer optimum.
-(def- check-gmi ((a f64-vec) (b f64-vec) (c f64-vec) (flags u8-vec) (oracle f64-vec)) -> str
-  (let ((limits (m/default-milp-limits)))
-    (match (lp/lp-solve-standard a b c limits nil)
-      ((r/Err e) (error e))
-      ((r/Ok result)
-       (match result
-         ((lp/LpOptimal x _ _ _ _ hint)
-          (match (cut/milp-gmi-cut a b flags x hint limits)
-            ((r/Err e) (error e))
-            ((r/Ok maybe)
-             (match maybe
-               ((r/None) (error "expected a violated dyadic GMI cut"))
-               ((r/Some result)
-                (match result
-                  ((cut/Gmi row rhs)
-                   (if (and (f64> (f64- (f64-vec-dot row x) rhs) 1e-9)
-                            (not (f64> (f64- (f64-vec-dot row oracle) rhs) 1e-9)))
-                     "GMI" (error "cut failed independent HiGHS witness")))))))))
-         (_ (error "expected a bounded GMI relaxation")))))))
-
-;; Emit one deterministic objective/status/counter transcript after every reference check passes.
-(def main () -> str
-  (cat''')
+    print(Path(__file__).with_name("milp_reference_checks.aln").read_text(encoding="ascii"))
+    print("(def main () -> str\n  (cat")
     print('\n  " "\n'.join(terms + cuts))
     print(f'  " MILP_HIGHS_OK CASES={len(terms)} GMI={len(cuts)} ALL_TESTS_PASSED"))')
 
