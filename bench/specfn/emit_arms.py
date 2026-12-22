@@ -11,7 +11,7 @@ import sys
 
 F, I, B = 'f64', 'i64', 'bool'
 ROOT = Path(__file__).resolve().parents[2]
-MODULES = dict(b='specfn_bessel', e='specfn_elliptic', o='specfn_other', n='stats_num')
+MODULES = dict(b='specfn_bessel', e='specfn_elliptic', o='specfn_other', n='stats/num')
 LOOPS = ('bessel-work', 'elliptic-work', 'other-work')
 
 # The Alien arm exercises Result wrappers; these adapters select the same
