@@ -20,7 +20,7 @@ The runner checks that the Go arm uses the same branch-based min, max, and clamp
 
 ## Latest Verified Results (CPU 136, 5 Rounds, GCC 15.2.1, Rust 1.99.1, Go 1.27.3, Node v24.19.0, Python 3.12.15 / NumPy 2.5.5, Clang 21.1.0 C ASan+UBSan+LSan Clean, `med/min <= 1.016`)
 
-- **Gaussian, Clayton and Gumbel MLE (`copula_mle`):** Alien **`409.53 ms`** (`#1` overall; beats Rust `529.59 ms` [**1.29x**], C `553.10 ms` [**1.35x**], Node `846.14 ms` [**2.07x**], Go `970.81 ms` [**2.37x**], Python `6,313.38 ms` [**15.42x**]) via zero-`divsd`, frameless, 256-entry centered `quant_math/qk-log1p` (`<= 0.57 ULP` across IEEE-754 inputs).
+- **Gaussian, Clayton and Gumbel MLE (`copula_mle`):** Alien **`409.53 ms`** (`#1` overall; beats Rust `529.59 ms` [**1.29x**], C `553.10 ms` [**1.35x**], Node `846.14 ms` [**2.07x**], Go `970.81 ms` [**2.37x**], Python `6,313.38 ms` [**15.42x**]) via zero-`divsd`, frameless, 256-entry centered `series.quant_math/qk-log1p` (`<= 0.57 ULP` across IEEE-754 inputs).
 - **8D Gaussian boxes (`mvn`, Active WIP vs Go):** Alien **`539.88 ms`** (beats C `580.52 ms` [**1.08x**], Rust `586.89 ms` [**1.09x**], Node `635.70 ms` [**1.18x**], Python `17,382.53 ms` [**32.20x**]; trails Go `521.74 ms` by `+3.5%`) via fused `b_points` recurrence.
 - **GEV and GPD MLE (`evt_mle`, Active WIP vs Rust/C):** Alien **`330.07 ms`** (beats Go `506.16 ms` [**1.53x**], Node `723.88 ms` [**2.19x**], Python `4,992.19 ms` [**15.12x**]; trails Rust `315.40 ms` by `+4.6%` and C `319.64 ms` by `+3.3%`).
 
