@@ -1,4 +1,4 @@
-"""bench/quant/quant.py: Python arm of bench/quant, a line-by-line port of the sobol, pde_fd and quant
+"""bench/quant/quant.py: Python arm, a line-by-line port of the num.sobol, num.pde_fd and quant
 algorithms with the same operation order as the Alien and C arms. Usage: python3 quant.py asian|psor|iv"""
 import math
 import struct

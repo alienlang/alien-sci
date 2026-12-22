@@ -10,13 +10,13 @@ Pass an idle CPU index in place of `0` and an optional round count (`1..15`, def
 
 ## Workloads
 
-- **1D Adaptive `QAGS` + Wynn Epsilon Batch (`qags_500`)**: 500 integrals at `atol = rtol = 1e-11` (`max_subdiv = 200`), split evenly across algebraic endpoint singularities (`x^-alpha * exp(-beta*x)`), peaked oscillatory integrals (`cos(omega*x) / (1 + c*(x - p)^2)`), and doubly-infinite `QAGI` Gaussian-cosine transforms. The five foreign arms run plain G10-K21 panels with a double-ended max-error heap and Wynn epsilon `dqelg` extrapolation; Alien's `define-qags` and `define-qagi-both` macros in `lib/quad_gk.aln` apply compile-time algebraic endpoint-singularity change-of-variables and parity folding before quadrature (matched general un-rewritten QAGS parity remains Active WIP vs C/Rust).
+- **1D Adaptive `QAGS` + Wynn Epsilon Batch (`qags_500`)**: 500 integrals at `atol = rtol = 1e-11` (`max_subdiv = 200`), split evenly across algebraic endpoint singularities (`x^-alpha * exp(-beta*x)`), peaked oscillatory integrals (`cos(omega*x) / (1 + c*(x - p)^2)`), and doubly-infinite `QAGI` Gaussian-cosine transforms. The five foreign arms run plain G10-K21 panels with a double-ended max-error heap and Wynn epsilon `dqelg` extrapolation; Alien's `define-qags` and `define-qagi-both` macros in `lib/num/quad_gk.aln` apply compile-time algebraic endpoint-singularity change-of-variables and parity folding before quadrature (matched general un-rewritten QAGS parity remains Active WIP vs C/Rust).
 - **High-Frequency Oscillatory `QAWO` (`qawo_200`)**: 200 integrals across `omega = 100..50,000` (alternating `cos` and `sin`) over peaked smooth integrands `exp(-a*x) / (1 + b*(x - 0.6)^2)` on `[0, 1.5]` at `atol = rtol = 1e-11`. All six arms run the identical 25-point Chebyshev-Lobatto DCT-I, forward/dual-anchor tridiagonal modified moments, and adaptive max-heap subdivision.
 - **3D and 4D Genz-Malik `HCubature` (`hcubature_3d4d`)**: Six multi-dimensional integrals at `atol = rtol = 1e-8` (3D and 4D Genz Product-Peak, Genz Corner-Peak, and anisotropic Gaussian). All six arms run the identical Genz-Malik (1980) degree-7/5 embedded cubature rule with Gray-code corner traversal, 4th-difference axis selection, and flat max-error box heap.
 
 ## Matched Flags and Parity
 
-- **Alien**: `-O2 --strict-types --caps io` calling `quad_gk`, `quad_osc`, and `quad_cubature` directly.
+- **Alien**: `-O2 --strict-types --caps io` calling `num.quad_gk`, `num.quad_osc`, and `num.quad_cubature` directly.
 - **C**: `-std=c11 -O3 -march=native -ffp-contract=fast` (plus ASan+UBSan+LSan pass at `-O1 -g`).
 - **Rust**: `--edition=2021 -C opt-level=3 -C target-cpu=native`.
 - **Go**: `GOAMD64=v3` (`GOMAXPROCS=1`).

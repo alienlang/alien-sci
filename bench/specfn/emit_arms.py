@@ -11,7 +11,7 @@ import sys
 
 F, I, B = 'f64', 'i64', 'bool'
 ROOT = Path(__file__).resolve().parents[2]
-MODULES = dict(b='specfn_bessel', e='specfn_elliptic', o='specfn_other', n='stats/num')
+MODULES = dict(b='num/specfn_bessel', e='num/specfn_elliptic', o='num/specfn_other', n='stats/num')
 LOOPS = ('bessel-work', 'elliptic-work', 'other-work')
 
 # The Alien arm exercises Result wrappers; these adapters select the same
@@ -100,9 +100,9 @@ def definitions():
                 if all(isinstance(a, list) and a[1] in (F, I, B) for a in args):
                     yield scope + name, (scope, args, ret, body)
     d = {}
-    for scope, file in MODULES.items():
-        module, = parse((ROOT / 'lib' / (file + '.aln')).read_text())
-        d.update(typed(module[2:], scope + '/'))
+    for s, f in MODULES.items():
+        module, = parse((ROOT / 'lib' / (f + '.aln')).read_text())
+        d.update(typed(module[2:], s + '/'))
     d.update(typed(parse((ROOT / 'bench/specfn/alien_arm.aln').read_text()), ''))
     d.update(typed(parse(ADAPTERS), ''))
     return d

@@ -1,6 +1,6 @@
 # Chebyshev Polynomial & Spectral BVP Benchmark (`bench/cheb/`)
 
-Pinned, interleaved six-language benchmark comparing Alien (`lib/cheb*.aln`, `-O2 --caps none --strict-types`) against standalone C11 (`-O3 -march=native -ffp-contract=off`, verified clean under ASan + UBSan + LSan), Rust (`-O -C target-cpu=native`), Go, Node V8, and Python/NumPy across three numerical workloads:
+Pinned, interleaved six-language benchmark comparing Alien (`lib/num/cheb*.aln`, `-O2 --caps none --strict-types`) against standalone C11 (`-O3 -march=native -ffp-contract=off`, verified clean under ASan + UBSan + LSan), Rust (`-O -C target-cpu=native`), Go, Node V8, and Python/NumPy across three numerical workloads:
 
 - **`real`:** 100 adaptive Chebyshev interpolants, Clenshaw-Curtis quadratures, and real root-finding sweeps over oscillatory and steep test functions.
 - **`complex`:** Complex contour Chebyshev approximation, derivative evaluation, and pole-free spectral transforms.

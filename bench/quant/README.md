@@ -1,4 +1,4 @@
-# Quantitative-finance benchmark (`sobol`, `pde_fd`, `quant`)
+# Quantitative-finance benchmark (`num.sobol`, `num.pde_fd`, `quant`)
 
 [`run.aln`](run.aln) times three workloads on the pure Alien libraries and on line-by-line ports in C, Go, Node.js and Python. Every arm uses the same algorithms and the same floating-point operation order: fdlibm `exp`/`log`/`erfc`, Acklam plus one Halley step for the inverse normal, Joe-Kuo Sobol directions with Gray-code stepping, the Brownian bridge, Crank-Nicolson PSOR, and Halley/Brent implied volatility. Work is split into the same 64 slices on every arm and folded in slice order, so all arms must print the same IEEE-754 bits. A checksum mismatch fails the run.
 

@@ -1,6 +1,6 @@
 # Six-Language Sparse Direct & Spectral Benchmark
 
-Head-to-head single-core pinned (`taskset -c`) comparison of pure Alien (`sparse_amd`, `sparse_direct`, `sparse_eigen`) against C11 (`-O3 -march=native`), Rust (`-C opt-level=3 -C target-cpu=native`), Go, Node.js (V8 typed arrays), and Python (NumPy/SciPy SuperLU + ARPACK).
+Head-to-head single-core pinned (`taskset -c`) comparison of pure Alien (`num.sparse_amd`, `num.sparse_direct`, `num.sparse_eigen`) against C11 (`-O3 -march=native`), Rust (`-C opt-level=3 -C target-cpu=native`), Go, Node.js (V8 typed arrays), and Python (NumPy/SciPy SuperLU + ARPACK).
 
 ## Fairness and Methodology
 
@@ -8,7 +8,7 @@ Head-to-head single-core pinned (`taskset -c`) comparison of pure Alien (`sparse
 - **In-process compute timing:** Every arm starts its monotonic clock inside the process after interpreter startup and module imports (`import numpy, scipy` in Python; V8 startup in Node; ELF startup in native arms), timing matrix assembly, factorization/solve, and checksum folding. Process wall-clock medians (`wall_ms`) are recorded alongside `compute_ms` in [`results.json`](results.json).
 - **Wrapper bypass:** `run.aln` resolves `process.execPath` for Node and `sys.executable` for Python to avoid wrapper overhead.
 - **Exact checksum parity:** Every arm must produce the identical 31-bit quantized checksum (`1e6` scale) on every workload and every round.
-- **Multi-RHS Cholesky algorithm note (`chol64`):** `alien_arm.aln` calls Alien's general-purpose `sparse_direct/sparse-chol-factor` (left-looking supernodal SIMD Cholesky) and `sparse_direct/sparse-chol-solve-multi` (blocked supernodal multi-RHS triangular solve, bit-exact with single-RHS `sparse-chol-solve`), while the C, Rust, Go, and Node baselines use up-looking Cholesky and solve the 20 RHS vectors sequentially. Every arm validates identical 31-bit quantized checksums (`738756502`) across all 81,920 solution entries.
+- **Multi-RHS Cholesky algorithm note (`chol64`):** `alien_arm.aln` calls Alien's general-purpose `num.sparse_direct/sparse-chol-factor` (left-looking supernodal SIMD Cholesky) and `num.sparse_direct/sparse-chol-solve-multi` (blocked supernodal multi-RHS triangular solve, bit-exact with single-RHS `sparse-chol-solve`), while the C, Rust, Go, and Node baselines use up-looking Cholesky and solve the 20 RHS vectors sequentially. Every arm validates identical 31-bit quantized checksums (`738756502`) across all 81,920 solution entries.
 
 ## Workloads
 
@@ -47,7 +47,7 @@ Recorded on an x86-64 EPYC host pinned to CPU 43 (`OPENBLAS_NUM_THREADS=1`, `OMP
 
 Notes:
 - All 6 arms matched the exact quantized checksum on every workload and every round (`738756502`, `423189333`, `773046999`), and C ASan+UBSan+LSan passed on all 3 workloads.
-- Reorthogonalization algorithm note: Alien's `sparse_eigen` uses Classical Gram-Schmidt with Daniel-Gragg-Kaufman-Stewart selective second pass (CGS2, with 4-way fused 256-bit AVX2 `axpy4-loop` and 4x4 cache-blocked thick-restart Ritz updates) and Gram/Householder+QL SVD pre-rotation before one-sided Jacobi, while the C/Rust/Go/Node baselines use Modified Gram-Schmidt with DGKS (MGS-DGKS) and plain one-sided Jacobi; both enforce full `O(eps)` orthogonality and converge to identical eigenvalues and singular values.
+- Reorthogonalization algorithm note: Alien's `num.sparse_eigen` uses Classical Gram-Schmidt with Daniel-Gragg-Kaufman-Stewart selective second pass (CGS2, with 4-way fused 256-bit AVX2 `axpy4-loop` and 4x4 cache-blocked thick-restart Ritz updates) and Gram/Householder+QL SVD pre-rotation before one-sided Jacobi, while the C/Rust/Go/Node baselines use Modified Gram-Schmidt with DGKS (MGS-DGKS) and plain one-sided Jacobi; both enforce full `O(eps)` orthogonality and converge to identical eigenvalues and singular values.
 - Pure Alien (`--caps none --strict-types` libraries) ranks `#1` overall on `eig10k` and `svds2k`, trails C `-O3` on `chol64` (`5.88` vs `5.41 ms`, `+8.7%` Active WIP; beats Rust by `1.07x`), and outperforms Python/SciPy (SuperLU + Fortran ARPACK) by `2.23x-3.71x` and Node V8 by `7.05x-16.54x`.
 
 ## Reproduction
