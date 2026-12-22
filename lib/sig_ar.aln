@@ -137,28 +137,51 @@
              (amn (if (f64< mn 0.0) (f64- 0.0 mn) mn)))
         (if (f64> amn mx) amn mx))))
 
-  ;; Shifts b_s[i] = b_s[i-1] + k * f[i-1] for i in [next, n) into b2 (8-wide %zmm) so b_s[i] aligns with f[i] for f64-vec-dot.
-  (def- burg-upd-bs ((f &f64-vec) (bs &f64-vec) (b2 !f64-vec) (k f64) (i i64) (n i64)) -> !f64-vec
-    (if (fx>= i n) b2
-      (let ((im1 (fx- i 1)))
-        (burg-upd-bs f bs (f64-vec-set b2 i (f64+ (f64-vec-ref bs im1) (f64* k (f64-vec-ref f im1)))) k (fx+ i 1) n))))
+  ;; Computes shifted b_new[i - lo] = bs[i-1] + k * f[i-1] into 8 KiB L1D scratch tmp[0..cnt) (8-wide %zmm).
+  (def- burg-upd-bs-tmp ((f &f64-vec) (bs &f64-vec) (tmp !f64-vec) (k f64) (lo i64) (j i64) (cnt i64)) -> !f64-vec
+    (if (fx>= j cnt) tmp
+      (let ((im1 (fx+ lo (fx- j 1))))
+        (burg-upd-bs-tmp f bs (f64-vec-set tmp j (f64+ (f64-vec-ref bs im1) (f64* k (f64-vec-ref f im1)))) k lo (fx+ j 1) cnt))))
 
-  ;; Updates forward errors f[i] = f[i] + k * b_s[i] in place for i in [start, n) (f != b_s -> 8-wide %zmm).
-  (def- burg-upd-f ((f !f64-vec) (bs &f64-vec) (k f64) (i i64) (n i64)) -> !f64-vec
-    (if (fx>= i n) f
-      (burg-upd-f (f64-vec-set f i (f64+ (f64-vec-ref f i) (f64* k (f64-vec-ref bs i)))) bs k (fx+ i 1) n)))
+  ;; Copies L1D scratch tmp[0..cnt) into bs[lo..lo+cnt) (8-wide %zmm).
+  (def- burg-copy-bs ((bs !f64-vec) (tmp &f64-vec) (lo i64) (j i64) (cnt i64)) -> !f64-vec
+    (if (fx>= j cnt) bs
+      (burg-copy-bs (f64-vec-set bs (fx+ lo j) (f64-vec-ref tmp j)) tmp lo (fx+ j 1) cnt)))
+
+  ;; Updates forward errors f[i] = f[i] + k * b_s[i] in place for i in [i0, end) (8-wide %zmm).
+  (def- burg-upd-f ((f !f64-vec) (bs &f64-vec) (k f64) (i i64) (end i64)) -> !f64-vec
+    (if (fx>= i end) f
+      (burg-upd-f (f64-vec-set f i (f64+ (f64-vec-ref f i) (f64* k (f64-vec-ref bs i)))) bs k (fx+ i 1) end)))
+
+  ;; Right-to-left L1D-tiled (1024-lane = 8 KiB tmp) strictly IN-PLACE Burg update of f & bs (ELIMINATES 512 KiB b2 alloc!),
+  ;; followed by exact hardware 512-bit SIMD dot products for cross and den (zero recurrence cancellation drift!).
+  (def- burg-upd-inplace ((f !f64-vec) (bs !f64-vec) (btmp !f64-vec) (k f64) (hi i64) (start i64) (n i64)
+                          (p i64) (m i64) (a !f64-vec) (tmp !f64-vec) (ks !f64-vec) (v f64) (scale f64))
+      -> (r/Result ArModel str)
+    (if (fx<= hi start)
+      (let* (((nb !f64-vec) (f64-vec-set (f64-vec-set bs m 0.0) start 0.0))
+             ((nf !f64-vec) (f64-vec-set f start 0.0))
+             (cross1 (f64-vec-dot nf nb))
+             (den1 (f64+ (f64-vec-dot nf nf) (f64-vec-dot nb nb))))
+        (burg-loop nf nb btmp n p start a tmp ks v cross1 den1 scale))
+      (let* ((lo0 (fx- hi 1024))
+             (lo (if (fx> lo0 start) lo0 start))
+             (bs-lo (if (fx= lo start) (fx+ start 1) lo))
+             (bs-cnt (fx- hi bs-lo))
+             ((bt1 !f64-vec) (if (fx> bs-cnt 0) (burg-upd-bs-tmp f bs btmp k bs-lo 0 bs-cnt) btmp))
+             ((f1 !f64-vec) (burg-upd-f f bs k lo hi))
+             ((bs1 !f64-vec) (if (fx> bs-cnt 0) (burg-copy-bs bs bt1 bs-lo 0 bs-cnt) bs)))
+        (burg-upd-inplace f1 bs1 bt1 k lo start n p m a tmp ks v scale))))
 
   ;; Copies y[0..n-1) into shifted b_s[1..n) with b_s[0] = 0.0 (8-wide %zmm).
   (def- shift-copy ((src &f64-vec) (i i64) (n i64) (dst !f64-vec)) -> !f64-vec
     (if (fx>= i n) dst (shift-copy src (fx+ i 1) n (f64-vec-set dst i (f64-vec-ref src (fx- i 1))))))
 
-  ;; Advances Burg recursion order by order with aligned zero-prefixed f[0..m]=0 and bs[0..m]=0 so hardware SIMD
-  ;; f64-vec-dot computes BOTH cross = f.bs AND exact energy den = f.f + bs.bs directly every order (0 recursion drift!).
-  (def- burg-loop ((f !f64-vec) (bs !f64-vec) (b2 !f64-vec) (n i64) (p i64) (m i64)
-                   (a !f64-vec) (tmp !f64-vec) (ks !f64-vec) (v f64) (scale f64)) -> (r/Result ArModel str)
+  ;; Advances Burg recursion order by order with right-to-left L1D in-place updates (0 b2 alloc) and exact hardware 512-bit dots.
+  (def- burg-loop ((f !f64-vec) (bs !f64-vec) (btmp !f64-vec) (n i64) (p i64) (m i64)
+                   (a !f64-vec) (tmp !f64-vec) (ks !f64-vec) (v f64) (cross f64) (den f64) (scale f64))
+      -> (r/Result ArModel str)
     (let* ((start (fx+ m 1))
-           (cross (f64-vec-dot f bs))
-           (den (f64+ (f64-vec-dot f f) (f64-vec-dot bs bs)))
            (k (f64/ (f64* -2.0 cross) den))
            (v1 (next-var v k)))
       (if (not (stable-step? k v1))
@@ -167,11 +190,7 @@
                ((ks1 !f64-vec) (f64-vec-set ks m k)))
           (if (fx>= start p)
             (finish a1 ks1 v1 scale)
-            (let* ((next (fx+ start 1))
-                   ((nb0 !f64-vec) (burg-upd-bs f bs b2 k next n))
-                   ((nb !f64-vec) (f64-vec-set (f64-vec-set nb0 m 0.0) start 0.0))
-                   ((nf !f64-vec) (f64-vec-set (burg-upd-f f bs k start n) start 0.0)))
-              (burg-loop nf nb bs n p start a1 a ks1 v1 scale)))))))
+            (burg-upd-inplace f bs btmp k n start n p m a1 a ks1 v1 scale))))))
 
   ;; Scales x[i] / scale into buf[i] (8-wide %zmm vdivpd).
   (def- scale-into ((x f64-vec) (scale f64) (i i64) (n i64) (buf !f64-vec)) -> !f64-vec
@@ -184,13 +203,17 @@
            (mean (f64/ (f64-vec-sum buf) (f64 n))))
       (if use-burg
         (let* (((f0 !f64-vec) (center-inplace buf mean 0 n))
-               (v (f64/ (f64-vec-dot f0 f0) (f64 n)))
+               (e0 (f64-vec-dot f0 f0))
+               (v (f64/ e0 (f64 n)))
+               (x0 (f64-vec-ref f0 0)) (xlast (f64-vec-ref f0 (fx- n 1)))
+               (den0 (f64- (f64- (f64+ e0 e0) (f64* x0 x0)) (f64* xlast xlast)))
                ((bs !f64-vec) (shift-copy f0 1 n (f64-vec-make n 0.0)))
-               ((f !f64-vec) (f64-vec-set f0 0 0.0)))
+               ((f !f64-vec) (f64-vec-set f0 0 0.0))
+               (cross0 (f64-vec-dot f bs)))
           (if (or (f64= 0.0 v) (constant? x 1 n (f64-vec-ref x 0)))
             (r/Err "sig ar: zero variance")
-            (burg-loop f bs (f64-vec-make n 0.0) n order 0
-              (f64-vec-make order 0.0) (f64-vec-make order 0.0) (f64-vec-make order 0.0) v scale)))
+            (burg-loop f bs (f64-vec-make 1024 0.0) n order 0
+              (f64-vec-make order 0.0) (f64-vec-make order 0.0) (f64-vec-make order 0.0) v cross0 den0 scale)))
         (let* ((y (center-inplace buf mean 0 n))
                (v (f64/ (lag-dot y 0 0 n 0.0) (f64 n))))
           (if (or (f64= 0.0 v) (constant? x 1 n (f64-vec-ref x 0)))
