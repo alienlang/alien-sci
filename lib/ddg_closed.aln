@@ -31,7 +31,7 @@
 
   ;; Loop-invariant metadata shared across zero-alloc multi-step cached mean-curvature flow.
   (struct McfCtx (plan McfPlan) (ptr i32-vec) (ind i32-vec) (runs i32-vec)
-    (alpha f64) (beta f64) (it i64) (left i64) (axis i64) (bn f64) (thresh f64) (srz-cut f64) (fr McfFrame))
+    (alpha f64) (beta f64) (it i64) (left i64) (fr McfFrame))
 
   ;; Inline IEEE-754 finiteness check without a public call.
   (defmacro finite-m (x) `(let ((_fx ,x)) (f64= (f64- _fx _fx) 0.0)))
@@ -924,10 +924,63 @@
       nil
       (constrain-sym-loop (f64-vec-scale src 1.0) (f64-vec-scale rhs 1.0) ptr ind pins 0 n)))
 
-  ;; Inline Euclidean norm matching sparse_iter norm-of without allocating on normal-range vectors.
-  (defmacro norm-of-m (v)
-    `(let ((_nss (f64-vec-dot ,v ,v)))
-       (if (and (finite-m _nss) (f64> _nss 1.0e-280)) (f64sqrt _nss) (sc/vec-norm2 (f64-vec-scale ,v 1.0)))))
+  ;; 8-wide 512-bit %zmm dot product over [i..end) (strictly [0..n), avoiding KB-LUT padding past n).
+  (def- vdot8-loop ((a &f64-vec) (b &f64-vec) (i i64) (end i64)
+                    (s0 f64) (s1 f64) (s2 f64) (s3 f64) (s4 f64) (s5 f64) (s6 f64) (s7 f64)) -> f64
+    (if (fx>= i end) (f64+ (f64+ (f64+ s0 s1) (f64+ s2 s3)) (f64+ (f64+ s4 s5) (f64+ s6 s7)))
+      (vdot8-loop a b (fx+ i 8) end
+        (f64+ s0 (f64* (f64-vec-ref a i) (f64-vec-ref b i)))
+        (f64+ s1 (f64* (f64-vec-ref a (fx+ i 1)) (f64-vec-ref b (fx+ i 1))))
+        (f64+ s2 (f64* (f64-vec-ref a (fx+ i 2)) (f64-vec-ref b (fx+ i 2))))
+        (f64+ s3 (f64* (f64-vec-ref a (fx+ i 3)) (f64-vec-ref b (fx+ i 3))))
+        (f64+ s4 (f64* (f64-vec-ref a (fx+ i 4)) (f64-vec-ref b (fx+ i 4))))
+        (f64+ s5 (f64* (f64-vec-ref a (fx+ i 5)) (f64-vec-ref b (fx+ i 5))))
+        (f64+ s6 (f64* (f64-vec-ref a (fx+ i 6)) (f64-vec-ref b (fx+ i 6))))
+        (f64+ s7 (f64* (f64-vec-ref a (fx+ i 7)) (f64-vec-ref b (fx+ i 7)))))))
+
+  ;; Scalar tail for vdot-n over [i..n).
+  (def- vdot-tail ((a &f64-vec) (b &f64-vec) (i i64) (n i64) (acc f64)) -> f64
+    (if (fx>= i n) acc (vdot-tail a b (fx+ i 1) n (f64+ acc (f64* (f64-vec-ref a i) (f64-vec-ref b i))))))
+
+  ;; 8-wide %zmm dot product of a[off..off+n) and b[off..off+n) (strictly n lanes, zero touches outside).
+  (def- vdot-off ((a &f64-vec) (b &f64-vec) (off i64) (n i64)) -> f64
+    (let ((n8 (fxand n -8)))
+      (vdot-tail a b (fx+ off n8) (fx+ off n) (vdot8-loop a b off (fx+ off n8) 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0))))
+
+  ;; 8-wide %zmm dot product of a[0..n) and b[0..n) (strictly [0..n), zero touches past n).
+  (def- vdot-n ((a &f64-vec) (b &f64-vec) (n i64)) -> f64 (vdot-off a b 0 n))
+
+  ;; Copies src[off..off+n) into fresh dst[0..n) for rare scaled-norm overflow/underflow fallback.
+  (def- vcopy-off! ((dst !f64-vec) (src &f64-vec) (off i64) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) dst (vcopy-off! (f64-vec-set dst i (f64-vec-ref src (fx+ off i))) src off (fx+ i 1) n)))
+
+  ;; Returns t iff every lane of borrowed v[off..off+n) is exact zero.
+  (def- mcf-all-zero-off? ((v &f64-vec) (off i64) (n i64)) -> bool
+    (if (fx<= n 0) t (and (f64= (f64-vec-ref v off) 0.0) (mcf-all-zero-off? v (fx+ off 1) (fx- n 1)))))
+
+  ;; Euclidean norm of v[off..off+n) via 8-wide %zmm vdot-off with exact scaled sc/vec-norm2 fallback on overflow/underflow.
+  (def- vnorm-off ((v &f64-vec) (off i64) (n i64)) -> f64
+    (let ((ss (vdot-off v v off n)))
+      (cond
+        ((and (finite-m ss) (f64> ss 1.0e-280)) (f64sqrt ss))
+        ((and (f64= ss 0.0) (mcf-all-zero-off? v off n)) 0.0)
+        (t (sc/vec-norm2 (vcopy-off! (f64-vec-make n 0.0) v off 0 n))))))
+
+  ;; Unit-stride in-place y[i..end) += a * x[i..end) (auto-vectorizes to 8-wide %zmm on x86-64; never touches padding past end).
+  (def- vaxpy-n! ((y !f64-vec) (x &f64-vec) (a f64) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) y (vaxpy-n! (f64-vec-set y i (f64+ (f64-vec-ref y i) (f64* a (f64-vec-ref x i)))) x a (fx+ i 1) n)))
+
+  ;; Balanced 3-level 7-term CSR dot product with KB-LUT-BCE 4095 mask on x (0 cmp/jae on x when len(x) >= 4096).
+  (defmacro spmv-row7-kb-m (ind dat x k0)
+    `(let* ((_k ,k0)
+            (_p0 (f64* (f64-vec-ref ,dat _k) (f64-vec-ref ,x (fxand (i32-vec-ref ,ind _k) 4095))))
+            (_p1 (f64* (f64-vec-ref ,dat (fx+ _k 1)) (f64-vec-ref ,x (fxand (i32-vec-ref ,ind (fx+ _k 1)) 4095))))
+            (_p2 (f64* (f64-vec-ref ,dat (fx+ _k 2)) (f64-vec-ref ,x (fxand (i32-vec-ref ,ind (fx+ _k 2)) 4095))))
+            (_p3 (f64* (f64-vec-ref ,dat (fx+ _k 3)) (f64-vec-ref ,x (fxand (i32-vec-ref ,ind (fx+ _k 3)) 4095))))
+            (_p4 (f64* (f64-vec-ref ,dat (fx+ _k 4)) (f64-vec-ref ,x (fxand (i32-vec-ref ,ind (fx+ _k 4)) 4095))))
+            (_p5 (f64* (f64-vec-ref ,dat (fx+ _k 5)) (f64-vec-ref ,x (fxand (i32-vec-ref ,ind (fx+ _k 5)) 4095))))
+            (_p6 (f64* (f64-vec-ref ,dat (fx+ _k 6)) (f64-vec-ref ,x (fxand (i32-vec-ref ,ind (fx+ _k 6)) 4095)))))
+       (f64+ (f64+ (f64+ _p0 _p1) (f64+ _p2 _p3)) (f64+ (f64+ _p4 _p5) _p6))))
 
   ;; Balanced 3-level 7-term CSR dot product starting at slot k0 (0 ULP parity).
   (defmacro spmv-row7-m (ind dat x k0)
@@ -941,19 +994,19 @@
             (_p6 (f64* (f64-vec-ref ,dat (fx+ _k 6)) (f64-vec-ref ,x (i32-vec-ref ,ind (fx+ _k 6))))))
        (f64+ (f64+ (f64+ _p0 _p1) (f64+ _p2 _p3)) (f64+ (f64+ _p4 _p5) _p6))))
 
-  ;; Shared Jacobi-PCG inner update computing z = dinv*r ONCE in 8-wide %zmm and skipping ||r||^2 when srz > max_dinv*thresh^2.
+  ;; Shared Jacobi-PCG inner update strictly over [0..n) (8-wide %zmm vdot-n + vaxpy-n! + 0-BCE SpMV on 4096-padded p/q).
   (defmacro pcg-step-m (n dinv thresh srz-cut x r p q rz done-body next-body)
-    `(let ((_pq (f64-vec-dot ,p ,q)))
+    `(let ((_pq (vdot-n ,p ,q ,n)))
        (cond
          ((not (finite-m _pq)) (let (((sx !f64-vec) ,x) ((sr !f64-vec) ,r) ((sp !f64-vec) ,p) ((sq !f64-vec) ,q) (sst 3)) ,done-body))
          ((not (f64> _pq 0.0)) (let (((sx !f64-vec) ,x) ((sr !f64-vec) ,r) ((sp !f64-vec) ,p) ((sq !f64-vec) ,q) (sst 2)) ,done-body))
          (t
           (let* ((_al (f64/ ,rz _pq))
-                 ((sx !f64-vec) (f64-vec-axpy _al ,p ,x)) ((sr !f64-vec) (f64-vec-axpy (f64- 0.0 _al) ,q ,r))
+                 ((sx !f64-vec) (vaxpy-n! ,x ,p _al 0 ,n)) ((sr !f64-vec) (vaxpy-n! ,r ,q (f64- 0.0 _al) 0 ,n))
                  ((_z !f64-vec) (mcf-mul! ,q ,dinv sr 0 ,n))
-                 (srz (f64-vec-dot sr _z))
+                 (srz (vdot-n sr _z ,n))
                  (_skip (and (f64> ,srz-cut 0.0) (finite-m srz) (f64> srz ,srz-cut)))
-                 (_rn (if _skip 1.0 (norm-of-m sr))))
+                 (_rn (if _skip 1.0 (vnorm-off sr 0 ,n))))
             (cond
               ((not (finite-m _rn)) (let (((sp !f64-vec) ,p) ((sq !f64-vec) _z) (sst 3)) ,done-body))
               ((and (not _skip) (not (f64> _rn ,thresh))) (let (((sp !f64-vec) ,p) ((sq !f64-vec) _z) (sst 0)) ,done-body))
@@ -961,7 +1014,7 @@
                (let ((_be (f64/ srz ,rz)))
                  (if (not (and (finite-m _be) (finite-m srz)))
                    (let (((sp !f64-vec) ,p) ((sq !f64-vec) _z) (sst 3)) ,done-body)
-                   (let* (((sp !f64-vec) (f64-vec-axpy _be ,p _z)) ((sq !f64-vec) ,p)) ,next-body))))))))))
+                   (let* (((sp !f64-vec) (vaxpy-n! _z ,p _be 0 ,n)) ((sq !f64-vec) ,p)) ,next-body))))))))))
 
   ;; Shared single-face cotangent and Meyer mixed-area accumulation for cached assembly and MCF cold faces.
   (defmacro cached-face-m (pos tris es ds h mass dat fallback-body el-expr next-body)
@@ -1206,9 +1259,9 @@
     (if (not (fx= status 0))
       (res/Err (cat "ddg: " (sp/solve-status-name status)))
       (let* ((n (pcgctx-n ctx)) (b (pcgctx-b ctx))
-             ((ax1 !f64-vec) (spmv-runs (pcgctx-runs ctx) 0 (pcgctx-nruns ctx) (pcgctx-ptr ctx) (pcgctx-ind ctx) (pcgctx-dat ctx) x ax))
+             ((ax1 !f64-vec) (spmv-runs (pcgctx-runs ctx) 0 (pcgctx-nruns ctx) (pcgctx-ptr ctx) (pcgctx-ind ctx) (pcgctx-dat ctx) x ax n))
              (resv (sub-from-b! b 0 n ax1))
-             (rn (norm-of-m resv)))
+             (rn (vnorm-off resv 0 n)))
         (cond
           ((not (residual-ok? rn (pcgctx-bn ctx))) (res/Err "ddg: true solver residual exceeds tolerance"))
           ((not (finite-vec? x)) (res/Err "ddg: non-finite solution"))
@@ -1256,63 +1309,32 @@
     (let ((nr (count-deg-runs ptr 0 n 0)))
       (fill-deg-runs ptr 0 n 0 (i32-vec-make (fx* nr 4) 0))))
 
-  ;; 6-param zero-spill 2-row degree-7 SpMV for subdivided closed icosahedra where k = 7*i - 12 (eliminates -0x70(%rbp) spill!).
-  (def- spmv-run-deg7-ico ((y !f64-vec) (ind i32-vec) (dat &f64-vec) (x &f64-vec) (i i64) (end i64)) -> !f64-vec
-    (if (fx>= i end) y
-      (let* ((k (fx- (fx* i 7) 12))
-             (s0 (spmv-row7-m ind dat x k))
-             (s1 (spmv-row7-m ind dat x (fx+ k 7))))
-        (spmv-run-deg7-ico (f64-vec-set (f64-vec-set y i s0) (fx+ i 1) s1) ind dat x (fx+ i 2) end))))
+  ;; Private 1-row 6-param zero-spill AST-BCE deg7 SpMV (only called by spmv-run-deg7 after verifying n<=4096 & len(x)>=4096).
+  (def- spmv-run-deg7-ico-kb ((y !f64-vec) (ind i32-vec) (dat &f64-vec) (x &f64-vec) (i i64) (end i64)) -> !f64-vec
+    (if (or (fx>= i end) (fx< (f64-vec-len x) 4096)) y
+      (spmv-run-deg7-ico-kb (f64-vec-set y i (spmv-row7-kb-m ind dat x (fx- (fx* i 7) 12))) ind dat x (fx+ i 1) end)))
 
-  ;; 1-row 7-param degree-7 SpMV fallback for general k0 != 7*i0 - 12 (compact Wasm32; icospheres use 6-param spmv-run-deg7-ico).
+  ;; 1-row 7-param degree-7 SpMV fallback for general k0 != 7*i0 - 12 or n > 4096 (compact Wasm32!).
   (def- spmv-run-deg7-2 ((y !f64-vec) (ind i32-vec) (dat &f64-vec) (x &f64-vec) (i i64) (end i64) (k i64)) -> !f64-vec
     (if (fx>= i end) y
       (spmv-run-deg7-2 (f64-vec-set y i (spmv-row7-m ind dat x k)) ind dat x (fx+ i 1) end (fx+ k 7))))
 
-  ;; Dispatches 6-param zero-spill 2-row degree-7 SpMV when k0 == 7*i0 - 12, else compact 1-row fallback.
-  (def- spmv-run-deg7 ((y !f64-vec) (ind i32-vec) (dat &f64-vec) (x &f64-vec) (i0 i64) (cnt i64) (k0 i64)) -> !f64-vec
-    (if (fx= k0 (fx- (fx* i0 7) 12))
-      (let* ((even (fxand cnt -2)) (end2 (fx+ i0 even))
-             ((y1 !f64-vec) (spmv-run-deg7-ico y ind dat x i0 end2)))
-        (if (fx= even cnt) y1 (f64-vec-set y1 end2 (spmv-row7-m ind dat x (fx+ k0 (fx* even 7))))))
+  ;; Dispatches 1-row zero-bounds-check degree-7 SpMV strictly when k0 == 7*i0 - 12, n <= 4096 (all cols < 4096), and len(x) >= 4096.
+  (def- spmv-run-deg7 ((y !f64-vec) (ind i32-vec) (dat &f64-vec) (x &f64-vec) (i0 i64) (cnt i64) (k0 i64) (n i64)) -> !f64-vec
+    (if (and (fx= k0 (fx- (fx* i0 7) 12)) (fx<= n 4096) (fx>= (f64-vec-len x) 4096))
+      (spmv-run-deg7-ico-kb y ind dat x i0 (fx+ i0 cnt))
       (spmv-run-deg7-2 y ind dat x i0 (fx+ i0 cnt) k0)))
 
-  ;; Standalone 7-param degree-6 SpMV run (y first, kbase + 6*i) for inner PCG iterations.
-  (def- spmv-run-deg6 ((y !f64-vec) (ind i32-vec) (dat &f64-vec) (x &f64-vec) (i i64) (end i64) (kbase i64)) -> !f64-vec
-    (if (fx>= i end) y
-      (let* ((k (fx+ kbase (fx* i 6)))
-             (p0 (f64* (f64-vec-ref dat k) (f64-vec-ref x (i32-vec-ref ind k))))
-             (p1 (f64* (f64-vec-ref dat (fx+ k 1)) (f64-vec-ref x (i32-vec-ref ind (fx+ k 1)))))
-             (p2 (f64* (f64-vec-ref dat (fx+ k 2)) (f64-vec-ref x (i32-vec-ref ind (fx+ k 2)))))
-             (p3 (f64* (f64-vec-ref dat (fx+ k 3)) (f64-vec-ref x (i32-vec-ref ind (fx+ k 3)))))
-             (p4 (f64* (f64-vec-ref dat (fx+ k 4)) (f64-vec-ref x (i32-vec-ref ind (fx+ k 4)))))
-             (p5 (f64* (f64-vec-ref dat (fx+ k 5)) (f64-vec-ref x (i32-vec-ref ind (fx+ k 5)))))
-             (s (f64+ (f64+ (f64+ p0 p1) (f64+ p2 p3)) (f64+ p4 p5))))
-        (spmv-run-deg6 (f64-vec-set y i s) ind dat x (fx+ i 1) end kbase))))
-
-  ;; Degree-run SpMV driver for initial and final residuals (keeps sequential spmv-fast on degree-6 rows).
+  ;; Degree-run SpMV driver (uses AST-BCE 0-gather-BCE degree-7 kernel strictly when n <= 4096 and len(x) >= 4096).
   (def- spmv-runs ((runs i32-vec) (ri i64) (nruns i64) (ptr i32-vec) (ind i32-vec) (dat &f64-vec)
-                   (x &f64-vec) (y !f64-vec)) -> !f64-vec
+                   (x &f64-vec) (y !f64-vec) (n i64)) -> !f64-vec
     (if (fx>= ri nruns) y
       (let* ((i0 (i32-vec-ref runs ri)) (cnt (i32-vec-ref runs (fx+ ri 1)))
              (k0 (i32-vec-ref runs (fx+ ri 2))) (kind (i32-vec-ref runs (fx+ ri 3)))
              ((y1 !f64-vec)
-              (if (fx= kind 7) (spmv-run-deg7 y ind dat x i0 cnt k0)
+              (if (fx= kind 7) (spmv-run-deg7 y ind dat x i0 cnt k0 n)
                 (spmv-fast ptr ind dat x i0 (fx+ i0 cnt) k0 y))))
-        (spmv-runs runs (fx+ ri 4) nruns ptr ind dat x y1))))
-
-  ;; Degree-run SpMV driver for inner PCG iterations (uses specialized degree-7 and degree-6 balanced-tree kernels).
-  (def- spmv-runs-pcg ((runs i32-vec) (ri i64) (nruns i64) (ptr i32-vec) (ind i32-vec) (dat &f64-vec)
-                       (x &f64-vec) (y !f64-vec)) -> !f64-vec
-    (if (fx>= ri nruns) y
-      (let* ((i0 (i32-vec-ref runs ri)) (cnt (i32-vec-ref runs (fx+ ri 1)))
-             (k0 (i32-vec-ref runs (fx+ ri 2))) (kind (i32-vec-ref runs (fx+ ri 3)))
-             ((y1 !f64-vec)
-              (cond
-                ((fx= kind 7) (spmv-run-deg7 y ind dat x i0 cnt k0))
-                ((fx= kind 6) (spmv-run-deg6 y ind dat x i0 (fx+ i0 cnt) (fx- k0 (fx* i0 6))))
-                (t (spmv-fast ptr ind dat x i0 (fx+ i0 cnt) k0 y)))))
-        (spmv-runs-pcg runs (fx+ ri 4) nruns ptr ind dat x y1))))
+        (spmv-runs runs (fx+ ri 4) nruns ptr ind dat x y1 n))))
 
   ;; 8-wide %zmm maximum of positive dinv[0..n) for sound srz > max_dinv * thresh^2 early norm-skip certification.
   (def- max-dinv-vec ((v &f64-vec) (i i64) (n i64) (mx f64)) -> f64
@@ -1322,34 +1344,35 @@
   (def- pcg-loop ((ctx PcgCtx) (x !f64-vec) (r !f64-vec) (p !f64-vec) (q !f64-vec) (rz f64) (it i64))
       -> (res/Result f64-vec str)
     (if (fx>= it (pcgctx-maxit ctx)) (pcg-finish ctx x q 1)
-      (let (((q1 !f64-vec) (spmv-runs-pcg (pcgctx-runs ctx) 0 (pcgctx-nruns ctx) (pcgctx-ptr ctx) (pcgctx-ind ctx) (pcgctx-dat ctx) p q)))
+      (let (((q1 !f64-vec) (spmv-runs (pcgctx-runs ctx) 0 (pcgctx-nruns ctx) (pcgctx-ptr ctx) (pcgctx-ind ctx) (pcgctx-dat ctx) p q (pcgctx-n ctx))))
         (pcg-step-m (pcgctx-n ctx) (pcgctx-dinv ctx) (pcgctx-thresh ctx) (pcgctx-srz-cut ctx) x r p q1 rz
                     (pcg-finish ctx sx sq sst) (pcg-loop ctx sx sr sp sq srz (fx+ it 1))))))
 
-  ;; Executes the validated zero-alloc Jacobi-PCG inner loop assuming ||b|| is already in the normal squaring range.
+  ;; Executes the validated zero-alloc Jacobi-PCG inner loop (pads ONLY p and q to 4096 when 512<n<=4096 for 0-BCE SpMV).
   (def- solve-dinv-core ((a sp/CsrMatrix) (dinv f64-vec) (b f64-vec) (guess f64-vec) (bn f64) (it i64) (runs i32-vec))
       -> (res/Result f64-vec str)
     (let* ((n (sp/csrmatrix-nrows a)) (ng (f64-vec-len guess))
            (ptr (sp/csrmatrix-indptr a)) (ind (sp/csrmatrix-indices a)) (dat (sp/csrmatrix-data a))
            (nruns (i32-vec-len runs)) (thresh (f64* 1.0e-13 bn))
+           (use-kb (and (fx> n 512) (fx<= n 4096))) (vn (if use-kb 4096 n))
            (mdinv (if (fx> n 0) (max-dinv-vec dinv 0 n 0.0) 0.0))
            (scut0 (f64* 1.000001 (f64* mdinv (f64* thresh thresh))))
            (scut (if (and (finite-m scut0) (f64> scut0 1.0e-300)) scut0 0.0))
            (ctx (make-pcgctx runs nruns ptr ind dat b dinv n bn thresh scut it))
            ((r !f64-vec)
             (if (fx= ng 0) (f64-vec-scale b 1.0)
-              (let (((ax0 !f64-vec) (spmv-runs runs 0 nruns ptr ind dat guess (f64-vec-make n 0.0))))
+              (let (((ax0 !f64-vec) (spmv-runs runs 0 nruns ptr ind dat guess (f64-vec-make n 0.0) n)))
                 (sub-from-b! b 0 n ax0))))
-           (rn (norm-of-m r)))
+           (rn (vnorm-off r 0 n)))
       (cond
         ((not (finite-m rn)) (pcg-finish ctx (if (fx= ng 0) (f64-vec-make n 0.0) guess) r 3))
         ((not (f64> rn thresh)) (pcg-finish ctx (if (fx= ng 0) (f64-vec-make n 0.0) guess) r 0))
         (t
-         (let* (((z !f64-vec) (f64-vec-mul dinv r))
-                (rz (f64-vec-dot r z)))
+         (let* (((z !f64-vec) (mcf-mul! (f64-vec-make vn 0.0) dinv r 0 n))
+                (rz (vdot-n r z n)))
            (if (not (finite-m rz)) (pcg-finish ctx (if (fx= ng 0) (f64-vec-make n 0.0) guess) z 3)
              (let (((x0 !f64-vec) (if (fx= ng 0) (f64-vec-make n 0.0) (f64-vec-scale guess 1.0))))
-               (pcg-loop ctx x0 r z (f64-vec-make n 0.0) rz 0))))))))
+               (pcg-loop ctx x0 r z (f64-vec-make vn 0.0) rz 0))))))))
 
   ;; Inner validated Jacobi-PCG driver rescaling extreme nonzero right-hand sides by an exact power of two.
   (def- solve-dinv-checked ((a sp/CsrMatrix) (dinv f64-vec) (b f64-vec) (guess f64-vec) (it i64) (runs0 i32-vec))
@@ -1618,7 +1641,7 @@
          (res/Err "ddg: invalid Dirichlet data"))
         (t
          (let* ((ptr (sp/csrmatrix-indptr l)) (ind (sp/csrmatrix-indices l))
-                (fast-c (if (mcf-all-zero? zero 0 n) (constrain-sym-zero! ptr ind (sp/csrmatrix-data l) rhs pins n) nil)))
+                (fast-c (if (mcf-all-zero-off? zero 0 n) (constrain-sym-zero! ptr ind (sp/csrmatrix-data l) rhs pins n) nil)))
            (if (null fast-c) (solve-dirichlet-checked l rhs pins zero max-v max-f it runs)
              (match (extract-dinv-c ptr ind (car fast-c) 0 n (f64-vec-make n 0.0))
                ((res/Err _) (solve-dirichlet-checked l rhs pins zero max-v max-f it runs))
@@ -1636,9 +1659,6 @@
   ;; Computes dst[i] = a[i] * b[i] in place on borrowed inputs.
   (def- mcf-mul! ((dst !f64-vec) (a &f64-vec) (b &f64-vec) (i i64) (n i64)) -> !f64-vec (if (fx>= i n) dst (mcf-mul! (f64-vec-set dst i (f64* (f64-vec-ref a i) (f64-vec-ref b i))) a b (fx+ i 1) n)))
 
-  ;; Returns t iff every lane of borrowed v[i..n) is exact zero (avoids allocating a copy on planar axes).
-  (def- mcf-all-zero? ((v &f64-vec) (i i64) (n i64)) -> bool (if (fx>= i n) t (and (f64= (f64-vec-ref v i) 0.0) (mcf-all-zero? v (fx+ i 1) n))))
-
   ;; Computes mass-weighted centroid offsets relative to vertex 0 on borrowed pos and mass.
   (def- mcf-centroid ((p &f64-vec) (m &f64-vec) (inv-s f64) (ax f64) (ay f64) (az f64) (i i64) (n i64)
                       (ws f64) (xs f64) (ys f64) (zs f64)) -> (values f64 f64 f64)
@@ -1648,24 +1668,202 @@
           (f64+ xs (f64* w (f64- (f64-vec-ref p o) ax))) (f64+ ys (f64* w (f64- (f64-vec-ref p (fx+ o 1)) ay)))
           (f64+ zs (f64* w (f64- (f64-vec-ref p (fx+ o 2)) az)))))))
 
-  ;; Fills centered RHS b[i] = ((pos[3i+ax] - anc) - off) * (beta * mass[i]) in place.
-  (def- mcf-prep-b! ((b !f64-vec) (p &f64-vec) (m &f64-vec) (ax i64) (anc f64) (off f64) (beta f64) (i i64) (n i64)) -> !f64-vec
+  ;; Planar 3-RHS general CSR row dot for any stride st (axes at 0, st, 2*st).
+  (def- spmv3p-row! ((ind &i32-vec) (dat &f64-vec) (x &f64-vec) (k i64) (kend i64) (st i64) (sx f64) (sy f64) (sz f64)) -> (values f64 f64 f64)
+    (if (fx>= k kend) (values sx sy sz)
+      (let ((a (f64-vec-ref dat k)) (j (i32-vec-ref ind k)) (st2 (fx+ st st)))
+        (spmv3p-row! ind dat x (fx+ k 1) kend st (f64+ sx (f64* a (f64-vec-ref x j)))
+                     (f64+ sy (f64* a (f64-vec-ref x (fx+ j st)))) (f64+ sz (f64* a (f64-vec-ref x (fx+ j st2))))))))
+  ;; Planar 3-RHS general CSR range SpMV over rows [i..end) for any plane stride st.
+  (def- spmv3p-fast! ((y !f64-vec) (ptr &i32-vec) (ind &i32-vec) (dat &f64-vec) (x &f64-vec) (i i64) (end i64) (st i64)) -> !f64-vec
+    (if (fx>= i end) y
+      (bind (sx sy sz) (spmv3p-row! ind dat x (i32-vec-ref ptr i) (i32-vec-ref ptr (fx+ i 1)) st 0.0 0.0 0.0)
+        (spmv3p-fast! (f64-vec-set (f64-vec-set (f64-vec-set y i sx) (fx+ i st) sy) (fx+ i (fx+ st st)) sz)
+                      ptr ind dat x (fx+ i 1) end st))))
+  ;; Macro accumulating one deg7 neighbor into planar 3-axis (sx, sy, sz) with 0-BCE constant displacements (0, 4096, 8192).
+  (defmacro spmv3p-acc (ind dat x kt sx sy sz body)
+    `(let* ((_a (f64-vec-ref ,dat ,kt)) (_j (fxand (i32-vec-ref ,ind ,kt) 4095))
+            (,sx (f64+ ,sx (f64* _a (f64-vec-ref ,x _j))))
+            (,sy (f64+ ,sy (f64* _a (f64-vec-ref ,x (fx+ _j 4096)))))
+            (,sz (f64+ ,sz (f64* _a (f64-vec-ref ,x (fx+ _j 8192))))))
+       ,body))
+  ;; Private 6-param zero-spill AST-BCE planar 3-RHS deg7 SpMV (only called by spmv3p-runs! after verifying n<=4096, st==4096, len(x)>=12288).
+  (def- spmv3p-deg7-kb! ((y !f64-vec) (ind i32-vec) (dat &f64-vec) (x &f64-vec) (i i64) (end i64)) -> !f64-vec
+    (if (or (fx>= i end) (fx< (f64-vec-len x) 12288)) y
+      (let* ((k (fx- (fx* i 7) 12)) (a0 (f64-vec-ref dat k)) (j0 (fxand (i32-vec-ref ind k) 4095))
+             (sx (f64* a0 (f64-vec-ref x j0))) (sy (f64* a0 (f64-vec-ref x (fx+ j0 4096)))) (sz (f64* a0 (f64-vec-ref x (fx+ j0 8192)))))
+        (spmv3p-acc ind dat x (fx+ k 1) sx sy sz (spmv3p-acc ind dat x (fx+ k 2) sx sy sz
+          (spmv3p-acc ind dat x (fx+ k 3) sx sy sz (spmv3p-acc ind dat x (fx+ k 4) sx sy sz
+            (spmv3p-acc ind dat x (fx+ k 5) sx sy sz (spmv3p-acc ind dat x (fx+ k 6) sx sy sz
+              (spmv3p-deg7-kb! (f64-vec-set (f64-vec-set (f64-vec-set y i sx) (fx+ i 4096) sy) (fx+ i 8192) sz)
+                               ind dat x (fx+ i 1) end))))))))))
+  ;; Macro accumulating one deg7 neighbor into planar 3-axis (sx, sy, sz) for arbitrary stride st (st2 = 2*st).
+  (defmacro spmv3p-acc-st (ind dat x kt st st2 sx sy sz body)
+    `(let* ((_a (f64-vec-ref ,dat ,kt)) (_j (i32-vec-ref ,ind ,kt))
+            (,sx (f64+ ,sx (f64* _a (f64-vec-ref ,x _j))))
+            (,sy (f64+ ,sy (f64* _a (f64-vec-ref ,x (fx+ _j ,st)))))
+            (,sz (f64+ ,sz (f64* _a (f64-vec-ref ,x (fx+ _j ,st2))))))
+       ,body))
+  ;; Pure 7-neighbor planar 3-RHS dot product for arbitrary stride st (no !param -> zero PWF clone on Wasm32).
+  (def- spmv3p-row7 ((ind &i32-vec) (dat &f64-vec) (x &f64-vec) (k i64) (st i64) (st2 i64)) -> (values f64 f64 f64)
+    (let* ((a0 (f64-vec-ref dat k)) (j0 (i32-vec-ref ind k))
+           (sx (f64* a0 (f64-vec-ref x j0))) (sy (f64* a0 (f64-vec-ref x (fx+ j0 st)))) (sz (f64* a0 (f64-vec-ref x (fx+ j0 st2)))))
+      (spmv3p-acc-st ind dat x (fx+ k 1) st st2 sx sy sz (spmv3p-acc-st ind dat x (fx+ k 2) st st2 sx sy sz
+        (spmv3p-acc-st ind dat x (fx+ k 3) st st2 sx sy sz (spmv3p-acc-st ind dat x (fx+ k 4) st st2 sx sy sz
+          (spmv3p-acc-st ind dat x (fx+ k 5) st st2 sx sy sz (spmv3p-acc-st ind dat x (fx+ k 6) st st2 sx sy sz
+            (values sx sy sz)))))))))
+  ;; Unrolled planar 3-RHS deg7 SpMV for arbitrary stride st (e.g. n > 4096 like icosphere-5: 1/3 matrix loads!).
+  (def- spmv3p-deg7-gen! ((y !f64-vec) (ind i32-vec) (dat &f64-vec) (x &f64-vec) (i i64) (end i64) (k i64) (st i64)) -> !f64-vec
+    (if (fx>= i end) y
+      (let ((st2 (fx+ st st)))
+        (bind (sx sy sz) (spmv3p-row7 ind dat x k st st2)
+          (spmv3p-deg7-gen! (f64-vec-set (f64-vec-set (f64-vec-set y i sx) (fx+ i st) sy) (fx+ i st2) sz)
+                            ind dat x (fx+ i 1) end (fx+ k 7) st)))))
+  ;; Dispatches planar 3-RHS SpMV across CSR degree runs for any n (0-BCE deg7 for 512<n<=4096, unrolled deg7 for all other n).
+  (def- spmv3p-runs! ((runs i32-vec) (ri i64) (nruns i64) (ptr i32-vec) (ind i32-vec) (dat &f64-vec)
+                      (x &f64-vec) (y !f64-vec) (n i64) (st i64)) -> !f64-vec
+    (if (fx>= ri nruns) y
+      (let* ((i0 (i32-vec-ref runs ri)) (cnt (i32-vec-ref runs (fx+ ri 1))) (k0 (i32-vec-ref runs (fx+ ri 2))) (kind (i32-vec-ref runs (fx+ ri 3)))
+             ((y1 !f64-vec)
+              (cond
+                ((and (fx= kind 7) (fx= st 4096) (fx<= n 4096) (fx>= (f64-vec-len x) 12288) (fx= k0 (fx- (fx* i0 7) 12)))
+                 (spmv3p-deg7-kb! y ind dat x i0 (fx+ i0 cnt)))
+                ((fx= kind 7) (spmv3p-deg7-gen! y ind dat x i0 (fx+ i0 cnt) k0 st))
+                (t (spmv3p-fast! y ptr ind dat x i0 (fx+ i0 cnt) st)))))
+        (spmv3p-runs! runs (fx+ ri 4) nruns ptr ind dat x y1 n st))))
+  ;; Fills planar 3-axis centered RHS b[i + st*c] = ((pos[3i+c] - anc_c) - off_c) * (beta * mass[i]).
+  (def- mcf-prep-b3p! ((b !f64-vec) (p &f64-vec) (m &f64-vec) (fr McfFrame) (beta f64) (i i64) (n i64) (st i64)) -> !f64-vec
     (if (fx>= i n) b
-      (let ((q (f64- (f64- (f64-vec-ref p (fx+ (fx+ (fx+ i i) i) ax)) anc) off)))
-        (mcf-prep-b! (f64-vec-set b i (f64* q (f64* beta (f64-vec-ref m i)))) p m ax anc off beta (fx+ i 1) n))))
-
-  ;; Fills warm-start initial guess x[i] = (pos[3i+ax] - anc) - off in place.
-  (def- mcf-prep-x! ((x !f64-vec) (p &f64-vec) (ax i64) (anc f64) (off f64) (i i64) (n i64)) -> !f64-vec
+      (let* ((o (fx+ (fx+ i i) i)) (w (f64* beta (f64-vec-ref m i))) (st2 (fx+ st st))
+             (b0 (f64* (f64- (f64- (f64-vec-ref p o) (mcfframe-ax fr)) (mcfframe-ox fr)) w))
+             (b1 (f64* (f64- (f64- (f64-vec-ref p (fx+ o 1)) (mcfframe-ay fr)) (mcfframe-oy fr)) w))
+             (b2 (f64* (f64- (f64- (f64-vec-ref p (fx+ o 2)) (mcfframe-az fr)) (mcfframe-oz fr)) w)))
+        (mcf-prep-b3p! (f64-vec-set (f64-vec-set (f64-vec-set b i b0) (fx+ i st) b1) (fx+ i st2) b2) p m fr beta (fx+ i 1) n st))))
+  ;; Fills planar 3-axis warm-start guess x[i + st*c] = (pos[3i+c] - anc_c) - off_c.
+  (def- mcf-prep-x3p! ((x !f64-vec) (p &f64-vec) (fr McfFrame) (i i64) (n i64) (st i64)) -> !f64-vec
     (if (fx>= i n) x
-      (let ((q (f64- (f64- (f64-vec-ref p (fx+ (fx+ (fx+ i i) i) ax)) anc) off)))
-        (mcf-prep-x! (f64-vec-set x i q) p ax anc off (fx+ i 1) n))))
+      (let ((o (fx+ (fx+ i i) i)) (st2 (fx+ st st)))
+        (mcf-prep-x3p! (f64-vec-set (f64-vec-set (f64-vec-set x i (f64- (f64- (f64-vec-ref p o) (mcfframe-ax fr)) (mcfframe-ox fr)))
+                                                 (fx+ i st) (f64- (f64- (f64-vec-ref p (fx+ o 1)) (mcfframe-ay fr)) (mcfframe-oy fr)))
+                                    (fx+ i st2) (f64- (f64- (f64-vec-ref p (fx+ o 2)) (mcfframe-az fr)) (mcfframe-oz fr))) p fr (fx+ i 1) n st))))
+  ;; 8-wide %zmm planar 3-axis Jacobi preconditioning: z[i + st*c] = dinv[i] * r[i + st*c] (reads dinv[i] once!).
+  (def- mcf-mul3p! ((z !f64-vec) (dinv &f64-vec) (r &f64-vec) (i i64) (n i64) (st i64)) -> !f64-vec
+    (if (fx>= i n) z
+      (let ((d (f64-vec-ref dinv i)) (st2 (fx+ st st)))
+        (mcf-mul3p! (f64-vec-set (f64-vec-set (f64-vec-set z i (f64* d (f64-vec-ref r i)))
+                                              (fx+ i st) (f64* d (f64-vec-ref r (fx+ i st))))
+                                 (fx+ i st2) (f64* d (f64-vec-ref r (fx+ i st2)))) dinv r (fx+ i 1) n st))))
+  ;; Writes shifted planar 3-axis solution into interleaved npos[3i+c] = x[i + st*c] + c_c.
+  (def- mcf-store-3p! ((npos !f64-vec) (x &f64-vec) (cx f64) (cy f64) (cz f64) (i i64) (n i64) (st i64)) -> !f64-vec
+    (if (fx>= i n) npos
+      (let ((o (fx+ (fx+ i i) i)) (st2 (fx+ st st)))
+        (mcf-store-3p! (f64-vec-set (f64-vec-set (f64-vec-set npos o (f64+ (f64-vec-ref x i) cx))
+                                                 (fx+ o 1) (f64+ (f64-vec-ref x (fx+ i st)) cy))
+                                    (fx+ o 2) (f64+ (f64-vec-ref x (fx+ i st2)) cz)) x cx cy cz (fx+ i 1) n st))))
+  ;; Planar 3-axis axpy y[c*st..c*st+n) += a_c * x[...] via vaxpy-n! (compact Wasm32 helper).
+  (def- vaxpy3p! ((y !f64-vec) (x &f64-vec) (a0 f64) (a1 f64) (a2 f64) (n i64) (st i64)) -> !f64-vec
+    (let ((st2 (fx+ st st)))
+      (vaxpy-n! (vaxpy-n! (vaxpy-n! y x a0 0 n) x a1 st (fx+ st n)) x a2 st2 (fx+ st2 n))))
+  ;; Planar 3-axis residual ax[c*st..+n) = b[...] - ax[...] (reuses sub-from-b!).
+  (def- sub3p-from-b! ((b &f64-vec) (n i64) (st i64) (ax !f64-vec)) -> !f64-vec
+    (let ((st2 (fx+ st st)))
+      (sub-from-b! b st2 (fx+ st2 n) (sub-from-b! b st (fx+ st n) (sub-from-b! b 0 n ax)))))
+  ;; Per-axis tolerances and plane stride st for planar 3-RHS Jacobi-PCG in MCF (st=4096 for 512<n<=4096, else st=n).
+  (struct Mcf3Tol (st i64) (bn0 f64) (bn1 f64) (bn2 f64) (th0 f64) (th1 f64) (th2 f64) (sc0 f64) (sc1 f64) (sc2 f64))
 
-  ;; Writes shifted axis solution x[i] + c into npos[3i + ax] in place.
-  (def- mcf-store-axis! ((npos !f64-vec) (x &f64-vec) (ax i64) (c f64) (i i64) (n i64)) -> !f64-vec
-    (if (fx>= i n) npos (mcf-store-axis! (f64-vec-set npos (fx+ (fx+ (fx+ i i) i) ax) (f64+ (f64-vec-ref x i) c)) x ax c (fx+ i 1) n)))
+  ;; Zero-alloc planar 3-RHS Jacobi-PCG loop for all n (st=4096 uses 0-BCE spmv3p-deg7-kb!; all other n use tight st=n).
+  (def- mcf-pcg3p-loop ((mc McfCtx) (tol Mcf3Tol) (it i64) (done i64) (rz0 f64) (rz1 f64) (rz2 f64)
+                        (pos !f64-vec) (npos !f64-vec) (dat !f64-vec) (mass !f64-vec)
+                        (dinv !f64-vec) (x !f64-vec) (rhs !f64-vec) (r !f64-vec) (p !f64-vec) (q !f64-vec))
+      -> (res/Result (pair i64 f64-vec) str)
+    (let* ((plan (mcfctx-plan mc)) (n (mcfplan-n plan)) (st (mcf3tol-st tol)) (st2 (fx+ st st))
+           (ptr (mcfctx-ptr mc)) (ind (mcfctx-ind mc)) (runs (mcfctx-runs mc)) (nruns (i32-vec-len runs)))
+      (cond
+        ((fx= done 7)
+         (let* (((q2 !f64-vec) (sub3p-from-b! rhs n st (spmv3p-runs! runs 0 nruns ptr ind dat x q n st)))
+                (fr (mcfctx-fr mc)))
+           (cond
+             ((not (and (residual-ok? (vnorm-off q2 0 n) (mcf3tol-bn0 tol))
+                        (residual-ok? (vnorm-off q2 st n) (mcf3tol-bn1 tol))
+                        (residual-ok? (vnorm-off q2 st2 n) (mcf3tol-bn2 tol))))
+              (res/Err "ddg: true solver residual exceeds tolerance"))
+             ((not (finite-vec? x)) (res/Err "ddg: non-finite solution"))
+             (t (mcf-loop mc 2 3 0.0 pos (mcf-store-3p! npos x (mcfframe-cx fr) (mcfframe-cy fr) (mcfframe-cz fr) 0 n st)
+                          dat mass dinv x rhs r p q2)))))
+        ((fx>= it (mcfctx-it mc)) (res/Err (cat "ddg: " (sp/solve-status-name 1))))
+        (t
+         (let* (((q1 !f64-vec) (spmv3p-runs! runs 0 nruns ptr ind dat p q n st))
+                (d0 (not (fx= (fxand done 1) 0))) (d1 (not (fx= (fxand done 2) 0))) (d2 (not (fx= (fxand done 4) 0)))
+                (pq0 (if d0 1.0 (vdot-off p q1 0 n))) (pq1 (if d1 1.0 (vdot-off p q1 st n))) (pq2 (if d2 1.0 (vdot-off p q1 st2 n)))
+                (err-pq (cond ((not (finite-m pq0)) 3) ((not (f64> pq0 0.0)) 2)
+                              ((not (finite-m pq1)) 3) ((not (f64> pq1 0.0)) 2)
+                              ((not (finite-m pq2)) 3) ((not (f64> pq2 0.0)) 2) (t 0))))
+           (if (not (fx= err-pq 0)) (res/Err (cat "ddg: " (sp/solve-status-name err-pq)))
+             (let* ((al0 (if d0 0.0 (f64/ rz0 pq0))) (al1 (if d1 0.0 (f64/ rz1 pq1))) (al2 (if d2 0.0 (f64/ rz2 pq2)))
+                    ((x2 !f64-vec) (vaxpy3p! x p al0 al1 al2 n st))
+                    ((r2 !f64-vec) (vaxpy3p! r q1 (f64- 0.0 al0) (f64- 0.0 al1) (f64- 0.0 al2) n st))
+                    ((z1 !f64-vec) (mcf-mul3p! q1 dinv r2 0 n st))
+                    (s0 (if d0 0.0 (vdot-off r2 z1 0 n))) (s1 (if d1 0.0 (vdot-off r2 z1 st n))) (s2 (if d2 0.0 (vdot-off r2 z1 st2 n)))
+                    (sk0 (or d0 (and (f64> (mcf3tol-sc0 tol) 0.0) (finite-m s0) (f64> s0 (mcf3tol-sc0 tol)))))
+                    (sk1 (or d1 (and (f64> (mcf3tol-sc1 tol) 0.0) (finite-m s1) (f64> s1 (mcf3tol-sc1 tol)))))
+                    (sk2 (or d2 (and (f64> (mcf3tol-sc2 tol) 0.0) (finite-m s2) (f64> s2 (mcf3tol-sc2 tol)))))
+                    (rn0 (if sk0 1.0 (vnorm-off r2 0 n))) (rn1 (if sk1 1.0 (vnorm-off r2 st n))) (rn2 (if sk2 1.0 (vnorm-off r2 st2 n))))
+               (if (not (and (finite-m rn0) (finite-m rn1) (finite-m rn2)))
+                 (res/Err (cat "ddg: " (sp/solve-status-name 3)))
+                 (let* ((nd0 (or d0 (and (not sk0) (not (f64> rn0 (mcf3tol-th0 tol))))))
+                        (nd1 (or d1 (and (not sk1) (not (f64> rn1 (mcf3tol-th1 tol))))))
+                        (nd2 (or d2 (and (not sk2) (not (f64> rn2 (mcf3tol-th2 tol))))))
+                        (ndone (fxor (if nd0 1 0) (fxor (if nd1 2 0) (if nd2 4 0)))))
+                   (if (fx= ndone 7)
+                     (mcf-pcg3p-loop mc tol (fx+ it 1) 7 s0 s1 s2 pos npos dat mass dinv x2 rhs r2 p z1)
+                     (let ((be0 (if nd0 0.0 (f64/ s0 rz0))) (be1 (if nd1 0.0 (f64/ s1 rz1))) (be2 (if nd2 0.0 (f64/ s2 rz2))))
+                       (if (not (and (finite-m be0) (finite-m be1) (finite-m be2)
+                                     (or nd0 (finite-m s0)) (or nd1 (finite-m s1)) (or nd2 (finite-m s2))))
+                         (res/Err (cat "ddg: " (sp/solve-status-name 3)))
+                         (let* (((p2 !f64-vec) (vaxpy3p! z1 p be0 be1 be2 n st)) ((q2 !f64-vec) p))
+                           (mcf-pcg3p-loop mc tol (fx+ it 1) ndone s0 s1 s2 pos npos dat mass dinv x2 rhs r2 p2 q2))))))))))))))
+
+  ;; Entry point for planar 3-RHS Jacobi-PCG on MCF for all n (handles exact zero-RHS planar axes directly; falls back only on extreme norms).
+  (def- mcf-start-3p ((mc McfCtx) (pos !f64-vec) (npos !f64-vec) (dat !f64-vec) (mass !f64-vec)
+                      (dinv !f64-vec) (x !f64-vec) (rhs !f64-vec) (r !f64-vec) (p !f64-vec) (q !f64-vec))
+      -> (res/Result (pair i64 f64-vec) str)
+    (let* ((plan (mcfctx-plan mc)) (n (mcfplan-n plan)) (st (if (and (fx> n 512) (fx<= n 4096)) 4096 n)) (st2 (fx+ st st)) (vn (fx+ st2 st))
+           (ptr (mcfctx-ptr mc)) (ind (mcfctx-ind mc)) (runs (mcfctx-runs mc)) (nruns (i32-vec-len runs))
+           (beta (mcfctx-beta mc)) (warm (f64= beta 1.0)) (fr (mcfctx-fr mc))
+           ((b1 !f64-vec) (mcf-prep-b3p! rhs pos mass fr beta 0 n st))
+           ((x0 !f64-vec) (if warm (mcf-prep-x3p! x pos fr 0 n st) (mcf-zero! x 0 vn))))
+      (if (not (and (finite-vec? b1) (finite-vec? x0)))
+        (res/Err "ddg: invalid solve load or initial guess")
+        (let* ((bn0 (vnorm-off b1 0 n)) (bn1 (vnorm-off b1 st n)) (bn2 (vnorm-off b1 st2 n))
+               (z0 (f64= bn0 0.0)) (z1 (f64= bn1 0.0)) (z2 (f64= bn2 0.0)))
+          (if (not (and (or z0 (and (f64> bn0 1.0e-120) (f64< bn0 1.0e120)))
+                        (or z1 (and (f64> bn1 1.0e-120) (f64< bn1 1.0e120)))
+                        (or z2 (and (f64> bn2 1.0e-120) (f64< bn2 1.0e120)))))
+            (res/Ok (cons (mcfctx-left mc) pos))
+            (let* (((xa !f64-vec) (if z0 (mcf-zero! x0 0 n) x0))
+                   ((xb !f64-vec) (if z1 (mcf-zero! xa st (fx+ st n)) xa))
+                   ((x1 !f64-vec) (if z2 (mcf-zero! xb st2 (fx+ st2 n)) xb))
+                   (th0 (f64* 1.0e-13 bn0)) (th1 (f64* 1.0e-13 bn1)) (th2 (f64* 1.0e-13 bn2))
+                   (sc (f64* 1.000001 (if (fx> n 0) (max-dinv-vec dinv 0 n 0.0) 0.0)))
+                   (s00 (f64* sc (f64* th0 th0))) (s10 (f64* sc (f64* th1 th1))) (s20 (f64* sc (f64* th2 th2)))
+                   (tol (make-mcf3tol st bn0 bn1 bn2 th0 th1 th2
+                                      (if (and (finite-m s00) (f64> s00 1.0e-300)) s00 0.0)
+                                      (if (and (finite-m s10) (f64> s10 1.0e-300)) s10 0.0)
+                                      (if (and (finite-m s20) (f64> s20 1.0e-300)) s20 0.0)))
+                   ((r1 !f64-vec) (sub3p-from-b! b1 n st (if warm (spmv3p-runs! runs 0 nruns ptr ind dat x1 r n st) (mcf-zero! r 0 vn))))
+                   (rn0 (if z0 0.0 (vnorm-off r1 0 n))) (rn1 (if z1 0.0 (vnorm-off r1 st n))) (rn2 (if z2 0.0 (vnorm-off r1 st2 n))))
+              (if (not (and (finite-m rn0) (finite-m rn1) (finite-m rn2)))
+                (res/Err (cat "ddg: " (sp/solve-status-name 3)))
+                (let* ((d0 (or z0 (not (f64> rn0 th0)))) (d1 (or z1 (not (f64> rn1 th1)))) (d2 (or z2 (not (f64> rn2 th2))))
+                       (done0 (fxor (if d0 1 0) (fxor (if d1 2 0) (if d2 4 0))))
+                       ((p1 !f64-vec) (mcf-mul3p! p dinv r1 0 n st))
+                       (rz0 (if d0 0.0 (vdot-off r1 p1 0 n))) (rz1 (if d1 0.0 (vdot-off r1 p1 st n))) (rz2 (if d2 0.0 (vdot-off r1 p1 st2 n))))
+                  (if (not (and (or d0 (finite-m rz0)) (or d1 (finite-m rz1)) (or d2 (finite-m rz2))))
+                    (res/Err (cat "ddg: " (sp/solve-status-name 3)))
+                    (mcf-pcg3p-loop mc tol 0 done0 rz0 rz1 rz2 pos npos dat mass dinv x1 b1 r1 p1 q))))))))))
 
   ;; Unified strictly self-tail-recursive MCF state machine reusing all 10 unique (!) buffers (O(1) stack on Wasm32).
-  ;; phase: 0=assemble, 1=shift-diag, 2=solve-axis, 3=pcg-step, 4=axis-done.
+  ;; phase: 0=assemble, 1=shift-diag, 2=solve-3rhs.
   (def- mcf-loop ((mc McfCtx) (phase i64) (idx i64) (rz f64)
                   (pos !f64-vec) (npos !f64-vec) (dat !f64-vec) (mass !f64-vec)
                   (dinv !f64-vec) (x !f64-vec) (rhs !f64-vec) (r !f64-vec) (p !f64-vec) (q !f64-vec)) -> (res/Result (pair i64 f64-vec) str)
@@ -1714,69 +1912,22 @@
                  (let ((cx (f64+ ax ox)) (cy (f64+ ay oy)) (cz (f64+ az oz)))
                    (if (not (and (finite-m cx) (finite-m cy) (finite-m cz))) (res/Err "ddg: non-finite flow centroid")
                      (let ((mc2 (make-mcfctx plan ptr ind runs (mcfctx-alpha mc) (mcfctx-beta mc) (mcfctx-it mc) left
-                                             0 0.0 0.0 0.0 (make-mcfframe ax ay az ox oy oz cx cy cz))))
+                                             (make-mcfframe ax ay az ox oy oz cx cy cz))))
                        (mcf-loop mc2 2 0 0.0 pos npos dat mass dinv x rhs r p q)))))))
            (let* ((sl (i32-vec-ref ds idx)) (v (f64+ (f64-vec-ref dat sl) (f64* (mcfctx-beta mc) (f64-vec-ref mass idx)))) (iv (f64/ 1.0 v)))
              (cond
                ((not (finite-m v)) (res/Err "ddg: non-finite shifted matrix"))
                ((not (and (f64> v 0.0) (finite-m iv))) (res/Err "sparse: preconditioner needs a positive finite diagonal"))
                (t (mcf-loop mc 1 (fx+ idx 1) rz pos npos (f64-vec-set dat sl v) mass (f64-vec-set dinv idx iv) x rhs r p q))))))
-        ((fx= phase 2)
-         (if (fx> idx 2)
-           (cond
-             ((not (finite-vec? npos)) (res/Err "ddg: non-finite translated flow"))
-             ((fx= left 1) (res/Ok (cons 0 npos)))
-             (t
-              (let ((nnz (f64-vec-len dat))
-                    (mc2 (make-mcfctx plan ptr ind runs (mcfctx-alpha mc) (mcfctx-beta mc) (mcfctx-it mc) (fx- left 1) 0 0.0 0.0 0.0 (mcfctx-fr mc))))
-                (mcf-loop mc2 0 0 0.0 npos pos (mcf-zero! dat 0 nnz) (mcf-zero! mass 0 n) dinv x rhs r p q))))
-           (let* ((beta (mcfctx-beta mc)) (warm (f64= beta 1.0)) (fr (mcfctx-fr mc))
-                  (anc (cond ((fx= idx 0) (mcfframe-ax fr)) ((fx= idx 1) (mcfframe-ay fr)) (t (mcfframe-az fr))))
-                  (off (cond ((fx= idx 0) (mcfframe-ox fr)) ((fx= idx 1) (mcfframe-oy fr)) (t (mcfframe-oz fr))))
-                  ((b1 !f64-vec) (mcf-prep-b! rhs pos mass idx anc off beta 0 n))
-                  ((x1 !f64-vec) (if warm (mcf-prep-x! x pos idx anc off 0 n) (mcf-zero! x 0 n))))
-             (if (not (and (finite-vec? b1) (finite-vec? x1))) (res/Err "ddg: invalid solve load or initial guess")
-               (let* ((ss (f64-vec-dot b1 b1))
-                      (bn (cond ((and (finite-m ss) (f64> ss 1.0e-280)) (f64sqrt ss))
-                                ((and (f64= ss 0.0) (mcf-all-zero? b1 0 n)) 0.0)
-                                (t (sc/vec-norm2 (f64-vec-scale b1 1.0))))))
-                 (cond
-                   ((f64= bn 0.0)
-                    (let* ((c (cond ((fx= idx 0) (mcfframe-cx fr)) ((fx= idx 1) (mcfframe-cy fr)) (t (mcfframe-cz fr))))
-                           ((x0 !f64-vec) (mcf-zero! x1 0 n)))
-                      (mcf-loop mc 2 (fx+ idx 1) 0.0 pos (mcf-store-axis! npos x0 idx c 0 n) dat mass dinv x0 b1 r p q)))
-                   ((not (and (f64> bn 1.0e-120) (f64< bn 1.0e120))) (res/Ok (cons left pos)))
-                   (t
-                    (let* ((thresh (f64* 1.0e-13 bn))
-                           (mdinv (if (fx> n 0) (max-dinv-vec dinv 0 n 0.0) 0.0))
-                           (scut0 (f64* 1.000001 (f64* mdinv (f64* thresh thresh))))
-                           (scut (if (and (finite-m scut0) (f64> scut0 1.0e-300)) scut0 0.0))
-                           (mc2 (make-mcfctx plan ptr ind runs (mcfctx-alpha mc) beta (mcfctx-it mc) left idx bn thresh scut fr))
-                           ((r1 !f64-vec) (if warm (sub-from-b! b1 0 n (spmv-runs runs 0 (i32-vec-len runs) ptr ind dat x1 r))
-                                            (f64-vec-axpy 1.0 b1 (mcf-zero! r 0 n))))
-                           (rn (norm-of-m r1)))
-                      (cond
-                        ((not (finite-m rn)) (mcf-loop mc2 4 3 0.0 pos npos dat mass dinv x1 b1 r1 p q))
-                        ((not (f64> rn thresh)) (mcf-loop mc2 4 0 0.0 pos npos dat mass dinv x1 b1 r1 p q))
-                        (t (let* (((p1 !f64-vec) (mcf-mul! p dinv r1 0 n)) (rz0 (f64-vec-dot r1 p1)))
-                             (if (not (finite-m rz0)) (mcf-loop mc2 4 3 0.0 pos npos dat mass dinv x1 b1 r1 p1 q)
-                               (mcf-loop mc2 3 0 rz0 pos npos dat mass dinv x1 b1 r1 p1 q)))))))))))))
-        ((fx= phase 3)
-         (if (fx>= idx (mcfctx-it mc)) (mcf-loop mc 4 1 0.0 pos npos dat mass dinv x rhs r p q)
-           (let (((q1 !f64-vec) (spmv-runs-pcg runs 0 (i32-vec-len runs) ptr ind dat p q)))
-             (pcg-step-m n dinv (mcfctx-thresh mc) (mcfctx-srz-cut mc) x r p q1 rz
-                         (mcf-loop mc 4 sst 0.0 pos npos dat mass dinv sx rhs sr sp sq)
-                         (mcf-loop mc 3 (fx+ idx 1) srz pos npos dat mass dinv sx rhs sr sp sq)))))
         (t
-         (if (not (fx= idx 0)) (res/Err (cat "ddg: " (sp/solve-status-name idx)))
-           (let* ((axis (mcfctx-axis mc)) (fr (mcfctx-fr mc))
-                  ((q1 !f64-vec) (spmv-runs runs 0 (i32-vec-len runs) ptr ind dat x q))
-                  ((q2 !f64-vec) (sub-from-b! rhs 0 n q1)) (rn (norm-of-m q2)))
-             (cond
-               ((not (residual-ok? rn (mcfctx-bn mc))) (res/Err "ddg: true solver residual exceeds tolerance"))
-               ((not (finite-vec? x)) (res/Err "ddg: non-finite solution"))
-               (t (let ((c (cond ((fx= axis 0) (mcfframe-cx fr)) ((fx= axis 1) (mcfframe-cy fr)) (t (mcfframe-cz fr)))))
-                    (mcf-loop mc 2 (fx+ axis 1) 0.0 pos (mcf-store-axis! npos x axis c 0 n) dat mass dinv x rhs r p q2))))))))))
+         (cond
+           ((fx= idx 0) (mcf-start-3p mc pos npos dat mass dinv x rhs r p q))
+           ((not (finite-vec? npos)) (res/Err "ddg: non-finite translated flow"))
+           ((fx= left 1) (res/Ok (cons 0 npos)))
+           (t
+            (let ((nnz (f64-vec-len dat))
+                  (mc2 (make-mcfctx plan ptr ind runs (mcfctx-alpha mc) (mcfctx-beta mc) (mcfctx-it mc) (fx- left 1) (mcfctx-fr mc))))
+              (mcf-loop mc2 0 0 0.0 npos pos (mcf-zero! dat 0 nnz) (mcf-zero! mass 0 n) dinv x rhs r p q))))))))
 
   ;; Validated fail-closed zero-alloc multi-step implicit mean-curvature flow using strictly private McfPlan block helpers.
   (def mcf-run-cached ((pos0 f64-vec) (tr i32-vec) (cache-tr i32-vec) (ptr i32-vec) (ind i32-vec)
@@ -1798,9 +1949,10 @@
              ((not (finite-vec? pos0)) (res/Err "ddg: non-finite position"))
              (t
               (let* ((runs1 (if (fx> nr 0) runs (build-deg-runs ptr n)))
+                     (st (if (and (fx> n 512) (fx<= n 4096)) 4096 n)) (vn (fx+ (fx+ st st) st))
                      (large (f64> step 1.0)) (alpha (if large 1.0 step)) (beta (if large (f64/ 1.0 step) 1.0))
-                     (mc (make-mcfctx plan ptr ind runs1 alpha beta it steps 0 0.0 0.0 0.0
+                     (mc (make-mcfctx plan ptr ind runs1 alpha beta it steps
                                       (make-mcfframe 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0))))
                 (mcf-loop mc 0 0 0.0 (f64-vec-scale pos0 1.0) (f64-vec-make np 0.0) (f64-vec-make nnz 0.0)
-                          (f64-vec-make n 0.0) (f64-vec-make n 0.0) (f64-vec-make n 0.0) (f64-vec-make n 0.0)
-                          (f64-vec-make n 0.0) (f64-vec-make n 0.0) (f64-vec-make n 0.0)))))))))))
+                          (f64-vec-make n 0.0) (f64-vec-make n 0.0) (f64-vec-make vn 0.0) (f64-vec-make vn 0.0)
+                          (f64-vec-make vn 0.0) (f64-vec-make vn 0.0) (f64-vec-make vn 0.0)))))))))))
