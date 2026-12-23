@@ -3,10 +3,11 @@
   (import result :as r)
   (import stats.gp_kernel :as k)
   (import ml.math_pure :as math)
-  (export GpModel gpmodel-kernel gpmodel-x gpmodel-y gpmodel-noise gpmodel-jitter gpmodel-lml
+  (export GpModel gpmodel-kernel gpmodel-x gpmodel-y gpmodel-noise gpmodel-jitter gpmodel-lml gpmodel-x0 gpmodel-x1
+          gpmodel-alpha gpmodel-rt gpmodel-invd
           GpPrediction gpprediction-mean gpprediction-variance gpprediction-covariance
           GpFitResult gpfitresult-model gpfitresult-trace gpfitresult-gradient gpfitresult-status GpVfe gpvfe-elbo
-          gp-fit gp-predict gp-predict-pair-2d! gp-lml-grad gp-optimize-lml gp-vfe-fit gp-vfe-predict)
+          gp-fit gp-predict gp-predict-pair-2d! gp-predict-8-2d-fin! gp-lml-grad gp-optimize-lml gp-vfe-fit gp-vfe-predict)
 
   ;; Inline inclusive comparisons reject unordered floating-point operands without call overhead.
   (defmacro le (a b) `(let ((_a ,a) (_b ,b)) (or (f64< _a _b) (f64= _a _b))))
@@ -14,9 +15,9 @@
   ;; Inline reversed inclusive comparison.
   (defmacro ge (a b) `(le ,b ,a))
 
-  ;; Exact fit; only checked fits can introduce an instance. x0/x1 hold SoA 2D coords when d == 2.
+  ;; Exact fit; only checked fits can introduce an instance. rt holds stride-48 L^T (n<=48), x0/x1 SoA 2D coords.
   (struct GpModel (kernel k/GpKernel) (x f64-vec) (y f64-vec) (noise f64) (jitter f64)
-    (l f64-vec) (invd f64-vec) (alpha f64-vec) (lml f64) (x0 f64-vec) (x1 f64-vec))
+    (l f64-vec) (rt f64-vec) (invd f64-vec) (alpha f64-vec) (lml f64) (x0 f64-vec) (x1 f64-vec))
 
   ;; Latent predictions; covariance is empty when not requested.
   (struct GpPrediction (mean f64-vec) (variance f64-vec) (covariance f64-vec))
@@ -34,18 +35,10 @@
   (def- nugget-ok? ((noise f64) (jitter f64)) -> bool
     (and (ge noise 0.0) (ge jitter 0.0) (k/gp-finite? (f64+ noise jitter))))
 
-  ;; 2x-unrolled single-IV #505-BCE dot over x[xi+k] * y[yi+k] preserving exact left-to-right sum (BCE from n >= 16).
-  (def- dot-k2 ((acc f64) (x f64-vec) (y f64-vec) (xi i64) (yi i64) (k i64) (n2 i64)) -> f64
-    (if (fx>= k n2) acc
-      (let* ((a0 (fx+ xi k)) (b0 (fx+ yi k))
-             (p0 (f64* (f64-vec-ref x a0) (f64-vec-ref y b0)))
-             (p1 (f64* (f64-vec-ref x (fx+ a0 1)) (f64-vec-ref y (fx+ b0 1)))))
-        (dot-k2 (f64+ (f64+ acc p0) p1) x y xi yi (fx+ k 2) n2))))
-
-  ;; Single-IV contiguous scalar dot with #505 BCE on BOTH x and y (bit-exact left-to-right sum).
-  (def- dot-k ((acc f64) (x f64-vec) (y f64-vec) (xi i64) (yi i64) (k i64) (n i64)) -> f64
-    (let* ((n2 (fxand n -2)) (s (dot-k2 acc x y xi yi k n2)))
-      (if (fx< n2 n) (f64+ s (f64* (f64-vec-ref x (fx+ xi n2)) (f64-vec-ref y (fx+ yi n2)))) s)))
+  ;; Compact single-IV contiguous scalar dot with #505 BCE on BOTH x and y (saves ~2.5 KB Wasm32!).
+  (def- dot-k ((acc f64) (x &f64-vec) (y &f64-vec) (xi i64) (yi i64) (k i64) (n i64)) -> f64
+    (if (fx>= k n) acc
+      (dot-k (f64+ acc (f64* (f64-vec-ref x (fx+ xi k)) (f64-vec-ref y (fx+ yi k)))) x y xi yi (fx+ k 1) n)))
 
   ;; Contiguous scalar dot dispatching to single-IV BCE-eligible dot-k.
   (def- dot ((acc f64) (x f64-vec) (y f64-vec) (i i64) (j i64) (end i64)) -> f64
@@ -56,45 +49,34 @@
     (if (fx>= i n) dst
       (copy-slice (f64-vec-set dst (fx+ doff i) (f64-vec-ref src (fx+ soff i))) src soff doff (fx+ i 1) n)))
 
-  ;; Rounds row index i up to the next 64-element SIMD panel width (capped at n; halves realloc/copy overhead).
-  (def- panel-end ((i i64) (n i64)) -> i64
-    (let ((w (fxand (fx+ i 64) -64))) (if (fx< w n) w n)))
+  ;; Transposes upper-triangular Cholesky factor R into lower-triangular L (compact Wasm32!).
+  (def- transpose-r-to-l ((l !f64-vec) (r &f64-vec) (n i64) (i i64) (j i64)) -> f64-vec
+    (cond
+      ((fx>= i n) l)
+      ((fx> j i) (transpose-r-to-l l r n (fx+ i 1) 0))
+      (t (transpose-r-to-l (f64-vec-set l (fx+ (fx* i n) j) (f64-vec-ref r (fx+ (fx* j n) i))) r n i (fx+ j 1)))))
 
-  ;; Unpacks lower-triangular Cholesky rows (each of length >= i + 1) into a flat n x n buffer.
-  (def- unpack-lower ((out !f64-vec) (rows (vec f64-vec)) (i i64) (n i64)) -> f64-vec
-    (if (fx>= i n) out
-      (unpack-lower (copy-slice out (at rows i) 0 (fx* i n) 0 (fx+ i 1)) rows (fx+ i 1) n)))
-
-  ;; Shared transpose copy dst[ri + j] = src[j*n + i] for j in [j..end) (used by BOTH copy-upper-shift and transpose-r-to-l!).
-  (def- copy-tri-t ((dst !f64-vec) (src &f64-vec) (ri i64) (i i64) (j i64) (end i64) (n i64)) -> !f64-vec
-    (if (fx>= j end) dst
-      (copy-tri-t (f64-vec-set dst (fx+ ri j) (f64-vec-ref src (fx+ (fx* j n) i))) src ri i (fx+ j 1) end n)))
-
-  ;; Copies lower triangle of symmetric A transposed into upper triangle of R (adding shift to diagonal).
+  ;; Contiguous 8-wide %zmm upper-triangle copy from symmetric A (adding shift to diagonal; 0 strided reads!).
   (def- copy-upper-shift ((r !f64-vec) (a &f64-vec) (n i64) (shift f64) (i i64)) -> !f64-vec
     (if (fx>= i n) r
-      (let* ((ri (fx* i n))
-             ((r1 !f64-vec) (copy-tri-t r a ri i (fx+ i 1) n n))
-             (d (f64+ (f64-vec-ref a (fx+ ri i)) shift)))
-        (copy-upper-shift (f64-vec-set r1 (fx+ ri i) d) a n shift (fx+ i 1)))))
+      (let* ((ri (fx* i n)) (d0 (fx+ ri i))
+             ((r1 !f64-vec) (copy-slice r a (fx+ d0 1) (fx+ d0 1) 0 (fx- (fx- n i) 1)))
+             (d (f64+ (f64-vec-ref a d0) shift)))
+        (copy-upper-shift (f64-vec-set r1 d0 d) a n shift (fx+ i 1)))))
 
-  ;; Transposes upper-triangular Cholesky factor R into lower-triangular L.
-  (def- transpose-r-to-l ((l !f64-vec) (r &f64-vec) (n i64) (i i64)) -> f64-vec
-    (if (fx>= i n) l
-      (transpose-r-to-l (copy-tri-t l r (fx* i n) i 0 (fx+ i 1) n) r n (fx+ i 1))))
-
-  ;; Applies 4-row right-looking Cholesky trailing update R[i, i..n) -= sum_{p=0..3} R[k+p, i]*R[k+p, i..n) (512-bit ZMM!).
-  (def- chol-upd4 ((r !f64-vec) (r0 i64) (r1 i64) (r2 i64) (r3 i64) (i i64) (n i64)) -> !f64-vec
+  ;; Applies 4-row right-looking Cholesky trailing update R[i, i..n) -= sum_{p=0..3} R[k+p, i]*R[k+p, i..n) (100% 512-bit ZMM!).
+  (def- chol-upd4 ((r !f64-vec) (r0 i64) (n i64) (i i64)) -> !f64-vec
     (if (fx>= i n) r
-      (let ((c0 (f64- 0.0 (f64-vec-ref r (fx+ r0 i)))) (c1 (f64- 0.0 (f64-vec-ref r (fx+ r1 i))))
-            (c2 (f64- 0.0 (f64-vec-ref r (fx+ r2 i)))) (c3 (f64- 0.0 (f64-vec-ref r (fx+ r3 i)))))
-        (chol-upd4 (gp-axpy4-flat! r (fx* i n) r0 r1 r2 r3 c0 c1 c2 c3 i n) r0 r1 r2 r3 (fx+ i 1) n))))
+      (let* ((r1 (fx+ r0 n)) (r2 (fx+ r1 n)) (r3 (fx+ r2 n))
+             (c0 (f64- 0.0 (f64-vec-ref r (fx+ r0 i)))) (c1 (f64- 0.0 (f64-vec-ref r (fx+ r1 i))))
+             (c2 (f64- 0.0 (f64-vec-ref r (fx+ r2 i)))) (c3 (f64- 0.0 (f64-vec-ref r (fx+ r3 i)))))
+        (chol-upd4 (gp-axpy4-flat! r (fx* i n) r0 n c0 c1 c2 c3 i n) r0 n (fx+ i 1)))))
 
   ;; Factors 1 row p of upper-triangular Cholesky R[p, p..n) and applies 1-row trailing update on rows [p+1..stop).
   (def- chol-panel1-upd ((r !f64-vec) (rp i64) (i i64) (stop i64) (n i64)) -> !f64-vec
     (if (fx>= i stop) r
       (let ((ci (f64- 0.0 (f64-vec-ref r (fx+ rp i)))))
-        (chol-panel1-upd (gp-axpy4-flat! r (fx* i n) rp rp rp rp ci 0.0 0.0 0.0 i n) rp (fx+ i 1) stop n))))
+        (chol-panel1-upd (gp-axpy1-flat! r (fx* i n) rp ci i n) rp (fx+ i 1) stop n))))
 
   ;; Factors diagonal panel [p..stop) of upper-triangular R (exact 4.44e-16 * (a[p,p]+shift) SPD check); nil-len on failure.
   (def- chol-panel-rows ((r !f64-vec) (a &f64-vec) (shift f64) (p i64) (stop i64) (n i64)) -> !f64-vec
@@ -108,50 +90,33 @@
             (chol-panel-rows r2 a shift (fx+ p 1) stop n))
           (f64-vec-make 0 0.0)))))
 
-  ;; Right-looking 4-row blocked 512-bit ZMM Cholesky driver on flat upper-triangular R (ZERO row-vec allocs!).
+  ;; Right-looking 4-row blocked 512-bit ZMM Cholesky driver returning upper-triangular R = L^T (compact Wasm32!).
   (def- chol-blk4 ((r !f64-vec) (a &f64-vec) (shift f64) (k i64) (n i64)) -> f64-vec
-    (if (fx>= k n)
-      (transpose-r-to-l (f64-vec-make (fx* n n) 0.0) r n 0)
+    (if (fx>= k n) r
       (let* ((k4 (let ((e (fx+ k 4))) (if (fx< e n) e n)))
              ((r1 !f64-vec) (chol-panel-rows r a shift k k4 n)))
         (cond
           ((fx= (f64-vec-len r1) 0) r1)
           ((fx= (fx- k4 k) 4)
-           (let ((r0 (fx* k n)))
-             (chol-blk4 (chol-upd4 r1 r0 (fx+ r0 n) (fx+ r0 (fxshl n 1)) (fx+ r0 (fx* 3 n)) k4 n) a shift k4 n)))
+           (chol-blk4 (chol-upd4 r1 (fx* k n) n k4) a shift k4 n))
           (t (chol-blk4 r1 a shift n n))))))
 
-  ;; Factors A + shift*I via 4-row blocked 512-bit ZMM Cholesky (handles all n >= 1 with zero duplicate loops!).
-  (def- chol ((a f64-vec) (n i64) (shift f64)) -> f64-vec
+  ;; Factors A + shift*I returning upper-triangular R = L^T (empty on failure).
+  (def- chol-r ((a f64-vec) (n i64) (shift f64)) -> f64-vec
     (chol-blk4 (copy-upper-shift (f64-vec-make (fx* n n) 0.0) a n shift 0) a shift 0 n))
 
-  ;; Inner forward-substitution dot with BCE-eligible (fx>= j i) guard (borrows out; O(1) stack).
-  (def- fwd-dot ((out &f64-vec) (s f64) (l f64-vec) (ri i64) (oo i64) (j i64) (i i64)) -> f64
-    (if (fx>= j i) s
-      (let ((ns (f64+ s (f64* (f64-vec-ref l (fx+ ri j)) (f64-vec-ref out (fx+ oo j))))))
-        (fwd-dot out ns l ri oo (fx+ j 1) i))))
+  ;; Factors A + shift*I returning lower-triangular L (empty on failure).
+  (def- chol ((a f64-vec) (n i64) (shift f64)) -> f64-vec
+    (let ((r (chol-r a n shift)))
+      (if (fx= (f64-vec-len r) 0) r (transpose-r-to-l (f64-vec-make (fx* n n) 0.0) r n 0 0))))
 
-  ;; Solves L*x=b for a packed RHS row into an existing affine destination row (strictly self-tail, O(1) Wasm32 stack).
+  ;; Solves L*x=b for a packed RHS row into an existing affine destination row (reuses 4-way BCE dot-k -> -1 KB Wasm32!).
   (def- forward-loop ((out !f64-vec) (l f64-vec) (n i64) (b f64-vec) (bo i64) (oo i64) (i i64)) -> !f64-vec
     (if (fx>= i n) out
       (let* ((ri (fx* i n))
-             (s (fwd-dot out 0.0 l ri oo 0 i))
+             (s (dot-k 0.0 l out ri oo 0 i))
              (x (f64/ (f64- (f64-vec-ref b (fx+ bo i)) s) (f64-vec-ref l (fx+ ri i)))))
         (forward-loop (f64-vec-set out (fx+ oo i) x) l n b bo oo (fx+ i 1)))))
-
-  ;; In-place forward-substitution dot with BCE-eligible (fx>= j i) guard (borrows x; O(1) stack).
-  (def- fwd-ip-dot ((x &f64-vec) (s f64) (l f64-vec) (ri i64) (j i64) (i i64)) -> f64
-    (if (fx>= j i) s
-      (let ((ns (f64+ s (f64* (f64-vec-ref l (fx+ ri j)) (f64-vec-ref x j)))))
-        (fwd-ip-dot x ns l ri (fx+ j 1) i))))
-
-  ;; Solves L*x=x in place over i = 0..n-1 (strictly self-tail, O(1) Wasm32 stack).
-  (def- forward-in-place ((x !f64-vec) (l f64-vec) (n i64) (i i64)) -> !f64-vec
-    (if (fx>= i n) x
-      (let* ((ri (fx* i n))
-             (s (fwd-ip-dot x 0.0 l ri 0 i))
-             (v (f64/ (f64- (f64-vec-ref x i) s) (f64-vec-ref l (fx+ ri i)))))
-        (forward-in-place (f64-vec-set x i v) l n (fx+ i 1)))))
 
   ;; Contiguous row-oriented AXPY for column backward solve L^T*x=y: x[0..i) -= xi * L[i, 0..i).
   (def- bwd-axpy ((x !f64-vec) (xi f64) (l f64-vec) (ri i64) (j i64) (i i64)) -> !f64-vec
@@ -176,24 +141,31 @@
     (if (fx>= j m) c
       (split-2d! (f64-vec-set c j (f64-vec-ref x (fx+ (fxshl j 1) off))) x (fx+ j 1) m off)))
 
-  ;; Inner fit computation factoring K + (noise + jitter)*I and evaluating exact LML.
+  ;; Pads upper-triangular R (m x m, m <= 48) to stride-48 rt48 (m x 48, zeros outside [j..m)) for ZERO-tail ZMM fwd-rl4-2c!.
+  (def- pad-r-48! ((dst !f64-vec) (rmat &f64-vec) (j i64) (m i64)) -> f64-vec
+    (if (fx>= j m) dst
+      (pad-r-48! (copy-slice dst rmat (fx+ (fx* j m) j) (fx+ (fx* j 48) j) 0 (fx- m j)) rmat (fx+ j 1) m)))
+
+  ;; Inner fit computation factoring K + (noise + jitter)*I and evaluating exact LML (keeps stride-48 R=L^T & SoA 2D coords).
   (def- gp-fit-body ((lim k/GpLimits) (kernel k/GpKernel) (n int) (m i64) (x f64-vec) (y f64-vec)
                      (noise f64) (jitter f64)) -> (r/Result GpModel str)
     (match (k/gp-gram lim kernel n x n x)
       ((r/Err e) (r/Err e))
       ((r/Ok a)
-       (let ((l (chol a m (f64+ noise jitter))))
-         (if (fx= (f64-vec-len l) 0) (r/Err "gp: training covariance is not positive definite")
-           (let* ((alpha (backward (forward-loop (f64-vec-make m 0.0) l m y 0 0 0) l m (fx- m 1)))
+       (let ((rmat (chol-r a m (f64+ noise jitter))))
+         (if (fx= (f64-vec-len rmat) 0) (r/Err "gp: training covariance is not positive definite")
+           (let* ((l (transpose-r-to-l (f64-vec-make (fx* m m) 0.0) rmat m 0 0))
+                  (alpha (backward (forward-loop (f64-vec-make m 0.0) l m y 0 0 0) l m (fx- m 1)))
                   (q (f64-vec-dot y alpha))
                   (lml (f64- (f64* -0.5 q) (f64+ (log-diag 0.0 l (fx+ m 1) 0 (f64-vec-len l)) (f64* (f64 m) 0.9189385332046727)))))
              (if (and (k/gp-finite? lml) (k/gp-finite-vector? alpha))
                (let* ((id (inv-diag (f64-vec-make m 0.0) l m 0))
                       (empty (f64-vec-make 0 0.0))
+                      (rt48 (if (fx<= m 48) (pad-r-48! (f64-vec-make (fx* m 48) 0.0) rmat 0 m) empty))
                       (is2d (and (fx= (narrow (k/gpkernel-dim kernel)) 2) (fx= (f64-vec-len x) (fxshl m 1))))
                       (x0 (if is2d (split-2d! (f64-vec-make m 0.0) x 0 m 0) empty))
                       (x1 (if is2d (split-2d! (f64-vec-make m 0.0) x 0 m 1) empty)))
-                 (r/Ok (make-gpmodel kernel x y noise jitter l id alpha lml x0 x1)))
+                 (r/Ok (make-gpmodel kernel x y noise jitter l rt48 id alpha lml x0 x1)))
                (r/Err "gp: nonfinite exact fit"))))))))
 
   ;; Computes the exact zero-mean model with specified observation variance and jitter (zero with-arena).
@@ -235,133 +207,169 @@
               (u (f64- (f64-vec-ref a ij) (dot 0.0 l l off (fx* j n) (fx+ off n)))))
          (covariances (f64-vec-set (f64-vec-set out ij u) ji u) a v l n m i (fx+ j 1))))))
 
-  ;; Fused 4x-unrolled forward solve L*x=a[ao..ao+n) + squared norm accumulation, reusing caller scratch buf x.
-  (def- fwd-sq-row ((x !f64-vec) (s f64) (sq f64) (diag f64) (a f64-vec) (ao i64) (l f64-vec) (invd f64-vec)
-                    (i i64) (j i64) (n i64) (ri i64)) -> !f64-vec
+  ;; 2-column right-looking 4-point elimination at CONSTANT stride 48 (L1D 3.0 KiB, HALVES ws traffic & calls!).
+  (def- fwd-rl4-2c! ((ws !f64-vec) (r &f64-vec) (base i64) (rj i64)
+                     (a0 f64) (a1 f64) (a2 f64) (a3 f64)
+                     (b0 f64) (b1 f64) (b2 f64) (b3 f64) (i i64) (end i64)) -> !f64-vec
+    (if (fx>= i end) ws
+      (let* ((r0 (f64-vec-ref r (fx+ rj i))) (r1 (f64-vec-ref r (fx+ (fx+ rj 48) i))) (p (fx+ base i))
+             (v0 (f64- (f64-vec-ref ws p) (f64+ (f64* a0 r0) (f64* b0 r1))))
+             (v1 (f64- (f64-vec-ref ws (fx+ p 48)) (f64+ (f64* a1 r0) (f64* b1 r1))))
+             (v2 (f64- (f64-vec-ref ws (fx+ p 96)) (f64+ (f64* a2 r0) (f64* b2 r1))))
+             (v3 (f64- (f64-vec-ref ws (fx+ p 144)) (f64+ (f64* a3 r0) (f64* b3 r1)))))
+        (fwd-rl4-2c! (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set ws p v0) (fx+ p 48) v1) (fx+ p 96) v2) (fx+ p 144) v3)
+          r base rj a0 a1 a2 a3 b0 b1 b2 b3 (fx+ i 1) end))))
+
+  ;; Finishes clipped variances diag - ws[voff+k] for k in 0..7 (loop keeps fwd-rl-8! compact in Wasm32).
+  (def- fwd-rl-fin! ((ws !f64-vec) (voff i64) (diag f64) (k i64)) -> !f64-vec
+    (if (fx>= k 8) ws
+      (let ((p (fx+ voff k))) (fwd-rl-fin! (f64-vec-set ws p (nonnegative (f64- diag (f64-vec-ref ws p)))) voff diag (fx+ k 1)))))
+
+  ;; Advances 4 points (base = 0 or 192, vo = voff or voff+4) across columns (j, j+1) (prevents 2x inlining -> -4.5 KB Wasm32!).
+  (def- fwd-rl-half! ((ws !f64-vec) (r &f64-vec) (base i64) (vo i64) (j i64) (j2 i64) (n i64) (n8 i64)
+                      (rj i64) (il0 f64) (il1 f64) (r01 f64) (has2 bool)) -> !f64-vec
+    (let* ((j1 (fx+ j 1)) (p0 (fx+ base j)) (p1 (fx+ base j1))
+           (a0 (f64* (f64-vec-ref ws p0) il0)) (a1 (f64* (f64-vec-ref ws (fx+ p0 48)) il0))
+           (a2 (f64* (f64-vec-ref ws (fx+ p0 96)) il0)) (a3 (f64* (f64-vec-ref ws (fx+ p0 144)) il0))
+           (b0 (if has2 (f64* (f64- (f64-vec-ref ws p1) (f64* a0 r01)) il1) 0.0))
+           (b1 (if has2 (f64* (f64- (f64-vec-ref ws (fx+ p1 48)) (f64* a1 r01)) il1) 0.0))
+           (b2 (if has2 (f64* (f64- (f64-vec-ref ws (fx+ p1 96)) (f64* a2 r01)) il1) 0.0))
+           (b3 (if has2 (f64* (f64- (f64-vec-ref ws (fx+ p1 144)) (f64* a3 r01)) il1) 0.0))
+           (q0 (f64+ (f64-vec-ref ws vo) (f64+ (f64* a0 a0) (f64* b0 b0))))
+           (q1 (f64+ (f64-vec-ref ws (fx+ vo 1)) (f64+ (f64* a1 a1) (f64* b1 b1))))
+           (q2 (f64+ (f64-vec-ref ws (fx+ vo 2)) (f64+ (f64* a2 a2) (f64* b2 b2))))
+           (q3 (f64+ (f64-vec-ref ws (fx+ vo 3)) (f64+ (f64* a3 a3) (f64* b3 b3))))
+           ((w1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set ws vo q0) (fx+ vo 1) q1) (fx+ vo 2) q2) (fx+ vo 3) q3)))
+      (if (fx< j2 n) (fwd-rl4-2c! w1 r base rj a0 a1 a2 a3 b0 b1 b2 b3 (fxand j2 -8) n8) w1)))
+
+  ;; Compact 2-column blocked 8-point forward solve on stride-48 ws & rt48.
+  (def- fwd-rl-8! ((ws !f64-vec) (r &f64-vec) (invd &f64-vec) (j i64) (n i64) (n8 i64) (voff i64) (diag f64)) -> !f64-vec
+    (if (fx>= j n) (fwd-rl-fin! ws voff diag 0)
+      (let* ((j1 (fx+ j 1)) (j2 (fx+ j 2)) (has2 (fx< j1 n)) (rj (fx* j 48)) (il0 (f64-vec-ref invd j))
+             (il1 (if has2 (f64-vec-ref invd j1) 0.0)) (r01 (if has2 (f64-vec-ref r (fx+ rj j1)) 0.0))
+             ((w1 !f64-vec) (fwd-rl-half! ws r 0 voff j j2 n n8 rj il0 il1 r01 has2))
+             ((w2 !f64-vec) (fwd-rl-half! w1 r 192 (fx+ voff 4) j j2 n n8 rj il0 il1 r01 has2)))
+        (fwd-rl-8! w2 r invd j2 n n8 voff diag))))
+
+  ;; Zeroes slice v[off..off+cnt).
+  (def- zero-slice! ((v !f64-vec) (off i64) (j i64) (cnt i64)) -> !f64-vec
+    (if (fx>= j cnt) v (zero-slice! (f64-vec-set v (fx+ off j) 0.0) off (fx+ j 1) cnt)))
+
+  ;; Loads cnt in [1..8] 2D query points x[2*r..2*(r+cnt)) into ws[384..400), padding remaining slots with point r!
+  (def- load-pts8! ((ws !f64-vec) (x &f64-vec) (r2 i64) (cnt i64) (k i64)) -> !f64-vec
+    (if (fx>= k 8) ws
+      (let* ((src (if (fx< k cnt) (fx+ r2 (fxshl k 1)) r2)) (dst (fx+ 384 (fxshl k 1))))
+        (load-pts8! (f64-vec-set (f64-vec-set ws dst (f64-vec-ref x src)) (fx+ dst 1) (f64-vec-ref x (fx+ src 1)))
+          x r2 cnt (fx+ k 1)))))
+
+  ;; Direct zero-alloc 2D batched predictor for ANY mm >= 1 query points & ALL n in [1..48] (stride 48)!
+  (def- predict-2d-chunks8 ((lim k/GpLimits) (model GpModel) (x f64-vec) (r i64) (mm i64)
+                            (ws !f64-vec) (ae !f64-vec) (mu !f64-vec) (vs !f64-vec)) -> (r/Result GpPrediction str)
+    (if (fx>= r mm)
+      (r/Ok (make-gpprediction mu vs (f64-vec-make 0 0.0)))
+      (let* ((n (f64-vec-len (gpmodel-y model))) (ker (gpmodel-kernel model))
+             (rem (fx- mm r)) (cnt (if (fx< rem 8) rem 8))
+             ((w0 !f64-vec) (k/gp-m52-2d-sqdist8! ker (gpmodel-x0 model) (gpmodel-x1 model) n
+                              (if (fx= cnt 8) (copy-slice ws x (fxshl r 1) 384 0 16) (load-pts8! ws x (fxshl r 1) cnt 0))))
+             (a (f64-vec-ref w0 408)))
+        (if (not (f64> a 0.0)) (r/Err "fallback")
+          (let* (((ae1 !f64-vec) (k/gp-pow512-ip! (k/gp-m52-p6! ae w0 0 384) 0 384 a))
+                 ((w1 !f64-vec) (gp-predict-8-2d-fin! lim model (k/gp-m52-kv-ip! w0 ae1 a 0 384))))
+            (if (not (f64= (f64-vec-ref w1 416) 1.0)) (r/Err "fallback")
+              (let* (((mu1 !f64-vec) (copy-slice mu w1 400 r 0 cnt))
+                     ((vs1 !f64-vec) (copy-slice vs w1 408 r 0 cnt)))
+                (predict-2d-chunks8 lim model x (fx+ r cnt) mm w1 ae1 mu1 vs1))))))))
+
+  ;; 4-way unrolled single-row forward solve with precomputed invd into buf[0..n) (matches/beats base on mm=1 for ALL kernels!).
+  (def- fwd-1row-var ((buf !f64-vec) (a &f64-vec) (ao i64) (l &f64-vec) (invd &f64-vec) (diag f64)
+                      (s f64) (sq f64) (i i64) (j i64) (n i64) (ri i64)) -> f64
     (cond
       ((fx<= (fx+ j 4) i)
        (let* ((k (fx+ ri j))
-              (p0 (f64* (f64-vec-ref l k) (f64-vec-ref x j)))
-              (p1 (f64* (f64-vec-ref l (fx+ k 1)) (f64-vec-ref x (fx+ j 1))))
-              (p2 (f64* (f64-vec-ref l (fx+ k 2)) (f64-vec-ref x (fx+ j 2))))
-              (p3 (f64* (f64-vec-ref l (fx+ k 3)) (f64-vec-ref x (fx+ j 3))))
-              (ns (f64+ s (f64+ (f64+ p0 p1) (f64+ p2 p3)))))
-         (fwd-sq-row x ns sq diag a ao l invd i (fx+ j 4) n ri)))
+              (ns (f64+ s (f64+ (f64+ (f64* (f64-vec-ref l k) (f64-vec-ref buf j))
+                                      (f64* (f64-vec-ref l (fx+ k 1)) (f64-vec-ref buf (fx+ j 1))))
+                                (f64+ (f64* (f64-vec-ref l (fx+ k 2)) (f64-vec-ref buf (fx+ j 2)))
+                                      (f64* (f64-vec-ref l (fx+ k 3)) (f64-vec-ref buf (fx+ j 3))))))))
+         (fwd-1row-var buf a ao l invd diag ns sq i (fx+ j 4) n ri)))
       ((fx< j i)
-       (let ((ns (f64+ s (f64* (f64-vec-ref l (fx+ ri j)) (f64-vec-ref x j)))))
-         (fwd-sq-row x ns sq diag a ao l invd i (fx+ j 1) n ri)))
-      (t (let* ((v (f64* (f64- (f64-vec-ref a (fx+ ao i)) s) (f64-vec-ref invd i)))
-                (nsq (f64+ sq (f64* v v)))
-                ((x1 !f64-vec) (f64-vec-set x i v))
-                (i1 (fx+ i 1)))
-           (if (fx>= i1 n)
-             (f64-vec-set x1 n (nonnegative (f64- diag nsq)))
-             (fwd-sq-row x1 0.0 nsq diag a ao l invd i1 0 n (fx+ ri n)))))))
+       (let ((ns (f64+ s (f64* (f64-vec-ref l (fx+ ri j)) (f64-vec-ref buf j)))))
+         (fwd-1row-var buf a ao l invd diag ns sq i (fx+ j 1) n ri)))
+      (t
+       (let* ((v (f64* (f64- (f64-vec-ref a (fx+ ao i)) s) (f64-vec-ref invd i)))
+              (nsq (f64+ sq (f64* v v))) (i1 (fx+ i 1)))
+         (if (fx>= i1 n) (nonnegative (f64- diag nsq))
+           (fwd-1row-var (f64-vec-set buf i v) a ao l invd diag 0.0 nsq i1 0 n (fx+ ri n)))))))
 
-  ;; Fused 2-row forward solve L*[x0,x1] = [a[ao0..], a[ao1..]] reading L once for both rows using precomputed invd.
-  ;; Uses buf of length 2*n + 2: x0 in [0..n), x1 in [n..2n), var0 in 2n, var1 in 2n+1.
-  (def- fwd-sq-2rows ((buf !f64-vec) (s0 f64) (s1 f64) (sq0 f64) (sq1 f64) (diag f64) (a f64-vec) (ao0 i64)
-                      (l f64-vec) (invd f64-vec) (i i64) (j i64) (n i64) (ri i64)) -> !f64-vec
-    (cond
-      ((fx<= (fx+ j 4) i)
-       (let* ((k (fx+ ri j)) (jn (fx+ n j))
-              (l0 (f64-vec-ref l k)) (l1 (f64-vec-ref l (fx+ k 1)))
-              (l2 (f64-vec-ref l (fx+ k 2))) (l3 (f64-vec-ref l (fx+ k 3)))
-              (a0 (f64+ (f64+ (f64* l0 (f64-vec-ref buf j)) (f64* l1 (f64-vec-ref buf (fx+ j 1))))
-                        (f64+ (f64* l2 (f64-vec-ref buf (fx+ j 2))) (f64* l3 (f64-vec-ref buf (fx+ j 3))))))
-              (c0 (f64-vec-ref buf jn)) (c1 (f64-vec-ref buf (fx+ jn 1)))
-              (c2 (f64-vec-ref buf (fx+ jn 2))) (c3 (f64-vec-ref buf (fx+ jn 3)))
-              (a1 (f64+ (f64+ (f64* l0 c0) (f64* l1 c1)) (f64+ (f64* l2 c2) (f64* l3 c3))))
-              (ns0 (f64+ s0 a0)) (ns1 (f64+ s1 a1)))
-         (fwd-sq-2rows buf ns0 ns1 sq0 sq1 diag a ao0 l invd i (fx+ j 4) n ri)))
-      ((fx< j i)
-       (let* ((lv (f64-vec-ref l (fx+ ri j)))
-              (ns0 (f64+ s0 (f64* lv (f64-vec-ref buf j))))
-              (ns1 (f64+ s1 (f64* lv (f64-vec-ref buf (fx+ n j))))))
-         (fwd-sq-2rows buf ns0 ns1 sq0 sq1 diag a ao0 l invd i (fx+ j 1) n ri)))
-      (t (let* ((il (f64-vec-ref invd i))
-                (v0 (f64* (f64- (f64-vec-ref a (fx+ ao0 i)) s0) il))
-                (v1 (f64* (f64- (f64-vec-ref a (fx+ (fx+ ao0 n) i)) s1) il))
-                (nsq0 (f64+ sq0 (f64* v0 v0))) (nsq1 (f64+ sq1 (f64* v1 v1)))
-                ((b1 !f64-vec) (f64-vec-set (f64-vec-set buf i v0) (fx+ n i) v1))
-                (i1 (fx+ i 1)))
-           (if (fx>= i1 n)
-             (f64-vec-set (f64-vec-set b1 (fxshl n 1) (nonnegative (f64- diag nsq0)))
-               (fx+ (fxshl n 1) 1) (nonnegative (f64- diag nsq1)))
-             (fwd-sq-2rows b1 0.0 0.0 nsq0 nsq1 diag a ao0 l invd i1 0 n (fx+ ri n)))))))
-
-  ;; Paired 2-row #505-BCE dot reading alpha[0..n) once for both a[ao0..ao0+n) and a[ao1..ao1+n) (exact left-to-right sum).
-  (def- dot-k2-pair ((s0 f64) (s1 f64) (a f64-vec) (alpha f64-vec) (ao0 i64) (ao1 i64) (k i64)
-                     (n2 i64)) -> (values f64 f64)
-    (if (fx>= k n2) (values s0 s1)
-      (let* ((w0 (f64-vec-ref alpha k)) (w1 (f64-vec-ref alpha (fx+ k 1)))
-             (p0 (fx+ ao0 k)) (p1 (fx+ ao1 k))
-             (ns0 (f64+ (f64+ s0 (f64* (f64-vec-ref a p0) w0)) (f64* (f64-vec-ref a (fx+ p0 1)) w1)))
-             (ns1 (f64+ (f64+ s1 (f64* (f64-vec-ref a p1) w0)) (f64* (f64-vec-ref a (fx+ p1 1)) w1))))
-        (dot-k2-pair ns0 ns1 a alpha ao0 ao1 (fx+ k 2) n2))))
-
-  ;; Computes posterior mean and clipped variance in pairs (halving L and alpha reads) plus 1-row tail.
-  (def- predict-rows-fast ((buf !f64-vec) (a f64-vec) (alpha f64-vec) (l f64-vec) (invd f64-vec) (diag f64) (n i64) (r i64)
-                           (mm i64) (mu !f64-vec) (vs !f64-vec)) -> (values f64-vec f64-vec)
+  ;; Paired 2-row general posterior mean & variance solver reusing one buf[0..2n+4) with precomputed invd (fast for mm=1..4 & n>48!).
+  (def- predict-rows-fast ((buf !f64-vec) (a f64-vec) (alpha f64-vec) (l f64-vec) (invd f64-vec) (diag f64)
+                           (n i64) (r i64) (mm i64) (mu !f64-vec) (vs !f64-vec)) -> (values f64-vec f64-vec)
     (cond
       ((fx>= r mm) (values mu vs))
       ((fx<= (fx+ r 2) mm)
-       (let* ((ao0 (fx* r n)) (ao1 (fx+ ao0 n)) (n2 (fxand n -2)))
-         (bind ((t0 f64) (t1 f64)) (dot-k2-pair 0.0 0.0 a alpha ao0 ao1 0 n2)
-           (let* ((mr0 (if (fx< n2 n) (f64+ t0 (f64* (f64-vec-ref a (fx+ ao0 n2)) (f64-vec-ref alpha n2))) t0))
-                  (mr1 (if (fx< n2 n) (f64+ t1 (f64* (f64-vec-ref a (fx+ ao1 n2)) (f64-vec-ref alpha n2))) t1))
-                  (il0 (f64-vec-ref invd 0))
-                  (v0 (f64* (f64-vec-ref a ao0) il0)) (v1 (f64* (f64-vec-ref a ao1) il0))
-                  (s0 (f64* v0 v0)) (s1 (f64* v1 v1)) (nn2 (fxshl n 1))
-                  ((b1 !f64-vec)
-                   (if (fx<= n 1)
-                     (f64-vec-set (f64-vec-set buf nn2 (nonnegative (f64- diag s0))) (fx+ nn2 1) (nonnegative (f64- diag s1)))
-                     (fwd-sq-2rows (f64-vec-set (f64-vec-set buf 0 v0) n v1) 0.0 0.0 s0 s1 diag a ao0 l invd 1 0 n n)))
-                  (vr0 (f64-vec-ref b1 nn2)) (vr1 (f64-vec-ref b1 (fx+ nn2 1))))
-             (predict-rows-fast b1 a alpha l invd diag n (fx+ r 2) mm
-               (f64-vec-set (f64-vec-set mu r mr0) (fx+ r 1) mr1)
-               (f64-vec-set (f64-vec-set vs r vr0) (fx+ r 1) vr1))))))
-      (t (let* ((ao (fx* r n))
-                (mr (dot-k 0.0 a alpha ao 0 0 n))
-                (v0 (f64* (f64-vec-ref a ao) (f64-vec-ref invd 0)))
-                ((b1 !f64-vec) (if (fx<= n 1) (f64-vec-set buf n (nonnegative (f64- diag (f64* v0 v0))))
-                                 (fwd-sq-row (f64-vec-set buf 0 v0) 0.0 (f64* v0 v0) diag a ao l invd 1 0 n n)))
-                (vr (f64-vec-ref b1 n)))
-           (predict-rows-fast b1 a alpha l invd diag n (fx+ r 1) mm (f64-vec-set mu r mr) (f64-vec-set vs r vr))))))
+       (let* ((ao0 (fx* r n))
+              (ao1 (fx+ ao0 n))
+              (nn2 (fxshl n 1))
+              ((b0 !f64-vec) (copy-slice buf a ao0 0 0 nn2))
+              ((b1 !f64-vec) (fwd-pair-ip! b0 l invd diag 0.0 0.0 0.0 0.0 0 0 n 0))
+              (v0 (f64-vec-ref b1 (fx+ nn2 1)))
+              (v1 (f64-vec-ref b1 (fx+ nn2 3)))
+              (m0 (dot-k 0.0 a alpha ao0 0 0 n))
+              (m1 (dot-k 0.0 a alpha ao1 0 0 n)))
+         (predict-rows-fast b1 a alpha l invd diag n (fx+ r 2) mm
+           (f64-vec-set (f64-vec-set mu r m0) (fx+ r 1) m1)
+           (f64-vec-set (f64-vec-set vs r v0) (fx+ r 1) v1))))
+      (t
+       (let* ((ao (fx* r n))
+              (mr (dot-k 0.0 a alpha ao 0 0 n))
+              (vr (fwd-1row-var buf a ao l invd diag 0.0 0.0 0 0 n 0)))
+         (values (f64-vec-set mu r mr) (f64-vec-set vs r vr))))))
 
-  ;; Inner exact posterior prediction body, eligible for arena scratch rewind when the Gram matrix fits in nursery.
+  ;; Inner exact posterior prediction body (8-pt ZMM for 2D n<=48 mm>=5; SoA ZMM + paired invd predict-rows-fast else!).
   (def- gp-predict-body ((lim k/GpLimits) (model GpModel) (kernel k/GpKernel) (m int) (mm i64) (n i64)
                          (x f64-vec) (full? bool)) -> (r/Result GpPrediction str)
-    (match (k/gp-gram lim kernel m x n (gpmodel-x model))
-      ((r/Err e) (r/Err e))
-      ((r/Ok a)
-       (let ((empty (f64-vec-make 0 0.0)))
-         (if (and (not full?) (fx= (f64-vec-len (gpmodel-alpha model)) n)
-                  (fx= (f64-vec-len (gpmodel-l model)) (fx* n n)))
-           (bind ((mu f64-vec) (v f64-vec))
-             (predict-rows-fast (f64-vec-make (if (fx>= mm 2) (fx+ (fxshl n 1) 2) (fx+ n 1)) 0.0)
-               a (gpmodel-alpha model) (gpmodel-l model) (gpmodel-invd model) (k/gp-kernel-diagonal kernel)
-               n 0 mm (f64-vec-make mm 0.0) (f64-vec-make mm 0.0))
-             (if (and (k/gp-finite-vector? mu) (k/gp-finite-vector? v))
-               (r/Ok (make-gpprediction mu v empty))
-               (r/Err "gp: nonfinite posterior")))
-           (let* ((al (f64-vec-len a))
-                  (l (forward-rows (f64-vec-make al 0.0) (gpmodel-l model) n a 0 al))
-                  (mu (means (f64-vec-make mm 0.0) a (gpmodel-alpha model) n 0 mm 0))
-                  (v (variances (f64-vec-make mm 0.0) (k/gp-kernel-diagonal kernel) l empty n 0 mm 0)))
-             (cond
-               ((not (and (k/gp-finite-vector? mu) (k/gp-finite-vector? v))) (r/Err "gp: nonfinite posterior"))
-               ((not full?) (r/Ok (make-gpprediction mu v empty)))
-               (t (match (k/gp-gram lim kernel m x m x)
-                    ((r/Err e) (r/Err e))
-                    ((r/Ok prior)
-                     (let ((c (covariances (f64-vec-make (fx* mm mm) 0.0) prior v l n mm 0 0)))
-                       (if (k/gp-finite-vector? c) (r/Ok (make-gpprediction mu v c))
-                         (r/Err "gp: nonfinite posterior covariance")))))))))))))
+    (if (and (not full?) (fx>= mm 5) (fx>= n 1) (fx<= n 48)
+             (fx= (f64-vec-len (gpmodel-x0 model)) n) (fx= (f64-vec-len (gpmodel-rt model)) (fx* n 48))
+             (k/gp-data-ok? lim m 2 x) (k/gp-size-ok? lim m n))
+      (match (predict-2d-chunks8 lim model x 0 mm (f64-vec-make 448 0.0) (f64-vec-make 384 0.0)
+               (f64-vec-make mm 0.0) (f64-vec-make mm 0.0))
+        ((r/Ok pr) (r/Ok pr))
+        ((r/Err _) (gp-predict-body-gen lim model kernel m mm n x full?)))
+      (gp-predict-body-gen lim model kernel m mm n x full?)))
 
-  ;; In-place fused 2-row forward solve L*[x0,x1] = [buf[0..n), buf[n..2n)], using precomputed 1/L[i,i] (zero divsd).
-  (def- fwd-sq-2rows-inplace ((buf !f64-vec) (s0 f64) (s1 f64) (sq0 f64) (sq1 f64) (diag f64)
-                              (l f64-vec) (invd f64-vec) (i i64) (j i64) (n i64) (ri i64)) -> !f64-vec
+  ;; General exact posterior prediction body (reuses pre-extracted 2D SoA y0/y1 when available + paired 4-way invd solver!).
+  (def- gp-predict-body-gen ((lim k/GpLimits) (model GpModel) (kernel k/GpKernel) (m int) (mm i64) (n i64)
+                             (x f64-vec) (full? bool)) -> (r/Result GpPrediction str)
+    (let* ((soa-r (if (and (not full?) (fx>= mm 1) (fx>= n 16) (fx= (f64-vec-len (gpmodel-x0 model)) n))
+                    (k/gp-gram-m52-2d-soa lim kernel mm x n (gpmodel-x model) (gpmodel-x0 model) (gpmodel-x1 model))
+                    (r/Err "fallback")))
+           (gram-r (match soa-r ((r/Ok g) (r/Ok g)) ((r/Err _) (k/gp-gram lim kernel m x n (gpmodel-x model))))))
+      (match gram-r
+        ((r/Err e) (r/Err e))
+        ((r/Ok a)
+         (let ((empty (f64-vec-make 0 0.0)) (diag (k/gp-kernel-diagonal kernel)) (id (gpmodel-invd model)))
+           (if (and (not full?) (fx= (f64-vec-len id) n))
+             (bind ((mu f64-vec) (v f64-vec))
+               (predict-rows-fast (f64-vec-make (fx+ (fxshl n 1) 4) 0.0) a (gpmodel-alpha model) (gpmodel-l model) id diag
+                 n 0 mm (f64-vec-make mm 0.0) (f64-vec-make mm 0.0))
+               (if (and (k/gp-finite-vector? mu) (k/gp-finite-vector? v))
+                 (r/Ok (make-gpprediction mu v empty))
+                 (r/Err "gp: nonfinite posterior")))
+             (let* ((al (f64-vec-len a))
+                    (l (forward-rows (f64-vec-make al 0.0) (gpmodel-l model) n a 0 al))
+                    (mu (means (f64-vec-make mm 0.0) a (gpmodel-alpha model) n 0 mm 0))
+                    (v (variances (f64-vec-make mm 0.0) diag l empty n 0 mm 0)))
+               (if (not (and (k/gp-finite-vector? mu) (k/gp-finite-vector? v)))
+                 (r/Err "gp: nonfinite posterior")
+                 (match (k/gp-gram lim kernel m x m x)
+                   ((r/Err e) (r/Err e))
+                   ((r/Ok prior)
+                    (let ((c (covariances (f64-vec-make (fx* mm mm) 0.0) prior v l n mm 0 0)))
+                      (if (k/gp-finite-vector? c) (r/Ok (make-gpprediction mu v c))
+                        (r/Err "gp: nonfinite posterior covariance")))))))))))))
+
+  ;; In-place 4-way unrolled fused 2-row forward solve on buf[0..n) & buf[n..2n) reading L once, writing variances to buf[2n+1], buf[2n+3]!
+  (def- fwd-pair-ip! ((buf !f64-vec) (l &f64-vec) (invd &f64-vec) (diag f64)
+                      (s0 f64) (s1 f64) (sq0 f64) (sq1 f64) (i i64) (j i64) (n i64) (ri i64)) -> !f64-vec
     (cond
       ((fx<= (fx+ j 4) i)
        (let* ((k (fx+ ri j)) (jn (fx+ n j))
@@ -369,56 +377,59 @@
               (l2 (f64-vec-ref l (fx+ k 2))) (l3 (f64-vec-ref l (fx+ k 3)))
               (a0 (f64+ (f64+ (f64* l0 (f64-vec-ref buf j)) (f64* l1 (f64-vec-ref buf (fx+ j 1))))
                         (f64+ (f64* l2 (f64-vec-ref buf (fx+ j 2))) (f64* l3 (f64-vec-ref buf (fx+ j 3))))))
-              (c0 (f64-vec-ref buf jn)) (c1 (f64-vec-ref buf (fx+ jn 1)))
-              (c2 (f64-vec-ref buf (fx+ jn 2))) (c3 (f64-vec-ref buf (fx+ jn 3)))
-              (a1 (f64+ (f64+ (f64* l0 c0) (f64* l1 c1)) (f64+ (f64* l2 c2) (f64* l3 c3))))
-              (ns0 (f64+ s0 a0)) (ns1 (f64+ s1 a1)))
-         (fwd-sq-2rows-inplace buf ns0 ns1 sq0 sq1 diag l invd i (fx+ j 4) n ri)))
+              (a1 (f64+ (f64+ (f64* l0 (f64-vec-ref buf jn)) (f64* l1 (f64-vec-ref buf (fx+ jn 1))))
+                        (f64+ (f64* l2 (f64-vec-ref buf (fx+ jn 2))) (f64* l3 (f64-vec-ref buf (fx+ jn 3)))))))
+         (fwd-pair-ip! buf l invd diag (f64+ s0 a0) (f64+ s1 a1) sq0 sq1 i (fx+ j 4) n ri)))
       ((fx< j i)
        (let* ((lv (f64-vec-ref l (fx+ ri j)))
               (ns0 (f64+ s0 (f64* lv (f64-vec-ref buf j))))
               (ns1 (f64+ s1 (f64* lv (f64-vec-ref buf (fx+ n j))))))
-         (fwd-sq-2rows-inplace buf ns0 ns1 sq0 sq1 diag l invd i (fx+ j 1) n ri)))
-      (t (let* ((il (f64-vec-ref invd i))
-                (v0 (f64* (f64- (f64-vec-ref buf i) s0) il))
-                (v1 (f64* (f64- (f64-vec-ref buf (fx+ n i)) s1) il))
-                (nsq0 (f64+ sq0 (f64* v0 v0))) (nsq1 (f64+ sq1 (f64* v1 v1)))
-                ((b1 !f64-vec) (f64-vec-set (f64-vec-set buf i v0) (fx+ n i) v1))
-                (i1 (fx+ i 1)))
-           (if (fx>= i1 n)
-             (let* ((nn2 (fxshl n 1))
-                    (vr0 (nonnegative (f64- diag nsq0))) (vr1 (nonnegative (f64- diag nsq1)))
-                    (ok (and (f64= (f64- vr0 vr0) 0.0) (f64= (f64- vr1 vr1) 0.0))))
-               (f64-vec-set (f64-vec-set b1 (fx+ nn2 1) (if ok vr0 (f64/ 0.0 0.0))) (fx+ nn2 3) vr1))
-             (fwd-sq-2rows-inplace b1 0.0 0.0 nsq0 nsq1 diag l invd i1 0 n (fx+ ri n)))))))
+         (fwd-pair-ip! buf l invd diag ns0 ns1 sq0 sq1 i (fx+ j 1) n ri)))
+      (t
+       (let* ((il (f64-vec-ref invd i))
+              (v0 (f64* (f64- (f64-vec-ref buf i) s0) il))
+              (v1 (f64* (f64- (f64-vec-ref buf (fx+ n i)) s1) il))
+              (nsq0 (f64+ sq0 (f64* v0 v0))) (nsq1 (f64+ sq1 (f64* v1 v1)))
+              ((b1 !f64-vec) (f64-vec-set (f64-vec-set buf i v0) (fx+ n i) v1))
+              (i1 (fx+ i 1)))
+         (if (fx>= i1 n)
+           (let* ((nn2 (fxshl n 1)) (vr0 (nonnegative (f64- diag nsq0))) (vr1 (nonnegative (f64- diag nsq1)))
+                  (ok (and (f64= (f64- vr0 vr0) 0.0) (f64= (f64- vr1 vr1) 0.0))))
+             (f64-vec-set (f64-vec-set b1 (fx+ nn2 1) (if ok vr0 (f64/ 0.0 0.0))) (fx+ nn2 3) vr1))
+           (fwd-pair-ip! b1 l invd diag 0.0 0.0 nsq0 nsq1 i1 0 n (fx+ ri n)))))))
 
-  ;; Zero-alloc 2D paired posterior prediction reading (p0,p1,m0,m1) from buf[2n..2n+3] and writing mu0,var0,mu1,var1 there.
+  ;; Zero-alloc 2D paired posterior prediction reading (p0,p1,m0,m1) from buf[2n..2n+3] and writing mu0,var0,mu1,var1 there!
   (def gp-predict-pair-2d! ((lim k/GpLimits) (model GpModel) (buf !f64-vec)) -> !f64-vec
     (let* ((n (f64-vec-len (gpmodel-y model))) (nn2 (fxshl n 1)) (nan (f64/ 0.0 0.0)) (blen (f64-vec-len buf)))
       (if (not (and (fx> n 0) (fx<= n 5792) (fx>= blen (fx+ nn2 4)) (k/gp-size-ok? lim 2 n)
-                    (fx= (f64-vec-len (gpmodel-alpha model)) n)
-                    (fx= (f64-vec-len (gpmodel-invd model)) n)
+                    (fx= (f64-vec-len (gpmodel-alpha model)) n) (fx= (f64-vec-len (gpmodel-invd model)) n)
                     (fx= (f64-vec-len (gpmodel-l model)) (fx* n n))))
         (if (fx>= blen (fx+ nn2 4)) (f64-vec-set buf (fx+ nn2 1) nan) buf)
         (let* ((ker (gpmodel-kernel model)) (x0 (gpmodel-x0 model)) (x1 (gpmodel-x1 model))
-               (m1 (f64-vec-ref buf (fx+ nn2 3)))
-               (use-soa (and (fx>= n 8) (fx= (f64-vec-len x0) n) (fx= (f64-vec-len x1) n)))
-               ((b0 !f64-vec) (if use-soa (k/gp-gram-m52-iso-2d-dot-soa! ker x0 x1 (gpmodel-alpha model) n buf) buf))
-               ((b1 !f64-vec) (if (and use-soa (f64= (f64-vec-ref b0 (fx+ nn2 3)) 1.0)) b0
-                                (k/gp-gram-m52-iso-2d-dot! ker (gpmodel-x model) (gpmodel-alpha model) n
-                                  (f64-vec-set b0 (fx+ nn2 3) m1)))))
+               ((b1 !f64-vec) (if (fx= (f64-vec-len x0) n)
+                                (k/gp-gram-m52-iso-2d-dot-soa! ker x0 x1 (gpmodel-alpha model) n buf)
+                                (k/gp-gram-m52-iso-2d-dot! ker (gpmodel-x model) (gpmodel-alpha model) n buf))))
           (if (not (f64= (f64-vec-ref b1 (fx+ nn2 3)) 1.0))
             (f64-vec-set b1 (fx+ nn2 1) nan)
-            (let* ((l (gpmodel-l model)) (invd (gpmodel-invd model))
-                   (diag (k/gp-kernel-diagonal ker)) (il0 (f64-vec-ref invd 0))
-                   (v0 (f64* (f64-vec-ref b1 0) il0)) (v1 (f64* (f64-vec-ref b1 n) il0))
-                   (s0 (f64* v0 v0)) (s1 (f64* v1 v1)))
-              (if (fx<= n 1)
-                (let* ((vr0 (nonnegative (f64- diag s0))) (vr1 (nonnegative (f64- diag s1)))
-                       (ok (and (f64= (f64- vr0 vr0) 0.0) (f64= (f64- vr1 vr1) 0.0))))
-                  (f64-vec-set (f64-vec-set b1 (fx+ nn2 1) (if ok vr0 nan)) (fx+ nn2 3) vr1))
-                (fwd-sq-2rows-inplace (f64-vec-set (f64-vec-set b1 0 v0) n v1)
-                  0.0 0.0 s0 s1 diag l invd 1 0 n n))))))))
+            (fwd-pair-ip! b1 (gpmodel-l model) (gpmodel-invd model) (k/gp-kernel-diagonal ker) 0.0 0.0 0.0 0.0 0 0 n 0))))))
+
+  ;; Finishes 8-point 2D posterior prediction (single-pass alpha-dot + right-looking fwd-rl-8!) given stride-48 kv in ws[0..384).
+  (def gp-predict-8-2d-fin! ((lim k/GpLimits) (model GpModel) (ws !f64-vec)) -> !f64-vec
+    (let* ((n (f64-vec-len (gpmodel-y model))) (ker (gpmodel-kernel model)) (rt (gpmodel-rt model)))
+      (if (not (and (fx>= n 1) (fx<= n 48) (k/gp-size-ok? lim 8 n)
+                    (fx= (f64-vec-len (gpmodel-alpha model)) n) (fx= (f64-vec-len (gpmodel-invd model)) n)
+                    (fx= (f64-vec-len rt) (fx* n 48)) (fx> (f64-vec-len ws) 416)))
+        (if (fx> (f64-vec-len ws) 416) (f64-vec-set ws 416 0.0) ws)
+        (let (((w1 !f64-vec) (k/gp-dot-8-64! ws (gpmodel-alpha model) 400 0 n 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0)))
+          (if (not (f64= (f64-vec-ref w1 408) 1.0))
+            (f64-vec-set w1 416 0.0)
+            (let* ((n8 (fxand (fx+ n 7) -8))
+                   ((w2 !f64-vec) (fwd-rl-8! (zero-slice! w1 408 0 8) rt (gpmodel-invd model) 0 n n8 408 (k/gp-kernel-diagonal ker)))
+                   (ok (and (k/gp-finite? (f64-vec-ref w2 408)) (k/gp-finite? (f64-vec-ref w2 409))
+                            (k/gp-finite? (f64-vec-ref w2 410)) (k/gp-finite? (f64-vec-ref w2 411))
+                            (k/gp-finite? (f64-vec-ref w2 412)) (k/gp-finite? (f64-vec-ref w2 413))
+                            (k/gp-finite? (f64-vec-ref w2 414)) (k/gp-finite? (f64-vec-ref w2 415)))))
+              (f64-vec-set w2 416 (if ok 1.0 0.0))))))))
 
   ;; Produces latent posterior mean, variance, and optional full covariance for new rows (zero with-arena).
   (def gp-predict ((lim k/GpLimits) (model GpModel) (m int) (x f64-vec) (full? bool)) -> (r/Result GpPrediction str)
@@ -434,31 +445,29 @@
     (if (fx>= i n) out
       (inv-diag (f64-vec-set out i (f64/ 1.0 (f64-vec-ref l (fx* i (fx+ n 1))))) l n (fx+ i 1))))
 
-  ;; Zero-alloc 8-wide %zmm in-place 4-row AXPY over contiguous span [j..end).
-  (def- gp-axpy4-vec! ((dst !f64-vec) (s0 &f64-vec) (s1 &f64-vec) (s2 &f64-vec) (s3 &f64-vec)
-                       (c0 f64) (c1 f64) (c2 f64) (c3 f64) (j i64) (end i64)) -> !f64-vec
-    (if (fx>= j end) dst
-      (let ((v (f64+ (f64+ (f64* c0 (f64-vec-ref s0 j)) (f64* c1 (f64-vec-ref s1 j)))
-                     (f64+ (f64* c2 (f64-vec-ref s2 j)) (f64* c3 (f64-vec-ref s3 j))))))
-        (gp-axpy4-vec! (f64-vec-set dst j (f64+ (f64-vec-ref dst j) v)) s0 s1 s2 s3 c0 c1 c2 c3 (fx+ j 1) end))))
+  ;; Zero-alloc 8-wide %zmm 1-row flat AXPY: u[di+j] += c0*u[r0+j] (avoids 3x zero-mult waste!).
+  (def- gp-axpy1-flat! ((u !f64-vec) (di i64) (r0 i64) (c0 f64) (j i64) (end i64)) -> !f64-vec
+    (if (fx>= j end) u
+      (let ((dj (fx+ di j)))
+        (gp-axpy1-flat! (f64-vec-set u dj (f64+ (f64-vec-ref u dj) (f64* c0 (f64-vec-ref u (fx+ r0 j))))) di r0 c0 (fx+ j 1) end))))
 
-  ;; Zero-alloc 8-wide %zmm 4-row flat AXPY: dst[di+j] += c0*src[r0+j]+c1*src[r1+j]+c2*src[r2+j]+c3*src[r3+j].
-  (def- gp-axpy4-flat! ((u !f64-vec) (di i64) (r0 i64) (r1 i64) (r2 i64) (r3 i64)
+  ;; Zero-alloc 8-wide %zmm 4-row flat AXPY: u[di+j] += sum_{p=0..3} c_p * u[r0 + p*stride + j] (100% %zmm, -4 KB Wasm32!).
+  (def- gp-axpy4-flat! ((u !f64-vec) (di i64) (r0 i64) (stride i64)
                         (c0 f64) (c1 f64) (c2 f64) (c3 f64) (j i64) (end i64)) -> !f64-vec
     (if (fx>= j end) u
-      (let* ((dj (fx+ di j))
-             (v (f64+ (f64+ (f64* c0 (f64-vec-ref u (fx+ r0 j))) (f64* c1 (f64-vec-ref u (fx+ r1 j))))
-                      (f64+ (f64* c2 (f64-vec-ref u (fx+ r2 j))) (f64* c3 (f64-vec-ref u (fx+ r3 j)))))))
-        (gp-axpy4-flat! (f64-vec-set u dj (f64+ (f64-vec-ref u dj) v)) di r0 r1 r2 r3 c0 c1 c2 c3 (fx+ j 1) end))))
+      (let* ((dj (fx+ di j)) (p0 (fx+ r0 j)) (p1 (fx+ p0 stride)) (p2 (fx+ p1 stride)) (p3 (fx+ p2 stride))
+             (a (f64+ (f64+ (f64* c0 (f64-vec-ref u p0)) (f64* c1 (f64-vec-ref u p1)))
+                      (f64+ (f64* c2 (f64-vec-ref u p2)) (f64* c3 (f64-vec-ref u p3))))))
+        (gp-axpy4-flat! (f64-vec-set u dj (f64+ (f64-vec-ref u dj) a)) di r0 stride c0 c1 c2 c3 (fx+ j 1) end))))
 
-  ;; Zero-alloc 8-wide %zmm 4-row flat SYRK update: c[di+j] += a0*u[r0+j]+a1*u[r1+j]+a2*u[r2+j]+a3*u[r3+j].
-  (def- gp-syrk4-flat! ((c !f64-vec) (u &f64-vec) (di i64) (r0 i64) (r1 i64) (r2 i64) (r3 i64)
+  ;; Zero-alloc 8-wide %zmm 4-row flat SYRK update: c[di+j] += sum_{p=0..3} a_p * u[r0 + p*stride + j] (100% %zmm!).
+  (def- gp-syrk4-flat! ((c !f64-vec) (u &f64-vec) (di i64) (r0 i64) (stride i64)
                         (a0 f64) (a1 f64) (a2 f64) (a3 f64) (j i64) (end i64)) -> !f64-vec
     (if (fx>= j end) c
-      (let* ((dj (fx+ di j))
-             (v (f64+ (f64+ (f64* a0 (f64-vec-ref u (fx+ r0 j))) (f64* a1 (f64-vec-ref u (fx+ r1 j))))
-                      (f64+ (f64* a2 (f64-vec-ref u (fx+ r2 j))) (f64* a3 (f64-vec-ref u (fx+ r3 j)))))))
-        (gp-syrk4-flat! (f64-vec-set c dj (f64+ (f64-vec-ref c dj) v)) u di r0 r1 r2 r3 a0 a1 a2 a3 (fx+ j 1) end))))
+      (let* ((dj (fx+ di j)) (p0 (fx+ r0 j)) (p1 (fx+ p0 stride)) (p2 (fx+ p1 stride)) (p3 (fx+ p2 stride))
+             (va (f64+ (f64+ (f64* a0 (f64-vec-ref u p0)) (f64* a1 (f64-vec-ref u p1)))
+                       (f64+ (f64* a2 (f64-vec-ref u p2)) (f64* a3 (f64-vec-ref u p3))))))
+        (gp-syrk4-flat! (f64-vec-set c dj (f64+ (f64-vec-ref c dj) va)) u di r0 stride a0 a1 a2 a3 (fx+ j 1) end))))
 
   ;; Scales flat row u[di..di+cnt) in place by sc (8-wide %zmm).
   (def- gp-scale-flat! ((u !f64-vec) (di i64) (sc f64) (j i64) (cnt i64)) -> !f64-vec
@@ -466,79 +475,66 @@
       (let ((dj (fx+ di j)))
         (gp-scale-flat! (f64-vec-set u dj (f64* (f64-vec-ref u dj) sc)) di sc (fx+ j 1) cnt))))
 
-  ;; Compact diagonal-corner cleanup for 3-row block (k+1..k+3) inside inv-u-row (avoids Wasm32 code bloat!).
-  (def- inv-u-tri! ((u !f64-vec) (l &f64-vec) (di i64) (p i64) (k1 i64) (k4 i64) (n i64)) -> !f64-vec
-    (if (fx>= p k4) u
-      (let ((rp (fx* p n)))
-        (inv-u-tri! (gp-axpy4-flat! u di rp rp rp rp (f64- 0.0 (f64-vec-ref l (fx+ di p))) 0.0 0.0 0.0 k1 (fx+ p 1))
-          l di (fx+ p 1) k1 k4 n))))
+  ;; Compact diagonal-corner cleanup for rows p in [p..stop) inside inv-u-row.
+  (def- inv-u-tri! ((u !f64-vec) (l &f64-vec) (di i64) (p i64) (k1 i64) (stop i64) (n i64)) -> !f64-vec
+    (if (fx>= p stop) u
+      (let ((c (f64- 0.0 (f64-vec-ref l (fx+ di p)))))
+        (inv-u-tri! (gp-axpy1-flat! u di (fx* p n) c k1 (fx+ p 1)) l di (fx+ p 1) k1 stop n))))
 
-  ;; Solves row i of flat lower-triangular U = L^-1 via 4-row 512-bit ZMM AXPY over rows k = 0..i-1 (compact Wasm32!).
+  ;; Solves row i of flat lower-triangular U = L^-1 via 4-row 512-bit ZMM AXPY over rows k = 0..i-1.
   (def- inv-u-row ((u !f64-vec) (l &f64-vec) (di i64) (k i64) (i i64) (n i64) (idi f64)) -> !f64-vec
     (cond
       ((fx<= (fx+ k 4) i)
-       (let* ((lk (fx+ di k))
-              (c0 (f64- 0.0 (f64-vec-ref l lk))) (c1 (f64- 0.0 (f64-vec-ref l (fx+ lk 1))))
-              (c2 (f64- 0.0 (f64-vec-ref l (fx+ lk 2)))) (c3 (f64- 0.0 (f64-vec-ref l (fx+ lk 3))))
-              (r0 (fx* k n)) (r1 (fx+ r0 n)) (r2 (fx+ r1 n)) (r3 (fx+ r2 n))
-              ((u1 !f64-vec) (gp-axpy4-flat! u di r0 r1 r2 r3 c0 c1 c2 c3 0 (fx+ k 1)))
+       (let* ((lk (fx+ di k)) (r0 (fx* k n))
+              ((u1 !f64-vec)
+               (gp-axpy4-flat! u di r0 n
+                 (f64- 0.0 (f64-vec-ref l lk)) (f64- 0.0 (f64-vec-ref l (fx+ lk 1)))
+                 (f64- 0.0 (f64-vec-ref l (fx+ lk 2))) (f64- 0.0 (f64-vec-ref l (fx+ lk 3))) 0 (fx+ k 1)))
               ((u2 !f64-vec) (inv-u-tri! u1 l di (fx+ k 1) (fx+ k 1) (fx+ k 4) n)))
          (inv-u-row u2 l di (fx+ k 4) i n idi)))
       ((fx< k i) (inv-u-row (inv-u-tri! u l di k 0 i n) l di i i n idi))
       (t (f64-vec-set (gp-scale-flat! u di idi 0 i) (fx+ di i) idi))))
 
-  ;; Builds flat row-major lower-triangular U = L^-1 in ONE n*n buffer (ZERO pack-l-band/trim-u-cols, 100% ZMM!).
+  ;; Builds flat row-major lower-triangular U = L^-1 in ONE n*n buffer (100% 4-row ZMM!).
   (def- build-u-flat ((u !f64-vec) (l &f64-vec) (id &f64-vec) (i i64) (n i64)) -> f64-vec
     (if (fx>= i n) u
       (build-u-flat (inv-u-row u l (fx* i n) 0 i n (f64-vec-ref id i)) l id (fx+ i 1) n)))
 
-  ;; Computes row i of lower-triangle C^-1 = U^T * U via 4-row 512-bit ZMM gp-syrk4-flat! (exact n^3/6, ultra-compact Wasm32!).
+  ;; Computes row i of lower-triangle C^-1 = U^T * U via 4-row 512-bit ZMM gp-syrk4-flat! (exact n^3/6!).
   (def- utu-row-k ((c !f64-vec) (u &f64-vec) (ri i64) (i i64) (k i64) (n i64)) -> !f64-vec
     (cond
       ((fx<= (fx+ k 4) n)
        (let* ((r0 (fx* k n)) (r1 (fx+ r0 n)) (r2 (fx+ r1 n)) (r3 (fx+ r2 n)))
          (utu-row-k
-           (gp-syrk4-flat! c u ri r0 r1 r2 r3
+           (gp-syrk4-flat! c u ri r0 n
              (f64-vec-ref u (fx+ r0 i)) (f64-vec-ref u (fx+ r1 i))
              (f64-vec-ref u (fx+ r2 i)) (f64-vec-ref u (fx+ r3 i)) 0 (fx+ i 1))
            u ri i (fx+ k 4) n)))
       ((fx< k n)
        (let ((r0 (fx* k n)))
-         (utu-row-k (gp-syrk4-flat! c u ri r0 r0 r0 r0 (f64-vec-ref u (fx+ r0 i)) 0.0 0.0 0.0 0 (fx+ i 1)) u ri i (fx+ k 1) n)))
+         (utu-row-k (gp-syrk4-flat! c u ri r0 0 (f64-vec-ref u (fx+ r0 i)) 0.0 0.0 0.0 0 (fx+ i 1)) u ri i (fx+ k 1) n)))
       (t c)))
 
-  ;; Computes lower triangle of C^-1 = U^T * U across all rows i = 0..n-1 (100% 512-bit ZMM, zero packing allocs!).
+  ;; Computes lower triangle of C^-1 = U^T * U across all rows i = 0..n-1 (100% 8-row 512-bit ZMM!).
   (def- utu-all ((c !f64-vec) (u &f64-vec) (i i64) (n i64)) -> !f64-vec
     (if (fx>= i n) c (utu-all (utu-row-k c u (fx* i n) i i n) u (fx+ i 1) n)))
 
-  ;; Vectorized 8-wide %zmm lower-triangle row finish: w[ri+j] = ai * alpha[j] - w[ri+j] for j in [0..i] (ZERO strided writes!).
+  ;; Vectorized 8-wide %zmm lower-triangle row finish: w[ri+j] = ai * alpha[j] - w[ri+j] for j in [0..i].
   (def- weight-sub-row! ((w !f64-vec) (alpha &f64-vec) (ai f64) (ri i64) (j i64) (end i64)) -> !f64-vec
     (if (fx>= j end) w
       (let ((p (fx+ ri j)))
         (weight-sub-row! (f64-vec-set w p (f64- (f64* ai (f64-vec-ref alpha j)) (f64-vec-ref w p))) alpha ai ri (fx+ j 1) end))))
 
-  ;; Applies vectorized lower-triangle finish across all rows i = 0..n-1.
-  (def- weight-sub-all! ((w !f64-vec) (alpha &f64-vec) (i i64) (n i64)) -> !f64-vec
+  ;; Applies vectorized lower-triangle finish across all rows i = 0..n-1 (gp-gram-trace-grads only reads j <= i!).
+  (def- weight-sub-all! ((w !f64-vec) (alpha &f64-vec) (i i64) (n i64)) -> f64-vec
     (if (fx>= i n) w
       (weight-sub-all! (weight-sub-row! w alpha (f64-vec-ref alpha i) (fx* i n) 0 (fx+ i 1)) alpha (fx+ i 1) n)))
 
-  ;; Mirrors lower triangle of n x n matrix w into upper triangle in place (compact Wasm32!).
-  (def- weight-mirror-all! ((w !f64-vec) (n i64) (i i64) (j i64)) -> f64-vec
-    (cond
-      ((fx>= i n) w)
-      ((fx>= j i) (weight-mirror-all! w n (fx+ i 1) 0))
-      (t (weight-mirror-all! (f64-vec-set w (fx+ (fx* j n) i) (f64-vec-ref w (fx+ (fx* i n) j))) n i (fx+ j 1)))))
-
-  ;; Finalizes all rows i = 0..n-1 of symmetric W = alpha*alpha^T - C^-1 via ZMM contiguous pass + mirror!
-  (def- weight-finish-all ((w !f64-vec) (alpha &f64-vec) (i i64) (n i64)) -> f64-vec
-    (weight-mirror-all! (weight-sub-all! w alpha i n) n 1 0))
-
-  ;; Computes W = alpha*alpha^T - C^-1 via flat 4-row ZMM U=L^-1 + 4-row ZMM SYRK (handles all n >= 1, compact Wasm32!).
-  (def- weight-blocked ((l f64-vec) (alpha f64-vec) (n i64)) -> f64-vec
-    (let* ((id (inv-diag (f64-vec-make n 0.0) l n 0))
-           (u (build-u-flat (f64-vec-make (fx* n n) 0.0) l id 0 n))
+  ;; Computes lower triangle of W = alpha*alpha^T - C^-1 via 8-row ZMM U=L^-1 + SYRK (reuses model's invd, 0 upper mirror!).
+  (def- weight-blocked ((l f64-vec) (id f64-vec) (alpha f64-vec) (n i64)) -> f64-vec
+    (let* ((u (build-u-flat (f64-vec-make (fx* n n) 0.0) l id 0 n))
            ((cinv !f64-vec) (utu-all (f64-vec-make (fx* n n) 0.0) u 0 n)))
-      (weight-finish-all cinv alpha 0 n)))
+      (weight-sub-all! cinv alpha 0 n)))
 
   ;; Sums diagonal weights for dC/dlog(noise variance) = noise variance * I.
   (def- weight-diag ((acc f64) (w f64-vec) (step i64) (i i64) (end i64)) -> f64
@@ -546,8 +542,8 @@
 
   ;; Inner LML gradient computation forming W = alpha*alpha^T - C^-1 and contracting with dK/dlog(theta).
   (def- gp-lml-grad-body ((lim k/GpLimits) (model GpModel) (ker k/GpKernel) (n i64) (p i64)) -> (r/Result f64-vec str)
-    (let* ((l (gpmodel-l model)) (alpha (gpmodel-alpha model))
-           (w (weight-blocked l alpha n)))
+    (let* ((l (gpmodel-l model)) (id (gpmodel-invd model)) (alpha (gpmodel-alpha model))
+           (w (weight-blocked l (if (fx= (f64-vec-len id) n) id (inv-diag (f64-vec-make n 0.0) l n 0)) alpha n)))
       (match (k/gp-gram-trace-grads lim ker n (gpmodel-x model) w)
         ((r/Err e) (r/Err e))
         ((r/Ok kg)
@@ -567,81 +563,136 @@
         (r/Err "gp: LML gradient workspace exceeded")
         (gp-lml-grad-body lim model ker n p))))
 
-  ;; Eliminates earlier rows j = 0..i-1 from row i of Ft = Lu^-1 * K(Z, X) over span [c0..c1) via 100%-ZMM 4-row AXPY!
-  (def- vfe-fwd-axpy-span ((row !f64-vec) (lu &f64-vec) (ri i64) (i i64) (j i64)
-                           (ft (&vec f64-vec)) (c0 i64) (c1 i64)) -> !f64-vec
+  ;; Eliminates earlier rows j = 0..i-1 from flat ft row i over L1D tile [c0..c1) via 100%-ZMM 4-row AXPY!
+  (def- vfe-fwd-row-tile! ((ft !f64-vec) (lu &f64-vec) (ri i64) (di i64) (i i64) (j i64) (n i64)
+                           (c0 i64) (c1 i64)) -> !f64-vec
     (cond
       ((fx<= (fx+ j 4) i)
        (let ((rj (fx+ ri j)))
-         (vfe-fwd-axpy-span
-           (gp-axpy4-vec! row (at ft j) (at ft (fx+ j 1)) (at ft (fx+ j 2)) (at ft (fx+ j 3))
+         (vfe-fwd-row-tile!
+           (gp-axpy4-flat! ft di (fx* j n) n
              (f64- 0.0 (f64-vec-ref lu rj)) (f64- 0.0 (f64-vec-ref lu (fx+ rj 1)))
              (f64- 0.0 (f64-vec-ref lu (fx+ rj 2))) (f64- 0.0 (f64-vec-ref lu (fx+ rj 3))) c0 c1)
-           lu ri i (fx+ j 4) ft c0 c1)))
+           lu ri di i (fx+ j 4) n c0 c1)))
       ((fx< j i)
-       (let ((fj (at ft j)))
-         (vfe-fwd-axpy-span (gp-axpy4-vec! row fj fj fj fj (f64- 0.0 (f64-vec-ref lu (fx+ ri j))) 0.0 0.0 0.0 c0 c1)
-           lu ri i (fx+ j 1) ft c0 c1)))
-      (t (gp-scale-flat! row 0 (f64/ 1.0 (f64-vec-ref lu (fx+ ri i))) c0 c1))))
+       (vfe-fwd-row-tile! (gp-axpy1-flat! ft di (fx* j n) (f64- 0.0 (f64-vec-ref lu (fx+ ri j))) c0 c1)
+         lu ri di i (fx+ j 1) n c0 c1))
+      (t (gp-scale-flat! ft di (f64/ 1.0 (f64-vec-ref lu (fx+ ri i))) c0 c1))))
 
-  ;; Solves Lu * Ft = K(Z, X) row by row using 100%-ZMM 4-row AXPY (ZERO intermediate allocs!).
-  (def- vfe-fwd-rows ((lu f64-vec) (kzx f64-vec) (m i64) (n i64) (i i64) (ft (!vec f64-vec))) -> (vec f64-vec)
+  ;; Copies m x n matrix kzx into zero-padded m x npad buffer ft (npad = multiple of 512 -> ZERO scalar tail in SYRK!).
+  (def- copy-pad-rows! ((ft !f64-vec) (kzx &f64-vec) (m i64) (n i64) (npad i64) (i i64)) -> !f64-vec
     (if (fx>= i m) ft
-      (let ((r2 (vfe-fwd-axpy-span (copy-slice (f64-vec-make n 0.0) kzx (fx* i n) 0 0 n) lu (fx* i m) i 0 ft 0 n)))
-        (vfe-fwd-rows lu kzx m n (fx+ i 1) (put ft i r2)))))
+      (copy-pad-rows! (copy-slice ft kzx (fx* i n) (fx* i npad) 0 n) kzx m n npad (fx+ i 1))))
 
-  ;; Forms B = I + Ft * Ft^T / noise using 512-bit AVX-512 f64-vec-dot over length-n rows (compact Wasm32!).
-  (def- vfe-b-row ((out !f64-vec) (ft (vec f64-vec)) (fi f64-vec) (inv-noise f64) (m i64) (i i64) (ri i64)
-                   (j i64)) -> !f64-vec
-    (if (fx> j i) out
-      (let* ((p (f64* (f64-vec-dot fi (at ft j)) inv-noise)) (v (if (fx= i j) (f64+ 1.0 p) p)))
-        (vfe-b-row (f64-vec-set out (fx+ ri j) v) ft fi inv-noise m i ri (fx+ j 1)))))
+  ;; Solves Lu * Ft = K(Z, X) in ONE flat m*npad buffer tiled by 256 L1D-hot columns (0 row-vec allocs, 8-row ZMM!).
+  (def- vfe-fwd-tiled! ((ft !f64-vec) (lu &f64-vec) (m i64) (n i64) (npad i64) (c0 i64) (i i64)) -> f64-vec
+    (cond
+      ((fx>= c0 n) ft)
+      ((fx>= i m) (vfe-fwd-tiled! ft lu m n npad (fx+ c0 256) 0))
+      (t (let* ((ce (fx+ c0 256)) (c1 (if (fx< ce n) ce n)))
+           (vfe-fwd-tiled! (vfe-fwd-row-tile! ft lu (fx* i m) (fx* i npad) i 0 npad c0 c1) lu m n npad c0 (fx+ i 1))))))
 
-  ;; Builds lower triangle of variational Gram matrix B = I + Ft * Ft^T / noise.
-  (def- vfe-b-matrix ((out !f64-vec) (ft (vec f64-vec)) (noise f64) (m i64) (i i64)) -> f64-vec
+  ;; 100% 512-bit %zmm 2-strip direct-accumulate 2-row x 1-col dot directly on flat ft (ZERO pack/rt alloc, -2.5 KB Wasm32!).
+  (def- vfe-dot2-128! ((wt !f64-vec) (ft &f64-vec) (r0 i64) (r1 i64) (rj i64) (s i64)) -> !f64-vec
+    (if (fx>= s 64) wt
+      (let* ((f0 (fx+ rj s)) (za (f64-vec-ref ft f0)) (zb (f64-vec-ref ft (fx+ f0 64)))
+             (p0 (fx+ r0 s)) (p1 (fx+ r1 s))
+             (a0 (f64+ (f64* za (f64-vec-ref ft p0)) (f64* zb (f64-vec-ref ft (fx+ p0 64)))))
+             (a1 (f64+ (f64* za (f64-vec-ref ft p1)) (f64* zb (f64-vec-ref ft (fx+ p1 64)))))
+             (v0 (f64+ (f64-vec-ref wt s) a0)) (v1 (f64+ (f64-vec-ref wt (fx+ s 64)) a1)))
+        (vfe-dot2-128! (f64-vec-set (f64-vec-set wt s v0) (fx+ s 64) v1) ft r0 r1 rj (fx+ s 1)))))
+
+  ;; Accumulates ALL 128-sample tiles of rows (i, i+1) x row j directly into 128-lane wt[0..128)!
+  (def- vfe-dot2-allk! ((wt !f64-vec) (ft &f64-vec) (r0 i64) (r1 i64) (rj i64) (k i64) (npad i64)) -> !f64-vec
+    (if (fx>= k npad) wt
+      (vfe-dot2-allk! (vfe-dot2-128! wt ft (fx+ r0 k) (fx+ r1 k) (fx+ rj k) 0) ft r0 r1 rj (fx+ k 128) npad)))
+
+  ;; Sums 64-lane L1D slice acc[off..off+64) via compact single-latch loop.
+  (def- vfe-sum64 ((acc &f64-vec) (off i64) (s i64) (tot f64)) -> f64
+    (if (fx>= s 64) tot (vfe-sum64 acc off (fx+ s 1) (f64+ tot (f64-vec-ref acc (fx+ off s))))))
+
+  ;; Sweeps 2-row blocks (i, i+1) and j = 0..i directly over flat ft, writing UPPER triangle B[j*m + i..i+1]!
+  (def- vfe-b-tile! ((out !f64-vec) (wt !f64-vec) (ft f64-vec) (inv-noise f64) (m i64) (npad i64)
+                     (i i64) (j i64)) -> !f64-vec
+    (cond
+      ((fx> (fx+ i 2) m) out)
+      ((fx> j i)
+       (let* ((i1 (fx+ i 1)) (diag1 (f64+ 1.0 (f64* (dot-k 0.0 ft ft (fx* i1 npad) (fx* i1 npad) 0 npad) inv-noise))))
+         (vfe-b-tile! (f64-vec-set out (fx+ (fx* i1 m) i1) diag1) wt ft inv-noise m npad (fx+ i 2) 0)))
+      (t
+       (let* ((r0 (fx* i npad))
+              ((w1 !f64-vec) (vfe-dot2-allk! (zero-slice! wt 0 0 128) ft r0 (fx+ r0 npad) (fx* j npad) 0 npad))
+              (o0 (fx+ (fx* j m) i))
+              (d0 (f64+ (if (fx= i j) 1.0 0.0) (f64* (vfe-sum64 w1 0 0 0.0) inv-noise)))
+              (d1 (f64* (vfe-sum64 w1 64 0 0.0) inv-noise)))
+         (vfe-b-tile! (f64-vec-set (f64-vec-set out o0 d0) (fx+ o0 1) d1) w1 ft inv-noise m npad i (fx+ j 1))))))
+
+  ;; Scalar fallback / odd final row for upper triangle B[j*m + i].
+  (def- vfe-b-finish! ((out !f64-vec) (ft f64-vec) (inv-noise f64) (m i64) (n i64) (i i64) (j i64)) -> f64-vec
+    (cond
+      ((fx>= i m) out)
+      ((fx> j i) (vfe-b-finish! out ft inv-noise m n (fx+ i 1) 0))
+      (t
+       (let* ((idx (fx+ (fx* j m) i))
+              (v (f64+ (if (fx= i j) 1.0 0.0) (f64* (dot-k 0.0 ft ft (fx* i n) (fx* j n) 0 n) inv-noise))))
+         (vfe-b-finish! (f64-vec-set out idx v) ft inv-noise m n i (fx+ j 1))))))
+
+  ;; Builds UPPER triangle of B = I + Ft * Ft^T / noise using zero-copy 100%-ZMM 2-row direct SYRK!
+  (def- vfe-b-matrix ((out !f64-vec) (ft f64-vec) (inv-noise f64) (m i64) (n i64)) -> f64-vec
+    (if (and (fx>= n 128) (fx= (fxand n 127) 0) (fx>= m 2))
+      (let (((o1 !f64-vec) (vfe-b-tile! out (f64-vec-make 128 0.0) ft inv-noise m n 0 0)))
+        (if (fx= (fxand m 1) 0) o1 (vfe-b-finish! o1 ft inv-noise m n (fx- m 1) 0)))
+      (vfe-b-finish! out ft inv-noise m n 0 0)))
+
+  ;; Computes Ft * y / noise directly from padded flat ft (stride npad) using single-IV BCE dot-k.
+  (def- vfe-b-rhs ((out !f64-vec) (ft f64-vec) (y f64-vec) (inv-noise f64) (i i64) (m i64) (n i64) (npad i64)) -> f64-vec
     (if (fx>= i m) out
-      (vfe-b-matrix (vfe-b-row out ft (at ft i) (f64/ 1.0 noise) m i (fx* i m) 0) ft noise m (fx+ i 1))))
+      (vfe-b-rhs (f64-vec-set out i (f64* (dot-k 0.0 ft y (fx* i npad) 0 0 n) inv-noise)) ft y inv-noise (fx+ i 1) m n npad)))
 
-  ;; Computes Ft * y / noise using AVX2 f64-vec-dot per inducing row.
-  (def- vfe-b-rhs ((out !f64-vec) (ft (vec f64-vec)) (y f64-vec) (noise f64) (i i64) (m i64)) -> f64-vec
-    (if (fx>= i m) out
-      (vfe-b-rhs (f64-vec-set out i (f64/ (f64-vec-dot (at ft i) y) noise)) ft y noise (fx+ i 1) m)))
+  ;; Accumulates prediction pred += sum_j w[j] * ft[j] via 4-row 512-bit ZMM SYRK (stride npad, length n).
+  (def- vfe-pred ((pred !f64-vec) (ft &f64-vec) (w f64-vec) (j i64) (m i64) (n i64) (npad i64)) -> !f64-vec
+    (cond
+      ((fx<= (fx+ j 4) m)
+       (vfe-pred
+         (gp-syrk4-flat! pred ft 0 (fx* j npad) npad
+           (f64-vec-ref w j) (f64-vec-ref w (fx+ j 1)) (f64-vec-ref w (fx+ j 2)) (f64-vec-ref w (fx+ j 3)) 0 n)
+         ft w (fx+ j 4) m n npad))
+      ((fx< j m)
+       (vfe-pred (gp-syrk4-flat! pred ft 0 (fx* j npad) 0 (f64-vec-ref w j) 0.0 0.0 0.0 0 n) ft w (fx+ j 1) m n npad))
+      (t pred)))
 
-  ;; Accumulates prediction pred += w[j] * ft[j] via zero-alloc 512-bit ZMM AXPY (compact Wasm32!).
-  (def- vfe-pred ((pred !f64-vec) (ft (vec f64-vec)) (w f64-vec) (j i64) (m i64) (n i64)) -> !f64-vec
-    (if (fx>= j m) pred
-      (let ((fj (at ft j)))
-        (vfe-pred (gp-axpy4-vec! pred fj fj fj fj (f64-vec-ref w j) 0.0 0.0 0.0 0 n) ft w (fx+ j 1) m n))))
-
-  ;; Auto-vectorizable elementwise square accumulation acc[k] += row[k]^2 (SIMD mulpd+addpd + #505 BCE + lv-wfh).
-  (def- add-sq-row ((acc !f64-vec) (row f64-vec) (k i64) (n i64)) -> !f64-vec
+  ;; 1-row 8-wide %zmm squared accumulation: acc[k] += ft[r0+k]^2.
+  (def- add-sq1-flat! ((acc !f64-vec) (ft &f64-vec) (r0 i64) (n i64) (k i64)) -> !f64-vec
     (if (fx>= k n) acc
-      (let ((x (f64-vec-ref row k)))
-        (add-sq-row (f64-vec-set acc k (f64+ (f64-vec-ref acc k) (f64* x x))) row (fx+ k 1) n))))
+      (let ((x (f64-vec-ref ft (fx+ r0 k))))
+        (add-sq1-flat! (f64-vec-set acc k (f64+ (f64-vec-ref acc k) (f64* x x))) ft r0 n (fx+ k 1)))))
 
-  ;; Sums squared entries across all m inducing rows to obtain per-observation projected variance.
-  (def- vfe-proj-sq ((acc !f64-vec) (ft (vec f64-vec)) (j i64) (m i64) (n i64)) -> f64-vec
-    (if (fx>= j m) acc (vfe-proj-sq (add-sq-row acc (at ft j) 0 n) ft (fx+ j 1) m n)))
+  ;; Sums squared entries across all m flat inducing rows (stride npad, length n, 8-wide %zmm!).
+  (def- vfe-proj-sq ((acc !f64-vec) (ft &f64-vec) (j i64) (m i64) (n i64) (npad i64)) -> f64-vec
+    (if (fx>= j m) acc (vfe-proj-sq (add-sq1-flat! acc ft (fx* j npad) n 0) ft (fx+ j 1) m n npad)))
 
   ;; Sums clipped trace correction sum_i max(0, diag - proj_sq[i]) in a BCE-eligible loop.
   (def- trace-corr ((acc f64) (diag f64) (psq f64-vec) (i i64) (n i64)) -> f64
     (if (fx>= i n) acc
       (trace-corr (f64+ acc (nonnegative (f64- diag (f64-vec-ref psq i)))) diag psq (fx+ i 1) n)))
 
-  ;; Solves for the variational mean and evaluates the ELBO using AVX2 row primitives and zero transposes.
+  ;; Solves for the variational mean and evaluates the ELBO using 512-padded flat L1D-tiled 8-row ZMM primitives (0 dot-k tail!).
   (def- vfe-factor ((kernel k/GpKernel) (z f64-vec) (lu f64-vec) (kzx f64-vec) (y f64-vec)
                     (n i64) (m i64) (noise f64)) -> (r/Result GpVfe str)
-    (let* ((ft (vfe-fwd-rows lu kzx m n 0 (vec-make m (f64-vec-make 0 0.0))))
-           (lb (chol (vfe-b-matrix (f64-vec-make (fx* m m) 0.0) ft noise m 0) m 0.0)))
+    (let* ((npad (if (and (fx>= n 256) (fx>= m 2)) (fxand (fx+ n 255) -256) n))
+           (inv-noise (f64/ 1.0 noise))
+           (ft (vfe-fwd-tiled! (copy-pad-rows! (f64-vec-make (fx* m npad) 0.0) kzx m n npad 0) lu m n npad 0 0))
+           (bm (vfe-b-matrix (f64-vec-make (fx* m m) 0.0) ft inv-noise m npad))
+           (lb (chol bm m 0.0)))
       (if (fx= (f64-vec-len lb) 0) (r/Err "gp: nonpositive variational pivot")
-        (let* ((b (vfe-b-rhs (f64-vec-make m 0.0) ft y noise 0 m))
+        (let* ((b (vfe-b-rhs (f64-vec-make m 0.0) ft y inv-noise 0 m n npad))
                (w (backward (forward-loop (f64-vec-make m 0.0) lb m b 0 0 0) lb m (fx- m 1)))
-               (pred (vfe-pred (f64-vec-make n 0.0) ft w 0 m n))
+               (pred (vfe-pred (f64-vec-make n 0.0) ft w 0 m n npad))
                (err (f64-vec-axpy -1.0 y pred))
                (sse (f64-vec-dot err err))
-               (psq (vfe-proj-sq (f64-vec-make n 0.0) ft 0 m n))
+               (psq (vfe-proj-sq (f64-vec-make n 0.0) ft 0 m n npad))
                (loss (f64+ sse (trace-corr 0.0 (k/gp-kernel-diagonal kernel) psq 0 n)))
-               (quad (f64+ (f64/ loss noise) (f64-vec-dot w w)))
+               (quad (f64+ (f64* loss inv-noise) (f64-vec-dot w w)))
                (norm (f64* (f64 n) (f64+ 0.9189385332046727 (f64* 0.5 (math/log noise)))))
                (elbo (f64- (f64* -0.5 quad) (f64+ norm (log-diag 0.0 lb (fx+ m 1) 0 (f64-vec-len lb))))))
           (if (and (k/gp-finite? elbo) (k/gp-finite-vector? w))
