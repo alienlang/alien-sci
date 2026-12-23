@@ -9,12 +9,14 @@ ALIEN_RUN ?= $(ALIEN_DIR)/build/alien-run
 ALIEN_FMT ?= $(ALIEN_DIR)/build/alien-fmt
 
 STAGE_LIB := build/lib
+BENCH_STAGE := build/bench-stage
 TEST_JOBS ?= 8
 OPT_LEVEL ?= -O2
 SUITE ?=
+BENCH_ARGS ?=
 FILTER ?=
 
-.PHONY: help lib-stage check test-smoke test-fast test bench bench-list fmt-check clean
+.PHONY: help lib-stage bench-stage check test-smoke test-fast test bench bench-list fmt-check clean
 
 help:
 	@printf '%s\n' \
@@ -89,8 +91,12 @@ test: lib-stage
 bench-list:
 	@ls -1 bench | sort
 
-bench: lib-stage
+bench-stage: lib-stage
 	@set -eu; \
+	if [ ! -x "$(ALIEN_BIN)" ] || [ ! -x "$(ALIEN_RUN)" ]; then \
+	  echo "ERROR: ALIEN_DIR=$(ALIEN_DIR) does not contain built build/alien and build/alien-run" >&2; \
+	  exit 1; \
+	fi; \
 	if [ -z "$(SUITE)" ]; then \
 	  echo "Usage: make bench SUITE=<name> (run 'make bench-list' to see all 112 suites)" >&2; \
 	  exit 2; \
@@ -99,8 +105,22 @@ bench: lib-stage
 	  echo "ERROR: unknown benchmark suite 'bench/$(SUITE)'" >&2; \
 	  exit 2; \
 	fi; \
+	rm -rf "$(BENCH_STAGE)"; \
+	mkdir -p "$(BENCH_STAGE)/build" "$(BENCH_STAGE)/lib" "$(BENCH_STAGE)/bench"; \
+	cp -R "$(STAGE_LIB)/." "$(BENCH_STAGE)/lib/"; \
+	cp -R "bench/$(SUITE)" "$(BENCH_STAGE)/bench/$(SUITE)"; \
+	for b in alien alien-compiler alien-run alien-runner alien-fmt alien-ir-verify; do \
+	  if [ -e "$(ALIEN_DIR)/build/$$b" ]; then \
+	    ln -s "$(abspath $(ALIEN_DIR)/build/$$b)" "$(BENCH_STAGE)/build/$$b"; \
+	  fi; \
+	done
+
+bench: bench-stage
+	@set -eu; \
 	if [ -f "bench/$(SUITE)/run.aln" ]; then \
-	  ALIEN_BIN="$(ALIEN_BIN)" "$(ALIEN_RUN)" --lib-dir "$(STAGE_LIB)" "bench/$(SUITE)/run.aln"; \
+	  cd "$(BENCH_STAGE)" && \
+	    ALIEN_BIN="$(abspath $(BENCH_STAGE)/build/alien)" \
+	    ./build/alien-run --lib-dir lib "bench/$(SUITE)/run.aln" $(BENCH_ARGS); \
 	else \
 	  echo "Suite bench/$(SUITE) has no run.aln; see bench/$(SUITE)/README.md for reproduction steps."; \
 	fi
