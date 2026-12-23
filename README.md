@@ -37,12 +37,13 @@ make ALIEN_DIR=../alien lib-stage
 ### Test and Benchmark Commands
 
 - `make check`: strict type-check (`--strict-types --caps none --check-only`) of 15 representative modules spanning all 10 domains.
+- `make test-runner`: run the deterministic 18-case classifier self-test suite for `tests/run_sci_tests.aln`.
 - `make test-smoke`: compile and run 20 curated cross-domain oracle suites in parallel (`TEST_JOBS=8` by default).
 - `make test-fast`: run all core oracle suites (skipping long `*_edge_test.aln`, `*_scale_test.aln`, and `*_hostile_test.aln` stress files).
 - `make test` (or `make test FILTER=orbital`): run the full 335-suite test matrix (including `tests/stdlib/optim/smt_euf_proof_time.aln`) or a filtered subset.
-- `make ci`: run the fail-closed CI gate (`fmt-check`, `check`, `test-smoke`, `test-fast`, and `FILTER=smt_euf_proof_time`).
-- `make bench-list` / `make bench SUITE=quantum` (or `SUITE=delaunay`, `SUITE=cfd`, `BENCH_ARGS="--rounds 1"`): list or run any of the 112 multi-language benchmark suites under `bench/` inside a clean symlink-free `build/bench-stage/` workspace (staging all `lib/`, `bench/`, and copied compiler binaries with zero symlinks, honoring `ALIEN_BIN`/`ALIEN_RUN` overrides).
-- CI workflow template: [`tools/ci/ci.yml`](tools/ci/ci.yml) (copy into `.github/workflows/ci.yml` on GitHub to enable scheduled/PR runs of `make ci` and `make bench` against `alienlang/alien` `main`).
+- `make ci`: run the fail-closed CI gate (`fmt-check`, `test-runner`, `check`, `test-smoke`, `test-fast`, and `FILTER=smt_euf_proof_time`).
+- `make bench-list` / `make bench SUITE=quantum` (or `SUITE=delaunay`, `SUITE=cfd`, `BENCH_ARGS="--rounds 1"`): list or run any of the 112 multi-language benchmark suites under `bench/` inside a clean symlink-free `build/bench-stage/` workspace (staging all `lib/`, `bench/`, and dereferenced `ALIEN_BIN`/`ALIEN_RUN` binaries, failing closed if any symlink enters `build/lib/` or `build/bench-stage/`).
+- Active GitHub Actions CI: [`.github/workflows/ci.yml`](.github/workflows/ci.yml) (runs `make ci`, asserts zero symlinks under `build/bench-stage/`, and runs `make bench SUITE=quantum` on every push to `main`, pull request, manual dispatch, and weekly schedule against `alienlang/alien` `main`).
 
 ## Domain Catalog
 
