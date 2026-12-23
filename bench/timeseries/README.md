@@ -21,7 +21,7 @@ Choose one available, lightly loaded logical CPU and check its SMT sibling too. 
   - **Input and measured outputs:** 100,000 points, trailing width 63, sample standard deviation (`ddof=1`), biased ACF at lags 0 through 64. All output lanes.
   - **Pinned checksum:** 1987801956
 
-Each arm implements the algorithms in its own language. Inputs are deterministic dyadic sequences. To check exact agreement without depending on floating-point contraction or `log` implementations, each output lane is rounded to the nearest `1e-5` (ties away from zero), then mixed into an integer checksum modulo `2,147,483,647`. The runner checks every timed and sanitizer sample against the fixed expected values. This is not a claim of raw-bit cross-language floating-point parity. The [test suites](../../tests/timeseries_test.aln) separately check the full-precision numerical oracles.
+Each arm implements the algorithms in its own language. Inputs are deterministic dyadic sequences. To check exact agreement without depending on floating-point contraction or `log` implementations, each output lane is rounded to the nearest `1e-5` (ties away from zero), then mixed into an integer checksum modulo `2,147,483,647`. The runner checks every timed and sanitizer sample against the fixed expected values. This is not a claim of raw-bit cross-language floating-point parity. The [test suites](../../tests/stdlib/stats/timeseries_test.aln) separately check the full-precision numerical oracles.
 
 ## Latest Verified Results (`results.json`, CPU 50, 7 Rounds, GCC 15.2.1, Go 1.27.3, Node v24.19.0, Python 3.12.15, Clang 21.1.0 C ASan+UBSan+LSan PASS)
 

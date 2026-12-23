@@ -6,7 +6,7 @@ The runner checks the same three quantized aggregates in six single-CPU arms. Th
 - **Leslie:** 5,000 populations with 32 age classes. Bisect the logarithmic Euler-Lotka root, recover both eigenvectors and compute the dense sensitivity and elasticity, then project 100 censuses using the sparse Leslie recurrence.
 - **Renewal:** 1,000 series of 365 observations. Each series yields 15 full 350-day posterior windows. Evaluate Gamma quantiles by bracketed bisection with an incomplete-Gamma series or continued fraction. Also solve 20,000 negative-binomial extinction roots by survival-fraction bisection. The long window fixture keeps the scalar Python run bounded; it is not an epidemiological recommendation.
 
-The algorithms, tolerances and fixtures are matched. The library handles additional edge cases, and the arms use their own libm, allocation and fused-arithmetic behavior. The scalars contributed by each workload are summed and rounded to units of `1e-6`. These checksums guard the benchmark; [the oracle suite](../../tests/epi_pop_test.aln) checks numerical accuracy independently.
+The algorithms, tolerances and fixtures are matched. The library handles additional edge cases, and the arms use their own libm, allocation and fused-arithmetic behavior. The scalars contributed by each workload are summed and rounded to units of `1e-6`. These checksums guard the benchmark; [the oracle suite](../../tests/stdlib/stats/epi_pop_test.aln) checks numerical accuracy independently.
 
 From the repository root with `build/alien` and `build/alien-run` available, choose a logical CPU in your affinity mask (shown here as CPU 0):
 
