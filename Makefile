@@ -34,16 +34,23 @@ help:
 	  '  make clean              Remove build/ staging directory'
 
 # Build a symlink-free merged --lib-dir combining core alienlang/alien/lib and alien-sci/lib.
+# Rejects any input symlink BEFORE copying/overlaying so a symlink can never redirect writes outside staging.
 lib-stage:
 	@set -eu; \
 	if [ ! -d "$(ALIEN_DIR)/lib" ]; then \
 	  echo "ERROR: ALIEN_DIR=$(ALIEN_DIR) does not contain lib/ (clone and build https://github.com/alienlang/alien)" >&2; \
 	  exit 1; \
 	fi; \
+	IN_LINKS="$$(find "$(ALIEN_DIR)/lib" "lib" -type l)"; \
+	if [ -n "$$IN_LINKS" ]; then \
+	  echo "ERROR: input symlinks rejected before staging $(STAGE_LIB):" >&2; \
+	  echo "$$IN_LINKS" >&2; \
+	  exit 1; \
+	fi; \
 	rm -rf "$(STAGE_LIB)"; \
 	mkdir -p "$(STAGE_LIB)"; \
-	cp -R "$(ALIEN_DIR)/lib/." "$(STAGE_LIB)/"; \
-	cp -R "lib/." "$(STAGE_LIB)/"; \
+	cp -R -P --remove-destination "$(ALIEN_DIR)/lib/." "$(STAGE_LIB)/"; \
+	cp -R -P --remove-destination "lib/." "$(STAGE_LIB)/"; \
 	LINKS="$$(find "$(STAGE_LIB)" -type l)"; \
 	if [ -n "$$LINKS" ]; then \
 	  echo "ERROR: symlinks detected in $(STAGE_LIB):" >&2; \
@@ -120,10 +127,16 @@ bench-stage: lib-stage
 	  echo "ERROR: unknown benchmark suite 'bench/$(SUITE)'" >&2; \
 	  exit 2; \
 	fi; \
+	IN_LINKS="$$(find "bench" -type l)"; \
+	if [ -n "$$IN_LINKS" ]; then \
+	  echo "ERROR: input symlinks rejected before staging $(BENCH_STAGE):" >&2; \
+	  echo "$$IN_LINKS" >&2; \
+	  exit 1; \
+	fi; \
 	rm -rf "$(BENCH_STAGE)"; \
 	mkdir -p "$(BENCH_STAGE)/build" "$(BENCH_STAGE)/lib" "$(BENCH_STAGE)/bench"; \
-	cp -R "$(STAGE_LIB)/." "$(BENCH_STAGE)/lib/"; \
-	cp -R "bench/." "$(BENCH_STAGE)/bench/"; \
+	cp -R -P --remove-destination "$(STAGE_LIB)/." "$(BENCH_STAGE)/lib/"; \
+	cp -R -P --remove-destination "bench/." "$(BENCH_STAGE)/bench/"; \
 	cp -L "$(ALIEN_BIN)" "$(BENCH_STAGE)/build/alien"; \
 	cp -L "$(ALIEN_RUN)" "$(BENCH_STAGE)/build/alien-run"; \
 	chmod +x "$(BENCH_STAGE)/build/alien" "$(BENCH_STAGE)/build/alien-run"; \

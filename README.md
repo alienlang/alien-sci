@@ -37,7 +37,7 @@ make ALIEN_DIR=../alien lib-stage
 ### Test and Benchmark Commands
 
 - `make check`: strict type-check (`--strict-types --caps none --check-only`) of 15 representative modules spanning all 10 domains.
-- `make test-runner`: run the deterministic 18-case classifier self-test suite for `tests/run_sci_tests.aln`.
+- `make test-runner`: run the deterministic 20-case classifier self-test suite for `tests/run_sci_tests.aln`.
 - `make test-smoke`: compile and run 20 curated cross-domain oracle suites in parallel (`TEST_JOBS=8` by default).
 - `make test-fast`: run all core oracle suites (skipping long `*_edge_test.aln`, `*_scale_test.aln`, and `*_hostile_test.aln` stress files).
 - `make test` (or `make test FILTER=orbital`): run the full 335-suite test matrix (including `tests/stdlib/optim/smt_euf_proof_time.aln`) or a filtered subset.
