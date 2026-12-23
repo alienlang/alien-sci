@@ -16,7 +16,7 @@ SUITE ?=
 BENCH_ARGS ?=
 FILTER ?=
 
-.PHONY: help lib-stage bench-stage check test-smoke test-fast test bench bench-list fmt-check clean
+.PHONY: help lib-stage bench-stage check test-smoke test-fast test ci bench bench-list fmt-check clean
 
 help:
 	@printf '%s\n' \
@@ -26,9 +26,10 @@ help:
 	  '  make test-smoke         Compile and run the 20-suite cross-domain smoke set' \
 	  '  make test-fast          Compile and run all core suites (skips *_edge/*_scale/*_hostile stress suites)' \
 	  '  make test               Compile and run the full alien-sci test suite (FILTER=<substr> optional)' \
+	  '  make ci                 Run fmt-check, check, test-smoke, test-fast, and smt_euf_proof_time' \
 	  '  make bench-list         List all 112 benchmark suites under bench/' \
 	  '  make bench SUITE=<name> Run a single benchmark suite (e.g. make bench SUITE=cfd)' \
-	  '  make fmt-check          Verify alien-fmt formatting across lib/ and tests/' \
+	  '  make fmt-check          Verify alien-fmt formatting across tests/run_sci_tests.aln' \
 	  '  make clean              Remove build/ staging directory'
 
 # Build a symlink-free merged --lib-dir combining core alienlang/alien/lib and alien-sci/lib.
@@ -88,13 +89,16 @@ test: lib-stage
 	  "$(ALIEN_RUN)" --lib-dir "$(STAGE_LIB)" tests/run_sci_tests.aln \
 	  --alien "$(ALIEN_BIN)" --lib-dir "$(STAGE_LIB)" --opt "$(OPT_LEVEL)" --jobs "$(TEST_JOBS)" $(FILTER)
 
+ci: fmt-check check test-smoke test-fast
+	@$(MAKE) test FILTER=smt_euf_proof_time
+
 bench-list:
 	@ls -1 bench | sort
 
 bench-stage: lib-stage
 	@set -eu; \
 	if [ ! -x "$(ALIEN_BIN)" ] || [ ! -x "$(ALIEN_RUN)" ]; then \
-	  echo "ERROR: ALIEN_DIR=$(ALIEN_DIR) does not contain built build/alien and build/alien-run" >&2; \
+	  echo "ERROR: ALIEN_BIN=$(ALIEN_BIN) and ALIEN_RUN=$(ALIEN_RUN) must be executable" >&2; \
 	  exit 1; \
 	fi; \
 	if [ -z "$(SUITE)" ]; then \
@@ -108,10 +112,16 @@ bench-stage: lib-stage
 	rm -rf "$(BENCH_STAGE)"; \
 	mkdir -p "$(BENCH_STAGE)/build" "$(BENCH_STAGE)/lib" "$(BENCH_STAGE)/bench"; \
 	cp -R "$(STAGE_LIB)/." "$(BENCH_STAGE)/lib/"; \
-	cp -R "bench/$(SUITE)" "$(BENCH_STAGE)/bench/$(SUITE)"; \
-	for b in alien alien-compiler alien-run alien-runner alien-fmt alien-ir-verify; do \
-	  if [ -e "$(ALIEN_DIR)/build/$$b" ]; then \
-	    ln -s "$(abspath $(ALIEN_DIR)/build/$$b)" "$(BENCH_STAGE)/build/$$b"; \
+	cp -R "bench/." "$(BENCH_STAGE)/bench/"; \
+	cp -L "$(ALIEN_BIN)" "$(BENCH_STAGE)/build/alien"; \
+	cp -L "$(ALIEN_RUN)" "$(BENCH_STAGE)/build/alien-run"; \
+	chmod +x "$(BENCH_STAGE)/build/alien" "$(BENCH_STAGE)/build/alien-run"; \
+	BIN_DIR="$$(dirname "$(ALIEN_BIN)")"; \
+	for b in alien-compiler alien-runner alien-fmt alien-ir-verify; do \
+	  if [ -e "$$BIN_DIR/$$b" ]; then \
+	    cp -L "$$BIN_DIR/$$b" "$(BENCH_STAGE)/build/$$b"; \
+	  elif [ -e "$(ALIEN_DIR)/build/$$b" ]; then \
+	    cp -L "$(ALIEN_DIR)/build/$$b" "$(BENCH_STAGE)/build/$$b"; \
 	  fi; \
 	done
 
@@ -120,6 +130,7 @@ bench: bench-stage
 	if [ -f "bench/$(SUITE)/run.aln" ]; then \
 	  cd "$(BENCH_STAGE)" && \
 	    ALIEN_BIN="$(abspath $(BENCH_STAGE)/build/alien)" \
+	    ALIEN_RUN="$(abspath $(BENCH_STAGE)/build/alien-run)" \
 	    ./build/alien-run --lib-dir lib "bench/$(SUITE)/run.aln" $(BENCH_ARGS); \
 	else \
 	  echo "Suite bench/$(SUITE) has no run.aln; see bench/$(SUITE)/README.md for reproduction steps."; \
