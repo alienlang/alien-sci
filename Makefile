@@ -49,8 +49,14 @@ lib-stage:
 	fi; \
 	rm -rf "$(STAGE_LIB)"; \
 	mkdir -p "$(STAGE_LIB)"; \
-	cp -R -P --remove-destination "$(ALIEN_DIR)/lib/." "$(STAGE_LIB)/"; \
-	cp -R -P --remove-destination "lib/." "$(STAGE_LIB)/"; \
+	cp -R -P -f "$(ALIEN_DIR)/lib/." "$(STAGE_LIB)/"; \
+	MID_LINKS="$$(find "$(STAGE_LIB)" -type l)"; \
+	if [ -n "$$MID_LINKS" ]; then \
+	  echo "ERROR: symlinks detected in $(STAGE_LIB) before overlay:" >&2; \
+	  echo "$$MID_LINKS" >&2; \
+	  exit 1; \
+	fi; \
+	cp -R -P -f "lib/." "$(STAGE_LIB)/"; \
 	LINKS="$$(find "$(STAGE_LIB)" -type l)"; \
 	if [ -n "$$LINKS" ]; then \
 	  echo "ERROR: symlinks detected in $(STAGE_LIB):" >&2; \
@@ -135,8 +141,8 @@ bench-stage: lib-stage
 	fi; \
 	rm -rf "$(BENCH_STAGE)"; \
 	mkdir -p "$(BENCH_STAGE)/build" "$(BENCH_STAGE)/lib" "$(BENCH_STAGE)/bench"; \
-	cp -R -P --remove-destination "$(STAGE_LIB)/." "$(BENCH_STAGE)/lib/"; \
-	cp -R -P --remove-destination "bench/." "$(BENCH_STAGE)/bench/"; \
+	cp -R -P -f "$(STAGE_LIB)/." "$(BENCH_STAGE)/lib/"; \
+	cp -R -P -f "bench/." "$(BENCH_STAGE)/bench/"; \
 	cp -L "$(ALIEN_BIN)" "$(BENCH_STAGE)/build/alien"; \
 	cp -L "$(ALIEN_RUN)" "$(BENCH_STAGE)/build/alien-run"; \
 	chmod +x "$(BENCH_STAGE)/build/alien" "$(BENCH_STAGE)/build/alien-run"; \
