@@ -21,7 +21,7 @@ Each output lane is rounded to the nearest 0.001 (ties away from zero) and rolle
 
 ## Independent accuracy references
 
-[`oracle.py`](oracle.py) prints the checked-in bulk fixtures in [`tests/interp_rbf_test.aln`](../../tests/interp_rbf_test.aln). It uses SciPy's cubic, PCHIP, Akima/Makima, FITPACK bicubic, and named RBF interpolators. SciPy has no Wendland C2 or general polyharmonic-order API; those fixtures use separate NumPy saddle-point solves. The tests also check exact polynomial reproduction, shape preservation, periodic integration, large coordinate shifts, and derivative identities. SciPy and NumPy are not required to run the pure Alien tests.
+[`oracle.py`](oracle.py) prints the checked-in bulk fixtures in [`tests/stdlib/math/interp_rbf_test.aln`](../../tests/stdlib/math/interp_rbf_test.aln). It uses SciPy's cubic, PCHIP, Akima/Makima, FITPACK bicubic, and named RBF interpolators. SciPy has no Wendland C2 or general polyharmonic-order API; those fixtures use separate NumPy saddle-point solves. The tests also check exact polynomial reproduction, shape preservation, periodic integration, large coordinate shifts, and derivative identities. SciPy and NumPy are not required to run the pure Alien tests.
 
 ## Latest Verified Results (`results.json`, CPU 54, 7 Rounds, GCC 15.2.1, Rust 1.99.1, Go 1.27.3, Node v24.19.0, Python 3.12.15 / NumPy 2.5.5, Clang 21.1.0 C ASan+UBSan+LSan PASS)
 
