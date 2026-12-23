@@ -16,17 +16,18 @@ SUITE ?=
 BENCH_ARGS ?=
 FILTER ?=
 
-.PHONY: help lib-stage bench-stage check test-smoke test-fast test ci bench bench-list fmt-check clean
+.PHONY: help lib-stage bench-stage check test-runner test-smoke test-fast test ci bench bench-list fmt-check clean
 
 help:
 	@printf '%s\n' \
 	  'alien-sci targets (set ALIEN_DIR or ALIEN_HOME to your alienlang/alien checkout):' \
-	  '  make lib-stage          Merge $$(ALIEN_DIR)/lib and ./lib into build/lib (regular files, zero symlinks)' \
+	  '  make lib-stage          Merge $$(ALIEN_DIR)/lib and ./lib into build/lib (regular files, fails closed on symlinks)' \
 	  '  make check              Type-check representative modules across all domains (--strict-types --caps none)' \
+	  '  make test-runner        Run deterministic self-tests for tests/run_sci_tests.aln output classification' \
 	  '  make test-smoke         Compile and run the 20-suite cross-domain smoke set' \
 	  '  make test-fast          Compile and run all core suites (skips *_edge/*_scale/*_hostile stress suites)' \
 	  '  make test               Compile and run the full alien-sci test suite (FILTER=<substr> optional)' \
-	  '  make ci                 Run fmt-check, check, test-smoke, test-fast, and smt_euf_proof_time' \
+	  '  make ci                 Run fmt-check, test-runner, check, test-smoke, test-fast, and smt_euf_proof_time' \
 	  '  make bench-list         List all 112 benchmark suites under bench/' \
 	  '  make bench SUITE=<name> Run a single benchmark suite (e.g. make bench SUITE=cfd)' \
 	  '  make fmt-check          Verify alien-fmt formatting across tests/run_sci_tests.aln' \
@@ -42,7 +43,13 @@ lib-stage:
 	rm -rf "$(STAGE_LIB)"; \
 	mkdir -p "$(STAGE_LIB)"; \
 	cp -R "$(ALIEN_DIR)/lib/." "$(STAGE_LIB)/"; \
-	cp -R "lib/." "$(STAGE_LIB)/"
+	cp -R "lib/." "$(STAGE_LIB)/"; \
+	LINKS="$$(find "$(STAGE_LIB)" -type l)"; \
+	if [ -n "$$LINKS" ]; then \
+	  echo "ERROR: symlinks detected in $(STAGE_LIB):" >&2; \
+	  echo "$$LINKS" >&2; \
+	  exit 1; \
+	fi
 
 check: lib-stage
 	@set -eu; \
@@ -71,6 +78,10 @@ check: lib-stage
 	done; \
 	echo "[OK] All 15 representative domain modules type-checked cleanly."
 
+test-runner: lib-stage
+	@set -eu; \
+	"$(ALIEN_RUN)" --lib-dir "$(STAGE_LIB)" tests/run_sci_tests.aln --self-test
+
 test-smoke: lib-stage
 	@set -eu; \
 	ALIEN_BIN="$(ALIEN_BIN)" ALIEN_SCI_LIB_DIR="$(STAGE_LIB)" \
@@ -89,7 +100,7 @@ test: lib-stage
 	  "$(ALIEN_RUN)" --lib-dir "$(STAGE_LIB)" tests/run_sci_tests.aln \
 	  --alien "$(ALIEN_BIN)" --lib-dir "$(STAGE_LIB)" --opt "$(OPT_LEVEL)" --jobs "$(TEST_JOBS)" $(FILTER)
 
-ci: fmt-check check test-smoke test-fast
+ci: fmt-check test-runner check test-smoke test-fast
 	@$(MAKE) test FILTER=smt_euf_proof_time
 
 bench-list:
@@ -123,7 +134,13 @@ bench-stage: lib-stage
 	  elif [ -e "$(ALIEN_DIR)/build/$$b" ]; then \
 	    cp -L "$(ALIEN_DIR)/build/$$b" "$(BENCH_STAGE)/build/$$b"; \
 	  fi; \
-	done
+	done; \
+	LINKS="$$(find "$(BENCH_STAGE)" -type l)"; \
+	if [ -n "$$LINKS" ]; then \
+	  echo "ERROR: symlinks detected in $(BENCH_STAGE):" >&2; \
+	  echo "$$LINKS" >&2; \
+	  exit 1; \
+	fi
 
 bench: bench-stage
 	@set -eu; \
