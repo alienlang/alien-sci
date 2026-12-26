@@ -1,15 +1,81 @@
 # Alien-Sci Agent Operating Rules (`AGENTS.md`)
 
-All general Alien language, compiler, verification, performance, review, and public OSS hygiene rules live canonically in [`alienlang/alien/AGENTS.md`](https://github.com/alienlang/alien/blob/main/AGENTS.md) and its role guides ([`docs/agent-roles/`](https://github.com/alienlang/alien/tree/main/docs/agent-roles)). Follow them in full here rather than duplicating them.
+This repository follows the canonical Alien engineering standards defined in
+`alienlang/alien`. Read the upstream instructions and relevant role playbooks
+before making changes rather than duplicating them here:
 
-## Repo-Specific Scope & Rules (`alienlang/alien-sci`)
+- [Alien AGENTS.md](https://github.com/alienlang/alien/blob/main/AGENTS.md)
+- [Performance playbook](https://github.com/alienlang/alien/blob/main/docs/agent-roles/perf.md)
+- [Compiler playbook](https://github.com/alienlang/alien/blob/main/docs/agent-roles/compiler.md)
+- [Reviewer playbook](https://github.com/alienlang/alien/blob/main/docs/agent-roles/reviewer.md)
+- [Language migration playbook](https://github.com/alienlang/alien/blob/main/docs/agent-roles/burndown.md)
+- [Docs and CI playbook](https://github.com/alienlang/alien/blob/main/docs/agent-roles/docs-ci.md)
 
-- **Scope:** Specialized scientific, numerical, signal-processing, domain-engineering, and HPC/math library suites (`lib/`), tests (`tests/`), and benchmarks (`bench/`) built on top of `alienlang/alien`.
-- **Pure Alien First:** Write all scientific kernels, tests, and benchmark harnesses in Pure Alien (`.aln`, or Typed Alien-S `.als` where zero-GC/C-ABI/SIMD inner loops require it). Zero unreviewed C/Python fallbacks.
-- **Correctness & Determinism:** Preserve bit-exact or documented ULP bounds against reference numerical baselines, pass `make test` and all suite checks before pushing, and keep `STRICT_IP_HITS=0`, clean ASCII (no em/en dashes), and zero Markdown/HTML tables.
-- **Commit & Review Hygiene:** Require independent cross-family review (`0C/0H/0M`) before pushing to `main`; use canonical `Yariv Sadan <12111+yariv@users.noreply.github.com>` author/committer with `Co-authored-by: alienlang-bot[bot] <373006809+alienlang-bot[bot]@users.noreply.github.com>`.
+## Repository-Specific Scope and Boundaries (`alienlang/alien-sci`)
 
-## Mandatory Upstreaming to `alienlang/alien`
+- **Scope:** Specialized scientific, numerical, signal-processing,
+  domain-engineering, computational-geometry, operations-research, and HPC/math
+  library suites (`lib/`), tests (`tests/`), and multi-language benchmark
+  suites (`bench/`) built on top of `alienlang/alien`.
+- **Pure Alien First:** Write all scientific kernels, tests, and benchmark
+  harnesses in Pure Alien (`.aln`, or Typed Alien-S `.als` where zero-GC /
+  C-ABI / SIMD inner loops require it). Keep all library modules capability-free
+  (`--strict-types --caps none`).
+- **Narrow Non-`.aln` Allowlist:** Only existing multi-language reference
+  baselines matching `bench/<suite>/*.{c,h,go,js,cjs,mjs,py,rs}` (one directory
+  level under `bench/`) and the 4 exact `tests/data/*_reference.py` oracle
+  scripts are allowlisted in `.alien-repo.sexp`. Zero unallowlisted non-`.aln`
+  code or scripts anywhere else.
+- **Correctness and Determinism:** Preserve bit-exact or documented ULP bounds
+  against reference numerical baselines and keep `make check`, `make test-smoke`,
+  and `make test` green before pushing.
 
-- **Upstream General Improvements:** Whenever work in `alienlang/alien-sci` uncovers a compiler bug, missing optimization/SIMD lowering, general-purpose stdlib primitive, math/linear-algebra building block, verification improvement, or tooling gap that benefits all Alien users, **upstream it cleanly to [`alienlang/alien`](https://github.com/alienlang/alien)** instead of keeping local workarounds or forked copies here.
-- **Keep Boundaries Clean:** Keep domain-specialized scientific suites here in `alienlang/alien-sci`, and pin/consume upstream `alienlang/alien` cleanly.
+## Mandatory Upstreaming Policy
+
+- General-purpose improvements to the Alien language, compiler, optimization /
+  SIMD lowering, core standard library, runtime, verification, or shared
+  developer tooling MUST be upstreamed cleanly to
+  `https://github.com/alienlang/alien`.
+- Do not fork or keep private workarounds for general Alien compiler, stdlib,
+  or runtime fixes in this repository. Pin the upstream commit SHA in
+  `ALIEN_REV` and update it once the upstream fix lands on `alienlang/alien`
+  `main`.
+
+## Hooks, Checks, and Commit Discipline
+
+- Run `make ALIEN_DIR=/path/to/alien install-hooks` once per clone or worktree
+  to install the immutable trusted hook snapshot and 5-binary Alien toolchain
+  outside the working tree (`<git-common-dir>/alien-trusted-hooks.d/v-<sha256-16>`).
+  `make install-hooks` snapshots `ALIEN_DIR`; contributors should ensure their
+  `ALIEN_DIR` checkout matches `ALIEN_REV` for CI parity.
+- Trusted-base CI bootstrap: introducing `.github/workflows/pre-push-gate.yml`
+  (mirrored byte-identically at `tools/ci/pre-push-gate.yml`) is verified by
+  unanimous 3-LLM review before landing on `main`, after which
+  `pull_request_target` enforces trusted-base checks on every subsequent PR.
+- Run `make ALIEN_DIR=/path/to/alien check` and `make ALIEN_DIR=/path/to/alien test`
+  (or `make ALIEN_DIR=/path/to/alien ci`) before pushing.
+- NEVER pass `--no-verify` or bypass `pre-commit` / `pre-push` checks.
+- Keep `STRICT_IP_HITS=0` everywhere (zero internal hostnames, session UUIDs,
+  private links, or secrets).
+- Use clean 7-bit ASCII English everywhere: zero em dashes, zero en dashes,
+  and zero Markdown or HTML tables.
+- Keep every source file at or below 3,000 physical lines, every function at
+  or below 150 lines (target 80-100) with a 1-2 line `;;` docblock directly
+  above it, and every directory at or below 50 direct tracked files (with a
+  no-growth ratchet for pre-existing legacy directories and strict `<= 50` on
+  `--bootstrap`).
+- Format all `.aln` and `.als` files with `alien-fmt --check`.
+
+## Canonical Commit Identity and Review Trailers
+
+- Author and Committer identity:
+  `Yariv Sadan <12111+yariv@users.noreply.github.com>`
+  (or an email explicitly allowlisted via `ALIEN_ALLOWED_AUTHOR_EMAILS`).
+- Bot-authored commits must include:
+  `Co-authored-by: alienlang-bot[bot] <373006809+alienlang-bot[bot]@users.noreply.github.com>`
+- Every push to `main` requires an independent cross-family review trailer on
+  each introduced commit in exact format:
+  `Reviewed-By: <model>[, ...] (0C/0H/0M[/NL])`
+  (for example `Reviewed-By: gemini-4-neon, claude-opus-5-6, gpt-6.2-sol (0C/0H/0M)`).
+- Pin the exact 40-hex upstream `alienlang/alien` commit SHA in `ALIEN_REV` so
+  local development and CI build against the same verified toolchain revision.

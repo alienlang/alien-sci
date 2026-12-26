@@ -14,13 +14,18 @@ Extracted from [`alienlang/alien`](https://github.com/alienlang/alien) (source c
 
 ## Quickstart
 
-Clone and build [`alienlang/alien`](https://github.com/alienlang/alien) as a sibling directory (or point `ALIEN_DIR` / `ALIEN_HOME` / `ALIEN_BIN` at your existing checkout):
+Clone and build [`alienlang/alien`](https://github.com/alienlang/alien) at the
+commit SHA pinned in `ALIEN_REV` as a sibling directory (or point `ALIEN_DIR` /
+`ALIEN_HOME` / `ALIEN_BIN` at your existing checkout):
 
 ```sh
 git clone https://github.com/alienlang/alien.git ../alien
+git -C ../alien checkout "$(tr -d ' \t\r\n' < ALIEN_REV)"
 make -C ../alien bootstrap
+NO_RENDER=1 make -C ../alien -j4 build/alien-compiler build/alien build/alien-run build/alien-fmt build/alien-test
 
-# Point ALIEN_DIR (or ALIEN_HOME) at your alienlang/alien checkout:
+# Install immutable trusted git hooks once per clone/worktree and run checks:
+make ALIEN_DIR=../alien install-hooks
 make ALIEN_DIR=../alien check
 make ALIEN_DIR=../alien test-smoke
 ```
@@ -36,14 +41,17 @@ make ALIEN_DIR=../alien lib-stage
 
 ### Test and Benchmark Commands
 
-- `make check`: strict type-check (`--strict-types --caps none --check-only`) of 15 representative modules spanning all 10 domains.
+- `make install-hooks`: atomically install immutable trusted `.githooks/{pre-commit,pre-push}` and the 5-binary Alien toolchain snapshot under `<git-common-dir>/alien-trusted-hooks.d/v-<sha256-16>` and configure `core.hooksPath`.
+- `make gate-check`: run the Pure-Alien pre-push gate self-test, staged/HEAD hygiene checks (`tools/scripts/check_pre_push.aln`), and `alien-fmt --check` on all tracked `.aln`/`.als` files.
+- `make typecheck`: strict type-check (`--strict-types --caps none --check-only`) of 15 representative modules spanning all 10 domains.
+- `make check`: run `gate-check` and `typecheck`.
 - `make test-runner`: run the deterministic 20-case classifier self-test suite for `tests/run_sci_tests.aln`.
 - `make test-smoke`: compile and run 20 curated cross-domain oracle suites in parallel (`TEST_JOBS=8` by default).
 - `make test-fast`: run all core oracle suites (skipping long `*_edge_test.aln`, `*_scale_test.aln`, and `*_hostile_test.aln` stress files).
 - `make test` (or `make test FILTER=orbital`): run the full 335-suite test matrix (including `tests/stdlib/optim/smt_euf_proof_time.aln`) or a filtered subset.
 - `make ci`: run the fail-closed CI gate (`fmt-check`, `test-runner`, `check`, `test-smoke`, `test-fast`, and `FILTER=smt_euf_proof_time`).
 - `make bench-list` / `make bench SUITE=quantum` (or `SUITE=delaunay`, `SUITE=cfd`, `BENCH_ARGS="--rounds 1"`): list or run any of the 112 multi-language benchmark suites under `bench/` inside a clean symlink-free `build/bench-stage/` workspace (staging all `lib/`, `bench/`, and dereferenced `ALIEN_BIN`/`ALIEN_RUN` binaries, failing closed if any symlink enters `build/lib/` or `build/bench-stage/`).
-- Active GitHub Actions CI: [`.github/workflows/ci.yml`](.github/workflows/ci.yml) (runs `make ci`, asserts zero symlinks under `build/bench-stage/`, and runs `make bench SUITE=quantum` on every push to `main`, pull request, manual dispatch, and weekly schedule against `alienlang/alien` `main`).
+- Active GitHub Actions workflows: [`.github/workflows/pre-push-gate.yml`](.github/workflows/pre-push-gate.yml) (trusted-base `pull_request_target` Pure-Alien gate, mirrored byte-identically at `tools/ci/pre-push-gate.yml`) and [`.github/workflows/ci.yml`](.github/workflows/ci.yml) (checks out `alienlang/alien` at `ALIEN_REV`, installs trusted hooks, runs `make ci` including `make check`, asserts zero symlinks under `build/bench-stage/`, and runs `make bench SUITE=quantum`).
 
 ## Domain Catalog
 

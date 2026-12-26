@@ -1,0 +1,721 @@
+#!/usr/bin/env alien-run
+;;; tools/repo-template/tools/scripts/check_pre_push.aln -- Canonical Pure-Alien pre-commit & pre-push gate.
+;;; Usage: check_pre_push.aln [--self-test] [--staged] [--bootstrap] [--base REV] [--head REV]
+;;;                           [--trusted-ref REV] [--remote-ref REF] [--require-ff]
+;;;                           [--skip-review-trailer] [--pr] [--check-tag OID] [--config PATH]
+(import sh :as sh)
+(import str :as s)
+(import repo_gate_core :as rgc)
+
+;; Canonical Git empty tree SHA-1 used strictly for first-commit bootstrap scans.
+(def- empty-tree-sha () -> str "4b825dc642cb6eb9a060e54bf8d69288fbee4904")
+
+;; All-zero Git null OID indicating an unborn or non-existent ref.
+(def- zero-sha () -> str "0000000000000000000000000000000000000000")
+
+;; True when rev represents no valid base tree (empty, empty-tree SHA, or all-zero null OID).
+(def- no-base-tree-p ((rev str)) -> bool
+  (or (fx= (len rev) 0) (equal rev (empty-tree-sha)) (equal rev (zero-sha))))
+
+;; Returns a safe short OID prefix (up to 8 sanitized chars) without out-of-bounds slicing.
+(def- short-oid ((s0 str)) -> str
+  (let ((clean (rgc/sanitize-diag-path s0)))
+    (if (fx>= (len clean) 8) (sub clean 0 8) clean)))
+
+;; Resolves trusted alien-fmt binary (honoring ALIEN_TRUSTED_FMT and ALIEN_TRUSTED_BIN_DIR).
+(def- resolve-fmt-bin ((repo-cwd str)) -> str (!io !fs-ro !exec !try)
+  (let ((ef (sh/getenv-or "ALIEN_TRUSTED_FMT" ""))
+        (td (sh/getenv-or "ALIEN_TRUSTED_BIN_DIR" "")))
+    (cond
+      ((and (fx> (len ef) 0) (sh/exec-p ef)) ef)
+      ((and (fx> (len td) 0) (sh/exec-p (cat td "/alien-fmt"))) (cat td "/alien-fmt"))
+      ((sh/exec-p (cat repo-cwd "/build/alien-fmt")) (cat repo-cwd "/build/alien-fmt"))
+      (t "alien-fmt"))))
+
+;; Runs a read-only git command with hooks disabled.
+(def- git-ro ((args (list str)) (stdin-s str)) -> (vec any) (!io !fs-ro !exec !try)
+  (sh/exec-cmd (append (list "git" "-c" "core.hooksPath=/dev/null") args) stdin-s))
+
+;; Runs a hardened git diff or diff-tree subcommand immune to user color/prefix/indicator/ext-diff/submodule configs.
+(def- git-diff-ro ((subcmd str) (extra (list str))) -> (vec any) (!io !fs-ro !exec !try)
+  (let ((cfg (list "-c" "core.quotepath=false" "-c" "color.ui=never" "-c" "color.diff=never"
+                   "-c" "diff.noprefix=false" "-c" "diff.mnemonicPrefix=false"))
+        (flags (list "--ignore-submodules=none" "--no-ext-diff" "--no-textconv" "--no-renames"
+                     "--no-color" "--src-prefix=a/" "--dst-prefix=b/"
+                     "--output-indicator-new=+" "--output-indicator-old=-" "--output-indicator-context= ")))
+    (git-ro (append cfg (cons subcmd (append flags extra))) "")))
+
+;; Resolves rev strictly to a 40-hex commit SHA (exact show-ref for refs/* before peeling ^{commit}).
+(def- resolve-commit-sha ((rev str)) -> str (!io !fs-ro !exec !try)
+  (let ((rv (s/trim rev)))
+    (if (fx= (len rv) 0) ""
+      (let ((tgt (if (s/starts-with rv "refs/")
+                   (let ((sr (git-ro (list "show-ref" "--verify" "--hash" rv) "")))
+                     (if (fx= (at sr 0) 0) (s/trim (at sr 1)) ""))
+                   rv)))
+        (if (fx= (len tgt) 0) ""
+          (let ((r (git-ro (list "rev-parse" "--verify" "--end-of-options" (cat tgt "^{commit}")) "")))
+            (if (fx= (at r 0) 0) (s/trim (at r 1)) "")))))))
+
+;; True when Git confirms cwd is the repository root (fail-closed against subdirectory diff.relative bypasses).
+(def- at-repo-root-p () -> bool (!io !fs-ro !exec !try)
+  (let ((r (git-ro (list "rev-parse" "--show-prefix") "")))
+    (and (fx= (at r 0) 0) (fx= (len (s/trim (at r 1))) 0))))
+
+;; Splits paths into command-line batches (~500 KB max each).
+(def- arg-batch ((paths (list str)) (room i64) (acc (list str))) -> (pair (list str) (list str))
+  (if (or (null paths) (and (pairp acc) (fx> (len (car paths)) room)))
+    (cons (reverse acc) paths)
+    (arg-batch (cdr paths) (fx- (fx- room (len (car paths))) 9) (cons (car paths) acc))))
+
+;; Parses NUL-delimited ls-files --stage -z or ls-tree -z records into #(modes shas).
+(def- parse-entry-records ((recs (list str)) (is-staged bool) (modes any) (shas any)) -> (vec any)
+  (if (null recs) (vec modes shas)
+    (let ((ln (car recs)))
+      (if (fx< (len ln) 10) (parse-entry-records (cdr recs) is-staged modes shas)
+        (let ((tb (bytes-find-byte-in ln 6 (len ln) 9)))
+          (if (fx< tb 0) (parse-entry-records (cdr recs) is-staged modes shas)
+            (let* ((mode (sub ln 0 6)) (path (sub ln (fx+ tb 1) (len ln)))
+                   (sha (if is-staged
+                          (let ((sp (bytes-find-byte-in ln 7 tb 32))) (if (fx> sp 7) (sub ln 7 sp) ""))
+                          (let* ((sp1 (bytes-find-byte-in ln 6 tb 32))
+                                 (sp2 (if (fx>= sp1 0) (bytes-find-byte-in ln (fx+ sp1 1) tb 32) -1)))
+                            (if (and (fx>= sp2 0) (fx< (fx+ sp2 1) tb)) (sub ln (fx+ sp2 1) tb) "")))))
+              (parse-entry-records (cdr recs) is-staged (put modes path mode)
+                (if (fx> (len sha) 0) (put shas path sha) shas)))))))))
+
+;; Fetches modes and blob SHAs for paths from staged index (tree-rev = "") or commit/tree-oid tree-rev.
+(def- load-entries-onto ((tree-rev str) (paths (list str)) (modes any) (shas any)) -> (vec any) (!io !fs-ro !exec !try)
+  (if (null paths) (vec t modes shas)
+    (let* ((is-st (fx= (len tree-rev) 0)) (b (arg-batch paths 500000 nil))
+           (cmd (if is-st
+                  (list "--literal-pathspecs" "ls-files" "--stage" "-z" "--")
+                  (list "--literal-pathspecs" "ls-tree" "-z" tree-rev "--")))
+           (r (git-ro (append cmd (car b)) "")))
+      (if (fx= (at r 0) 0)
+        (let ((ps (parse-entry-records (rgc/split-nul (at r 1)) is-st modes shas)))
+          (load-entries-onto tree-rev (cdr b) (at ps 0) (at ps 1)))
+        (vec nil (map) (map))))))
+
+;; Builds `<sha>\n` stdin payload for SHA-verified `git cat-file --batch`.
+(def- build-batch-stdin ((pairs (list any)) (acc (list str))) -> str
+  (if (null pairs) (cat (s/join-nonempty (reverse acc) "\n") "\n")
+    (build-batch-stdin (cdr pairs) (cons (cdr (car pairs)) acc))))
+
+;; Parses SHA-verified `git cat-file --batch` stream into #(ok {path -> blob-string}).
+(def- parse-sha-batch ((pairs (list any)) (out str) (pos i64) (n i64) (m any)) -> (vec any)
+  (cond
+    ((null pairs) (vec t m))
+    ((fx>= pos n) (vec nil (map)))
+    (t
+     (let* ((pr (car pairs)) (p (car pr)) (req (cdr pr)) (nl (bytes-find-byte-in out pos n 10)))
+       (if (fx< nl 0) (vec nil (map))
+         (let* ((hdr (sub out pos nl)) (sp1 (bytes-find-byte-in hdr 0 (len hdr) 32))
+                (sp2 (if (fx>= sp1 0) (bytes-find-byte-in hdr (fx+ sp1 1) (len hdr) 32) -1))
+                (got (if (fx> sp1 0) (sub hdr 0 sp1) "")))
+           (if (or (fx< sp2 0) (not (equal got req))) (vec nil (map))
+             (let ((sz (rgc/parse-nonneg (sub hdr (fx+ sp2 1) (len hdr)))))
+               (if (or (fx< sz 0) (fx> (fx+ (fx+ nl 1) sz) n)) (vec nil (map))
+                 (let* ((d0 (fx+ nl 1)) (d1 (fx+ d0 sz))
+                        (nxt (if (and (fx< d1 n) (fx= (at out d1) 10)) (fx+ d1 1) d1)))
+                   (parse-sha-batch (cdr pairs) out nxt n (put m p (sub out d0 d1)))))))))))))
+
+;; Collects (path . sha) pairs for all regular files present in modes and shas.
+(def- collect-reg-blob-pairs ((ps (list str)) (modes any) (shas any) (acc (list any))) -> (list any)
+  (if (null ps) (reverse acc)
+    (let* ((p (car ps)) (m (if (has modes p) (get modes p) "")))
+      (collect-reg-blob-pairs (cdr ps) modes shas
+        (if (and (or (equal m "100644") (equal m "100755")) (has shas p))
+          (cons (cons p (get shas p)) acc) acc)))))
+
+;; Reads all regular live blobs in one batched `git cat-file --batch` call; returns #(ok blob-map).
+(def- read-blobs-batch ((paths (list str)) (modes any) (shas any)) -> (vec any) (!io !fs-ro !exec !try)
+  (let ((pairs (collect-reg-blob-pairs paths modes shas nil)))
+    (if (null pairs) (vec t (map))
+      (let ((r (git-ro (list "cat-file" "--batch") (build-batch-stdin pairs nil))))
+        (if (fx= (at r 0) 0) (parse-sha-batch pairs (at r 1) 0 (len (at r 1)) (map)) (vec nil (map)))))))
+
+;; Reads active .alien-repo.sexp strictly from --config or trusted-sha (NEVER staged/candidate HEAD).
+(def- load-trusted-config ((cfg-path str) (trusted-sha str) (bootstrap bool)) -> (vec any) (!io !fs-ro !exec !try)
+  (cond
+    ((fx> (len cfg-path) 0)
+     (cond
+       ((sh/symlink-p cfg-path) (vec nil nil (cat "symlink forbidden for --config: " (rgc/sanitize-diag-path cfg-path))))
+       ((not (sh/file-p cfg-path)) (vec nil nil (cat "missing --config file: " (rgc/sanitize-diag-path cfg-path))))
+       (t (rgc/parse-repo-config (read-file cfg-path)))))
+    ((or bootstrap (fx= (len trusted-sha) 0) (equal trusted-sha (empty-tree-sha)))
+     (vec t nil ""))
+    (t
+     (let* ((fn ".alien-repo.sexp")
+            (et (load-entries-onto trusted-sha (list fn) (map) (map))))
+       (cond
+         ((not (at et 0)) (vec nil nil "cannot inspect trusted .alien-repo.sexp"))
+         ((not (has (at et 1) fn)) (vec t nil ""))
+         ((equal (get (at et 1) fn) "120000") (vec nil nil "symlink forbidden on trusted .alien-repo.sexp"))
+         (t
+          (let ((rt (git-ro (list "show" (cat trusted-sha ":" fn)) "")))
+            (if (fx= (at rt 0) 0) (rgc/parse-repo-config (at rt 1)) (vec nil nil "cannot read trusted .alien-repo.sexp")))))))))
+
+;; Validates staged/candidate .alien-repo.sexp syntax and non-symlink mode WITHOUT activating its patterns.
+(def- validate-candidate-config ((tree-rev str) (errs (list str))) -> (list str) (!io !fs-ro !exec !try)
+  (let* ((fn ".alien-repo.sexp")
+         (es (load-entries-onto tree-rev (list fn) (map) (map))))
+    (cond
+      ((not (at es 0)) (cons "cannot inspect candidate .alien-repo.sexp" errs))
+      ((not (has (at es 1) fn)) errs)
+      ((equal (get (at es 1) fn) "120000") (cons "symlink forbidden on candidate .alien-repo.sexp" errs))
+      (t
+       (let* ((spec (if (fx= (len tree-rev) 0) (cat ":" fn) (cat tree-rev ":" fn)))
+              (r (git-ro (list "show" spec) "")))
+         (if (not (fx= (at r 0) 0))
+           (cons "cannot read candidate .alien-repo.sexp" errs)
+           (let ((pr (rgc/parse-repo-config (at r 1))))
+             (if (at pr 0) errs (cons (cat "invalid candidate .alien-repo.sexp: " (at pr 2)) errs)))))))))
+
+;; Checks ALIEN_FORBIDDEN_ANCESTOR_SHAS against commit target-sha (sanitized diagnostics, no SHA echo).
+(def- check-forbidden-ancestors ((target-sha str) (shas (list str)) (errs (list str))) -> (list str) (!io !fs-ro !exec !try)
+  (if (or (null shas) (fx= (len target-sha) 0)) errs
+    (let* ((s0 (car shas))
+           (e1 (if (not (rgc/hex40-p s0))
+                 (cons "invalid 40-hex SHA entry in ALIEN_FORBIDDEN_ANCESTOR_SHAS" errs)
+                 (let ((r (git-ro (list "merge-base" "--is-ancestor" s0 target-sha) "")))
+                   (if (fx= (at r 0) 0)
+                     (cons "STRICT_IP_HITS violation: forbidden ancestor SHA reachable from target" errs)
+                     errs)))))
+      (check-forbidden-ancestors target-sha (cdr shas) e1))))
+
+;; Checks all paths in ps for path-level IP/UUID/ASCII/dash/control-byte hygiene.
+(def- check-paths-hygiene ((ps (list str)) (pats (list str)) (fshas (list str)) (errs (list str))) -> (list str)
+  (if (null ps) errs
+    (check-paths-hygiene (cdr ps) pats fshas (rgc/check-path-hygiene (car ps) pats fshas errs))))
+
+;; Builds a lookup set of path strings for O(1) membership checks.
+(def- paths->set ((ps (list str)) (m (map str bool))) -> (map str bool)
+  (if (null ps) m (paths->set (cdr ps) (put m (car ps) t))))
+
+;; Collects deleted ('D') paths from raw diff-tree records into an O(1) set.
+(def- collect-raw-del-set ((recs (list any)) (m (map str bool))) -> (map str bool)
+  (if (null recs) m
+    (let ((rc (car recs)))
+      (collect-raw-del-set (cdr recs)
+        (if (s/starts-with (at rc 5) "D") (put m (at rc 0) t) m)))))
+
+;; Rejects Git binary diffs (`-\t-`) on any non-deleted text/source/hook/config path (redacting sensitive paths).
+(def- check-numstat-bins ((bin-ps (list str)) (del-set (map str bool)) (ctx str)
+                          (pats (list str)) (fshas (list str)) (errs (list str))) -> (list str)
+  (if (null bin-ps) errs
+    (let* ((p (car bin-ps))
+           (e1 (if (and (not (has del-set p)) (rgc/text-binary-forbidden-p p))
+                 (cons (cat ctx ": binary content forbidden in text/source/config file: " (rgc/safe-diag-path p pats fshas)) errs)
+                 errs)))
+      (check-numstat-bins (cdr bin-ps) del-set ctx pats fshas e1))))
+
+;; Stages live .aln/.als blobs into temp dir td for batched alien-fmt --check (redacting sensitive paths in errors).
+(def- stage-fmt-blobs ((td str) (paths (list str)) (blobs any) (pats (list str)) (fshas (list str))
+                       (acc (list str)) (errs (list str))) -> (vec any) (!io !fs-ro !fs !exec !try)
+  (if (null paths) (vec errs (reverse acc))
+    (let* ((p (car paths)) (sp (rgc/safe-diag-path p pats fshas)))
+      (if (not (has blobs p))
+        (stage-fmt-blobs td (cdr paths) blobs pats fshas acc (cons (cat "cannot read blob for alien-fmt: " sp) errs))
+        (let* ((dst (cat td "/" p)) (_mk (sh/mkdir-p (sh/dirname dst)))
+               (ok (sh/write-atomic dst (get blobs p) nil)))
+          (if ok (stage-fmt-blobs td (cdr paths) blobs pats fshas (cons p acc) errs)
+            (stage-fmt-blobs td (cdr paths) blobs pats fshas acc (cons (cat "failed to stage blob for alien-fmt: " sp) errs))))))))
+
+;; Filters paths to .aln and .als files eligible for alien-fmt --check.
+(def- filter-aln-als ((ps (list str)) (acc (list str))) -> (list str)
+  (if (null ps) (reverse acc)
+    (filter-aln-als (cdr ps) (if (rgc/aln-or-als-p (car ps)) (cons (car ps) acc) acc))))
+
+;; Runs batched `alien-fmt --check --` commands inside td, returning 0 on pass, 127 on missing binary, else non-zero.
+(def- run-fmt-batches ((td str) (fmt-bin str) (rs (list str))) -> i64 (!io !fs-ro !exec !try)
+  (if (null rs) 0
+    (let* ((b (arg-batch rs 500000 nil))
+           (fr (sh/exec-in-dir td nil (append (list fmt-bin "--check" "--") (car b)) "")))
+      (if (fx= (at fr 0) 0)
+        (run-fmt-batches td fmt-bin (cdr b))
+        (at fr 0)))))
+
+;; Runs batched `alien-fmt --check --` over staged .aln and .als blobs without leaking raw source contents to logs.
+(def- run-fmt-check ((live-paths (list str)) (blobs any) (pats (list str)) (fshas (list str))
+                     (errs (list str))) -> (list str) (!io !fs-ro !fs !exec !try)
+  (let ((aln-ps (filter-aln-als live-paths nil)))
+    (if (null aln-ps) errs
+      (let* ((cwd0 (or (sh/cwd) ".")) (fmt-bin (resolve-fmt-bin cwd0))
+             (td (sh/mktemp-dir "repo-gate-fmt-"))
+             (st (stage-fmt-blobs td aln-ps blobs pats fshas nil errs))
+             (e1 (at st 0)) (rels (at st 1))
+             (rc (if (null rels) 0 (run-fmt-batches td fmt-bin rels)))
+             (_rm (sh/rm-rf td)))
+        (cond
+          ((fx= rc 0) e1)
+          ((fx= rc 127)
+           (cons "alien-fmt binary missing or not executable (exit 127; set ALIEN_TRUSTED_FMT or re-run make install-hooks)" e1))
+          (t (cons "alien-fmt --check failed (reformat modified .aln/.als files with alien-fmt)" e1)))))))
+
+;; Checks live blob paths for binary blobs, gitlinks, symlinks, unreadable blobs, <=3000 LOC cap, and drift/shebangs.
+(def- check-live-blobs ((paths (list str)) (modes any) (blobs-ok bool) (blobs any) (allows (list str))
+                        (pats (list str)) (fshas (list str)) (errs (list str))) -> (list str)
+  (if (null paths) errs
+    (let* ((p (car paths)) (sp (rgc/safe-diag-path p pats fshas))
+           (e0 (if (rgc/binary-blob-p p) (cons (cat "binary blob forbidden in git: " sp) errs) errs))
+           (has-m (has modes p)) (mode (if has-m (get modes p) ""))
+           (e1 (if has-m e0 (cons (cat "cannot verify git file mode (fail-closed): " sp) e0)))
+           (is-gl (and has-m (equal mode "160000")))
+           (e2 (if is-gl (cons (cat "gitlink/submodule (mode 160000) forbidden: " sp) e1) e1))
+           (is-sym (and has-m (equal mode "120000") (rgc/symlink-forbidden-p p)))
+           (e3 (if is-sym (cons (cat "symlink (mode 120000) forbidden in git: " sp) e2) e2))
+           (is-reg (and has-m (or (equal mode "100644") (equal mode "100755"))))
+           (has-b (and blobs-ok (has blobs p))) (blob (if has-b (get blobs p) ""))
+           (e4 (if (and is-reg (not has-b))
+                 (cons (cat "cannot read git blob (fail-closed): " sp) e3) e3))
+           (cap (rgc/file-loc-cap p))
+           (e5 (if (and is-reg has-b (fx> cap 0))
+                 (let ((n (rgc/count-lines blob)))
+                   (if (fx> n cap)
+                     (cons (cat "file LOC cap exceeded: " sp " has " (str n) " lines > " (str cap)) e4)
+                     e4))
+                 e4))
+           (e6 (if (and is-reg has-b (rgc/non-aln-violation-p p blob allows))
+                 (cons (cat "non-.aln/.als drift guard: unallowlisted code/script or shebang in '" sp "' (add to trusted .alien-repo.sexp allow-non-aln if required)") e5)
+                 e5)))
+      (check-live-blobs (cdr paths) modes blobs-ok blobs allows pats fshas e6))))
+
+;; Collects (path . noid) pairs for non-deleted regular files in intermediate commit raw records.
+(def- collect-raw-reg-pairs ((recs (list any)) (acc (list any))) -> (list any)
+  (if (null recs) (reverse acc)
+    (let* ((rc (car recs)) (p (at rc 0)) (nm (at rc 2)) (noid (at rc 4)) (st (at rc 5)))
+      (collect-raw-reg-pairs (cdr recs)
+        (if (and (not (s/starts-with st "D")) (or (equal nm "100644") (equal nm "100755")) (rgc/hex40-p noid))
+          (cons (cons p noid) acc) acc)))))
+
+;; Checks all raw diff-tree records of one intermediate commit for non-deleted path hygiene, binary blobs, gitlinks, symlinks, and drift.
+(def- check-commit-raw-recs ((sha str) (recs (list any)) (blobs-ok bool) (blobs any) (allows (list str))
+                             (pats (list str)) (fshas (list str)) (errs (list str))) -> (list str)
+  (if (null recs) errs
+    (let* ((rc (car recs)) (p (at rc 0)) (sp (rgc/safe-diag-path p pats fshas))
+           (nm (at rc 2)) (st (at rc 5)) (is-del (s/starts-with st "D"))
+           (e0 (if is-del errs (rgc/check-path-hygiene p pats fshas errs)))
+           (e1 (if (and (not is-del) (rgc/binary-blob-p p))
+                 (cons (cat "commit " sha ": binary blob forbidden in intermediate commit: " sp) e0) e0))
+           (e2 (if (and (not is-del) (equal nm "160000"))
+                 (cons (cat "commit " sha ": gitlink/submodule (mode 160000) forbidden: " sp) e1) e1))
+           (e3 (if (and (not is-del) (equal nm "120000"))
+                 (cons (cat "commit " sha ": symlink (mode 120000) forbidden: " sp) e2) e2))
+           (is-reg (and (not is-del) (or (equal nm "100644") (equal nm "100755"))))
+           (has-b (and blobs-ok (has blobs p))) (blob (if has-b (get blobs p) ""))
+           (e4 (if (and is-reg (not has-b))
+                 (cons (cat "commit " sha ": cannot read intermediate commit blob (fail-closed): " sp) e3) e3))
+           (e5 (if (and is-reg has-b (rgc/non-aln-violation-p p blob allows))
+                 (cons (cat "commit " sha ": non-.aln/.als drift guard violation in intermediate commit: " sp) e4) e4)))
+      (check-commit-raw-recs sha (cdr recs) blobs-ok blobs allows pats fshas e5))))
+
+;; Scans raw lines of a git commit object (extra headers / post-NUL tails) for IP/UUID/secret leaks.
+(def- scan-raw-lines-ip ((ls (list str)) (pats (list str)) (fshas (list str))) -> str
+  (if (null ls) ""
+    (let ((hit (rgc/ip-hit-reason (car ls) pats fshas)))
+      (if (fx> (len hit) 0) hit (scan-raw-lines-ip (cdr ls) pats fshas)))))
+
+;; Inspects raw `git cat-file commit <sha>` bytes to catch leaks hidden in extra commit headers or post-NUL tails.
+(def- check-raw-commit-object ((sha str) (pats (list str)) (fshas (list str)) (errs (list str))) -> (list str) (!io !fs-ro !exec !try)
+  (let ((rc (git-ro (list "cat-file" "commit" sha) "")))
+    (if (not (fx= (at rc 0) 0))
+      (cons (cat "commit " sha ": cannot inspect raw commit object (fail-closed)") errs)
+      (let ((hit (scan-raw-lines-ip (s/split-lines (at rc 1)) pats fshas)))
+        (if (fx> (len hit) 0)
+          (cons (cat "commit " sha ": STRICT_IP_HITS violation in raw commit object (" hit ")") errs)
+          errs)))))
+
+;; Checks commit or tag message text for IP/privacy/secret/UUID/forbidden-SHA, em/en dashes, and non-ASCII.
+(def- check-text-msg ((ctx str) (msg str) (pats (list str)) (fshas (list str)) (errs (list str))) -> (list str)
+  (let* ((ip (rgc/ip-hit-reason msg pats fshas))
+         (e1 (if (fx> (len ip) 0) (cons (cat ctx ": STRICT_IP_HITS violation in message (" ip ")") errs) errs))
+         (e2 (if (rgc/has-unicode-dash-p msg) (cons (cat ctx ": disallowed em/en-dash in message") e1) e1)))
+    (if (rgc/has-non-ascii-p msg) (cons (cat ctx ": non-ASCII byte in message") e2) e2)))
+
+;; Inspects one intermediate commit's raw tree changes, numstat binary diffs, and unified diff leaks.
+(def- check-one-commit-tree ((sha str) (allows (list str)) (pats (list str)) (fshas (list str))
+                             (errs (list str))) -> (list str) (!io !fs-ro !exec !try)
+  (let* ((rraw (git-diff-ro "diff-tree" (list "--root" "-m" "--first-parent" "--no-commit-id" "--raw" "--no-abbrev" "-r" "-z" sha)))
+         (rnum (git-diff-ro "diff-tree" (list "--root" "-m" "--first-parent" "--no-commit-id" "--numstat" "-r" "-z" sha)))
+         (rd (git-diff-ro "diff-tree" (list "--root" "-m" "--first-parent" "--no-commit-id" "--text" "-U0" "-p" sha))))
+    (if (or (not (fx= (at rraw 0) 0)) (not (fx= (at rnum 0) 0)) (not (fx= (at rd 0) 0)))
+      (cons (cat "commit " sha ": cannot inspect intermediate commit diff-tree (fail-closed)") errs)
+      (let* ((recs (rgc/parse-raw-diff-z (rgc/split-nul (at rraw 1)) nil))
+             (pairs (collect-raw-reg-pairs recs nil))
+             (bres (if (null pairs) (vec t (map))
+                     (let ((rb (git-ro (list "cat-file" "--batch") (build-batch-stdin pairs nil))))
+                       (if (fx= (at rb 0) 0) (parse-sha-batch pairs (at rb 1) 0 (len (at rb 1)) (map)) (vec nil (map))))))
+             (e1 (check-commit-raw-recs sha recs (at bres 0) (at bres 1) allows pats fshas errs))
+             (del-set (collect-raw-del-set recs (make-map)))
+             (e2 (check-numstat-bins (rgc/parse-numstat-z (rgc/split-nul (at rnum 1)) nil) del-set (cat "commit " sha) pats fshas e1)))
+        (rgc/scan-unified-diff (s/split-lines (at rd 1)) "" nil nil nil t pats fshas e2)))))
+
+;; Validates every introduced commit for NUL-delimited identity, Reviewed-By:, message hygiene, and intermediate tree rules.
+(def- check-commits-loop ((shas (list str)) (need-review bool) (allows (list str)) (pats (list str))
+                          (fshas (list str)) (em-cfg (vec any)) (errs (list str))) -> (list str) (!io !fs-ro !exec !try)
+  (if (null shas)
+    errs
+    (let* ((sha (car shas))
+           (rm (git-ro (list "show" "-s" "--no-notes" "--format=%ae%x00%ce%x00%an%x00%cn%x00%B" sha) ""))
+           (rtr (if need-review
+                  (git-ro (list "show" "-s" "--no-notes" "--format=%(trailers:key=Reviewed-By,separator=%x00)" sha) "")
+                  (vec 0 "" ""))))
+      (if (or (not (fx= (at rm 0) 0)) (not (fx= (at rtr 0) 0)))
+        (check-commits-loop (cdr shas) need-review allows pats fshas em-cfg
+          (cons (cat "cannot inspect commit metadata for " sha) errs))
+        (let ((fs (rgc/split-nul (at rm 1))))
+          (if (not (fx= (len fs) 5))
+            (check-commits-loop (cdr shas) need-review allows pats fshas em-cfg
+              (cons (cat "commit " sha ": malformed NUL-delimited metadata (fail-closed)") errs))
+            (let* ((ae (nth 0 fs))
+                   (ce (nth 1 fs))
+                   (an (nth 2 fs))
+                   (cn (nth 3 fs))
+                   (msg (nth 4 fs))
+                   (e1 (rgc/check-commit-identity (cat "commit " sha) an ae cn ce msg t pats fshas em-cfg errs))
+                   (e2 (check-text-msg (cat "commit " sha) msg pats fshas e1))
+                   (e2b (check-raw-commit-object sha pats fshas e2))
+                   (rev-err (if need-review (rgc/check-review-trailers sha (at rtr 1)) "")))
+              (->> (if (fx> (len rev-err) 0) (cons rev-err e2b) e2b)
+                (check-one-commit-tree sha allows pats fshas)
+                (check-commits-loop (cdr shas)
+                  need-review
+                  allows
+                  pats
+                  fshas
+                  em-cfg)))))))))
+
+;; Lists tracked paths in commit or tree OID rev via git ls-tree -r --name-only -z; returns #(ok paths).
+(def- list-tree-paths ((rev str)) -> (vec any) (!io !fs-ro !exec !try)
+  (let ((rt (git-ro (list "ls-tree" "-r" "--name-only" "-z" rev) "")))
+    (if (fx= (at rt 0) 0) (vec t (rgc/split-nul (at rt 1))) (vec nil nil))))
+
+;; Checks directory fan-out ratchet (<= max(50, base-count); strict <= 50 when base-rev is absent/empty/zero).
+(def- check-tree-fanout ((staged bool) (base-rev str) (head-rev str) (pats (list str)) (fshas (list str))
+                         (errs (list str))) -> (list str) (!io !fs-ro !exec !try)
+  (let ((head-res (if staged
+                    (let ((r (git-ro (list "ls-files" "--cached" "-z") "")))
+                      (if (fx= (at r 0) 0) (vec t (rgc/split-nul (at r 1))) (vec nil nil)))
+                    (list-tree-paths head-rev))))
+    (if (not (at head-res 0))
+      (cons (if staged
+              "cannot list staged tree for directory fan-out check"
+              (cat "cannot list tree " (short-oid head-rev) " for directory fan-out check"))
+        errs)
+      (let ((base-res (if (no-base-tree-p base-rev) (vec t nil) (list-tree-paths base-rev))))
+        (if (not (at base-res 0))
+          (cons (cat "cannot list base tree " (short-oid base-rev) " for directory fan-out check") errs)
+          (rgc/check-dir-fanout (at base-res 1) (at head-res 1) pats fshas errs))))))
+
+;; Runs the --staged (pre-commit) gate (enforcing trusted config and skipping identity only when index diff is empty).
+(def- run-staged-gate ((trusted-ref str) (bootstrap bool) (cfg-path str)) -> i64 (!io !fs-ro !fs !exec !try)
+  (let ((tr-sha (if bootstrap "" (resolve-commit-sha trusted-ref))))
+    (if (and (not bootstrap) (fx= (len tr-sha) 0))
+      (progn (print (cat "[FAIL] check_pre_push: cannot resolve --trusted-ref '" (rgc/sanitize-diag-path trusted-ref) "' (fail-closed)")) 1)
+      (let* ((pats (rgc/build-ip-patterns (sh/getenv-or "ALIEN_EXTRA_IP_TOKENS" "")))
+             (fshas (rgc/parse-env-list (sh/getenv-or "ALIEN_FORBIDDEN_ANCESTOR_SHAS" "")))
+             (em-cfg (rgc/build-email-guard-cfg (sh/getenv-or "ALIEN_BLOCKED_EMAIL_DOMAINS" "")
+                       (sh/getenv-or "ALIEN_ALLOWED_AUTHOR_EMAILS" "")))
+             (head-sha (resolve-commit-sha "HEAD"))
+             (rns (git-diff-ro "diff" (list "--cached" "-z" "--name-status")))
+             (rnum (git-diff-ro "diff" (list "--cached" "-z" "--numstat")))
+             (rd (git-diff-ro "diff" (list "--cached" "--text" "-U0"))))
+        (if (or (not (fx= (at rns 0) 0)) (not (fx= (at rnum 0) 0)) (not (fx= (at rd 0) 0)))
+          (progn (print "[FAIL] check_pre_push: cannot inspect staged diff") 1)
+          (let* ((ns (rgc/parse-name-status-z (rgc/split-nul (at rns 1)) nil nil nil nil))
+                 (live (at ns 0)) (del-set (paths->set (at ns 2) (make-map))) (all-ps (at ns 3))
+                 (e0 (if (null all-ps) nil
+                       (let ((ra (git-ro (list "var" "GIT_AUTHOR_IDENT") ""))
+                             (rc (git-ro (list "var" "GIT_COMMITTER_IDENT") "")))
+                         (if (or (not (fx= (at ra 0) 0)) (not (fx= (at rc 0) 0)))
+                           (list "staged commit: unresolved git Author/Committer identity")
+                           (rgc/check-commit-identity "staged commit"
+                             (rgc/parse-git-ident-name (at ra 1)) (rgc/parse-git-ident-email (at ra 1))
+                             (rgc/parse-git-ident-name (at rc 1)) (rgc/parse-git-ident-email (at rc 1))
+                             "" nil pats fshas em-cfg nil)))))
+                 (e1 (check-forbidden-ancestors head-sha fshas e0))
+                 (cfgr (load-trusted-config cfg-path tr-sha bootstrap))
+                 (allows (if (at cfgr 0) (at cfgr 1) nil))
+                 (e2 (if (at cfgr 0) e1 (cons (at cfgr 2) e1)))
+                 (e2b (validate-candidate-config "" e2))
+                 (e2c (check-paths-hygiene live pats fshas e2b))
+                 (e2d (check-numstat-bins (rgc/parse-numstat-z (rgc/split-nul (at rnum 1)) nil) del-set "staged" pats fshas e2c))
+                 (es (load-entries-onto "" live (map) (map)))
+                 (e3 (if (at es 0) e2d (cons "cannot read staged file modes/SHAs" e2d)))
+                 (bres (if (at es 0) (read-blobs-batch live (at es 1) (at es 2)) (vec nil (map))))
+                 (e4 (rgc/scan-unified-diff (s/split-lines (at rd 1)) "" nil nil nil nil pats fshas e3))
+                 (e5 (check-live-blobs live (at es 1) (at bres 0) (at bres 1) allows pats fshas e4))
+                 (e6 (check-tree-fanout t (if bootstrap "" head-sha) "" pats fshas e5))
+                 (e7 (run-fmt-check live (at bres 1) pats fshas e6)))
+            (finish-gate "staged" (reverse e7))))))))
+
+;; Collects trimmed non-empty lines from git rev-list output.
+(def- collect-nonempty-lines ((ls (list str)) (acc (list str))) -> (list str)
+  (if (null ls) (reverse acc)
+    (let ((x (s/trim (car ls))))
+      (collect-nonempty-lines (cdr ls) (if (fx> (len x) 0) (cons x acc) acc)))))
+
+;; Computes effective diff base (merge-base for normal ranges, empty tree for bootstrap); enforces fast-forward only when require-ff.
+(def- compute-effective-base ((base-sha str) (head-sha str) (require-ff bool)
+                              (bootstrap bool)) -> (vec any) (!io !fs-ro !exec !try)
+  (if bootstrap
+    (vec t (empty-tree-sha) "")
+    (let ((rmb (git-ro (list "merge-base" base-sha head-sha) "")))
+      (if (not (fx= (at rmb 0) 0))
+        (vec nil "" (cat "no common merge-base between " (short-oid base-sha) " and " (short-oid head-sha) " (fail-closed)"))
+        (let ((mb (s/trim (at rmb 1))))
+          (if (and require-ff (not (equal mb base-sha)))
+            (vec nil "" (cat "non-fast-forward push rejected (" (short-oid base-sha) " is not an ancestor of " (short-oid head-sha) ")"))
+            (vec t mb "")))))))
+
+;; Computes final tree OID once (merge-tree --write-tree for --pr, else head-sha).
+(def- resolve-final-tree ((pr bool) (base-sha str) (head-sha str)) -> (vec any) (!io !fs-ro !exec !try)
+  (if (not pr) (vec t head-sha "")
+    (let ((rm (git-ro (list "merge-tree" "--write-tree" base-sha head-sha) "")))
+      (if (not (fx= (at rm 0) 0))
+        (vec nil "" (cat "PR merge-tree conflict between " (short-oid base-sha) " and " (short-oid head-sha) " (fail-closed)"))
+        (let ((oid (car (s/split-lines (s/trim (at rm 1))))))
+          (if (rgc/hex40-p oid) (vec t oid "")
+            (vec nil "" "invalid tree OID from git merge-tree --write-tree")))))))
+
+;; Enumerates newly introduced commits (excluding already-trusted commits on trusted-sha when non-empty).
+(def- list-introduced-commits ((base-sha str) (head-sha str) (tr-sha str)
+                               (bootstrap bool)) -> (vec any) (!io !fs-ro !exec !try)
+  (let ((args (cond
+                (bootstrap (list "rev-list" "--reverse" head-sha))
+                ((fx> (len tr-sha) 0) (list "rev-list" "--reverse" head-sha "--not" base-sha tr-sha))
+                (t (list "rev-list" "--reverse" head-sha "--not" base-sha)))))
+    (git-ro args "")))
+
+;; Runs the <base>..<head> (pre-push / CI / bootstrap) gate.
+(def- run-range-gate ((base-rev str) (head-rev str) (trusted-ref str) (remote-ref str) (require-ff bool)
+                      (skip-review bool) (pr bool) (bootstrap bool) (cfg-path str)) -> i64 (!io !fs-ro !fs !exec !try)
+  (let* ((base-sha (if bootstrap (empty-tree-sha) (resolve-commit-sha base-rev)))
+         (head-sha (resolve-commit-sha head-rev))
+         (tr-sha (if bootstrap "" (resolve-commit-sha (if (fx> (len trusted-ref) 0) trusted-ref "refs/remotes/origin/main")))))
+    (cond
+      ((fx= (len base-sha) 0) (progn (print (cat "[FAIL] check_pre_push: cannot resolve --base '" (rgc/sanitize-diag-path base-rev) "'")) 1))
+      ((fx= (len head-sha) 0) (progn (print (cat "[FAIL] check_pre_push: cannot resolve --head '" (rgc/sanitize-diag-path head-rev) "'")) 1))
+      ((and (not bootstrap) (fx= (len tr-sha) 0))
+       (progn (print (cat "[FAIL] check_pre_push: cannot resolve --trusted-ref '" (rgc/sanitize-diag-path trusted-ref) "'")) 1))
+      (t
+       (let* ((lbl (cat (short-oid base-sha) ".." (short-oid head-sha)))
+              (pats (rgc/build-ip-patterns (sh/getenv-or "ALIEN_EXTRA_IP_TOKENS" "")))
+              (fshas (rgc/parse-env-list (sh/getenv-or "ALIEN_FORBIDDEN_ANCESTOR_SHAS" "")))
+              (em-cfg (rgc/build-email-guard-cfg (sh/getenv-or "ALIEN_BLOCKED_EMAIL_DOMAINS" "")
+                        (sh/getenv-or "ALIEN_ALLOWED_AUTHOR_EMAILS" "")))
+              (e0 (rgc/check-ref-hygiene remote-ref pats fshas nil))
+              (e1 (check-forbidden-ancestors head-sha fshas e0))
+              (mbr (compute-effective-base base-sha head-sha require-ff bootstrap))
+              (ftr (resolve-final-tree pr base-sha head-sha)))
+         (cond
+           ((not (at mbr 0)) (finish-gate lbl (reverse (cons (at mbr 2) e1))))
+           ((not (at ftr 0)) (finish-gate lbl (reverse (cons (at ftr 2) e1))))
+           (t
+            (let ((rrl (list-introduced-commits base-sha head-sha tr-sha bootstrap)))
+              (if (not (fx= (at rrl 0) 0))
+                (progn (print "[FAIL] check_pre_push: cannot enumerate introduced git commits") 1)
+                (let* ((commits (collect-nonempty-lines (s/split-lines (at rrl 1)) nil))
+                       (mb-sha (at mbr 1)) (final-tree (at ftr 1))
+                       (diff-base (if pr base-sha mb-sha)))
+                  (if (and (null commits) (not require-ff) (not bootstrap) (not pr))
+                    (let ((ef (if (equal diff-base final-tree) e1
+                                (check-tree-fanout nil diff-base final-tree pats fshas e1))))
+                      (finish-gate lbl (reverse ef)))
+                    (let* ((diff-head (if pr final-tree head-sha))
+                           (cfgr (load-trusted-config cfg-path tr-sha bootstrap))
+                           (allows (if (at cfgr 0) (at cfgr 1) nil))
+                           (e2 (if (at cfgr 0) e1 (cons (at cfgr 2) e1)))
+                           (e2b (validate-candidate-config final-tree e2))
+                           (rns (git-diff-ro "diff" (list "-z" "--name-status" diff-base diff-head "--")))
+                           (rnum (git-diff-ro "diff" (list "-z" "--numstat" diff-base diff-head "--")))
+                           (rd (git-diff-ro "diff" (list "--text" "-U0" diff-base diff-head "--"))))
+                      (if (or (not (fx= (at rns 0) 0)) (not (fx= (at rnum 0) 0)) (not (fx= (at rd 0) 0)))
+                        (progn (print "[FAIL] check_pre_push: cannot inspect git range") 1)
+                        (let* ((ns (rgc/parse-name-status-z (rgc/split-nul (at rns 1)) nil nil nil nil))
+                               (live (at ns 0)) (del-set (paths->set (at ns 2) (make-map)))
+                               (e2c (check-paths-hygiene live pats fshas e2b))
+                               (e2d (check-numstat-bins (rgc/parse-numstat-z (rgc/split-nul (at rnum 1)) nil) del-set "range" pats fshas e2c))
+                               (es (load-entries-onto final-tree live (map) (map)))
+                               (e3 (if (at es 0) e2d (cons "cannot read commit/merged-tree file modes/SHAs" e2d)))
+                               (bres (if (at es 0) (read-blobs-batch live (at es 1) (at es 2)) (vec nil (map))))
+                               (e4 (rgc/scan-unified-diff (s/split-lines (at rd 1)) "" nil nil nil nil pats fshas e3))
+                               (e5 (check-live-blobs live (at es 1) (at bres 0) (at bres 1) allows pats fshas e4))
+                               (e6 (check-commits-loop commits (and (not skip-review) (not pr)) allows pats fshas em-cfg e5))
+                               (e7 (check-tree-fanout nil (if bootstrap "" diff-base) final-tree pats fshas e6))
+                               (e8 (run-fmt-check live (at bres 1) pats fshas e7)))
+                          (finish-gate lbl (reverse e8))))))))))))))))
+
+;; Parses header lines of a raw git tag object into #(target-oid target-type tag-name tagger-raw).
+(def- parse-tag-hdrs ((ls (list str)) (obj str) (typ str) (tnm str) (tgr str)) -> (vec str)
+  (if (null ls) (vec obj typ tnm tgr)
+    (let ((ln (car ls)))
+      (cond
+        ((s/starts-with ln "object ") (parse-tag-hdrs (cdr ls) (s/trim (sub ln 7 (len ln))) typ tnm tgr))
+        ((s/starts-with ln "type ") (parse-tag-hdrs (cdr ls) obj (s/trim (sub ln 5 (len ln))) tnm tgr))
+        ((s/starts-with ln "tag ") (parse-tag-hdrs (cdr ls) obj typ (s/trim (sub ln 4 (len ln))) tgr))
+        ((s/starts-with ln "tagger ") (parse-tag-hdrs (cdr ls) obj typ tnm (sub ln 7 (len ln))))
+        (t (parse-tag-hdrs (cdr ls) obj typ tnm tgr))))))
+
+;; Peels and validates an annotated tag chain (including nested tags), returning #(errs peeled-commit-sha).
+(def- check-tag-chain ((oid str) (depth i64) (pats (list str)) (fshas (list str))
+                       (em-cfg (vec any)) (errs (list str))) -> (vec any) (!io !fs-ro !exec !try)
+  (if (fx> depth 16)
+    (vec (cons "annotated tag nesting depth exceeded (> 16, fail-closed)" errs) "")
+    (let ((rt (git-ro (list "cat-file" "-t" oid) "")))
+      (if (not (fx= (at rt 0) 0))
+        (vec (cons (cat "cannot inspect tag object " (rgc/sanitize-diag-path oid)) errs) "")
+        (let ((otype (s/trim (at rt 1))))
+          (cond
+            ((equal otype "commit") (vec errs oid))
+            ((not (equal otype "tag"))
+             (vec (cons (cat "tag points to unsupported object type '" otype "' (fail-closed)") errs) ""))
+            (t
+             (let ((rb (git-ro (list "cat-file" "tag" oid) "")))
+               (if (not (fx= (at rb 0) 0))
+                 (vec (cons (cat "cannot read annotated tag object " oid) errs) "")
+                 (let* ((raw (at rb 1)) (sep (string-find raw "\n\n" 0))
+                        (hdr-s (if (fx>= sep 0) (sub raw 0 sep) raw))
+                        (msg (if (fx>= sep 0) (sub raw (fx+ sep 2) (len raw)) ""))
+                        (h (parse-tag-hdrs (s/split-lines hdr-s) "" "" "" ""))
+                        (tgt (at h 0)) (tnm (at h 2)) (tgr (at h 3))
+                        (tn (rgc/parse-git-ident-name tgr)) (te (rgc/parse-git-ident-email tgr))
+                        (ctx (cat "tag " (short-oid oid)))
+                        (e1 (rgc/check-commit-identity ctx tn te tn te msg nil pats fshas em-cfg errs))
+                        (e2 (check-text-msg ctx (cat tnm "\n" msg) pats fshas e1))
+                        (raw-hit (scan-raw-lines-ip (s/split-lines raw) pats fshas))
+                        (e3 (if (fx> (len raw-hit) 0)
+                              (cons (cat ctx ": STRICT_IP_HITS violation in raw tag object (" raw-hit ")") e2) e2)))
+                   (if (not (rgc/hex40-p tgt))
+                     (vec (cons (cat ctx ": invalid target OID in annotated tag") e3) "")
+                     (check-tag-chain tgt (fx+ depth 1) pats fshas em-cfg e3))))))))))))
+
+;; Resolves a tag ref or OID strictly to a 40-hex Git object SHA.
+(def- resolve-object-sha ((rev str)) -> str (!io !fs-ro !exec !try)
+  (let ((rv (s/trim rev)))
+    (if (fx= (len rv) 0) ""
+      (let ((r (git-ro (list "rev-parse" "--verify" "--end-of-options" rv) "")))
+        (if (fx= (at r 0) 0)
+          (let ((s0 (s/trim (at r 1)))) (if (rgc/hex40-p s0) s0 ""))
+          "")))))
+
+;; Validates an annotated tag object (and nested tags) plus its peeled target commit against trusted policy (fail-closed on unresolved base/trusted refs).
+(def- run-tag-gate ((tag-oid str) (base-rev str) (trusted-ref str) (remote-ref str) (bootstrap bool)
+                    (cfg-path str)) -> i64 (!io !fs-ro !fs !exec !try)
+  (let* ((tag-sha (resolve-object-sha tag-oid))
+         (base-sha (if bootstrap (empty-tree-sha) (resolve-commit-sha base-rev)))
+         (tr-sha (if bootstrap "" (resolve-commit-sha (if (fx> (len trusted-ref) 0) trusted-ref "refs/remotes/origin/main")))))
+    (cond
+      ((fx= (len tag-sha) 0)
+       (progn (print (cat "[FAIL] check_pre_push: cannot resolve --check-tag '" (rgc/sanitize-diag-path tag-oid) "'")) 1))
+      ((and (not bootstrap) (fx= (len base-sha) 0))
+       (progn (print (cat "[FAIL] check_pre_push: cannot resolve --base '" (rgc/sanitize-diag-path base-rev) "' for tag check (fail-closed)")) 1))
+      ((and (not bootstrap) (fx= (len tr-sha) 0))
+       (progn (print (cat "[FAIL] check_pre_push: cannot resolve --trusted-ref '" (rgc/sanitize-diag-path trusted-ref) "' for tag check (fail-closed)")) 1))
+      (t
+       (let* ((pats (rgc/build-ip-patterns (sh/getenv-or "ALIEN_EXTRA_IP_TOKENS" "")))
+              (fshas (rgc/parse-env-list (sh/getenv-or "ALIEN_FORBIDDEN_ANCESTOR_SHAS" "")))
+              (em-cfg (rgc/build-email-guard-cfg (sh/getenv-or "ALIEN_BLOCKED_EMAIL_DOMAINS" "")
+                        (sh/getenv-or "ALIEN_ALLOWED_AUTHOR_EMAILS" "")))
+              (e0 (rgc/check-ref-hygiene remote-ref pats fshas nil))
+              (res (check-tag-chain tag-sha 0 pats fshas em-cfg e0))
+              (errs (at res 0))
+              (peeled (at res 1))
+              (e2 (if (fx> (len peeled) 0) (check-forbidden-ancestors peeled fshas errs) errs)))
+         (cond
+           ((pairp e2)
+            (finish-gate (cat "tag " (short-oid tag-sha)) (reverse e2)))
+           ((or bootstrap (and (not (equal base-sha peeled))
+                               (not (fx= (at (git-ro (list "merge-base" "--is-ancestor" peeled base-sha) "") 0) 0))))
+            (run-range-gate base-sha peeled (if bootstrap "" tr-sha) remote-ref nil t nil bootstrap cfg-path))
+           (t (finish-gate (cat "tag " (short-oid tag-sha)) nil))))))))
+
+;; Prints every failure line and returns exit code 0 (pass) or 1 (fail).
+(def- print-errs ((errs (list str))) -> i64 !io
+  (if (null errs) 1 (progn (print (cat "  [FAIL] " (car errs))) (print-errs (cdr errs)))))
+
+;; Summarizes gate result for label and returns 0 on zero errors else 1.
+(def- finish-gate ((label str) (errs (list str))) -> i64 !io
+  (if (null errs)
+    (progn (print (cat "[PASS] check_pre_push (" label "): 0 violations")) 0)
+    (progn (print (cat "[FAIL] check_pre_push (" label "): " (str (len errs)) " violation(s)")) (print-errs errs))))
+
+;; Parses CLI flags into #(ok base head tref staged req-ff skip-rev pr self-test cfg bootstrap tag-oid rref err).
+(def- parse-cli ((argv (list str)) (base str) (head str) (tref str) (staged bool) (req-ff bool)
+                 (skip-rev bool) (pr bool) (st bool) (cfg str) (boot bool) (tag-oid str) (rref str)) -> (vec any)
+  (if (null argv) (vec t base head tref staged req-ff skip-rev pr st cfg boot tag-oid rref "")
+    (let ((a (car argv)) (rest (cdr argv)))
+      (cond
+        ((equal a "--self-test") (parse-cli rest base head tref staged req-ff skip-rev pr t cfg boot tag-oid rref))
+        ((equal a "--staged") (parse-cli rest base head tref t req-ff skip-rev pr st cfg boot tag-oid rref))
+        ((equal a "--bootstrap") (parse-cli rest base head tref staged req-ff skip-rev pr st cfg t tag-oid rref))
+        ((equal a "--require-ff") (parse-cli rest base head tref staged t skip-rev pr st cfg boot tag-oid rref))
+        ((equal a "--skip-review-trailer") (parse-cli rest base head tref staged req-ff t pr st cfg boot tag-oid rref))
+        ((equal a "--pr") (parse-cli rest base head tref staged req-ff skip-rev t st cfg boot tag-oid rref))
+        ((equal a "--base")
+         (if (null rest) (vec nil "" "" "" nil nil nil nil nil "" nil "" "" "missing value for --base")
+           (parse-cli (cdr rest) (car rest) head tref staged req-ff skip-rev pr st cfg boot tag-oid rref)))
+        ((equal a "--head")
+         (if (null rest) (vec nil "" "" "" nil nil nil nil nil "" nil "" "" "missing value for --head")
+           (parse-cli (cdr rest) base (car rest) tref staged req-ff skip-rev pr st cfg boot tag-oid rref)))
+        ((equal a "--trusted-ref")
+         (if (null rest) (vec nil "" "" "" nil nil nil nil nil "" nil "" "" "missing value for --trusted-ref")
+           (parse-cli (cdr rest) base head (car rest) staged req-ff skip-rev pr st cfg boot tag-oid rref)))
+        ((equal a "--remote-ref")
+         (if (null rest) (vec nil "" "" "" nil nil nil nil nil "" nil "" "" "missing value for --remote-ref")
+           (parse-cli (cdr rest) base head tref staged req-ff skip-rev pr st cfg boot tag-oid (car rest))))
+        ((equal a "--config")
+         (if (null rest) (vec nil "" "" "" nil nil nil nil nil "" nil "" "" "missing value for --config")
+           (parse-cli (cdr rest) base head tref staged req-ff skip-rev pr st (car rest) boot tag-oid rref)))
+        ((equal a "--check-tag")
+         (if (null rest) (vec nil "" "" "" nil nil nil nil nil "" nil "" "" "missing value for --check-tag")
+           (parse-cli (cdr rest) base head tref staged req-ff skip-rev pr st cfg boot (car rest) rref)))
+        (t (vec nil "" "" "" nil nil nil nil nil "" nil "" "" (cat "unknown argument: " a)))))))
+
+;; Runs all pure core + CLI unit self-tests and exits 0 on pass or 1 on failure.
+(def- run-self-test () -> i64 (!io !try)
+  (let* ((core-fails (rgc/run-core-self-test))
+         (p-ok (parse-cli (list "--base" "a" "--head" "b" "--trusted-ref" "c" "--remote-ref" "refs/heads/feat"
+                                "--require-ff" "--bootstrap" "--check-tag" "deadbeef" "--config" "x.sexp")
+                 "origin/main" "HEAD" "" nil nil nil nil nil "" nil "" ""))
+         (p-bad (parse-cli (list "--bogus") "origin/main" "HEAD" "" nil nil nil nil nil "" nil "" ""))
+         (fails (if (and (at p-ok 0) (equal (at p-ok 1) "a") (equal (at p-ok 2) "b")
+                         (equal (at p-ok 3) "c") (at p-ok 5) (equal (at p-ok 9) "x.sexp")
+                         (at p-ok 10) (equal (at p-ok 11) "deadbeef") (equal (at p-ok 12) "refs/heads/feat")
+                         (not (at p-bad 0))
+                         (no-base-tree-p "") (no-base-tree-p (empty-tree-sha)) (no-base-tree-p (zero-sha))
+                         (not (no-base-tree-p "0123456789abcdef0123456789abcdef01234567")))
+                  core-fails
+                  (cons "CLI flag parser and base-tree guard self-test" core-fails))))
+    (if (null fails)
+      (progn (print "check_pre_push self-test: ALL PASSED") 0)
+      (progn (print (cat "check_pre_push self-test: " (str (len fails)) " FAILED")) (print-errs (reverse fails))))))
+
+;; Executes parsed CLI mode after environment hardening.
+(def- run-cli () -> i64 (!io !fs-ro !fs !exec !try)
+  (let ((o (parse-cli (cdr (sys-argv)) "origin/main" "HEAD" "" nil nil nil nil nil "" nil "" "")))
+    (cond
+      ((not (at o 0)) (progn (print (cat "check_pre_push: " (at o 13))) 2))
+      ((at o 8) (run-self-test))
+      ((and (at o 7) (or (at o 4) (at o 5)))
+       (progn (print "check_pre_push: --pr cannot be combined with --staged or --require-ff") 2))
+      ((not (at-repo-root-p))
+       (progn (print "[FAIL] check_pre_push: run from the repository root (fail-closed)") 1))
+      ((fx> (len (at o 11)) 0)
+       (run-tag-gate (at o 11) (at o 1) (at o 3) (at o 12) (at o 10) (at o 9)))
+      ((at o 4)
+       (run-staged-gate (if (fx> (len (at o 3)) 0) (at o 3) "refs/remotes/origin/main") (at o 10) (at o 9)))
+      (t (run-range-gate (at o 1) (at o 2) (at o 3) (at o 12) (at o 5) (at o 6) (at o 7) (at o 10) (at o 9))))))
+
+;; Main CLI entry point: restarts once with replace refs and grafts disabled so Git views real objects.
+(def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)
+  (if (and (equal (sh/getenv-or "GIT_NO_REPLACE_OBJECTS" "") "1")
+           (equal (sh/getenv-or "GIT_GRAFT_FILE" "") "/dev/null"))
+    (run-cli)
+    (let* ((r (sh/exec-env (list (cons "GIT_NO_REPLACE_OBJECTS" "1") (cons "GIT_GRAFT_FILE" "/dev/null"))
+                (sys-argv) ""))
+           (err (at r 2)) (n (len err)))
+      (write-stdout (at r 1))
+      (if (fx> n 0) (print-err (if (fx= (at err (fx- n 1)) 10) (sub err 0 (fx- n 1)) err)) nil)
+      (at r 0))))
