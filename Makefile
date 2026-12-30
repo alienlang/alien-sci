@@ -20,7 +20,7 @@ SUITE ?=
 BENCH_ARGS ?=
 FILTER ?=
 
-.PHONY: help install-hooks lib-stage bench-stage gate-check typecheck check test-runner test-smoke test-fast test ci bench bench-list fmt-check clean
+.PHONY: help install-hooks lib-stage bench-stage gate-check typecheck check test-runner test-smoke test-fast test ci bench bench-list fmt-check bigo-ratchet clean
 
 help:
 	@printf '%s\n' \
@@ -38,6 +38,7 @@ help:
 	  '  make bench-list         List all 112 benchmark suites under bench/' \
 	  '  make bench SUITE=<name> Run a single benchmark suite (e.g. make bench SUITE=cfd)' \
 	  '  make fmt-check          Verify alien-fmt formatting across tests/run_sci_tests.aln' \
+	  '  make bigo-ratchet       Count lib/ + tests/ quadratic traps vs pinned 40/17/0 baselines (run from repo root)' \
 	  '  make clean              Remove build/ staging directory'
 
 # Atomically install immutable trusted hooks, all 5 Alien toolchain binaries, Alien lib/,
@@ -215,6 +216,7 @@ gate-check:
 	  exit 1; \
 	fi; \
 	ALIEN_TRUSTED_FMT="$(ALIEN_FMT)" "$(ALIEN_RUN)" --lib-dir "$(ALIEN_LIB_DIR)" tools/scripts/check_pre_push.aln --self-test; \
+	"$(ALIEN_RUN)" --lib-dir "$(ALIEN_LIB_DIR)" tools/scripts/check_bigo_ratchet.aln --self-test; \
 	TREF=$$(git -c core.hooksPath=/dev/null show-ref --verify --hash refs/remotes/origin/main 2>/dev/null || true); \
 	if [ -n "$$TREF" ]; then \
 	  ALIEN_TRUSTED_FMT="$(ALIEN_FMT)" "$(ALIEN_RUN)" --lib-dir "$(ALIEN_LIB_DIR)" tools/scripts/check_pre_push.aln --staged --trusted-ref "$$TREF"; \
@@ -265,6 +267,10 @@ test-runner: lib-stage
 	@set -eu; \
 	"$(ALIEN_RUN)" --lib-dir "$(STAGE_LIB)" tests/run_sci_tests.aln --self-test
 
+bigo-ratchet:
+	@set -eu; \
+	"$(ALIEN_RUN)" --lib-dir "$(ALIEN_LIB_DIR)" tools/scripts/check_bigo_ratchet.aln
+
 test-smoke: lib-stage
 	@set -eu; \
 	ALIEN_BIN="$(ALIEN_BIN)" ALIEN_SCI_LIB_DIR="$(STAGE_LIB)" \
@@ -283,7 +289,7 @@ test: lib-stage
 	  "$(ALIEN_RUN)" --lib-dir "$(STAGE_LIB)" tests/run_sci_tests.aln \
 	  --alien "$(ALIEN_BIN)" --lib-dir "$(STAGE_LIB)" --opt "$(OPT_LEVEL)" --jobs "$(TEST_JOBS)" $(FILTER)
 
-ci: fmt-check test-runner check test-smoke test-fast
+ci: fmt-check test-runner check bigo-ratchet test-smoke test-fast
 	@$(MAKE) test FILTER=smt_euf_proof_time
 
 bench-list:

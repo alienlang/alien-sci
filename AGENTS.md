@@ -59,11 +59,33 @@ before making changes rather than duplicating them here:
   private links, or secrets).
 - Use clean 7-bit ASCII English everywhere: zero em dashes, zero en dashes,
   and zero Markdown or HTML tables.
-- Keep every source file at or below 3,000 physical lines, every function at
-  or below 150 lines (target 80-100) with a 1-2 line `;;` docblock directly
+- Keep every source file at or below 3,000 physical lines, with one stricter
+  tier (`lib/` at or below 2,000 lines) and one legacy exception:
+  `tests/stdlib/optim/combopt_edge_test.aln` (3,672 lines at audit) carries a
+  downward-only cap that follows the file down as it shrinks and stops at the
+  standard 3,000-line floor. The file has to exist at the base for that ratchet
+  to apply, and an empty base blob counts as existing, so it never earns the
+  original legacy allowance back. Keep every function at
+  or below 150 lines (target 80-100; a function already over 150 at the base
+  carries a downward-only allowance and can't grow or gain a peer) with a 1-2
+  line `;;` docblock directly
   above it, and every directory at or below 50 direct tracked files (with a
   no-growth ratchet for pre-existing legacy directories and strict `<= 50` on
   `--bootstrap`).
+- Keep zero quadratic Big-O trap growth in `lib/` and `tests/`: the gate
+  refuses only newly introduced or increased recursive-snoc, char-cat, and
+  map-keys-scan hits vs the base version (pre-existing audited hits never
+  block unrelated edits, although `--bootstrap` has no base to compare
+  against and so counts every hit as new); `make bigo-ratchet` re-counts full-repo totals
+  against the pinned 40/17/0 audit baselines (run from the repo root).
+- Keep every test reachable: any `tests/` source must be discovered by
+  `tests/run_sci_tests.aln` (which excludes `tests/data/` entirely, so a
+  `*_test.aln` under `tests/data/` is refused as never-run), be one of its two
+  explicit helpers (`tests/run_sci_tests.aln`,
+  `tests/stdlib/optim/smt_euf_proof_time.aln`), or be one of the three
+  allowlisted reference scripts under `tests/data/`
+  (`cryst_debye_reference.aln`, `milp_reference_checks.aln`, and
+  `tsa_reference_series.aln`).
 - Format all `.aln` and `.als` files with `alien-fmt --check`.
 
 ## Canonical Commit Identity and Review Trailers
@@ -73,9 +95,8 @@ before making changes rather than duplicating them here:
   (or an email explicitly allowlisted via `ALIEN_ALLOWED_AUTHOR_EMAILS`).
 - Bot-authored commits must include:
   `Co-authored-by: alienlang-bot[bot] <373006809+alienlang-bot[bot]@users.noreply.github.com>`
-- Every push to `main` requires an independent cross-family review trailer on
-  each introduced commit in exact format:
-  `Reviewed-By: <model>[, ...] (0C/0H/0M[/NL])`
-  (for example `Reviewed-By: independent reviewer, independent reviewer, independent reviewer (0C/0H/0M)`).
+- Public commits must not include a review trailer anywhere in the message.
+  Independent review still gates every push, but the record stays private, so
+  the gate refuses the trailer itself rather than checking who it names.
 - Pin the exact 40-hex upstream `alienlang/alien` commit SHA in `ALIEN_REV` so
   local development and CI build against the same verified toolchain revision.
